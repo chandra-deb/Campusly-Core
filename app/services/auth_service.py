@@ -121,3 +121,33 @@ async def authenticate_user(
     return user
 
 
+
+
+
+async def get_user_by_id(user_id: str, session: AsyncSession) -> User:
+    """
+    Get user by ID with student profile if applicable.
+    
+    Args:
+        user_id: User UUID
+        session: Database session
+    
+    Returns:
+        User object
+    
+    Raises:
+        HTTPException: If user not found
+    """
+    result = await session.exec(
+        select(User).where(User.id == user_id)
+    )
+    user: User|None = result.first()
+    
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found"
+        )
+    
+    return user
+
