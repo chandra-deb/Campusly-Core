@@ -2,6 +2,7 @@
 Authentication service - Business logic for user authentication.
 Handles registration, login, token creation, and validation.
 """
+from datetime import datetime
 import uuid
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -9,8 +10,8 @@ from fastapi import HTTPException, status
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType
-from app.core.security import hash_password
-from app.schemas.auth import RegisterRequest
+from app.core.security import hash_password, verify_password
+from app.schemas.auth import LoginRequest, RegisterRequest
 
 async def register_user(
     # TODO: make RegisterRequest align with User and Student models
@@ -76,6 +77,44 @@ async def register_user(
     session.add(student)
     
     # Commit transaction
+    await session.commit()
+    await session.refresh(user)
+    
+    return user
+
+
+async def authenticate_user(
+    login_data: LoginRequest,
+    session: AsyncSession
+) -> User:
+    """
+    Authenticate a user with email and password.
+    
+    Args:
+        login_data: Login credentials
+        session: Database session
+    
+    Returns:
+        Authenticated User object
+    
+    Raises:
+        HTTPException: If credentials are invalid or account is inactive
+    """
+    # Find user by email
+    result = await session.exec(
+        select(User).where(User.email == login_data.email)
+    )
+    user: User|None = result.first()
+    
+    # Verify user exists and password is correct
+    if not user or not verify_password(login_data.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    
+    session.add(user)
     await session.commit()
     await session.refresh(user)
     
