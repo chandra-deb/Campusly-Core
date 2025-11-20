@@ -2,14 +2,15 @@
 User model - Base authentication and user management.
 """
 
-from datetime import datetime
 from pydantic import EmailStr
-from sqlmodel import TIMESTAMP,  Column, SQLModel, Field, func 
+from sqlmodel import Field, SQLModel
+
 from app.models.enums import UserType
+from app.utils import TimestampMixin
 
 
 
-class User(SQLModel, table=True):
+class User(TimestampMixin, SQLModel, table=True):
     """
     User account for authentication.
     Can be either ADMIN or STUDENT.
@@ -27,10 +28,6 @@ class User(SQLModel, table=True):
     user_type: UserType = Field(nullable=False, default=UserType.STUDENT)
     
 
-    # Timestamps
-    created_at:datetime = Field(sa_column=Column(TIMESTAMP(timezone=True),server_default=func.now(), nullable=False))
-    last_login: datetime = Field(sa_column=Column(TIMESTAMP(timezone=True),server_default=func.now(), nullable=False))
-    
     # Relationships
     # student: Mapped[Optional["Student"]] = Relationship(sa_relationship=relationship( back_populates="user"))
     # created_organizations: list["Organization"] = Relationship(back_populates="creator")
