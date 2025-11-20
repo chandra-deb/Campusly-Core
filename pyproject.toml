@@ -1,10 +1,17 @@
 [project]
 name = "cams"
 version = "0.1.0"
-description = "Add your description here"
+description = "Campus Activity Management System - A comprehensive system for managing university student activities"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = [
     "fastapi[standard]>=0.121.2",
     "sqlmodel>=0.0.27",
+    "python-jose[cryptography]>=3.3.0",
+    "passlib[bcrypt]>=1.7.4",
+    "python-multipart>=0.0.20",
+    "pydantic-settings>=2.7.1",
+    "python-dotenv>=1.0.1",
+    "alembic>=1.13.0",
+    "aiosqlite>=0.21.0",
 ]
