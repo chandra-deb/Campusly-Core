@@ -1,0 +1,434 @@
+openapi: 3.1.0
+info:
+  title: Campus Activity Management System API
+  version: 1.0.0
+
+servers:
+  - url: https://api.university.com
+
+paths:
+
+  ############################################
+  # AUTH
+  ############################################
+  /auth/login:
+    post:
+      summary: Login for students/presidents/admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                student_id: { type: string }
+                password: { type: string }
+      responses:
+        "200":
+          description: Successful login
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token: { type: string }
+                  role: { type: string, enum: [student, president, admin] }
+
+  ############################################
+  # STUDENT PROFILE
+  ############################################
+  /students/me:
+    get:
+      summary: Get logged-in student profile
+      responses:
+        "200":
+          description: Profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StudentProfile"
+
+  ############################################
+  # ORGANIZATIONS (Admin)
+  ############################################
+  /organizations:
+    post:
+      summary: Create a new student organization (Admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              properties:
+                name: { type: string }
+                description: { type: string }
+      responses:
+        "201":
+          description: Organization created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Organization"
+
+    get:
+      summary: List all organizations
+      responses:
+        "200":
+          description: List
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Organization"
+
+  /organizations/{org_id}/assign-president:
+    post:
+      summary: Assign a president to an organization (Admin only)
+      parameters:
+        - in: path
+          name: org_id
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              properties:
+                student_id: { type: string }
+      responses:
+        "200":
+          description: President assigned
+
+  ############################################
+  # ACTIVITIES
+  ############################################
+  /organizations/{org_id}/activities:
+    post:
+      summary: President creates activity draft
+      parameters:
+        - in: path
+          name: org_id
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ActivityCreate"
+      responses:
+        "201":
+          description: Created activity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Activity"
+
+    get:
+      summary: List activities for an organization
+      parameters:
+        - name: org_id
+          in: path
+          schema: { type: string }
+      responses:
+        "200":
+          description: List
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Activity" }
+
+  /activities/{activity_id}/publish:
+    post:
+      summary: Publish an activity (cannot be unpublished)
+      parameters:
+        - name: activity_id
+          in: path
+          schema: { type: string }
+      responses:
+        "200": { description: Published }
+
+  ############################################
+  # ACTIVITY VIEW (Students)
+  ############################################
+  /activities/upcoming:
+    get:
+      summary: List all upcoming published activities
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Activity" }
+
+  /activities/{id}:
+    get:
+      summary: View activity details
+      parameters:
+        - in: path
+          name: id
+          schema: { type: string }
+      responses:
+        "200":
+          description: Activity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Activity"
+
+  ############################################
+  # STUDENT ACTIVITY REGISTRATION
+  ############################################
+  /activities/{id}/register:
+    post:
+      summary: Student registers for an activity
+      parameters:
+        - in: path
+          name: id
+          schema: { type: string }
+      responses:
+        "200":
+          description: Registered successfully
+
+  /activities/{id}/withdraw:
+    post:
+      summary: Student withdraws from activity before registration close
+      parameters:
+        - in: path
+          name: id
+          schema: { type: string }
+      responses:
+        "200":
+          description: Withdrawn successfully
+
+  ############################################
+  # MULTI-DAY SESSIONS
+  ############################################
+  /activities/{id}/sessions:
+    post:
+      summary: Create sessions for activity (President)
+      parameters:
+        - name: id
+          in: path
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              properties:
+                session_date: { type: string, format: date }
+                min_attendance_required: { type: integer }
+                total_windows: { type: integer }
+      responses:
+        "201": { description: Session created }
+
+    get:
+      summary: List all sessions in an activity
+      parameters:
+        - name: id
+          in: path
+          schema: { type: string }
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Session" }
+
+  ############################################
+  # MULTI-WINDOW ATTENDANCE QR
+  ############################################
+  /sessions/{session_id}/attendance-windows:
+    post:
+      summary: Create an attendance window for multi-check sessions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              properties:
+                opens_at: { type: string, format: date-time }
+                closes_at: { type: string, format: date-time }
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AttendanceWindow"
+
+    get:
+      summary: List attendance windows
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AttendanceWindow" }
+
+  ############################################
+  # QR CHECK-IN
+  ############################################
+  /attendance/scan:
+    post:
+      summary: Student scans QR to check-in
+      requestBody:
+        content:
+          application/json:
+            schema:
+              properties:
+                window_id: { type: string }
+                session_id: { type: string }
+      responses:
+        "200":
+          description: Attendance marked
+          content:
+            application/json:
+              schema:
+                properties:
+                  status: { type: string }
+                  stamp_awarded: { type: boolean }
+
+  ############################################
+  # STAMPS
+  ############################################
+  /students/me/stamps:
+    get:
+      summary: List stamps student has earned
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Stamp" }
+
+  ############################################
+  # CERTIFICATES
+  ############################################
+  /activities/{id}/certificates/award:
+    post:
+      summary: President awards certificates to selected students
+      requestBody:
+        content:
+          application/json:
+            schema:
+              properties:
+                certificate_type: { type: string }
+                student_ids:
+                  type: array
+                  items: { type: string }
+      responses:
+        "200": { description: Certificates issued }
+
+  /students/me/certificates:
+    get:
+      summary: List student certificates
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Certificate" }
+
+components:
+  schemas:
+
+    ######################################
+    # STUDENT PROFILE
+    ######################################
+    StudentProfile:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [student, president, admin] }
+        organizations:
+          type: array
+          items: { $ref: "#/components/schemas/Organization" }
+
+    ######################################
+    # ORGANIZATION
+    ######################################
+    Organization:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        president_id: { type: string, nullable: true }
+
+    ######################################
+    # ACTIVITY
+    ######################################
+    ActivityCreate:
+      type: object
+      properties:
+        title: { type: string }
+        description: { type: string }
+        category: { type: string }
+        type: { type: string, enum: [general, competition, volunteer] }
+        has_stamp: { type: boolean }
+        allowed_days_for_stamp: { type: integer }
+        max_participants: { type: integer }
+        registration_open: { type: string, format: date }
+        registration_close: { type: string, format: date }
+        start_date: { type: string, format: date }
+        end_date: { type: string, format: date }
+
+    Activity:
+      allOf:
+        - $ref: "#/components/schemas/ActivityCreate"
+        - type: object
+          properties:
+            id: { type: string }
+            status: { type: string, enum: [draft, published] }
+
+    ######################################
+    # SESSION
+    ######################################
+    Session:
+      type: object
+      properties:
+        id: { type: string }
+        activity_id: { type: string }
+        session_date: { type: string }
+        min_attendance_required: { type: integer }
+        total_windows: { type: integer }
+
+    ######################################
+    # ATTENDANCE WINDOW
+    ######################################
+    AttendanceWindow:
+      type: object
+      properties:
+        id: { type: string }
+        session_id: { type: string }
+        opens_at: { type: string, format: date-time }
+        closes_at: { type: string, format: date-time }
+        qr_code_url: { type: string }
+
+    ######################################
+    # STAMP
+    ######################################
+    Stamp:
+      type: object
+      properties:
+        id: { type: string }
+        activity_id: { type: string }
+        title: { type: string }
+        earned_on: { type: string }
+
+    ######################################
+    # CERTIFICATE
+    ######################################
+    Certificate:
+      type: object
+      properties:
+        id: { type: string }
+        activity_id: { type: string }
+        type: { type: string }
+        issued_on: { type: string }
+        verification_url: { type: string }
