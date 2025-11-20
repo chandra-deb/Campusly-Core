@@ -17,7 +17,7 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserResponse, StudentProfileResponse
 from app.services.auth_service import register_student, register_admin
-from app.api.dependencies.auth import get_current_user, get_current_user_with_student_profile
+from app.api.dependencies.auth import  get_current_user, require_student
 from app.models.user import User
 from app.models.student import Student
 
@@ -25,7 +25,7 @@ from app.models.student import Student
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 @router.get('/me')
-async def test(current_user: Annotated[User, Depends(get_current_user_with_student_profile)]):
+async def test(current_user: Annotated[User, Depends(get_current_user)]):
     return  current_user
 
 
