@@ -11,9 +11,55 @@ from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType
 from app.core.security import hash_password, verify_password
-from app.schemas.auth import LoginRequest, RegisterRequest
+from app.schemas.auth import LoginRequest, RegisterRequest, RegisterAdminRequest
 
-async def register_user(
+async def register_admin(
+    registration_data: RegisterAdminRequest,
+    session: AsyncSession
+) -> User:
+    """
+    Register a new admin user.
+    
+    Args:
+        registration_data: Registration form data
+        session: Database session
+    
+    Returns:
+        Created User object
+    
+    Raises:
+        HTTPException: If email already exists
+    """
+    # Check if email already exists
+    result = await session.exec(
+        select(User).where(User.email == registration_data.email)
+    )
+    existing_user = result.first()
+    if existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered"
+        )
+    
+    # Create User record
+    user_id = str(uuid.uuid4())
+    user = User(
+        id=user_id,
+        email=registration_data.email,
+        password_hash=hash_password(registration_data.password),
+        name=registration_data.name,
+        user_type=UserType.ADMIN,
+    )
+    session.add(user)
+    
+    # Commit transaction
+    await session.commit()
+    await session.refresh(user)
+    
+    return user
+
+
+async def register_student(
     # TODO: make RegisterRequest align with User and Student models
     registration_data: RegisterRequest,
     session: AsyncSession
@@ -102,7 +148,7 @@ async def authenticate_user(
     """
     # Find user by email
     result = await session.exec(
-        select(User).where(User.email == login_data.email)
+        select(User).where(User.name == login_data.name)
     )
     user: User|None = result.first()
     
@@ -114,40 +160,10 @@ async def authenticate_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     
-    session.add(user)
-    await session.commit()
-    await session.refresh(user)
-    
     return user
 
 
 
 
 
-async def get_user_by_id(user_id: str, session: AsyncSession) -> User:
-    """
-    Get user by ID with student profile if applicable.
-    
-    Args:
-        user_id: User UUID
-        session: Database session
-    
-    Returns:
-        User object
-    
-    Raises:
-        HTTPException: If user not found
-    """
-    result = await session.exec(
-        select(User).where(User.id == user_id)
-    )
-    user: User|None = result.first()
-    
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found"
-        )
-    
-    return user
 
