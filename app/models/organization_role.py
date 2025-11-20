@@ -18,8 +18,8 @@ class OrganizationRole(TimestampMixin, SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)    
 
     # Foreign Keys
-    student_id: str = Field(foreign_key="student.id", index=True)
-    org_id: str = Field(foreign_key="organization.id", index=True)
+    student_id: int = Field(foreign_key="student.id", index=True)
+    org_id: int = Field(foreign_key="organization.id", index=True)
     assigned_by: str = Field(foreign_key="user.id", index=True)
     
     # Role Info
