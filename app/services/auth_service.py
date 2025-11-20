@@ -32,13 +32,14 @@ async def register_admin(
     """
     # Check if email already exists
     result = await session.exec(
-        select(User).where(User.email == registration_data.email)
+        # TODO: change to email when email field is later auth oauth2 setup
+        select(User).where(User.name == registration_data.name)
     )
     existing_user = result.first()
     if existing_user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email already registered"
+            detail="Name already registered"
         )
     
     # Create User record
