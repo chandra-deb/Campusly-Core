@@ -17,7 +17,7 @@ class User(TimestampMixin, SQLModel, table=True):
     """
     
     # Primary Key
-    id: int | None = Field(default=None, primary_key=True)
+    id: str = Field(default=None, primary_key=True)
     
     # Authentication
     email: EmailStr = Field(unique=True, index=True, max_length=255)
