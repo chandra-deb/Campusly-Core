@@ -41,6 +41,7 @@ async def create_new_org(
     response_model=OrganizationRoleResponse,
     summary="Assign a president to an organization"
 )
+
 async def assign_org_president(
     org_id: int,
     assignment_data: AssignPresidentRequest,
@@ -57,3 +58,18 @@ async def assign_org_president(
         student_user_id=assignment_data.student_user_id,
         admin_id=current_user.id
     )
+
+@router.get(
+    "/organizations",
+    response_model=list[OrganizationResponse],
+    summary="Get all organizations"
+)
+async def get_organizations(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(require_admin)]
+):
+    """
+    Get a list of all organizations.
+    Only admins can perform this action.
+    """
+    return await admin_service.get_all_organizations(session=session)

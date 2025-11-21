@@ -2,6 +2,7 @@ from fastapi import HTTPException, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel import select
 
+from app.models import organization
 from app.models.enums import UserType, OrgRole
 from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
@@ -69,8 +70,8 @@ async def assign_president(
         )
 
     # 3. Verify Organization exists
-    org:Organization|None = await session.get(Organization, org_id)
-    if  org is  None:
+    org: Organization | None = await session.get(Organization, org_id)
+    if org is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Organization not found",
@@ -109,12 +110,8 @@ async def assign_president(
     return new_role
 
 
-
-
-
-
-
-
-
-
+async def get_all_organizations(session: AsyncSession) -> list[Organization]:
+    statement = select(Organization)
+    result = await session.exec(statement)
+    return list(result.all())
 
