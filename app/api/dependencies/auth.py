@@ -15,6 +15,7 @@ from sqlmodel import select
 
 from app.schemas.auth import LoginRequest
 from app.services.auth_service import authenticate_user
+from app.models.organization import Organization
 
 security = HTTPBasic() 
 
@@ -132,3 +133,27 @@ async def require_student(
             detail="Student access required"
         )
     return current_user
+
+
+async def get_org_for_admin(
+    org_id: int,
+    current_user: Annotated[User, Depends(require_admin)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> Organization:
+    """
+    Dependency to fetch an organization and verify the current admin owns it.
+    """
+    org = await session.get(Organization, org_id)
+    if not org:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found"
+        )
+    
+    if org.created_by != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to manage this organization"
+        )
+    
+    return org
