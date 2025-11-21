@@ -110,8 +110,8 @@ async def assign_president(
     return new_role
 
 
-async def get_all_organizations(session: AsyncSession) -> list[Organization]:
-    statement = select(Organization)
+async def get_all_organizations(session: AsyncSession, admin_id: str) -> list[Organization]:
+    statement = select(Organization).where(Organization.created_by == admin_id)
     result = await session.exec(statement)
     return list(result.all())
 

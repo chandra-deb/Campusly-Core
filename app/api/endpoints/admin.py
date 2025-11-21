@@ -66,10 +66,11 @@ async def assign_org_president(
 )
 async def get_organizations(
     session: Annotated[AsyncSession, Depends(get_session)],
-    current_user: Annotated[User, Depends(require_admin)]
+    admin: Annotated[User, Depends(require_admin)]
 ):
     """
     Get a list of all organizations.
     Only admins can perform this action.
     """
-    return await admin_service.get_all_organizations(session=session)
+    return await admin_service.get_all_organizations(session=session, admin_id=admin.id)
+    
