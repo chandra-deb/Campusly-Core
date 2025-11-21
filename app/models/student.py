@@ -34,3 +34,4 @@ class Student(SQLModel, table=True):
     
     def __repr__(self) -> str:
         return f"<Student(id={self.id}, student_id={self.student_id}, department={self.department})>"
+

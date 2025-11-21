@@ -1,0 +1,76 @@
+"""
+Models package - exports all database models.
+Import models from here to ensure proper initialization order.
+"""
+# Enums (imported first - no dependencies)
+from app.models.enums import (
+    UserType,
+    OrgRole,
+    ActivityStatus,
+    SessionStatus,
+    StampRuleType,
+    RegistrationStatus,
+    WaitlistStatus,
+    ActivityType,
+    CertificateType,
+    StampIssueType,
+)
+
+# Base models (minimal dependencies)
+from app.models.user import User
+from app.models.organization import Organization
+
+# Dependent models (require User/Organization)
+from app.models.student import Student
+from app.models.organization_role import OrganizationRole
+
+# Activity models
+# from app.models.activity import Activity
+# from app.models.activity_session import ActivitySession
+# from app.models.stamp_rule import StampRule
+
+# # Attendance models
+# from app.models.attendance_window import AttendanceWindow
+# from app.models.attendance_check import AttendanceCheck
+
+# # Registration models
+# from app.models.activity_registration import ActivityRegistration
+# from app.models.registration_waitlist import RegistrationWaitlist
+
+# # Achievement models
+# from app.models.stamp import Stamp
+# from app.models.certificate import Certificate
+
+
+__all__ = [
+    # Enums
+    "UserType",
+    "OrgRole",
+    "ActivityStatus",
+    "SessionStatus",
+    "StampRuleType",
+    "RegistrationStatus",
+    "WaitlistStatus",
+    "ActivityType",
+    "CertificateType",
+    "StampIssueType",
+    # Base models
+    "User",
+    "Organization",
+    # Dependent models
+    "Student",
+    "OrganizationRole",
+    # Activity models
+    # "Activity",
+    # "ActivitySession",
+    # "StampRule",
+    # Attendance models
+    # "AttendanceWindow",
+    # "AttendanceCheck",
+    # Registration models
+    # "ActivityRegistration",
+    # "RegistrationWaitlist",
+    # Achievement models
+    # "Stamp",
+    # "Certificate",
+]
