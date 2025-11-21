@@ -1,0 +1,187 @@
+"""
+Activity schemas for request validation and responses.
+Used by presidents to create and manage activities.
+"""
+from datetime import datetime, date
+from typing import Optional
+from pydantic import BaseModel, Field, field_validator
+from app.models.enums import ActivityStatus, ActivityType, StampRuleType
+
+
+# ==================== Request Schemas ====================
+
+class ActivityCreateRequest(BaseModel):
+    """Create a new activity in DRAFT status."""
+    
+    org_id: str = Field(..., description="Organization ID creating this activity")
+    title: str = Field(..., min_length=3, max_length=255, description="Activity title")
+    description: Optional[str] = Field(None, description="Activity description")
+    location: Optional[str] = Field(None, max_length=500, description="Activity location")
+    category: Optional[str] = Field(None, max_length=100, description="Category (e.g., Technology, Business)")
+    type: ActivityType = Field(..., description="Activity type")
+    
+    # Capacity
+    max_participants: Optional[int] = Field(None, gt=0, description="Max participants (NULL = unlimited)")
+    has_waitlist: bool = Field(default=False, description="Enable waitlist feature")
+    waitlist_max: Optional[int] = Field(None, gt=0, description="Max waitlist size (NULL = unlimited)")
+    
+    # Registration Period
+    registration_open: Optional[datetime] = Field(None, description="Registration opens at")
+    registration_close: Optional[datetime] = Field(None, description="Registration closes at")
+    
+    # Activity Period (dates only, sessions define specific times)
+    start_date: date = Field(..., description="First day of activity")
+    end_date: date = Field(..., description="Last day of activity")
+    
+    @field_validator('end_date')
+    @classmethod
+    def validate_end_date(cls, v: date, info) -> date:
+        """Ensure end_date is not before start_date."""
+        if 'start_date' in info.data and v < info.data['start_date']:
+            raise ValueError("end_date cannot be before start_date")
+        return v
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "org_id": "org_123",
+                "title": "Winter Coding Bootcamp",
+                "description": "A 4-day intensive workshop on modern web development",
+                "location": "Engineering Building, Room 301",
+                "category": "Technology",
+                "type": "workshop",
+                "max_participants": 50,
+                "has_waitlist": True,
+                "waitlist_max": 20,
+                "registration_open": "2025-01-01T00:00:00",
+                "registration_close": "2025-01-15T23:59:59",
+                "start_date": "2025-01-20",
+                "end_date": "2025-01-23"
+            }
+        }
+    }
+
+
+class ActivitySessionCreateRequest(BaseModel):
+    """Add a session (specific date) to an activity."""
+    
+    session_date: date = Field(..., description="The date this session occurs")
+    total_windows: int = Field(default=1, ge=1, description="Required QR check-ins for this session")
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "session_date": "2025-01-20",
+                "total_windows": 2
+            }
+        }
+    }
+
+
+class StampRuleCreateRequest(BaseModel):
+    """Define a stamp rule for an activity."""
+    
+    rule_type: StampRuleType = Field(..., description="Type of stamp rule")
+    name: str = Field(..., min_length=3, max_length=255, description="Rule name (shown to students)")
+    description: Optional[str] = Field(None, description="Explanation of how to earn this stamp")
+    
+    # Rule Parameters (usage depends on rule_type)
+    required_sessions: Optional[int] = Field(None, ge=1, description="Number of sessions required (for SESSION_RANGE)")
+    from_session_number: Optional[int] = Field(None, ge=1, description="Start session (inclusive)")
+    to_session_number: Optional[int] = Field(None, ge=1, description="End session (inclusive)")
+    
+    display_order: int = Field(default=1, ge=1, description="Display order for this rule")
+    
+    @field_validator('to_session_number')
+    @classmethod
+    def validate_session_range(cls, v: Optional[int], info) -> Optional[int]:
+        """Ensure to_session_number is >= from_session_number."""
+        if v is not None and 'from_session_number' in info.data:
+            from_num = info.data['from_session_number']
+            if from_num is not None and v < from_num:
+                raise ValueError("to_session_number must be >= from_session_number")
+        return v
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "rule_type": "session_range",
+                "name": "Weekend 1 Completion",
+                "description": "Attend both days of the first weekend",
+                "required_sessions": 2,
+                "from_session_number": 1,
+                "to_session_number": 2,
+                "display_order": 1
+            }
+        }
+    }
+
+
+# ==================== Response Schemas ====================
+
+class ActivitySessionResponse(BaseModel):
+    """Response for a single activity session."""
+    
+    id: str = Field(..., description="Session UUID")
+    activity_id: str = Field(..., description="Parent activity ID")
+    session_number: int = Field(..., description="Sequential session number")
+    session_date: date = Field(..., description="Date of this session")
+    total_windows: int = Field(..., description="Required QR windows")
+    status: str = Field(..., description="Session status")
+    created_at: datetime = Field(..., description="Creation timestamp")
+    
+    model_config = {"from_attributes": True}
+
+
+class StampRuleResponse(BaseModel):
+    """Response for a stamp rule."""
+    
+    id: str = Field(..., description="Rule UUID")
+    activity_id: str = Field(..., description="Parent activity ID")
+    rule_type: StampRuleType = Field(..., description="Rule type")
+    name: str = Field(..., description="Rule name")
+    description: Optional[str] = Field(None, description="Rule description")
+    required_sessions: Optional[int] = Field(None, description="Required sessions count")
+    from_session_number: Optional[int] = Field(None, description="Start session")
+    to_session_number: Optional[int] = Field(None, description="End session")
+    display_order: int = Field(..., description="Display order")
+    created_at: datetime = Field(..., description="Creation timestamp")
+    
+    model_config = {"from_attributes": True}
+
+
+class ActivityResponse(BaseModel):
+    """Response for an activity."""
+    
+    id: int = Field(..., description="Activity ID")
+    org_id: str = Field(..., description="Organization ID")
+    created_by: str = Field(..., description="Creator user ID")
+    title: str = Field(..., description="Activity title")
+    description: Optional[str] = Field(None, description="Activity description")
+    location: Optional[str] = Field(None, description="Location")
+    category: Optional[str] = Field(None, description="Category")
+    type: ActivityType = Field(..., description="Activity type")
+    
+    max_participants: Optional[int] = Field(None, description="Max participants")
+    has_waitlist: bool = Field(..., description="Waitlist enabled")
+    waitlist_max: Optional[int] = Field(None, description="Max waitlist size")
+    
+    registration_open: Optional[datetime] = Field(None, description="Registration opens at")
+    registration_close: Optional[datetime] = Field(None, description="Registration closes at")
+    
+    start_date: date = Field(..., description="Start date")
+    end_date: date = Field(..., description="End date")
+    status: ActivityStatus = Field(..., description="Activity status")
+    
+    created_at: datetime = Field(..., description="Creation timestamp")
+    updated_at: datetime = Field(..., description="Last update timestamp")
+    published_at: Optional[datetime] = Field(None, description="Publication timestamp")
+    
+    model_config = {"from_attributes": True}
+
+
+class ActivityDetailResponse(ActivityResponse):
+    """Detailed activity response including sessions and rules."""
+    
+    sessions: list[ActivitySessionResponse] = Field(default_factory=list, description="Activity sessions")
+    stamp_rules: list[StampRuleResponse] = Field(default_factory=list, description="Stamp rules")
