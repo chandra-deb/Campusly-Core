@@ -1,0 +1,279 @@
+"""
+Activity service - Business logic for activity creation and management.
+Handles draft creation, sessions, stamp rules, and publishing.
+"""
+from datetime import datetime, date
+from typing import Optional
+from uuid import uuid4
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.models.activity import Activity
+from app.models.activity_session import ActivitySession
+from app.models.stamp_rule import StampRule
+from app.models.enums import ActivityStatus, SessionStatus
+from app.schemas.activity import (
+    ActivityCreateRequest,
+    ActivitySessionCreateRequest,
+    StampRuleCreateRequest
+)
+from app.exceptions import ValidationError, NotFoundError
+
+
+class ActivityService:
+    """Service for managing activities."""
+    
+    @staticmethod
+    async def create_activity(
+        session: AsyncSession,
+        request: ActivityCreateRequest,
+        created_by_user_id: str
+    ) -> Activity:
+        """
+        Create a new activity in DRAFT status.
+        
+        Args:
+            session: Database session
+            request: Activity creation data
+            created_by_user_id: ID of the user creating the activity
+            
+        Returns:
+            Created Activity object
+        """
+        activity = Activity(
+            org_id=request.org_id,
+            created_by=created_by_user_id,
+            title=request.title,
+            description=request.description,
+            location=request.location,
+            category=request.category,
+            type=request.type,
+            max_participants=request.max_participants,
+            has_waitlist=request.has_waitlist,
+            waitlist_max=request.waitlist_max,
+            registration_open=request.registration_open,
+            registration_close=request.registration_close,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            status=ActivityStatus.DRAFT,
+            created_at=datetime.utcnow(),
+            updated_at=datetime.utcnow()
+        )
+        
+        session.add(activity)
+        await session.commit()
+        await session.refresh(activity)
+        
+        return activity
+    
+    @staticmethod
+    async def add_session(
+        session: AsyncSession,
+        activity_id: int,
+        request: ActivitySessionCreateRequest
+    ) -> ActivitySession:
+        """
+        Add a session (specific date) to an activity.
+        Validates that the date falls within activity's start/end range.
+        Prevents duplicate sessions on the same date.
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            request: Session creation data
+            
+        Returns:
+            Created ActivitySession object
+            
+        Raises:
+            NotFoundError: If activity doesn't exist
+            ValidationError: If session date is invalid or duplicate
+        """
+        # Fetch activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Validate date is within activity range
+        if request.session_date < activity.start_date or request.session_date > activity.end_date:
+            raise ValidationError(
+                f"Session date must be between {activity.start_date} and {activity.end_date}"
+            )
+        
+        # Check for duplicate session on same date
+        stmt = select(ActivitySession).where(
+            ActivitySession.activity_id == str(activity_id),
+            ActivitySession.session_date == request.session_date
+        )
+        result = await session.exec(stmt)
+        existing = result.first()
+        
+        if existing:
+            raise ValidationError(
+                f"A session already exists for {request.session_date}. "
+                f"Cannot add duplicate sessions on the same date."
+            )
+        
+        # Calculate session number (next in sequence)
+        stmt = select(ActivitySession).where(
+            ActivitySession.activity_id == str(activity_id)
+        ).order_by(ActivitySession.session_number.desc())
+        result = await session.exec(stmt)
+        last_session = result.first()
+        
+        next_session_number = 1 if not last_session else last_session.session_number + 1
+        
+        # Create session
+        activity_session = ActivitySession(
+            id=str(uuid4()),
+            activity_id=str(activity_id),
+            session_number=next_session_number,
+            session_date=request.session_date,
+            total_windows=request.total_windows,
+            status=SessionStatus.SCHEDULED,
+            created_at=datetime.utcnow()
+        )
+        
+        session.add(activity_session)
+        await session.commit()
+        await session.refresh(activity_session)
+        
+        return activity_session
+    
+    @staticmethod
+    async def add_stamp_rule(
+        session: AsyncSession,
+        activity_id: int,
+        request: StampRuleCreateRequest
+    ) -> StampRule:
+        """
+        Add a stamp rule to an activity.
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            request: Stamp rule creation data
+            
+        Returns:
+            Created StampRule object
+            
+        Raises:
+            NotFoundError: If activity doesn't exist
+        """
+        # Verify activity exists
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Create rule
+        stamp_rule = StampRule(
+            id=str(uuid4()),
+            activity_id=str(activity_id),
+            rule_type=request.rule_type,
+            name=request.name,
+            description=request.description,
+            required_sessions=request.required_sessions,
+            from_session_number=request.from_session_number,
+            to_session_number=request.to_session_number,
+            display_order=request.display_order,
+            created_at=datetime.utcnow()
+        )
+        
+        session.add(stamp_rule)
+        await session.commit()
+        await session.refresh(stamp_rule)
+        
+        return stamp_rule
+    
+    @staticmethod
+    async def publish_activity(
+        session: AsyncSession,
+        activity_id: int
+    ) -> Activity:
+        """
+        Publish an activity, making it visible to students.
+        Validates that activity has at least one session before publishing.
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            
+        Returns:
+            Updated Activity object
+            
+        Raises:
+            NotFoundError: If activity doesn't exist
+            ValidationError: If activity can't be published (no sessions, etc.)
+        """
+        # Fetch activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Validate current status
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError(
+                f"Only DRAFT activities can be published. Current status: {activity.status}"
+            )
+        
+        # Validate has at least one session
+        stmt = select(ActivitySession).where(
+            ActivitySession.activity_id == str(activity_id)
+        )
+        result = await session.exec(stmt)
+        sessions = result.all()
+        
+        if not sessions:
+            raise ValidationError(
+                "Cannot publish activity without any sessions. Add at least one session first."
+            )
+        
+        # Update status
+        activity.status = ActivityStatus.PUBLISHED
+        activity.published_at = datetime.utcnow()
+        activity.updated_at = datetime.utcnow()
+        
+        session.add(activity)
+        await session.commit()
+        await session.refresh(activity)
+        
+        return activity
+    
+    @staticmethod
+    async def get_activity_with_details(
+        session: AsyncSession,
+        activity_id: int
+    ) -> Optional[Activity]:
+        """
+        Fetch an activity with its sessions and stamp rules.
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            
+        Returns:
+            Activity object with relationships loaded, or None
+        """
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            return None
+        
+        # Load sessions
+        stmt = select(ActivitySession).where(
+            ActivitySession.activity_id == str(activity_id)
+        ).order_by(ActivitySession.session_number)
+        result = await session.exec(stmt)
+        sessions = result.all()
+        
+        # Load stamp rules
+        stmt = select(StampRule).where(
+            StampRule.activity_id == str(activity_id)
+        ).order_by(StampRule.display_order)
+        result = await session.exec(stmt)
+        stamp_rules = result.all()
+        
+        # Attach to activity (manual relationship loading)
+        activity.sessions = list(sessions)
+        activity.stamp_rules = list(stamp_rules)
+        
+        return activity
