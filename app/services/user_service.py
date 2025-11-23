@@ -4,6 +4,7 @@ User Service - Business logic for user management.
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import HTTPException, status
+from app.exceptions import NotFoundError
 from app.models.user import User
 
 async def get_user_by_id(user_id: str, session: AsyncSession) -> User:
@@ -24,9 +25,6 @@ async def get_user_by_id(user_id: str, session: AsyncSession) -> User:
     user = result.first()
     
     if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found"
-        )
+        raise NotFoundError(f"User with ID {user_id} not found")
     
     return user
