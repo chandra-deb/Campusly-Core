@@ -7,6 +7,7 @@ from typing import Optional
 from uuid import uuid4
 from sqlmodel import select, col
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.organization import Organization
 from app.models.activity import Activity
@@ -130,7 +131,7 @@ class ActivityService:
         # Calculate session number (next in sequence)
         stmt = select(ActivitySession).where(
             ActivitySession.activity_id == activity_id
-        ).order_by(ActivitySession.session_number.desc())
+        ).order_by(col(ActivitySession.session_number).desc())
         result = await session.exec(stmt)
         last_session = result.first()
         
@@ -282,26 +283,24 @@ class ActivityService:
         Returns:
             Activity object with relationships loaded, or None
         """
-        activity = await session.get(Activity, activity_id)
+        # Use selectinload to eagerly load relationships in an async-friendly way
+        stmt = (
+            select(Activity)
+            .where(Activity.id == activity_id)
+            .options(
+                selectinload(Activity.sessions),  # type: ignore[arg-type]
+                selectinload(Activity.stamp_rules)  # type: ignore[arg-type]
+            )
+        )
+        result = await session.exec(stmt)
+        activity = result.first()
+        
         if not activity:
             return None
-        
-        # Load sessions
-        stmt = select(ActivitySession).where(
-            ActivitySession.activity_id == activity_id
-        ).order_by(col(ActivitySession.session_number).asc())
-        result = await session.exec(stmt)
-        sessions = result.all()
-        
-        # Load stamp rules
-        stmt = select(StampRule).where(
-            StampRule.activity_id == activity_id
-        ).order_by(col(StampRule.display_order).asc())
-        result = await session.exec(stmt)
-        stamp_rules = result.all()
-        
-        # Attach to activity (manual relationship loading)
-        activity.sessions = list(sessions)
-        activity.stamp_rules = list(stamp_rules)
+            
+        # Sort sessions and rules in memory since they are already loaded
+        # (SQLAlchemy doesn't easily support ordering within selectinload without extra config)
+        activity.sessions.sort(key=lambda s: s.session_number)
+        activity.stamp_rules.sort(key=lambda r: r.display_order)
         
         return activity
