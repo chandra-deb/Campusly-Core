@@ -8,6 +8,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.database import get_session
 from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
 from app.services.activity_service import ActivityService
 from app.schemas.activity import (
@@ -29,6 +30,7 @@ router = APIRouter()
 async def create_activity(
     request: ActivityCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
@@ -38,6 +40,8 @@ async def create_activity(
     
     Creates the activity container without sessions. Sessions must be added separately.
     """
+    await verifier.verify_create_permission(request.org_id)
+
     activity = await ActivityService.create_activity(
         session=session,
         request=request,
@@ -51,6 +55,7 @@ async def add_session(
     activity_id: int,
     request: ActivitySessionCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
@@ -62,10 +67,13 @@ async def add_session(
     - Session date must be within activity's start/end range
     - Cannot add duplicate sessions on the same date
     """
+    activity = await verifier.verify_modification_permission(activity_id)
+
     activity_session = await ActivityService.add_session(
         session=session,
         activity_id=activity_id,
-        request=request
+        request=request,
+        activity=activity
     )
     return activity_session
 
@@ -75,6 +83,7 @@ async def add_stamp_rule(
     activity_id: int,
     request: StampRuleCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
@@ -84,6 +93,8 @@ async def add_stamp_rule(
     
     Stamp rules define how students earn stamps (e.g., attend 2 out of 3 sessions).
     """
+    await verifier.verify_modification_permission(activity_id)
+
     stamp_rule = await ActivityService.add_stamp_rule(
         session=session,
         activity_id=activity_id,
@@ -96,6 +107,7 @@ async def add_stamp_rule(
 async def publish_activity(
     activity_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
@@ -109,6 +121,8 @@ async def publish_activity(
     
     Once published, the activity becomes visible for student registration.
     """
+    await verifier.verify_modification_permission(activity_id)
+
     activity = await ActivityService.publish_activity(
         session=session,
         activity_id=activity_id
