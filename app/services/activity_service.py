@@ -56,8 +56,8 @@ class ActivityService:
             start_date=request.start_date,
             end_date=request.end_date,
             status=ActivityStatus.DRAFT,
-            created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow()
+            created_at=datetime.now(),
+            updated_at=datetime.now()
         )
         
         session.add(activity)
