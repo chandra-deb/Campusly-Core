@@ -3,8 +3,9 @@ from fastapi import APIRouter, Depends, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.database import get_session
-from app.api.dependencies.auth import require_admin
+from app.api.dependencies.auth import require_admin, get_org_for_admin
 from app.models.user import User
+from app.models.organization import Organization
 from app.schemas.organization import (
     OrganizationCreate, 
     OrganizationResponse, 
@@ -43,10 +44,9 @@ async def create_new_org(
 )
 
 async def assign_org_president(
-    org_id: int,
+    org: Annotated[Organization, Depends(get_org_for_admin)],
     assignment_data: AssignPresidentRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
-    current_user: Annotated[User, Depends(require_admin)]
 ):
     """
     Assign a student as the president of an organization.
@@ -54,9 +54,8 @@ async def assign_org_president(
     """
     return await admin_service.assign_president(
         session=session,
-        org_id=org_id,
-        student_user_id=assignment_data.student_user_id,
-        admin_id=current_user.id
+        org=org,
+        student_user_id=assignment_data.student_user_id
     )
 
 @router.get(

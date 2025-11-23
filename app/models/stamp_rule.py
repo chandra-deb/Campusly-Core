@@ -45,13 +45,20 @@
 #     name: str = Field(max_length=255)  # e.g., "Days 1-2 Attendance"
 #     description: Optional[str] = Field(default=None)  # Explain rule to students
     
-#     # Rule Parameters (depend on rule_type)
-#     required_sessions: Optional[int] = Field(default=None)  # How many sessions to attend
-#     from_session_number: Optional[int] = Field(default=None)  # Start session (inclusive)
-#     to_session_number: Optional[int] = Field(default=None)  # End session (inclusive)
+    # Rule Parameters (depend on rule_type)
+    required_sessions: Optional[int] = Field(default=None)  # How many sessions to attend
+    from_session_number: Optional[int] = Field(default=None)  # Start session (inclusive)
+    to_session_number: Optional[int] = Field(default=None)  # End session (inclusive)
     
-#     # Display
-#     display_order: int = Field(default=1)  # Order to show rules to students
+    # Dependencies
+    dependent_on_rule_id: Optional[str] = Field(
+        default=None,
+        foreign_key="stamp_rules.id",
+        description="If set, this rule can ONLY be earned if the parent rule is also earned."
+    )
+    
+    # Display
+    display_order: int = Field(default=1)  # Order to show rules to students
     
     # Timestamps
     created_at: datetime = Field(default_factory=datetime.utcnow)
