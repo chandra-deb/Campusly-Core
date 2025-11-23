@@ -114,7 +114,7 @@ class StampRuleCreateRequest(BaseModel):
                 "required_sessions": 2,
                 "from_session_number": 1,
                 "to_session_number": 2,
-                "dependent_on_rule_id": null,
+                "dependent_on_rule_id": None,
                 "display_order": 1
             }
         }
