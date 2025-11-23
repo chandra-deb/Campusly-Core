@@ -3,7 +3,7 @@ Attendance management endpoints.
 Allows presidents to create QR windows and students to scan QR codes.
 """
 from typing import Annotated
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, status, Request
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.database import get_session
@@ -59,17 +59,12 @@ async def create_attendance_window(
     # TODO: Add authorization check - verify user is president of the organization
     # that owns the activity containing this session
     
-    try:
-        window = await AttendanceService.create_window(
-            session=session,
-            session_id=session_id,
-            request=request
-        )
-        return window
-    except NotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except ValidationError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    window = await AttendanceService.create_window(
+        session=session,
+        session_id=session_id,
+        request=request
+    )
+    return window
 
 
 @router.post("/scan", response_model=QRScanResponse)
@@ -150,11 +145,8 @@ async def deactivate_window(
     """
     # TODO: Add authorization check - verify user is president of the organization
     
-    try:
-        window = await AttendanceService.deactivate_window(
-            session=session,
-            window_id=window_id
-        )
-        return window
-    except NotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    window = await AttendanceService.deactivate_window(
+        session=session,
+        window_id=window_id
+    )
+    return window
