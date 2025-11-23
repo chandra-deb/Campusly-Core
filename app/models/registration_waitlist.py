@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, Integer, ForeignKey
 from app.models.enums import WaitlistStatus
 
 if TYPE_CHECKING:
@@ -51,9 +52,12 @@ class RegistrationWaitlist(SQLModel, table=True):
     )
     
     student_id: int = Field(
-        foreign_key="students.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "CASCADE"},
+        sa_column=Column(
+            Integer,
+            ForeignKey("students.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        ),
         description="Student on the waitlist"
     )
     

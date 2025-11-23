@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, String, ForeignKey
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -41,8 +42,11 @@ class Organization(SQLModel, table=True):
     # Foreign Keys
     created_by: Optional[str] = Field(
         default=None,
-        foreign_key="users.id",
-        sa_column_kwargs={"ondelete": "SET NULL"},
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True
+        ),
         description="User (admin) who created this organization"
     )
     

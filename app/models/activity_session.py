@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import datetime, date
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship
+from sqlalchemy import Column, Integer, ForeignKey
 from app.models.enums import SessionStatus
 
 if TYPE_CHECKING:
@@ -25,9 +26,12 @@ class ActivitySession(SQLModel, table=True):
     
     # Foreign Keys
     activity_id: int = Field(
-        foreign_key="activities.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "CASCADE"}
+        sa_column=Column(
+            Integer,
+            ForeignKey("activities.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        )
     )
     
     # Session Info

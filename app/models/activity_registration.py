@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, UniqueConstraint, Index
+from sqlalchemy import Column, Integer, String, ForeignKey
 from app.models.enums import RegistrationStatus
 
 if TYPE_CHECKING:
@@ -46,15 +47,21 @@ class ActivityRegistration(SQLModel, table=True):
     
     # Foreign Keys
     student_id: int = Field(
-        foreign_key="students.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "CASCADE"}
+        sa_column=Column(
+            Integer,
+            ForeignKey("students.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        )
     )
     
     activity_id: int = Field(
-        foreign_key="activities.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "RESTRICT"}
+        sa_column=Column(
+            Integer,
+            ForeignKey("activities.id", ondelete="RESTRICT"),
+            index=True,
+            nullable=False
+        )
     )
     
     # Registration Info
@@ -72,8 +79,11 @@ class ActivityRegistration(SQLModel, table=True):
     # Track who cancelled (admin/president) - SET NULL on delete
     cancelled_by: Optional[str] = Field(
         default=None,
-        foreign_key="users.id",
-        sa_column_kwargs={"ondelete": "SET NULL"}
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True
+        )
     )
     
     # Cancellation reason

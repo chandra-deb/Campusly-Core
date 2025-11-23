@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, Integer, String, ForeignKey
 from app.models.enums import CertificateType
 
 if TYPE_CHECKING:
@@ -64,8 +65,11 @@ class Certificate(SQLModel, table=True):
     
     issued_by: Optional[str] = Field(
         default=None,
-        foreign_key="users.id",
-        sa_column_kwargs={"ondelete": "SET NULL"},
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True
+        ),
         description="User who issued the certificate (president or admin)"
     )
     
@@ -106,8 +110,11 @@ class Certificate(SQLModel, table=True):
     )
     revoked_by: Optional[str] = Field(
         default=None,
-        foreign_key="users.id",
-        sa_column_kwargs={"ondelete": "SET NULL"},
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True
+        ),
         description="User who revoked the certificate"
     )
     

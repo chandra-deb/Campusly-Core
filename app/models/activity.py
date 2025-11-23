@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import datetime, date
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, Integer, String, ForeignKey
 from app.models.enums import ActivityStatus, ActivityType
 
 if TYPE_CHECKING:
@@ -37,14 +38,20 @@ class Activity(SQLModel, table=True):
     
     # Foreign Keys
     org_id: int = Field(
-        foreign_key="organizations.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "RESTRICT"}
+        sa_column=Column(
+            Integer,
+            ForeignKey("organizations.id", ondelete="RESTRICT"),
+            index=True,
+            nullable=False
+        )
     )
     created_by: str = Field(
-        foreign_key="users.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "RESTRICT"}
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="RESTRICT"),
+            index=True,
+            nullable=False
+        )
     )
     
     # Activity Info

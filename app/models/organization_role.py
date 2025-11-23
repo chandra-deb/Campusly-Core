@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, Integer, String, ForeignKey
 from app.models.enums import OrgRole
 
 if TYPE_CHECKING:
@@ -36,9 +37,12 @@ class OrganizationRole(SQLModel, table=True):
     
     # Foreign Keys
     student_id: int = Field(
-        foreign_key="students.id",
-        sa_column_kwargs={"ondelete": "CASCADE"},
-        index=True,
+        sa_column=Column(
+            Integer,
+            ForeignKey("students.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        ),
         description="Student assigned this role"
     )
     org_id: int = Field(
@@ -48,8 +52,11 @@ class OrganizationRole(SQLModel, table=True):
     )
     assigned_by: Optional[str] = Field(
         default=None,
-        foreign_key="users.id",
-        sa_column_kwargs={"ondelete": "SET NULL"},
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True
+        ),
         description="User (admin) who assigned this role"
     )
     

@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, Integer, ForeignKey
 from app.models.enums import StampRuleType
 
 if TYPE_CHECKING:
@@ -36,9 +37,12 @@ class StampRule(SQLModel, table=True):
     
     # Foreign Keys
     activity_id: int = Field(
-        foreign_key="activities.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "CASCADE"},
+        sa_column=Column(
+            Integer,
+            ForeignKey("activities.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        ),
         description="Activity this rule belongs to"
     )
     

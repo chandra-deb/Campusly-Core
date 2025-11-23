@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, Integer, ForeignKey
 
 if TYPE_CHECKING:
     from app.models.activity_session import ActivitySession
@@ -38,9 +39,12 @@ class AttendanceWindow(SQLModel, table=True):
     
     # Foreign Keys
     session_id: int = Field(
-        foreign_key="activity_sessions.id",
-        index=True,
-        sa_column_kwargs={"ondelete": "CASCADE"},
+        sa_column=Column(
+            Integer,
+            ForeignKey("activity_sessions.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        ),
         description="References the session this window belongs to"
     )
     

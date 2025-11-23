@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlalchemy import Column, String, ForeignKey
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -33,10 +34,13 @@ class Student(SQLModel, table=True):
 
     # Foreign Keys
     user_id: str = Field(
-        foreign_key="users.id",
-        unique=True,
-        index=True,
-        sa_column_kwargs={"ondelete": "CASCADE"},
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="CASCADE"),
+            unique=True,
+            index=True,
+            nullable=False
+        ),
         description="User account this student profile belongs to"
     )
     
