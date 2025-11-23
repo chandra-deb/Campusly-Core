@@ -13,7 +13,7 @@ from app.models.enums import ActivityStatus, ActivityType, StampRuleType
 class ActivityCreateRequest(BaseModel):
     """Create a new activity in DRAFT status."""
     
-    org_id: str = Field(..., description="Organization ID creating this activity")
+    org_id: int = Field(..., description="Organization ID creating this activity")
     title: str = Field(..., min_length=3, max_length=255, description="Activity title")
     description: Optional[str] = Field(None, description="Activity description")
     location: Optional[str] = Field(None, max_length=500, description="Activity location")
@@ -30,12 +30,12 @@ class ActivityCreateRequest(BaseModel):
     registration_close: Optional[datetime] = Field(None, description="Registration closes at")
     
     # Activity Period (dates only, sessions define specific times)
-    start_date: date = Field(..., description="First day of activity")
-    end_date: date = Field(..., description="Last day of activity")
+    start_date: datetime = Field(..., description="Start date and time of activity")
+    end_date: datetime = Field(..., description="End date and time of activity")
     
     @field_validator('end_date')
     @classmethod
-    def validate_end_date(cls, v: date, info) -> date:
+    def validate_end_date(cls, v: datetime, info) -> datetime:
         """Ensure end_date is not before start_date."""
         if 'start_date' in info.data and v < info.data['start_date']:
             raise ValueError("end_date cannot be before start_date")
@@ -44,7 +44,7 @@ class ActivityCreateRequest(BaseModel):
     model_config = {
         "json_schema_extra": {
             "example": {
-                "org_id": "org_123",
+                "org_id": 123,
                 "title": "Winter Coding Bootcamp",
                 "description": "A 4-day intensive workshop on modern web development",
                 "location": "Engineering Building, Room 301",
@@ -55,8 +55,8 @@ class ActivityCreateRequest(BaseModel):
                 "waitlist_max": 20,
                 "registration_open": "2025-01-01T00:00:00",
                 "registration_close": "2025-01-15T23:59:59",
-                "start_date": "2025-01-20",
-                "end_date": "2025-01-23"
+                "start_date": "2025-01-20T09:00:00",
+                "end_date": "2025-01-23T17:00:00"
             }
         }
     }
@@ -91,7 +91,7 @@ class StampRuleCreateRequest(BaseModel):
     to_session_number: Optional[int] = Field(None, ge=1, description="End session (inclusive)")
     
     # Dependencies
-    dependent_on_rule_id: Optional[str] = Field(None, description="Rule ID that must be earned first (prerequisite)")
+    dependent_on_rule_id: Optional[int] = Field(None, description="Rule ID that must be earned first (prerequisite)")
     
     display_order: int = Field(default=1, ge=1, description="Display order for this rule")
     
@@ -126,8 +126,8 @@ class StampRuleCreateRequest(BaseModel):
 class ActivitySessionResponse(BaseModel):
     """Response for a single activity session."""
     
-    id: str = Field(..., description="Session UUID")
-    activity_id: str = Field(..., description="Parent activity ID")
+    id: int = Field(..., description="Session UUID")
+    activity_id: int = Field(..., description="Parent activity ID")
     session_number: int = Field(..., description="Sequential session number")
     session_date: date = Field(..., description="Date of this session")
     total_windows: int = Field(..., description="Required QR windows")
@@ -140,15 +140,15 @@ class ActivitySessionResponse(BaseModel):
 class StampRuleResponse(BaseModel):
     """Response for a stamp rule."""
     
-    id: str = Field(..., description="Rule UUID")
-    activity_id: str = Field(..., description="Parent activity ID")
+    id: int = Field(..., description="Rule UUID")
+    activity_id: int = Field(..., description="Parent activity ID")
     rule_type: StampRuleType = Field(..., description="Rule type")
     name: str = Field(..., description="Rule name")
     description: Optional[str] = Field(None, description="Rule description")
     required_sessions: Optional[int] = Field(None, description="Required sessions count")
     from_session_number: Optional[int] = Field(None, description="Start session")
     to_session_number: Optional[int] = Field(None, description="End session")
-    dependent_on_rule_id: Optional[str] = Field(None, description="Prerequisite rule ID")
+    dependent_on_rule_id: Optional[int] = Field(None, description="Prerequisite rule ID")
     display_order: int = Field(..., description="Display order")
     created_at: datetime = Field(..., description="Creation timestamp")
     
@@ -159,7 +159,7 @@ class ActivityResponse(BaseModel):
     """Response for an activity."""
     
     id: int = Field(..., description="Activity ID")
-    org_id: str = Field(..., description="Organization ID")
+    org_id: int = Field(..., description="Organization ID")
     created_by: str = Field(..., description="Creator user ID")
     title: str = Field(..., description="Activity title")
     description: Optional[str] = Field(None, description="Activity description")
@@ -174,8 +174,8 @@ class ActivityResponse(BaseModel):
     registration_open: Optional[datetime] = Field(None, description="Registration opens at")
     registration_close: Optional[datetime] = Field(None, description="Registration closes at")
     
-    start_date: date = Field(..., description="Start date")
-    end_date: date = Field(..., description="End date")
+    start_date: datetime = Field(..., description="Start date")
+    end_date: datetime = Field(..., description="End date")
     status: ActivityStatus = Field(..., description="Activity status")
     
     created_at: datetime = Field(..., description="Creation timestamp")
