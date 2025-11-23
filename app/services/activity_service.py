@@ -5,7 +5,7 @@ Handles draft creation, sessions, stamp rules, and publishing.
 from datetime import datetime, date
 from typing import Optional
 from uuid import uuid4
-from sqlmodel import select
+from sqlmodel import select, col
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.activity import Activity
@@ -95,14 +95,18 @@ class ActivityService:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
         # Validate date is within activity range
-        if request.session_date < activity.start_date or request.session_date > activity.end_date:
+        # Convert datetime to date for comparison
+        start_date = activity.start_date.date()
+        end_date = activity.end_date.date()
+        
+        if request.session_date < start_date or request.session_date > end_date:
             raise ValidationError(
-                f"Session date must be between {activity.start_date} and {activity.end_date}"
+                f"Session date must be between {start_date} and {end_date}"
             )
         
         # Check for duplicate session on same date
         stmt = select(ActivitySession).where(
-            ActivitySession.activity_id == str(activity_id),
+            ActivitySession.activity_id == activity_id,
             ActivitySession.session_date == request.session_date
         )
         result = await session.exec(stmt)
@@ -116,7 +120,7 @@ class ActivityService:
         
         # Calculate session number (next in sequence)
         stmt = select(ActivitySession).where(
-            ActivitySession.activity_id == str(activity_id)
+            ActivitySession.activity_id == activity_id
         ).order_by(ActivitySession.session_number.desc())
         result = await session.exec(stmt)
         last_session = result.first()
@@ -125,8 +129,7 @@ class ActivityService:
         
         # Create session
         activity_session = ActivitySession(
-            id=str(uuid4()),
-            activity_id=str(activity_id),
+            activity_id=activity_id,
             session_number=next_session_number,
             session_date=request.session_date,
             total_windows=request.total_windows,
@@ -173,15 +176,14 @@ class ActivityService:
                     f"Dependent rule with id {request.dependent_on_rule_id} not found"
                 )
             # Verify parent rule belongs to the same activity
-            if parent_rule.activity_id != str(activity_id):
+            if parent_rule.activity_id != activity_id:
                 raise ValidationError(
                     "Dependent rule must belong to the same activity"
                 )
         
         # Create rule
         stamp_rule = StampRule(
-            id=str(uuid4()),
-            activity_id=str(activity_id),
+            activity_id=activity_id,
             rule_type=request.rule_type,
             name=request.name,
             description=request.description,
@@ -232,7 +234,7 @@ class ActivityService:
         
         # Validate has at least one session
         stmt = select(ActivitySession).where(
-            ActivitySession.activity_id == str(activity_id)
+            ActivitySession.activity_id == activity_id
         )
         result = await session.exec(stmt)
         sessions = result.all()
@@ -274,15 +276,15 @@ class ActivityService:
         
         # Load sessions
         stmt = select(ActivitySession).where(
-            ActivitySession.activity_id == str(activity_id)
-        ).order_by(ActivitySession.session_number)
+            ActivitySession.activity_id == activity_id
+        ).order_by(col(ActivitySession.session_number).asc())
         result = await session.exec(stmt)
         sessions = result.all()
         
         # Load stamp rules
         stmt = select(StampRule).where(
-            StampRule.activity_id == str(activity_id)
-        ).order_by(StampRule.display_order)
+            StampRule.activity_id == activity_id
+        ).order_by(col(StampRule.display_order).asc())
         result = await session.exec(stmt)
         stamp_rules = result.all()
         
