@@ -8,6 +8,18 @@ from contextlib import asynccontextmanager
 from app.core.config import settings
 from app.core.database import init_db, close_db
 from app.api.routes import api_router
+from app.exceptions import (
+    ValidationError,
+    NotFoundError,
+    AuthorizationError,
+    ConflictError
+)
+from app.api.exception_handlers import (
+    validation_exception_handler,
+    not_found_exception_handler,
+    authorization_exception_handler,
+    conflict_exception_handler
+)
 
 
 @asynccontextmanager
@@ -36,6 +48,12 @@ app = FastAPI(
     description="Campus Activity Management System API",
     lifespan=lifespan
 )
+
+# Register Exception Handlers
+app.add_exception_handler(ValidationError, validation_exception_handler)
+app.add_exception_handler(NotFoundError, not_found_exception_handler)
+app.add_exception_handler(AuthorizationError, authorization_exception_handler)
+app.add_exception_handler(ConflictError, conflict_exception_handler)
 
 # Configure CORS
 app.add_middleware(
