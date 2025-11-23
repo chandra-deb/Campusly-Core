@@ -1,7 +1,16 @@
 """Custom exceptions for business logic and API errors."""
+from typing import Any, Dict, Optional
 
 
-class ValidationError(Exception):
+class CAMSException(Exception):
+    """Base exception for CAMS application."""
+    def __init__(self, message: str, details: Optional[Dict[str, Any]] = None):
+        self.message = message
+        self.details = details
+        super().__init__(message)
+
+
+class ValidationError(CAMSException):
     """Raised when business logic validation fails.
     
     Example:
@@ -12,7 +21,7 @@ class ValidationError(Exception):
     pass
 
 
-class NotFoundError(Exception):
+class NotFoundError(CAMSException):
     """Raised when a requested resource is not found.
     
     Example:
@@ -23,7 +32,7 @@ class NotFoundError(Exception):
     pass
 
 
-class AuthorizationError(Exception):
+class AuthorizationError(CAMSException):
     """Raised when user lacks permission for an action.
     
     Example:
@@ -33,7 +42,7 @@ class AuthorizationError(Exception):
     pass
 
 
-class ConflictError(Exception):
+class ConflictError(CAMSException):
     """Raised when operation conflicts with existing data.
     
     Example:
