@@ -8,6 +8,7 @@ from uuid import uuid4
 from sqlmodel import select, col
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.models.organization import Organization
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.stamp_rule import StampRule
@@ -40,6 +41,11 @@ class ActivityService:
         Returns:
             Created Activity object
         """
+        # 1. Validate Organization Exists
+        org = await session.get(Organization, request.org_id)
+        if not org:
+            raise NotFoundError(f"Organization with id {request.org_id} not found")
+
         activity = Activity(
             org_id=request.org_id,
             created_by=created_by_user_id,
@@ -82,6 +88,7 @@ class ActivityService:
             session: Database session
             activity_id: Activity ID
             request: Session creation data
+            activity: Optional pre-fetched activity object (optimization)
             
         Returns:
             Created ActivitySession object
@@ -206,7 +213,8 @@ class ActivityService:
     @staticmethod
     async def publish_activity(
         session: AsyncSession,
-        activity_id: int
+        activity_id: int,
+        activity: Activity | None = None
     ) -> Activity:
         """
         Publish an activity, making it visible to students.
@@ -215,6 +223,7 @@ class ActivityService:
         Args:
             session: Database session
             activity_id: Activity ID
+            activity: Optional pre-fetched activity object
             
         Returns:
             Updated Activity object
@@ -223,10 +232,11 @@ class ActivityService:
             NotFoundError: If activity doesn't exist
             ValidationError: If activity can't be published (no sessions, etc.)
         """
-        # Fetch activity
-        activity = await session.get(Activity, activity_id)
+        # Fetch activity if not provided
         if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
+            activity = await session.get(Activity, activity_id)
+            if not activity:
+                raise NotFoundError(f"Activity with id {activity_id} not found")
         
         # Validate current status
         if activity.status != ActivityStatus.DRAFT:
