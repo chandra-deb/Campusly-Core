@@ -6,12 +6,12 @@ from datetime import datetime
 import uuid
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from fastapi import HTTPException, status
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType
 from app.core.security import hash_password, verify_password
 from app.schemas.auth import LoginRequest, RegisterRequest, RegisterAdminRequest
+from app.exceptions import ConflictError, AuthenticationError
 
 async def register_admin(
     registration_data: RegisterAdminRequest,
@@ -28,7 +28,7 @@ async def register_admin(
         Created User object
     
     Raises:
-        HTTPException: If email already exists
+        ConflictError: If email already exists
     """
     # Check if email already exists
     result = await session.exec(
@@ -37,10 +37,7 @@ async def register_admin(
     )
     existing_user = result.first()
     if existing_user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Name already registered"
-        )
+        raise ConflictError("Name already registered")
     
     # Create User record
     user_id = str(uuid.uuid4())
@@ -78,7 +75,7 @@ async def register_student(
         Created User object
     
     Raises:
-        HTTPException: If email or student_id already exists
+        ConflictError: If email or student_id already exists
     """
     # Check if email already exists
     result = await session.exec(
@@ -86,10 +83,7 @@ async def register_student(
     )
     existing_user = result.first()
     if existing_user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email already registered"
-        )
+        raise ConflictError("Email already registered")
     
     # Check if student_id already exists
     result = await session.exec(
@@ -97,10 +91,7 @@ async def register_student(
     )
     existing_student = result.first()
     if existing_student:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Student ID already registered"
-        )
+        raise ConflictError("Student ID already registered")
     
     # Create User record
     user_id = str(uuid.uuid4())
@@ -145,7 +136,7 @@ async def authenticate_user(
         Authenticated User object
     
     Raises:
-        HTTPException: If credentials are invalid or account is inactive
+        AuthenticationError: If credentials are invalid or account is inactive
     """
     # Find user by email
     result = await session.exec(
@@ -155,11 +146,7 @@ async def authenticate_user(
     
     # Verify user exists and password is correct
     if not user or not verify_password(login_data.password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise AuthenticationError("Incorrect email or password")
     
     return user
 
