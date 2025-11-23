@@ -165,6 +165,19 @@ class ActivityService:
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        # If there's a dependency, validate it exists
+        if request.dependent_on_rule_id:
+            parent_rule = await session.get(StampRule, request.dependent_on_rule_id)
+            if not parent_rule:
+                raise NotFoundError(
+                    f"Dependent rule with id {request.dependent_on_rule_id} not found"
+                )
+            # Verify parent rule belongs to the same activity
+            if parent_rule.activity_id != str(activity_id):
+                raise ValidationError(
+                    "Dependent rule must belong to the same activity"
+                )
+        
         # Create rule
         stamp_rule = StampRule(
             id=str(uuid4()),
@@ -175,6 +188,7 @@ class ActivityService:
             required_sessions=request.required_sessions,
             from_session_number=request.from_session_number,
             to_session_number=request.to_session_number,
+            dependent_on_rule_id=request.dependent_on_rule_id,
             display_order=request.display_order,
             created_at=datetime.utcnow()
         )
