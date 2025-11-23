@@ -1,4 +1,3 @@
-from fastapi import HTTPException, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel import select
 
@@ -9,6 +8,7 @@ from app.models.organization_role import OrganizationRole
 from app.models.student import Student
 from app.schemas.organization import OrganizationCreate
 from app.services.user_service import get_user_by_id
+from app.exceptions import ConflictError, ValidationError, NotFoundError
 
 async def create_organization(
     session: AsyncSession, org_data: OrganizationCreate, admin_id: str
@@ -19,10 +19,7 @@ async def create_organization(
     existing_org = result.first()
 
     if existing_org:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Organization with this name already exists",
-        )
+        raise ConflictError("Organization with this name already exists")
 
     # Create new organization
     new_org = Organization(
@@ -44,18 +41,12 @@ async def assign_president(
 
     # 1. Verify Organization is active
     if not org.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Organization is inactive",
-        )
+        raise ValidationError("Organization is inactive")
     
     # 2. Get the User and verify they are a student
     user = await get_user_by_id(user_id=student_user_id, session=session)
     if user.user_type != UserType.STUDENT:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="User is not a student",
-        )
+        raise ValidationError("User is not a student")
 
     # 3. Get the Student profile
     statement = select(Student).where(Student.user_id == user.id)
@@ -63,17 +54,11 @@ async def assign_president(
     student = result.first()
 
     if not student:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Student profile not found",
-        )
+        raise NotFoundError("Student profile not found")
 
     # Ensure the student record has an id assigned by the database
     if student.id is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Student record is missing id",
-        )
+        raise RuntimeError("Student record is missing id")
 
     # 4. Check if student already has a role in this org
     statement = select(OrganizationRole).where(
@@ -99,10 +84,7 @@ async def assign_president(
     # Even though it never gonna happens...but who knows 
     # As of now I am just adding this check for safety
     if org.id is None:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Organization record is missing id",
-        )
+        raise RuntimeError("Organization record is missing id")
 
     # 5. Create new role
     new_role = OrganizationRole(
