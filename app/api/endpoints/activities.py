@@ -3,7 +3,7 @@ Activity management endpoints.
 Allows presidents to create activities, add sessions, configure stamp rules, and publish.
 """
 from typing import Annotated
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.database import get_session
@@ -38,15 +38,12 @@ async def create_activity(
     
     Creates the activity container without sessions. Sessions must be added separately.
     """
-    try:
-        activity = await ActivityService.create_activity(
-            session=session,
-            request=request,
-            created_by_user_id=current_user.id
-        )
-        return activity
-    except ValidationError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    activity = await ActivityService.create_activity(
+        session=session,
+        request=request,
+        created_by_user_id=current_user.id
+    )
+    return activity
 
 
 @router.post("/{activity_id}/sessions", response_model=ActivitySessionResponse, status_code=status.HTTP_201_CREATED)
@@ -65,17 +62,12 @@ async def add_session(
     - Session date must be within activity's start/end range
     - Cannot add duplicate sessions on the same date
     """
-    try:
-        activity_session = await ActivityService.add_session(
-            session=session,
-            activity_id=activity_id,
-            request=request
-        )
-        return activity_session
-    except NotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except ValidationError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    activity_session = await ActivityService.add_session(
+        session=session,
+        activity_id=activity_id,
+        request=request
+    )
+    return activity_session
 
 
 @router.post("/{activity_id}/stamp-rules", response_model=StampRuleResponse, status_code=status.HTTP_201_CREATED)
@@ -92,17 +84,12 @@ async def add_stamp_rule(
     
     Stamp rules define how students earn stamps (e.g., attend 2 out of 3 sessions).
     """
-    try:
-        stamp_rule = await ActivityService.add_stamp_rule(
-            session=session,
-            activity_id=activity_id,
-            request=request
-        )
-        return stamp_rule
-    except NotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except ValidationError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    stamp_rule = await ActivityService.add_stamp_rule(
+        session=session,
+        activity_id=activity_id,
+        request=request
+    )
+    return stamp_rule
 
 
 @router.patch("/{activity_id}/publish", response_model=ActivityResponse)
@@ -122,16 +109,11 @@ async def publish_activity(
     
     Once published, the activity becomes visible for student registration.
     """
-    try:
-        activity = await ActivityService.publish_activity(
-            session=session,
-            activity_id=activity_id
-        )
-        return activity
-    except NotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except ValidationError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    activity = await ActivityService.publish_activity(
+        session=session,
+        activity_id=activity_id
+    )
+    return activity
 
 
 @router.get("/{activity_id}", response_model=ActivityDetailResponse)
@@ -153,9 +135,6 @@ async def get_activity(
     )
     
     if not activity:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Activity with id {activity_id} not found"
-        )
+        raise NotFoundError(f"Activity with id {activity_id} not found")
     
     return activity
