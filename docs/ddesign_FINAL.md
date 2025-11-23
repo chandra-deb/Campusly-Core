@@ -35,6 +35,7 @@ erDiagram
     ACTIVITIES ||--o{ REGISTRATION_WAITLIST : "manages"
 
     STAMP_RULES ||--o{ STAMPS : "produces"
+    STAMP_RULES ||--o| STAMP_RULES : "depends_on"
 
     ACTIVITY_SESSIONS ||--o{ ATTENDANCE_WINDOWS : "has"
 
@@ -120,6 +121,7 @@ erDiagram
         int required_sessions
         int from_session_number
         int to_session_number
+        string dependent_on_rule_id FK
         string name
         string description
         int display_order
@@ -248,6 +250,7 @@ erDiagram
 - ✅ `description` - Explain the rule to students
 - ✅ `display_order` - Renamed from `order`
 - ✅ `created_at` - Timestamp
+- ✅ `dependent_on_rule_id` - Self-referencing FK for prerequisite chains
 
 ### **Removed:**
 
