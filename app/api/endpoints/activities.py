@@ -121,11 +121,12 @@ async def publish_activity(
     
     Once published, the activity becomes visible for student registration.
     """
-    await verifier.verify_modification_permission(activity_id)
+    activity = await verifier.verify_modification_permission(activity_id)
 
     activity = await ActivityService.publish_activity(
         session=session,
-        activity_id=activity_id
+        activity_id=activity_id,
+        activity=activity
     )
     return activity
 
