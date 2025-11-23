@@ -42,6 +42,17 @@ class AuthorizationError(CAMSException):
     pass
 
 
+class AuthenticationError(CAMSException):
+    """Raised when authentication fails.
+    
+    Example:
+        - Invalid credentials
+        - Token expired
+        - User not found during login
+    """
+    pass
+
+
 class ConflictError(CAMSException):
     """Raised when operation conflicts with existing data.
     
