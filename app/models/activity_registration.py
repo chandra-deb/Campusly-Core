@@ -1,74 +1,93 @@
-# """
-# ActivityRegistration model - Student registrations for activities.
-# Tracks who registered for which activity, their status, and timestamps.
-# """
-# from __future__ import annotations
+"""
+ActivityRegistration model - Student registrations for activities.
+Tracks who registered for which activity, their status, and timestamps.
+"""
+from __future__ import annotations
 
-# from datetime import datetime
-# from typing import TYPE_CHECKING, Optional
-# from sqlmodel import SQLModel, Field, Relationship, Index
-# from app.models.enums import RegistrationStatus
+from datetime import datetime
+from typing import TYPE_CHECKING, Optional
+from sqlmodel import SQLModel, Field, Relationship, UniqueConstraint, Index
+from app.models.enums import RegistrationStatus
 
-# if TYPE_CHECKING:
-#     from app.models.student import Student
-#     from app.models.activity import Activity
-#     from app.models.user import User
+if TYPE_CHECKING:
+    from app.models.student import Student
+    from app.models.activity import Activity
+    from app.models.user import User
 
 
-# class ActivityRegistration(SQLModel, table=True):
-#     """
-#     A student's registration for an activity.
-#     Tracks registration status, timestamps, and completion.
+class ActivityRegistration(SQLModel, table=True):
+    """
+    A student's registration for an activity.
+    Tracks registration status, timestamps, and cancellation info.
     
-#     Lifecycle:
-#     PENDING → CONFIRMED (when payment/approval happens, if needed)
-#     CONFIRMED → COMPLETED (when activity ends and student fulfilled requirements)
-#     CONFIRMED → CANCELLED (student withdraws)
+    Lifecycle per ERD:
+    REGISTERED → WITHDRAWN (student withdraws voluntarily)
+    REGISTERED → CANCELLED (cancelled by admin/president)
     
-#     Example:
-#     - Student 123 registers for Activity "Hackathon 2025"
-#     - Status: CONFIRMED
-#     - Registered at: 2025-01-10
-#     - Activity runs: 2025-01-20 to 2025-01-22
-#     - Student attends all days → Status becomes COMPLETED
-#     """
+    Example:
+    - Student 123 registers for Activity "Hackathon 2025"
+    - Status: REGISTERED
+    - Registered at: 2025-01-10
+    - Activity runs: 2025-01-20 to 2025-01-22
+    - Student can withdraw or be cancelled
+    """
+    __tablename__ = "activity_registrations" # type: ignore
+    __table_args__ = (
+        # Composite unique constraint: one student can only register once per activity
+        UniqueConstraint("activity_id", "student_id", name="uq_activity_student"),
+        # Performance index for registration queries
+        Index("idx_registrations_activity_student_status", "activity_id", "student_id", "status"),
+        Index("idx_registrations_student_status", "student_id", "status"),
+        Index("idx_registrations_activity_status", "activity_id", "status"),
+    )
     
-#     # Primary Key
-#     id: str = Field(primary_key=True)
+    # Primary Key
+    id: Optional[int] = Field(default=None, primary_key=True)
     
-#     # Foreign Keys
-#     student_id: str = Field(
-#         foreign_key="students.id",
-#         index=True,
-#     )
+    # Foreign Keys
+    student_id: int = Field(
+        foreign_key="students.id",
+        index=True,
+        sa_column_kwargs={"ondelete": "CASCADE"}
+    )
     
-#     activity_id: str = Field(
-#         foreign_key="activities.id",
-#         index=True,
-#     )
+    activity_id: int = Field(
+        foreign_key="activities.id",
+        index=True,
+        sa_column_kwargs={"ondelete": "RESTRICT"}
+    )
     
-#     # Registration Info
-#     status: RegistrationStatus = Field(default=RegistrationStatus.PENDING, index=True)
+    # Registration Info
+    status: RegistrationStatus = Field(
+        default=RegistrationStatus.REGISTERED, 
+        index=True,
+        sa_column_kwargs={"nullable": False}
+    )
     
-#     # Timestamps
-#     registered_at: datetime = Field(default_factory=datetime.utcnow)
-#     confirmed_at: datetime | None = Field(default=None)  # When moved to CONFIRMED
-#     cancelled_at: datetime | None = Field(default=None)  # If student withdraws
-#     completed_at: datetime | None = Field(default=None)  # When activity ends successfully
+    # Timestamps
+    registered_at: datetime = Field(default_factory=datetime.utcnow)
+    withdrawn_at: Optional[datetime] = Field(default=None)  # When student withdrew
+    cancelled_at: Optional[datetime] = Field(default=None)  # When cancelled by admin/president
     
-#     # Optional: Track who confirmed (admin/president)
-#     confirmed_by: str | None = Field(
-#         default=None,
-#         foreign_key="users.id",
-#     )
+    # Track who cancelled (admin/president) - SET NULL on delete
+    cancelled_by: Optional[str] = Field(
+        default=None,
+        foreign_key="users.id",
+        sa_column_kwargs={"ondelete": "SET NULL"}
+    )
     
-#     # Optional: Cancellation reason
-#     cancellation_reason: str | None = Field(default=None, max_length=500)
+    # Cancellation reason
+    cancellation_reason: Optional[str] = Field(default=None, max_length=500)
     
     # Relationships
-    # student: "Student" = Relationship(back_populates="registrations")
-    # activity: "Activity" = Relationship(back_populates="registrations")
-    # confirmed_by_user: Optional["User"] = None
+    student: Optional["Student"] = Relationship(back_populates="registrations")
+    activity: Optional["Activity"] = Relationship(back_populates="registrations")
+    cancelled_by_user: Optional["User"] = Relationship(
+        sa_relationship_kwargs={
+            "foreign_keys": "[ActivityRegistration.cancelled_by]",
+            "lazy": "joined"
+        }
+    )
     
-#     def __repr__(self) -> str:
-#         return f"<ActivityRegistration(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, status={self.status.value})>"
+    def __repr__(self) -> str:
+        return f"<ActivityRegistration(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, status={self.status.value})>"

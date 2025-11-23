@@ -25,21 +25,21 @@ from app.models.student import Student
 from app.models.organization_role import OrganizationRole
 
 # Activity models
-# from app.models.activity import Activity
-# from app.models.activity_session import ActivitySession
-# from app.models.stamp_rule import StampRule
+from app.models.activity import Activity
+from app.models.activity_session import ActivitySession
+from app.models.stamp_rule import StampRule
 
-# # Attendance models
-# from app.models.attendance_window import AttendanceWindow
-# from app.models.attendance_check import AttendanceCheck
+# Attendance models
+from app.models.attendance_window import AttendanceWindow
+from app.models.attendance_check import AttendanceCheck
 
-# # Registration models
-# from app.models.activity_registration import ActivityRegistration
-# from app.models.registration_waitlist import RegistrationWaitlist
+# Registration models
+from app.models.activity_registration import ActivityRegistration
+from app.models.registration_waitlist import RegistrationWaitlist
 
-# # Achievement models
-# from app.models.stamp import Stamp
-# from app.models.certificate import Certificate
+# Achievement models
+from app.models.stamp import Stamp
+from app.models.certificate import Certificate
 
 
 __all__ = [
@@ -61,16 +61,16 @@ __all__ = [
     "Student",
     "OrganizationRole",
     # Activity models
-    # "Activity",
-    # "ActivitySession",
-    # "StampRule",
+    "Activity",
+    "ActivitySession",
+    "StampRule",
     # Attendance models
-    # "AttendanceWindow",
-    # "AttendanceCheck",
+    "AttendanceWindow",
+    "AttendanceCheck",
     # Registration models
-    # "ActivityRegistration",
-    # "RegistrationWaitlist",
+    "ActivityRegistration",
+    "RegistrationWaitlist",
     # Achievement models
-    # "Stamp",
-    # "Certificate",
+    "Stamp",
+    "Certificate",
 ]

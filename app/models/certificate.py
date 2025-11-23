@@ -39,68 +39,93 @@ class Certificate(SQLModel, table=True):
     - PDF: /certificates/2025/cert_00123.pdf
     - Issued by: President (user_id = 456)
     """
-    __tablename__ = "certificates" # type: ignore
+    __tablename__ = "certificates"  # type: ignore
     __table_args__ = (
         # Indexes for queries
-        Index("idx_certificates_student", "student_id"),
-        Index("idx_certificates_activity", "activity_id"),
-        Index("idx_certificates_number", "certificate_number", unique=True),
+        Index("idx_certificates_student_activity", "student_id", "activity_id"),
         Index("idx_certificates_verification_code", "verification_code", unique=True),
-        Index("idx_certificates_issued_date", "issued_at"),
     )
     
     # Primary Key
-    id: str = Field(primary_key=True)
+    id: Optional[int] = Field(default=None, primary_key=True)
     
     # Foreign Keys
-    student_id: str = Field(
-        foreign_key="students.id",
-        index=True,
-    )
-    
-    activity_id: str = Field(
+    activity_id: int = Field(
         foreign_key="activities.id",
         index=True,
+        description="Activity this certificate is for"
     )
     
-    issued_by: str = Field(
-        foreign_key="users.id",
+    student_id: int = Field(
+        foreign_key="students.id",
         index=True,
+        description="Student receiving the certificate"
+    )
+    
+    issued_by: Optional[str] = Field(
+        default=None,
+        foreign_key="users.id",
+        sa_column_kwargs={"ondelete": "SET NULL"},
+        description="User who issued the certificate (president or admin)"
     )
     
     # Certificate Info
-    certificate_type: CertificateType = Field(index=True)
-    certificate_number: str = Field(unique=True, max_length=50)  # e.g., "CERT-2025-00123"
-    title: str = Field(max_length=255)  # e.g., "Certificate of Achievement"
-    description: str | None = Field(default=None, max_length=1000)
+    type: CertificateType = Field(
+        sa_column_kwargs={"name": "type"},
+        description="Type of certificate (PARTICIPATION, COMPLETION, WINNER, SPECIAL)"
+    )
     
-    # Verification
-    verification_code: str = Field(unique=True, max_length=50)  # Short code for public verification
+    verification_code: str = Field(
+        unique=True,
+        max_length=50,
+        index=True,
+        description="Unique code for certificate verification"
+    )
     
     # File Storage
-    file_path: str | None = Field(default=None, max_length=500)  # Path to PDF file
-    file_url: str | None = Field(default=None, max_length=500)  # Public URL for download
-    
-    # Digital Signature (for authenticity)
-    signature_hash: str | None = Field(default=None, max_length=128)  # SHA256 hash
+    pdf_url: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="URL to the certificate PDF file"
+    )
     
     # Timestamps
-    issued_at: datetime = Field(default_factory=datetime.utcnow, index=True)
+    issued_on: datetime = Field(
+        default_factory=datetime.utcnow,
+        description="When certificate was issued"
+    )
     
-    # Optional: Revocation (if issued by mistake)
-    is_revoked: bool = Field(default=False)
-    revoked_at: datetime | None = Field(default=None)
-    revoked_by: str | None = Field(
+    # Revocation (if issued by mistake)
+    is_revoked: bool = Field(
+        default=False,
+        description="Whether certificate has been revoked"
+    )
+    revoked_at: Optional[datetime] = Field(
+        default=None,
+        description="When certificate was revoked"
+    )
+    revoked_by: Optional[str] = Field(
         default=None,
         foreign_key="users.id",
+        sa_column_kwargs={"ondelete": "SET NULL"},
+        description="User who revoked the certificate"
     )
-    revocation_reason: str | None = Field(default=None, max_length=500)
     
     # Relationships
-    # student: "Student" = Relationship(back_populates="certificates")
-    # activity: "Activity" = Relationship(back_populates="certificates")
-    # issued_by_user: "User" = Relationship(sa_relationship_kwargs={"foreign_keys": "[Certificate.issued_by]"})
-    # revoked_by_user: Optional["User"] = Relationship(sa_relationship_kwargs={"foreign_keys": "[Certificate.revoked_by]"})
+    activity: "Activity" = Relationship(back_populates="certificates")
+    student: "Student" = Relationship(back_populates="certificates")
+    issued_by_user: Optional["User"] = Relationship(
+        sa_relationship_kwargs={
+            "foreign_keys": "[Certificate.issued_by]",
+            "lazy": "joined"
+        }
+    )
+    revoked_by_user: Optional["User"] = Relationship(
+        sa_relationship_kwargs={
+            "foreign_keys": "[Certificate.revoked_by]",
+            "lazy": "joined"
+        }
+    )
     
     def __repr__(self) -> str:
-        return f"<Certificate(id={self.id}, number={self.certificate_number}, student_id={self.student_id}, type={self.certificate_type.value}, revoked={self.is_revoked})>"
+        return f"<Certificate(id={self.id}, student_id={self.student_id}, type={self.type.value}, revoked={self.is_revoked})>"

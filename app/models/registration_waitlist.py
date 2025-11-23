@@ -5,7 +5,7 @@ Manages queue position and auto-promotion when spots open.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 from app.models.enums import WaitlistStatus
 
@@ -32,47 +32,56 @@ class RegistrationWaitlist(SQLModel, table=True):
     - System auto-promotes Student 123 → creates ActivityRegistration
     - Student 123 removed from waitlist (promoted)
     """
-    __tablename__ = "registration_waitlists" # type: ignore
+    __tablename__ = "registration_waitlist"  # type: ignore
     __table_args__ = (
         # Composite unique constraint: One waitlist entry per student per activity
-        Index("idx_waitlist_unique_student_activity", "student_id", "activity_id", unique=True),
+        Index("idx_waitlist_activity_student", "activity_id", "student_id", unique=True),
         # Query performance indexes
-        Index("idx_waitlist_activity_position", "activity_id", "queue_position"),
-        Index("idx_waitlist_student", "student_id"),
-        Index("idx_waitlist_status", "status"),
+        Index("idx_waitlist_activity_position", "activity_id", "position"),
     )
     
     # Primary Key
-    id: str = Field(primary_key=True)
+    id: Optional[int] = Field(default=None, primary_key=True)
     
     # Foreign Keys
-    student_id: str = Field(
-        foreign_key="students.id",
-        index=True,
-    )
-    
-    activity_id: str = Field(
+    activity_id: int = Field(
         foreign_key="activities.id",
         index=True,
+        description="Activity this waitlist entry is for"
+    )
+    
+    student_id: int = Field(
+        foreign_key="students.id",
+        index=True,
+        sa_column_kwargs={"ondelete": "CASCADE"},
+        description="Student on the waitlist"
     )
     
     # Waitlist Info
-    queue_position: int = Field(ge=1)  # Position in queue (1 = next to be promoted)
-    status: WaitlistStatus = Field(default=WaitlistStatus.WAITING, index=True)
+    position: int = Field(
+        ge=1,
+        description="Position in queue (1 = next to be promoted)"
+    )
     
     # Timestamps
-    joined_at: datetime = Field(default_factory=datetime.utcnow, index=True)  # For FIFO ordering
-    promoted_at: datetime | None = Field(default=None)  # When moved to confirmed registration
-    cancelled_at: datetime | None = Field(default=None)  # If student cancels waitlist
-    expired_at: datetime | None = Field(default=None)  # If registration closes before promotion
+    joined_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        description="When student joined waitlist (for FIFO ordering)"
+    )
+    promoted_at: Optional[datetime] = Field(
+        default=None,
+        description="When moved to confirmed registration"
+    )
     
-    # Optional: Notification tracking
-    notified_of_promotion: bool = Field(default=False)  # Email/SMS sent?
-    notification_sent_at: datetime | None = Field(default=None)
+    # Status
+    status: WaitlistStatus = Field(
+        default=WaitlistStatus.WAITING,
+        description="Current status (WAITING, PROMOTED, EXPIRED, CANCELLED)"
+    )
     
     # Relationships
-    # student: "Student" = Relationship(back_populates="waitlist_entries")
-    # activity: "Activity" = Relationship(back_populates="waitlist_entries")
+    activity: "Activity" = Relationship(back_populates="waitlist_entries")
+    student: "Student" = Relationship(back_populates="waitlist_entries")
     
     def __repr__(self) -> str:
-        return f"<RegistrationWaitlist(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, position={self.queue_position}, status={self.status.value})>"
+        return f"<RegistrationWaitlist(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, position={self.position}, status={self.status.value})>"

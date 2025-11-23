@@ -7,77 +7,76 @@ from enum import Enum
 
 class UserType(str, Enum):
     """User account types."""
-    ADMIN = "admin"
-    STUDENT = "student"
+    ADMIN = "ADMIN"
+    STUDENT = "STUDENT"
 
 
 class OrgRole(str, Enum):
     """Organization role types."""
-    PRESIDENT = "president"
-    VICE_PRESIDENT = "vice_president"
-    MEMBER = "member"
+    PRESIDENT = "PRESIDENT"
+    VICE_PRESIDENT = "VICE_PRESIDENT"
+    MEMBER = "MEMBER"
 
 
 class ActivityStatus(str, Enum):
     """Activity lifecycle status."""
-    DRAFT = "draft"
-    PUBLISHED = "published"
-    ACTIVE = "active"
-    COMPLETED = "completed"
-    ARCHIVED = "archived"
-    CANCELLED = "cancelled"
+    DRAFT = "DRAFT"
+    PUBLISHED = "PUBLISHED"
+    ACTIVE = "ACTIVE"
+    COMPLETED = "COMPLETED"
+    ARCHIVED = "ARCHIVED"
+    CANCELLED = "CANCELLED"
 
 
 class SessionStatus(str, Enum):
     """Activity session status."""
-    SCHEDULED = "scheduled"
-    ACTIVE = "active"
-    COMPLETED = "completed"
-    CANCELLED = "cancelled"
+    SCHEDULED = "SCHEDULED"
+    ACTIVE = "ACTIVE"
+    COMPLETED = "COMPLETED"
+    CANCELLED = "CANCELLED"
 
 
 class StampRuleType(str, Enum):
     """Stamp rule issuance types."""
-    SESSION_RANGE = "session_range"  # Attend X out of Y sessions in range
-    ALL_SESSIONS = "all_sessions"    # Must attend all sessions
-    PER_SESSION = "per_session"      # One stamp per session
-    MANUAL = "manual"                # Manually issued by president
+    SESSION_RANGE = "SESSION_RANGE"  # Attend X out of Y sessions in range
+    ALL_SESSIONS = "ALL_SESSIONS"    # Must attend all sessions
+    PER_SESSION = "PER_SESSION"      # One stamp per session
+    MANUAL = "MANUAL"                # Manually issued by president
 
 
 class RegistrationStatus(str, Enum):
     """Activity registration status."""
-    PENDING = "pending"          # Awaiting confirmation
-    CONFIRMED = "confirmed"      # Registration confirmed
-    COMPLETED = "completed"      # Activity completed
-    CANCELLED = "cancelled"      # Student cancelled/withdrew
+    REGISTERED = "REGISTERED"    # Active registration
+    WITHDRAWN = "WITHDRAWN"      # Student withdrew
+    CANCELLED = "CANCELLED"      # Registration cancelled by admin/president
 
 
 class WaitlistStatus(str, Enum):
     """Waitlist entry status."""
-    WAITING = "waiting"
-    PROMOTED = "promoted"
-    EXPIRED = "expired"
-    CANCELLED = "cancelled"
+    WAITING = "WAITING"
+    PROMOTED = "PROMOTED"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
 
 
 class ActivityType(str, Enum):
     """Types of activities."""
-    GENERAL = "general"
-    COMPETITION = "competition"
-    WORKSHOP = "workshop"
-    SEMINAR = "seminar"
-    VOLUNTEER = "volunteer"
+    GENERAL = "GENERAL"
+    COMPETITION = "COMPETITION"
+    WORKSHOP = "WORKSHOP"
+    SEMINAR = "SEMINAR"
+    VOLUNTEER = "VOLUNTEER"
 
 
 class CertificateType(str, Enum):
     """Certificate types."""
-    PARTICIPATION = "participation"
-    COMPLETION = "completion"
-    WINNER = "winner"
-    SPECIAL = "special"
+    PARTICIPATION = "PARTICIPATION"
+    COMPLETION = "COMPLETION"
+    WINNER = "WINNER"
+    SPECIAL = "SPECIAL"
 
 
 class StampIssueType(str, Enum):
     """How a stamp was issued."""
-    AUTO = "auto"      # Automatically by system
-    MANUAL = "manual"  # Manually by president
+    AUTO = "AUTO"      # Automatically by system
+    MANUAL = "MANUAL"  # Manually by president

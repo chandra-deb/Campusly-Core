@@ -35,66 +35,90 @@ class Stamp(SQLModel, table=True):
     President manually awards excellence:
     → President creates Stamp (MANUAL, rule_id = StampRule 2, notes = "Outstanding leadership")
     """
-    __tablename__ = "stamps" # type: ignore
+    __tablename__ = "stamps"  # type: ignore
     __table_args__ = (
-        # Composite unique constraint: One stamp per student per rule
-        Index("idx_stamps_unique_student_rule", "student_id", "rule_id", unique=True),
         # Query performance indexes
-        Index("idx_stamps_student", "student_id"),
-        Index("idx_stamps_activity", "activity_id"),
-        Index("idx_stamps_issued_date", "issued_at"),
-        Index("idx_stamps_issue_type", "issue_type"),
+        Index("idx_stamps_student_activity", "student_id", "activity_id"),
+        Index("idx_stamps_stamp_rule", "stamp_rule_id"),
     )
     
     # Primary Key
-    id: str = Field(primary_key=True)
+    id: Optional[int] = Field(default=None, primary_key=True)
     
     # Foreign Keys
-    student_id: str = Field(
+    student_id: int = Field(
         foreign_key="students.id",
         index=True,
+        description="Student who earned the stamp"
     )
     
-    activity_id: str = Field(
+    activity_id: int = Field(
         foreign_key="activities.id",
         index=True,
+        description="Activity the stamp is for"
     )
     
-    rule_id: str = Field(
+    stamp_rule_id: int = Field(
         foreign_key="stamp_rules.id",
         index=True,
+        description="Rule that defined this stamp"
+    )
+    
+    # Timestamps
+    earned_on: datetime = Field(
+        default_factory=datetime.utcnow,
+        description="When stamp was earned"
     )
     
     # Issue Info
-    issue_type: StampIssueType = Field(default=StampIssueType.AUTO, index=True)
-    
-    # Timestamps
-    issued_at: datetime = Field(default_factory=datetime.utcnow, index=True)
-    
-    # Manual issue tracking
-    issued_by: str | None = Field(
+    issue_type: StampIssueType = Field(
+        default=StampIssueType.AUTO,
+        description="How stamp was issued (AUTO or MANUAL)"
+    )
+    issued_by: Optional[str] = Field(
         default=None,
         foreign_key="users.id",
+        sa_column_kwargs={"ondelete": "SET NULL"},
+        description="User who issued stamp (for MANUAL type)"
     )
     
-    # Optional: Notes for manual stamps
-    notes: str | None = Field(default=None, max_length=1000)
-    
-    # Optional: Revocation (if fraud detected)
-    is_revoked: bool = Field(default=False)
-    revoked_at: datetime | None = Field(default=None)
-    revoked_by: str | None = Field(
+    # Revocation (if fraud detected)
+    is_revoked: bool = Field(
+        default=False,
+        description="Whether stamp has been revoked"
+    )
+    revoked_at: Optional[datetime] = Field(
+        default=None,
+        description="When stamp was revoked"
+    )
+    revoked_by: Optional[str] = Field(
         default=None,
         foreign_key="users.id",
+        sa_column_kwargs={"ondelete": "SET NULL"},
+        description="User who revoked the stamp"
     )
-    revocation_reason: str | None = Field(default=None, max_length=500)
+    revocation_reason: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Reason for revocation"
+    )
     
     # Relationships
-    # student: "Student" = Relationship(back_populates="stamps")
-    # activity: "Activity" = Relationship()
-    # stamp_rule: "StampRule" = Relationship(back_populates="stamps")
-    # issued_by_user: Optional["User"] = Relationship(sa_relationship_kwargs={"foreign_keys": "[Stamp.issued_by]"})
-    # revoked_by_user: Optional["User"] = Relationship(sa_relationship_kwargs={"foreign_keys": "[Stamp.revoked_by]"})
+    student: "Student" = Relationship(back_populates="stamps")
+    activity: "Activity" = Relationship(back_populates="stamps")
+    stamp_rule: "StampRule" = Relationship(back_populates="stamps")
+    issued_by_user: Optional["User"] = Relationship(
+        sa_relationship_kwargs={
+            "foreign_keys": "[Stamp.issued_by]",
+            "lazy": "joined"
+        }
+    )
+    revoked_by_user: Optional["User"] = Relationship(
+        sa_relationship_kwargs={
+            "foreign_keys": "[Stamp.revoked_by]",
+            "lazy": "joined"
+        }
+    )
     
     def __repr__(self) -> str:
-        return f"<Stamp(id={self.id}, student_id={self.student_id}, rule_id={self.rule_id}, type={self.issue_type.value}, revoked={self.is_revoked})>"
+        return f"<Stamp(id={self.id}, student_id={self.student_id}, stamp_rule_id={self.stamp_rule_id}, type={self.issue_type.value}, revoked={self.is_revoked})>"

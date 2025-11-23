@@ -1,74 +1,86 @@
-# """
-# AttendanceCheck model - Individual QR scan records.
-# Records when a student successfully scans a QR code at an attendance window.
-# """
-# from __future__ import annotations
+"""
+AttendanceCheck model - Individual QR scan records.
+Records when a student successfully scans a QR code at an attendance window.
 
-# from datetime import datetime
-# from typing import TYPE_CHECKING
-# from sqlmodel import SQLModel, Field, Relationship, Index
+Design Notes:
+- Tracks individual QR scans per student per window
+- Prevents duplicate scans (composite unique constraint)
+- Includes device_info for anti-cheating validation
+- Can be marked as invalid if fraud is detected
+"""
+from __future__ import annotations
 
-# if TYPE_CHECKING:
-#     from app.models.student import Student
-#     from app.models.activity import Activity
-#     from app.models.attendance_window import AttendanceWindow
+from datetime import datetime
+from typing import TYPE_CHECKING, Optional
+from sqlmodel import SQLModel, Field, Relationship, Index
+
+if TYPE_CHECKING:
+    from app.models.student import Student
+    from app.models.attendance_window import AttendanceWindow
 
 
-# class AttendanceCheck(SQLModel, table=True):
-#     """
-#     A single QR scan record.
-#     Tracks when a student scanned which window.
+class AttendanceCheck(SQLModel, table=True):
+    """
+    Records a single QR scan event.
     
-#     Example:
-#     Student ID 123 scans Window 1 of Session 1:
-#     - student_id: "123"
-#     - window_id: "window_1"
-#     - checked_in_at: 2025-01-15 09:15:00
-#     - is_valid: True
+    Business Rules:
+    - One student can only scan once per window
+    - Duplicate scans are rejected
+    - device_info helps detect if same device is being shared (anti-cheating)
     
-#     Multiple checks from same student for same window = INVALID (duplicate check)
-#     """
-#     __tablename__ = "attendance_checks" # type: ignore
-#     __table_args__ = (
-#         # Composite unique constraint: One check per student per window
-#         Index("idx_checks_unique_student_window", "student_id", "window_id", unique=True),
-#         # Query performance indexes
-#         Index("idx_checks_student", "student_id"),
-#         Index("idx_checks_window", "window_id"),
-#         Index("idx_checks_activity", "activity_id"),  # For analytics
-#     )
+    Example:
+    Student scans Window 1 of Session 1:
+    - window_id: "win_123"
+    - student_id: "std_456"
+    - scanned_at: 2025-01-15 09:15:00
+    - device_info: "Mozilla/5.0 (Linux; Android 10)..."
+    - is_valid: True
+    """
+    __tablename__ = "attendance_checks"  # type: ignore
+    __table_args__ = (
+        # CRITICAL: Composite unique - prevents duplicate scans
+        Index("idx_attendance_checks_unique_window_student", "window_id", "student_id", unique=True),
+        # Performance indexes
+        Index("idx_attendance_checks_student_scanned", "student_id", "scanned_at"),
+        Index("idx_attendance_checks_window_scanned", "window_id", "scanned_at"),
+    )
     
-#     # Primary Key
-#     id: str = Field(primary_key=True)
+    # Primary Key
+    id: int = Field(default=None, primary_key=True)
     
-#     # Foreign Keys
-#     student_id: str = Field(
-#         foreign_key="students.id",
-#         index=True,
-#     )
+    # Foreign Keys (as per ddesign_FINAL.md)
+    window_id: int = Field(
+        foreign_key="attendance_windows.id",
+        index=True,
+        description="Which attendance window this check belongs to"
+    )
     
-#     activity_id: str = Field(
-#         foreign_key="activities.id",
-#         index=True,
-#     )
+    student_id: int = Field(
+        foreign_key="students.id",
+        index=True,
+        description="Which student performed this check"
+    )
     
-#     window_id: str = Field(
-#         foreign_key="attendance_windows.id",
-#         index=True,
-#     )
+    # Scan Details
+    scanned_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        description="When the QR code was scanned"
+    )
     
-#     # Check Details
-#     checked_in_at: datetime = Field(default_factory=datetime.utcnow)  # When QR was scanned
-#     is_valid: bool = Field(default=True)  # Can be invalidated if duplicate/fraud detected
+    device_info: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Device information for anti-cheating (User-Agent, device ID, etc.)"
+    )
     
-#     # Metadata (optional - for analytics/debugging)
-#     scanned_from_ip: str | None = Field(default=None, max_length=45)  # IPv4 or IPv6
-#     user_agent: str | None = Field(default=None, max_length=500)
+    is_valid: bool = Field(
+        default=True,
+        description="Can be set to False if fraud is detected or check needs to be invalidated"
+    )
     
-#     # Relationships
-#     # student: "Student" = Relationship(back_populates="attendance_checks")
-#     # activity: "Activity" = Relationship()
-#     # window: "AttendanceWindow" = Relationship(back_populates="attendance_checks")
+    # Relationships
+    student: "Student" = Relationship(back_populates="attendance_checks")
+    window: "AttendanceWindow" = Relationship(back_populates="attendance_checks")
     
-#     def __repr__(self) -> str:
-#         return f"<AttendanceCheck(id={self.id}, student_id={self.student_id}, window_id={self.window_id}, valid={self.is_valid})>"
+    def __repr__(self) -> str:
+        return f"<AttendanceCheck(id={self.id}, student={self.student_id}, window={self.window_id}, valid={self.is_valid})>"

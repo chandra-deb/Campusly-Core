@@ -1,35 +1,73 @@
 """
 Organization model - Student organizations managed by university.
 """
-from typing import Optional
-from sqlmodel import SQLModel, Field
+from __future__ import annotations
 
-from app.utils import TimestampMixin 
+from datetime import datetime
+from typing import TYPE_CHECKING, Optional
+from sqlmodel import SQLModel, Field, Relationship, Index
 
-class Organization(TimestampMixin, SQLModel, table=True):
+if TYPE_CHECKING:
+    from app.models.user import User
+    from app.models.organization_role import OrganizationRole
+    from app.models.activity import Activity
+
+class Organization(SQLModel, table=True):
     """
     Student organization (e.g., Tech Club, Business Society).
     Created and managed by university admins.
     """
+    __tablename__ = "organizations"  # type: ignore
+    __table_args__ = (
+        Index("idx_organizations_name", "name", unique=True),
+    )
     
     # Primary Key
-    id: int | None = Field(default=None, primary_key=True)
+    id: Optional[int] = Field(default=None, primary_key=True)
 
     # Organization Info
-    name: str = Field(unique=True, index=True,min_length=3, max_length=64)
-    description: Optional[str] = Field(default=None)
+    name: str = Field(
+        unique=True,
+        index=True,
+        min_length=3,
+        max_length=64,
+        description="Unique organization name"
+    )
+    description: Optional[str] = Field(
+        default=None,
+        description="Organization description"
+    )
     
     # Foreign Keys
-    created_by: str = Field(foreign_key="user.id")
+    created_by: Optional[str] = Field(
+        default=None,
+        foreign_key="users.id",
+        sa_column_kwargs={"ondelete": "SET NULL"},
+        description="User (admin) who created this organization"
+    )
+    
+    # Timestamps
+    created_at: datetime = Field(
+        default_factory=datetime.utcnow,
+        description="When organization was created"
+    )
     
     # Status
-    is_active: bool = Field(default=True)
+    is_active: bool = Field(
+        default=True,
+        description="Whether organization is currently active"
+    )
     
     
     # Relationships
-    # creator: "User" = Relationship(back_populates="created_organizations")
-    # roles: list["OrganizationRole"] = Relationship(back_populates="organization")
-    # activities: list["Activity"] = Relationship(back_populates="organization")
+    created_by_user: Optional["User"] = Relationship(
+        sa_relationship_kwargs={
+            "foreign_keys": "[Organization.created_by]",
+            "lazy": "joined"
+        }
+    )
+    roles: list["OrganizationRole"] = Relationship(back_populates="organization")
+    activities: list["Activity"] = Relationship(back_populates="organization")
     
     def __repr__(self) -> str:
-        return f"<Organization(id={self.id}, name={self.name})>"
+        return f"<Organization(id={self.id}, name={self.name}, active={self.is_active})>"

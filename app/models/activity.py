@@ -1,11 +1,22 @@
-# """
-# Activity model - Main entity for events/activities organized by student organizations.
-# """
+"""
+Activity model - Main entity for events/activities organized by student organizations.
+"""
+from __future__ import annotations
 
 from datetime import datetime, date
-from typing import  Optional
-from sqlmodel import SQLModel, Field,  Index
+from typing import TYPE_CHECKING, Optional
+from sqlmodel import SQLModel, Field, Relationship, Index
 from app.models.enums import ActivityStatus, ActivityType
+
+if TYPE_CHECKING:
+    from app.models.organization import Organization
+    from app.models.user import User
+    from app.models.activity_session import ActivitySession
+    from app.models.stamp_rule import StampRule
+    from app.models.activity_registration import ActivityRegistration
+    from app.models.registration_waitlist import RegistrationWaitlist
+    from app.models.certificate import Certificate
+    from app.models.stamp import Stamp
 
 
 
@@ -15,61 +26,68 @@ class Activity(SQLModel, table=True):
     Activity/Event organized by a student organization.
     Can be multi-day with sessions, attendance tracking, and stamps.
     """
+    __tablename__ = "activities" # type: ignore
+    __table_args__ = (
+        Index("idx_activities_status_start", "status", "start_date"),
+    )
     
     # Primary Key
     id: int | None = Field(default=None, primary_key=True)
 
     
     # Foreign Keys
-    org_id: str = Field(
+    org_id: int = Field(
         foreign_key="organizations.id",
         index=True,
+        sa_column_kwargs={"ondelete": "RESTRICT"}
     )
     created_by: str = Field(
         foreign_key="users.id",
         index=True,
+        sa_column_kwargs={"ondelete": "RESTRICT"}
     )
     
-#     # Activity Info
+    # Activity Info
     title: str = Field(max_length=255)
     description: Optional[str] = Field(default=None)
-    location: Optional[str] = Field(default=None, max_length=500)
     category: Optional[str] = Field(default=None, max_length=100)  # e.g., "Technology", "Business"
+    location: Optional[str] = Field(default=None, max_length=500)
     type: ActivityType = Field(sa_column_kwargs={"nullable": False})
     
-#     # Capacity & Waitlist
+    # Capacity & Waitlist
     max_participants: Optional[int] = Field(default=None)  # NULL = unlimited
     has_waitlist: bool = Field(default=False)
     waitlist_max: Optional[int] = Field(default=None)  # NULL = unlimited waitlist
     
-#     # Registration Period
+    # Registration Period
     registration_open: Optional[datetime] = Field(default=None)
     registration_close: Optional[datetime] = Field(default=None)
     
-#     # Activity Period
-    start_date: date = Field(index=True)
-    end_date: date
+    # Activity Period
+    start_date: datetime = Field(index=True)
+    end_date: datetime
     
-#     # Status
+    # Status
     status: ActivityStatus = Field(
         default=ActivityStatus.DRAFT,
         index=True,
         sa_column_kwargs={"nullable": False}
     )
     
-#     # Timestamps
+    # Timestamps
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
     published_at: Optional[datetime] = Field(default=None)
     
     # Relationships
-    organization: "Organization" = Relationship(back_populates="activities")
-    creator: "User" = Relationship(back_populates="created_activities")
-    sessions: list["ActivitySession"] = []
-    stamp_rules: list["StampRule"] = []
+    organization: Optional["Organization"] = Relationship(back_populates="activities")
+    creator: Optional["User"] = Relationship(back_populates="created_activities")
+    sessions: list["ActivitySession"] = Relationship(back_populates="activity")
+    stamp_rules: list["StampRule"] = Relationship(back_populates="activity")
     registrations: list["ActivityRegistration"] = Relationship(back_populates="activity")
     waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="activity")
     certificates: list["Certificate"] = Relationship(back_populates="activity")
+    stamps: list["Stamp"] = Relationship(back_populates="activity")
     
     def __repr__(self) -> str:
         return f"<Activity(id={self.id}, title={self.title}, status={self.status})>"
