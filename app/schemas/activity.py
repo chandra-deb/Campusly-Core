@@ -90,6 +90,9 @@ class StampRuleCreateRequest(BaseModel):
     from_session_number: Optional[int] = Field(None, ge=1, description="Start session (inclusive)")
     to_session_number: Optional[int] = Field(None, ge=1, description="End session (inclusive)")
     
+    # Dependencies
+    dependent_on_rule_id: Optional[str] = Field(None, description="Rule ID that must be earned first (prerequisite)")
+    
     display_order: int = Field(default=1, ge=1, description="Display order for this rule")
     
     @field_validator('to_session_number')
@@ -111,6 +114,7 @@ class StampRuleCreateRequest(BaseModel):
                 "required_sessions": 2,
                 "from_session_number": 1,
                 "to_session_number": 2,
+                "dependent_on_rule_id": null,
                 "display_order": 1
             }
         }
@@ -144,6 +148,7 @@ class StampRuleResponse(BaseModel):
     required_sessions: Optional[int] = Field(None, description="Required sessions count")
     from_session_number: Optional[int] = Field(None, description="Start session")
     to_session_number: Optional[int] = Field(None, description="End session")
+    dependent_on_rule_id: Optional[str] = Field(None, description="Prerequisite rule ID")
     display_order: int = Field(..., description="Display order")
     created_at: datetime = Field(..., description="Creation timestamp")
     
