@@ -5,6 +5,7 @@ from app.exceptions import (
     ValidationError,
     NotFoundError,
     AuthorizationError,
+    AuthenticationError,
     ConflictError,
     CAMSException
 )
@@ -49,6 +50,14 @@ async def authorization_exception_handler(request: Request, exc: Exception):
     Used when user lacks permission.
     """
     return create_exception_response(status.HTTP_403_FORBIDDEN, "Authorization Error", exc)
+
+
+async def authentication_exception_handler(request: Request, exc: Exception):
+    """
+    Handles AuthenticationError (401 Unauthorized).
+    Used when authentication fails.
+    """
+    return create_exception_response(status.HTTP_401_UNAUTHORIZED, "Authentication Error", exc)
 
 
 async def conflict_exception_handler(request: Request, exc: Exception):
