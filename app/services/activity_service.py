@@ -70,7 +70,8 @@ class ActivityService:
     async def add_session(
         session: AsyncSession,
         activity_id: int,
-        request: ActivitySessionCreateRequest
+        request: ActivitySessionCreateRequest,
+        activity: Activity | None = None 
     ) -> ActivitySession:
         """
         Add a session (specific date) to an activity.
@@ -89,11 +90,12 @@ class ActivityService:
             NotFoundError: If activity doesn't exist
             ValidationError: If session date is invalid or duplicate
         """
-        # Fetch activity
-        activity = await session.get(Activity, activity_id)
+        # Only fetch if not provided
         if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
-        
+            activity = await session.get(Activity, activity_id)
+            if not activity:
+                raise NotFoundError(f"Activity with id {activity_id} not found")
+
         # Validate date is within activity range
         # Convert datetime to date for comparison
         start_date = activity.start_date.date()
