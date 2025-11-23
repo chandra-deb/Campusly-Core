@@ -2,7 +2,6 @@
 StampRule model - Defines how stamps are earned for an activity.
 Multiple rules per activity allow for flexible stamp systems.
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional

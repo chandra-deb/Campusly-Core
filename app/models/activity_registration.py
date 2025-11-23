@@ -2,7 +2,6 @@
 ActivityRegistration model - Student registrations for activities.
 Tracks who registered for which activity, their status, and timestamps.
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional

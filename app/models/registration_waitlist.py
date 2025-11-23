@@ -2,7 +2,6 @@
 RegistrationWaitlist model - Waitlist queue when activities are full.
 Manages queue position and auto-promotion when spots open.
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional

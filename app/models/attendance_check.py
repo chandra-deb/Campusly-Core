@@ -8,7 +8,6 @@ Design Notes:
 - Includes device_info for anti-cheating validation
 - Can be marked as invalid if fraud is detected
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional

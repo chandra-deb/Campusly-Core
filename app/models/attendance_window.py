@@ -2,7 +2,6 @@
 AttendanceWindow model - QR code scanning windows within a session.
 Multiple windows per session prevent cheating (e.g., check-in, mid-event, check-out).
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional

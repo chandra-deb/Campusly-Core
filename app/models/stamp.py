@@ -2,7 +2,6 @@
 Stamp model - Achievement stamps earned by students.
 Issued based on StampRule completion or manual issuance.
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional

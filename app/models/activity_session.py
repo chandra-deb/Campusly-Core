@@ -1,7 +1,6 @@
 """
 ActivitySession model - Represents individual days/sessions within an activity.
 """
-from __future__ import annotations
 
 from datetime import datetime, date
 from typing import TYPE_CHECKING, Optional

@@ -1,7 +1,6 @@
 """Student model - Student-specific profile information.
 Links to User via user_id (one-to-one relationship).
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional

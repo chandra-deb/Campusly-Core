@@ -2,7 +2,6 @@
 OrganizationRole model - Assigns students roles within organizations.
 Key model for RBAC - determines who is president of which org.
 """
-from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
