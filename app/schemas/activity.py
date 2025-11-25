@@ -49,7 +49,7 @@ class ActivityCreateRequest(BaseModel):
                 "description": "A 4-day intensive workshop on modern web development",
                 "location": "Engineering Building, Room 301",
                 "category": "Technology",
-                "type": "workshop",
+                "type": "WORKSHOP",
                 "max_participants": 50,
                 "has_waitlist": True,
                 "waitlist_max": 20,
