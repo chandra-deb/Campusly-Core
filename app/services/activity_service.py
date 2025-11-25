@@ -31,6 +31,8 @@ class ActivityService:
         request: ActivityCreateRequest,
         created_by_user_id: str
     ) -> Activity:
+        # TODO: I think we are not checking whether the user has permission to create
+        # activities in the given organization. I mean whether the user is a president/admin
         """
         Create a new activity in DRAFT status.
         
@@ -304,3 +306,39 @@ class ActivityService:
         activity.stamp_rules.sort(key=lambda r: r.display_order)
         
         return activity
+    
+    @staticmethod
+    async def list_activities(
+        session: AsyncSession,
+        skip: int = 0,
+        limit: int = 20,
+        status: Optional[ActivityStatus] = None,
+        org_id: Optional[int] = None
+    ) -> list[Activity]:
+        """
+        List activities with pagination and filtering.
+        
+        Args:
+            session: Database session
+            skip: Number of records to skip
+            limit: Max number of records to return
+            status: Filter by activity status
+            org_id: Filter by organization ID
+            
+        Returns:
+            List of Activity objects
+        """
+        stmt = select(Activity)
+        
+        if status:
+            stmt = stmt.where(Activity.status == status)
+            
+        if org_id:
+            stmt = stmt.where(Activity.org_id == org_id)
+            
+        # Order by start date descending (newest first)
+        stmt = stmt.order_by(col(Activity.start_date).desc())
+        stmt = stmt.offset(skip).limit(limit)
+        
+        result = await session.exec(stmt)
+        return list(result.all())
