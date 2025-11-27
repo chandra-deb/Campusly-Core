@@ -6,7 +6,7 @@ from app.models.enums import UserType, OrgRole
 from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
 from app.models.student import Student
-from app.schemas.organization import OrganizationCreate
+from app.schemas.organization import OrganizationCreate, PresidentInfoResponse
 from app.services.user_service import get_user_by_id
 from app.exceptions import ConflictError, ValidationError, NotFoundError
 
@@ -101,8 +101,85 @@ async def assign_president(
     return new_role
 
 
+
 async def get_all_organizations(session: AsyncSession, admin_id: str) -> list[Organization]:
     statement = select(Organization).where(Organization.created_by == admin_id)
     result = await session.exec(statement)
     return list(result.all())
+
+async def get_organization_president(
+    session: AsyncSession, org_id: int
+) -> OrganizationRole | None:
+    """
+    Get the president role for an organization (without eager loading).
+    
+    Args:
+        session: Database session
+        org_id: Organization ID
+    
+    Returns:
+        OrganizationRole if president exists, None otherwise
+    """
+    statement = select(OrganizationRole).where(
+        OrganizationRole.org_id == org_id,
+        OrganizationRole.role == OrgRole.PRESIDENT,
+        OrganizationRole.is_active == True,
+    )
+    result = await session.exec(statement)
+    return result.first()
+
+
+async def get_president_with_details(
+    session: AsyncSession, org_id: int
+) -> PresidentInfoResponse:
+    """
+    Get detailed president information including student and user data.
+    
+    Uses eager loading to fetch the student → user relationship in a single query.
+    
+    Args:
+        session: Database session
+        org_id: Organization ID
+    
+    Returns:
+        PresidentInfoResponse with president details
+    
+    Raises:
+        NotFoundError: If no president is assigned to this organization
+    """
+    from sqlalchemy.orm import selectinload
+    
+    statement = (
+        select(OrganizationRole)
+        .options(
+            selectinload(OrganizationRole.student) # pyright: ignore[reportArgumentType]
+            .selectinload(Student.user) # pyright: ignore[reportArgumentType]
+        )
+        .where(
+            OrganizationRole.org_id == org_id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
+            OrganizationRole.is_active == True,
+        )
+    )
+    result = await session.exec(statement)
+    role = result.first()
+    
+    if not role:
+        raise NotFoundError("No president assigned to this organization")
+    
+    # role.id is guaranteed to exist since we queried from DB
+    assert role.id is not None, "Role ID should not be None for existing role"
+    
+    return PresidentInfoResponse(
+        role_id=role.id,
+        assigned_at=role.assigned_at.isoformat() if role.assigned_at else "",
+        is_active=role.is_active,
+        student_id=role.student.student_id,
+        department=role.student.department,
+        year=role.student.year,
+        phone=role.student.phone,
+        user_id=role.student.user.id,
+        name=role.student.user.name,
+        email=role.student.user.email,
+    )
 
