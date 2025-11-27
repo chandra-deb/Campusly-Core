@@ -101,8 +101,6 @@ class StampRuleCreateRequest(BaseModel):
     # Dependencies
     dependent_on_rule_id: Optional[int] = Field(None, description="Rule ID that must be earned first (prerequisite)")
     
-    display_order: int = Field(default=1, ge=1, description="Display order for this rule")
-    
     @field_validator('to_session_number')
     @classmethod
     def validate_session_range(cls, v: Optional[int], info) -> Optional[int]:
@@ -139,6 +137,7 @@ class StampRuleCreateRequest(BaseModel):
             # Validate required_sessions doesn't exceed range
             assert self.from_session_number is not None
             assert self.to_session_number is not None
+            assert self.required_sessions is not None
             range_size = self.to_session_number - self.from_session_number + 1
             if self.required_sessions > range_size:
                 raise ValueError(
@@ -157,8 +156,7 @@ class StampRuleCreateRequest(BaseModel):
                 "required_sessions": 2,
                 "from_session_number": 1,
                 "to_session_number": 2,
-                "dependent_on_rule_id": None,
-                "display_order": 1
+                "dependent_on_rule_id": None
             }
         }
     }
