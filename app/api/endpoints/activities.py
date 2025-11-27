@@ -10,6 +10,7 @@ from app.core.database import get_session
 from app.api.dependencies.auth import get_current_user
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
+from app.models.enums import ActivityStatus
 from app.services.activity_service import ActivityService
 from app.schemas.activity import (
     ActivityCreateRequest,
@@ -92,13 +93,20 @@ async def add_stamp_rule(
     **Permission**: President or Admin (creator of activity)
     
     Stamp rules define how students earn stamps (e.g., attend 2 out of 3 sessions).
+    
+    **Rule Types**:
+    - `SESSION_RANGE`: Student must attend X sessions within a range (requires from/to/required_sessions)
+    - `ALL_SESSIONS`: Student must attend all sessions
+    - `PER_SESSION`: One stamp per session attended
+    - `MANUAL`: President manually issues stamps
     """
-    await verifier.verify_modification_permission(activity_id)
+    activity = await verifier.verify_modification_permission(activity_id)
 
     stamp_rule = await ActivityService.add_stamp_rule(
         session=session,
         activity_id=activity_id,
-        request=request
+        request=request,
+        activity=activity
     )
     return stamp_rule
 
