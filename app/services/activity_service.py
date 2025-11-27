@@ -260,7 +260,7 @@ class ActivityService:
             request=request
         )
         
-        # If there's a dependency, validate it exists
+        # If there's a dependency, validate it exists and check for circular dependencies
         if request.dependent_on_rule_id:
             parent_rule = await session.get(StampRule, request.dependent_on_rule_id)
             if not parent_rule:
@@ -272,6 +272,14 @@ class ActivityService:
                 raise ValidationError(
                     "Dependent rule must belong to the same activity"
                 )
+            
+            # Check for circular dependencies
+            # Walk up the dependency chain to ensure no cycles
+            await ActivityService._check_circular_dependency(
+                session=session,
+                parent_rule_id=request.dependent_on_rule_id,
+                visited_ids=set()
+            )
         
         # =====================================================================
         # Calculate Next Display Order (Auto-increment)
@@ -384,6 +392,49 @@ class ActivityService:
         elif request.rule_type == StampRuleType.MANUAL:
             # MANUAL: no validation needed, president issues manually
             pass
+    
+    @staticmethod
+    async def _check_circular_dependency(
+        session: AsyncSession,
+        parent_rule_id: int,
+        visited_ids: set[int]
+    ) -> None:
+        """
+        Walk up the dependency chain to detect circular dependencies.
+        
+        📚 LEARNING NOTE:
+        This prevents scenarios like:
+        - Rule A depends on Rule B, Rule B depends on Rule A (direct cycle)
+        - Rule A → Rule B → Rule C → Rule A (indirect cycle)
+        
+        We use a visited set to track which rules we've seen while walking up.
+        If we encounter a rule we've already visited, we have a cycle.
+        
+        Args:
+            session: Database session
+            parent_rule_id: The ID of the parent rule to start checking from
+            visited_ids: Set of rule IDs already visited in this chain
+            
+        Raises:
+            ValidationError: If a circular dependency is detected
+        """
+        current_id = parent_rule_id
+        
+        while current_id is not None:
+            if current_id in visited_ids:
+                raise ValidationError(
+                    "Circular dependency detected in stamp rules. "
+                    "A rule cannot depend on itself or create a dependency loop."
+                )
+            
+            visited_ids.add(current_id)
+            
+            # Fetch the current rule to check its parent
+            current_rule = await session.get(StampRule, current_id)
+            if not current_rule:
+                break  # Rule not found, chain ends
+            
+            current_id = current_rule.dependent_on_rule_id
     
     @staticmethod
     async def publish_activity(
