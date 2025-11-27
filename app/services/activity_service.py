@@ -273,6 +273,18 @@ class ActivityService:
                     "Dependent rule must belong to the same activity"
                 )
         
+        # =====================================================================
+        # Calculate Next Display Order (Auto-increment)
+        # =====================================================================
+        # Similar to session_number, we auto-calculate display_order to prevent conflicts
+        display_order_stmt = select(StampRule).where(
+            StampRule.activity_id == activity_id
+        ).order_by(col(StampRule.display_order).desc())
+        display_order_result = await session.exec(display_order_stmt)
+        last_rule = display_order_result.first()
+        
+        next_display_order = 1 if not last_rule else last_rule.display_order + 1
+        
         # Create rule
         stamp_rule = StampRule(
             activity_id=activity_id,
@@ -283,7 +295,7 @@ class ActivityService:
             from_session_number=request.from_session_number,
             to_session_number=request.to_session_number,
             dependent_on_rule_id=request.dependent_on_rule_id,
-            display_order=request.display_order,
+            display_order=next_display_order,
             created_at=datetime.utcnow()
         )
         
