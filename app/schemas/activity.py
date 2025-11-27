@@ -4,7 +4,7 @@ Used by presidents to create and manage activities.
 """
 from datetime import datetime, date
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from app.models.enums import ActivityStatus, ActivityType, StampRuleType
 
 
@@ -79,7 +79,15 @@ class ActivitySessionCreateRequest(BaseModel):
 
 
 class StampRuleCreateRequest(BaseModel):
-    """Define a stamp rule for an activity."""
+    """
+    Define a stamp rule for an activity.
+    
+    📚 Rule Types Explained:
+    - SESSION_RANGE: Attend X sessions within a range (e.g., 2 out of sessions 1-3)
+    - ALL_SESSIONS: Must attend every session in the activity
+    - PER_SESSION: Earn one stamp per session attended
+    - MANUAL: President manually issues stamps
+    """
     
     rule_type: StampRuleType = Field(..., description="Type of stamp rule")
     name: str = Field(..., min_length=3, max_length=255, description="Rule name (shown to students)")
@@ -105,10 +113,45 @@ class StampRuleCreateRequest(BaseModel):
                 raise ValueError("to_session_number must be >= from_session_number")
         return v
     
+    @model_validator(mode='after')
+    def validate_rule_type_fields(self) -> 'StampRuleCreateRequest':
+        """
+        Validate that required fields are present based on rule_type.
+        
+        📚 LEARNING NOTE:
+        This is a model_validator that runs AFTER all field validators.
+        It checks cross-field dependencies that can't be validated individually.
+        """
+        if self.rule_type == StampRuleType.SESSION_RANGE:
+            missing = []
+            if self.from_session_number is None:
+                missing.append('from_session_number')
+            if self.to_session_number is None:
+                missing.append('to_session_number')
+            if self.required_sessions is None:
+                missing.append('required_sessions')
+            
+            if missing:
+                raise ValueError(
+                    f"SESSION_RANGE rules require: {', '.join(missing)}"
+                )
+            
+            # Validate required_sessions doesn't exceed range
+            assert self.from_session_number is not None
+            assert self.to_session_number is not None
+            range_size = self.to_session_number - self.from_session_number + 1
+            if self.required_sessions > range_size:
+                raise ValueError(
+                    f"required_sessions ({self.required_sessions}) cannot exceed "
+                    f"the session range size ({range_size})"
+                )
+        
+        return self
+    
     model_config = {
         "json_schema_extra": {
             "example": {
-                "rule_type": "session_range",
+                "rule_type": "SESSION_RANGE",
                 "name": "Weekend 1 Completion",
                 "description": "Attend both days of the first weekend",
                 "required_sessions": 2,
