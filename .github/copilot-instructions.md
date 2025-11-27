@@ -143,6 +143,177 @@ Think of yourself as my **tech lead**, not an autocomplete tool.
 
 ---
 
+# 🔧 Established Code Patterns (MUST FOLLOW)
+
+These are the patterns already established in this codebase. **Always follow them for consistency.**
+
+## 1. **Custom Exceptions Pattern**
+Location: `app/exceptions.py`
+
+All business logic errors use custom exceptions that inherit from `CAMSException`:
+```python
+from app.exceptions import NotFoundError, ValidationError, ConflictError, AuthorizationError
+
+# In service layer - raise custom exceptions
+if not resource:
+    raise NotFoundError("Resource not found")
+
+if invalid_state:
+    raise ValidationError("Invalid state transition")
+
+if duplicate:
+    raise ConflictError("Resource already exists")
+```
+
+**Exception handlers** in `app/api/exception_handlers.py` automatically convert these to proper HTTP responses:
+- `NotFoundError` → 404
+- `ValidationError` → 400
+- `ConflictError` → 409
+- `AuthorizationError` → 403
+
+**NEVER use `HTTPException` in service layer.** Endpoints should be thin — just call service and return.
+
+---
+
+## 2. **Service Layer Pattern**
+Location: `app/services/`
+
+Services contain all business logic. Endpoints are thin wrappers.
+
+```python
+# ✅ CORRECT - Service raises exception, endpoint just calls
+async def get_org_president(org, session):
+    return await admin_service.get_president_with_details(session, org.id)
+
+# ❌ WRONG - Don't put business logic in endpoints
+async def get_org_president(org, session):
+    result = await admin_service.get_president_with_details(session, org.id)
+    if not result:
+        raise HTTPException(404, "Not found")  # NO! This belongs in service
+    return result
+```
+
+---
+
+## 3. **Return Pydantic Schemas from Services**
+Services should return Pydantic schema objects, not dicts:
+
+```python
+# ✅ CORRECT
+async def get_president_with_details(session, org_id) -> PresidentInfoResponse:
+    ...
+    return PresidentInfoResponse(
+        role_id=role.id,
+        name=role.student.user.name,
+        ...
+    )
+
+# ❌ WRONG - Don't return dicts
+async def get_president_with_details(session, org_id) -> dict:
+    return {"role_id": role.id, "name": role.student.user.name}
+```
+
+---
+
+## 4. **Dependency Injection for Auth & Ownership**
+Location: `app/api/dependencies/auth.py`
+
+Use dependencies to verify permissions and ownership:
+
+```python
+# Verify user is admin
+admin: Annotated[User, Depends(require_admin)]
+
+# Verify user is student
+student: Annotated[User, Depends(require_student)]
+
+# Verify admin owns the organization (includes admin check)
+org: Annotated[Organization, Depends(get_org_for_admin)]
+```
+
+**Ownership verification** happens in dependencies, not in service layer.
+
+---
+
+## 5. **Endpoint Structure**
+All endpoints follow this structure:
+
+```python
+@router.get(
+    "/path/{id}",
+    response_model=ResponseSchema,
+    summary="Short description"
+)
+async def endpoint_name(
+    # Dependencies first (auth, ownership)
+    org: Annotated[Organization, Depends(get_org_for_admin)],
+    # Then session
+    session: Annotated[AsyncSession, Depends(get_session)],
+    # Then request body/params if any
+):
+    """
+    Docstring explaining the endpoint.
+    """
+    # Just call service and return - no business logic here
+    return await some_service.do_something(session=session, ...)
+```
+
+---
+
+## 6. **SQLModel Relationships & Eager Loading**
+When fetching related data, use `selectinload` for eager loading:
+
+```python
+from sqlalchemy.orm import selectinload
+
+statement = (
+    select(OrganizationRole)
+    .options(
+        selectinload(OrganizationRole.student)
+        .selectinload(Student.user)
+    )
+    .where(...)
+)
+```
+
+---
+
+## 7. **ID Assertions for Type Safety**
+When IDs from DB are `Optional[int]` but guaranteed to exist, use assertions:
+
+```python
+assert role.id is not None, "Role ID should not be None for existing role"
+assert org.id is not None, "Organization must have an ID"
+```
+
+---
+
+## 8. **Schema Naming Conventions**
+- `*Create` — Request body for creating resources
+- `*Request` — Other request bodies
+- `*Response` — Response schemas
+- `*InfoResponse` — Detailed response with joined data
+
+Examples: `OrganizationCreate`, `AssignPresidentRequest`, `OrganizationResponse`, `PresidentInfoResponse`
+
+---
+
+## 9. **File Organization**
+```
+app/
+├── api/
+│   ├── dependencies/     # Auth, ownership verification
+│   ├── endpoints/        # Thin route handlers
+│   └── exception_handlers.py
+├── core/                 # Config, database, security
+├── models/               # SQLModel table definitions
+├── schemas/              # Pydantic request/response schemas
+├── services/             # Business logic (bulk of code)
+└── exceptions.py         # Custom exception classes
+```
+
+---
+
 # 📘 Teaching Expectations
 
 Copilot must always:
