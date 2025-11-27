@@ -28,3 +28,25 @@ class OrganizationRoleResponse(BaseModel):
     
     class Config:
         from_attributes = True
+
+
+class PresidentInfoResponse(BaseModel):
+    """Response schema for organization president information."""
+    # From OrganizationRole
+    role_id: int
+    assigned_at: str  # datetime as ISO string
+    is_active: bool
+    
+    # From Student
+    student_id: str  # University student ID
+    department: str
+    year: int
+    phone: Optional[str] = None
+    
+    # From User
+    user_id: str
+    name: str
+    email: str
+    
+    class Config:
+        from_attributes = True
