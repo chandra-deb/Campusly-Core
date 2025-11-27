@@ -106,6 +106,14 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
 
+        # Validate activity is still in DRAFT status
+        # Only DRAFT activities can have sessions added
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError(
+                f"Cannot add sessions to activity with status '{activity.status.value}'. "
+                "Only DRAFT activities can be modified."
+            )
+
         # Validate date is within activity range
         # Convert datetime to date for comparison
         start_date = activity.start_date.date()
@@ -179,6 +187,13 @@ class ActivityService:
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Validate activity is still in DRAFT status
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError(
+                f"Cannot add stamp rules to activity with status '{activity.status.value}'. "
+                "Only DRAFT activities can be modified."
+            )
         
         # If there's a dependency, validate it exists
         if request.dependent_on_rule_id:
