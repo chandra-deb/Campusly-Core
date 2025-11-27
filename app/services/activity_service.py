@@ -167,7 +167,8 @@ class ActivityService:
     async def add_stamp_rule(
         session: AsyncSession,
         activity_id: int,
-        request: StampRuleCreateRequest
+        request: StampRuleCreateRequest,
+        activity: Activity | None = None
     ) -> StampRule:
         """
         Add a stamp rule to an activity.
@@ -176,17 +177,20 @@ class ActivityService:
             session: Database session
             activity_id: Activity ID
             request: Stamp rule creation data
+            activity: Optional pre-fetched activity object (optimization)
             
         Returns:
             Created StampRule object
             
         Raises:
             NotFoundError: If activity doesn't exist
+            ValidationError: If rule configuration is invalid
         """
-        # Verify activity exists
-        activity = await session.get(Activity, activity_id)
+        # Only fetch if not provided
         if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
+            activity = await session.get(Activity, activity_id)
+            if not activity:
+                raise NotFoundError(f"Activity with id {activity_id} not found")
         
         # Validate activity is still in DRAFT status
         if activity.status != ActivityStatus.DRAFT:
@@ -194,6 +198,52 @@ class ActivityService:
                 f"Cannot add stamp rules to activity with status '{activity.status.value}'. "
                 "Only DRAFT activities can be modified."
             )
+        
+        # =====================================================================
+        # Check Maximum Stamp Rules Limit (based on session count)
+        # =====================================================================
+        # Rule: max_rules = min(session_count, 4)
+        # - 1 session  → max 1 rule (only one thing to attend)
+        # - 2 sessions → max 2 rules (could have "attend 1" and "attend both")
+        # - 3 sessions → max 3 rules (tiered rules)
+        # - 4+ sessions → max 4 rules (e.g., 2 range rules + attendance + manual)
+        MAX_STAMP_RULES = 4
+        
+        # Count existing sessions
+        session_count_stmt = select(ActivitySession).where(
+            ActivitySession.activity_id == activity_id
+        )
+        session_count_result = await session.exec(session_count_stmt)
+        session_count = len(session_count_result.all())
+        
+        if session_count == 0:
+            raise ValidationError(
+                "Cannot add stamp rules: activity has no sessions. "
+                "Add at least one session first."
+            )
+        
+        # Calculate max allowed rules based on session count
+        max_rules = min(session_count, MAX_STAMP_RULES)
+        
+        # Count existing rules
+        existing_rules_stmt = select(StampRule).where(StampRule.activity_id == activity_id)
+        existing_rules_result = await session.exec(existing_rules_stmt)
+        existing_rules_count = len(existing_rules_result.all())
+        
+        if existing_rules_count >= max_rules:
+            raise ValidationError(
+                f"Activity has {session_count} session(s) and already has {existing_rules_count} stamp rule(s). "
+                f"Maximum allowed for {session_count} session(s) is {max_rules} rule(s)."
+            )
+        
+        # =====================================================================
+        # Rule-Type-Specific Validation
+        # =====================================================================
+        await ActivityService._validate_stamp_rule_by_type(
+            session=session,
+            activity_id=activity_id,
+            request=request
+        )
         
         # If there's a dependency, validate it exists
         if request.dependent_on_rule_id:
@@ -227,6 +277,86 @@ class ActivityService:
         await session.refresh(stamp_rule)
         
         return stamp_rule
+    
+    @staticmethod
+    async def _validate_stamp_rule_by_type(
+        session: AsyncSession,
+        activity_id: int,
+        request: StampRuleCreateRequest
+    ) -> None:
+        """
+        Validate stamp rule configuration based on rule type.
+        
+        📚 LEARNING NOTE:
+        Different rule types have different requirements:
+        - SESSION_RANGE: Needs session range and required count
+        - ALL_SESSIONS: No extra params needed
+        - PER_SESSION: No extra params needed  
+        - MANUAL: No extra params needed
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            request: Stamp rule creation data
+            
+        Raises:
+            ValidationError: If rule configuration is invalid for its type
+        """
+        from app.models.enums import StampRuleType
+        
+        if request.rule_type == StampRuleType.SESSION_RANGE:
+            # SESSION_RANGE requires: from, to, and required_sessions
+            if request.from_session_number is None:
+                raise ValidationError(
+                    "SESSION_RANGE rules require 'from_session_number'"
+                )
+            if request.to_session_number is None:
+                raise ValidationError(
+                    "SESSION_RANGE rules require 'to_session_number'"
+                )
+            if request.required_sessions is None:
+                raise ValidationError(
+                    "SESSION_RANGE rules require 'required_sessions'"
+                )
+            
+            # Validate range makes sense
+            range_size = request.to_session_number - request.from_session_number + 1
+            if request.required_sessions > range_size:
+                raise ValidationError(
+                    f"required_sessions ({request.required_sessions}) cannot exceed "
+                    f"the session range size ({range_size} sessions from {request.from_session_number} to {request.to_session_number})"
+                )
+            
+            # Validate sessions exist in activity
+            stmt = select(ActivitySession).where(
+                ActivitySession.activity_id == activity_id,
+                ActivitySession.session_number >= request.from_session_number,
+                ActivitySession.session_number <= request.to_session_number
+            )
+            result = await session.exec(stmt)
+            existing_sessions = result.all()
+            
+            if len(existing_sessions) < range_size:
+                existing_numbers = [s.session_number for s in existing_sessions]
+                raise ValidationError(
+                    f"Session range {request.from_session_number}-{request.to_session_number} references "
+                    f"sessions that don't exist. Existing sessions in range: {existing_numbers or 'none'}. "
+                    "Add sessions first before creating stamp rules."
+                )
+        
+        elif request.rule_type == StampRuleType.ALL_SESSIONS:
+            # ALL_SESSIONS: No extra validation needed here.
+            # We already verified sessions exist in the max-rules check above.
+            pass
+        
+        elif request.rule_type == StampRuleType.PER_SESSION:
+            # PER_SESSION: one stamp per attended session
+            # Session range params are optional (can limit to specific sessions)
+            pass
+        
+        elif request.rule_type == StampRuleType.MANUAL:
+            # MANUAL: no validation needed, president issues manually
+            pass
     
     @staticmethod
     async def publish_activity(
