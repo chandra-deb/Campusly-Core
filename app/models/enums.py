@@ -67,6 +67,15 @@ class ActivityType(str, Enum):
     SEMINAR = "SEMINAR"
     VOLUNTEER = "VOLUNTEER"
 
+# create activity category enum
+class ActivityCategory(str, Enum):
+    """Categories of activities."""
+    ACADEMIC = "ACADEMIC"
+    CULTURAL = "CULTURAL"
+    SPORTS = "SPORTS"
+    SOCIAL = "SOCIAL"
+    PROFESSIONAL_DEVELOPMENT = "PROFESSIONAL_DEVELOPMENT"
+    COMMUNITY_SERVICE = "COMMUNITY_SERVICE"
 
 class CertificateType(str, Enum):
     """Certificate types."""
