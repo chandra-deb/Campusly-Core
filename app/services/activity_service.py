@@ -237,6 +237,21 @@ class ActivityService:
             )
         
         # =====================================================================
+        # Check for Duplicate Rule Name
+        # =====================================================================
+        # Each stamp rule within an activity must have a unique name
+        duplicate_name_stmt = select(StampRule).where(
+            StampRule.activity_id == activity_id,
+            StampRule.name == request.name
+        )
+        duplicate_name_result = await session.exec(duplicate_name_stmt)
+        if duplicate_name_result.first():
+            raise ValidationError(
+                f"A stamp rule with name '{request.name}' already exists for this activity. "
+                "Each stamp rule must have a unique name."
+            )
+        
+        # =====================================================================
         # Rule-Type-Specific Validation
         # =====================================================================
         await ActivityService._validate_stamp_rule_by_type(
