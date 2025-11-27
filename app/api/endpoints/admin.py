@@ -10,7 +10,8 @@ from app.schemas.organization import (
     OrganizationCreate, 
     OrganizationResponse, 
     AssignPresidentRequest, 
-    OrganizationRoleResponse
+    OrganizationRoleResponse,
+    PresidentInfoResponse
 )
 from app.services import admin_service
 
@@ -72,4 +73,25 @@ async def get_organizations(
     Only admins can perform this action.
     """
     return await admin_service.get_all_organizations(session=session, admin_id=admin.id)
+
+
+@router.get(
+    "/organizations/{org_id}/president",
+    response_model=PresidentInfoResponse,
+    summary="Get president information for an organization"
+)
+async def get_org_president(
+    org: Annotated[Organization, Depends(get_org_for_admin)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get detailed president information for an organization.
     
+    Returns the president's role details, student profile, and user information.
+    Only admins who created the organization can access this endpoint.
+    """
+    assert org.id is not None, "Organization must have an ID"
+
+    return await admin_service.get_president_with_details(
+        session=session, org_id=org.id
+    )
