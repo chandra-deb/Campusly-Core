@@ -294,6 +294,72 @@ class RegistrationService:
         )
     
     # =========================================================================
+    # CANCELLATION (President/Admin)
+    # =========================================================================
+    
+    @staticmethod
+    async def cancel_registration(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int,
+        cancelled_by_user_id: str,
+        reason: str
+    ) -> CancelRegistrationResponse:
+        """
+        Cancel a student's registration (by president/admin).
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            student_id: Student whose registration to cancel
+            cancelled_by_user_id: User ID of the person cancelling
+            reason: Reason for cancellation
+            
+        Returns:
+            CancelRegistrationResponse confirming cancellation
+            
+        Raises:
+            NotFoundError: No active registration found
+        """
+        # Find active registration
+        stmt = select(ActivityRegistration).where(
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.student_id == student_id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED
+        )
+        result = await session.exec(stmt)
+        registration = result.first()
+        
+        if not registration:
+            raise NotFoundError(
+                f"No active registration found for student {student_id} in this activity."
+            )
+        
+        # Update registration
+        registration.status = RegistrationStatus.CANCELLED
+        registration.cancelled_at = datetime.utcnow()
+        registration.cancelled_by = cancelled_by_user_id
+        registration.cancellation_reason = reason
+        
+        session.add(registration)
+        
+        # Promote from waitlist (same transaction)
+        await RegistrationService._promote_from_waitlist(session, activity_id)
+        
+        # Single commit for both cancellation and promotion
+        await session.commit()
+        
+        assert registration.id is not None
+        return CancelRegistrationResponse(
+            success=True,
+            message=f"Registration cancelled for student {student_id}.",
+            registration_id=registration.id,
+            student_id=student_id,
+            cancelled_by=cancelled_by_user_id,
+            reason=reason
+        )
+    
+    # =========================================================================
     # WAITLIST PROMOTION (Internal Helper)
     # =========================================================================
     
