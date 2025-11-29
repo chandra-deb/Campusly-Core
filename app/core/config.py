@@ -13,7 +13,8 @@ class Settings(BaseSettings):
     APP_NAME: str = "Campus Activity Management System"
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = True
-    ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:8000"  # Comma-separated string
+    # ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:8000"  # Comma-separated string
+    ALLOWED_ORIGINS: str = "http://localhost:42975,http://localhost:8000,http://localhost:3000"  # Comma-separated string
     
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://user:password@localhost:5432/cams_db"
