@@ -1,0 +1,612 @@
+openapi: 3.0.3
+info:
+  title: CAMS API
+  description: Campus Activity Management System API specification.
+  version: 1.0.0
+servers:
+  - url: http://localhost:8000
+    description: Local Development Server
+
+components:
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+      description: |
+        Basic Authentication using username (or email) and password.
+        The client must send the `Authorization` header with every request.
+        Format: `Basic <base64(username:password)>`
+
+  schemas:
+    # --- Auth Schemas ---
+    RegisterRequest:
+      type: object
+      required:
+        - email
+        - password
+        - name
+        - student_id
+        - department
+        - year
+        - phone
+      properties:
+        email:
+          type: string
+          format: email
+          description: University email address
+        password:
+          type: string
+          minLength: 8
+          description: Password (min 8 chars, 1 digit, 1 letter)
+        name:
+          type: string
+          minLength: 2
+          description: Full name
+        student_id:
+          type: string
+          minLength: 5
+          description: University student ID
+        department:
+          type: string
+          minLength: 2
+          description: Department name
+        year:
+          type: integer
+          minimum: 1
+          maximum: 10
+          description: Current year (1-10)
+        phone:
+          type: string
+          maxLength: 20
+          description: Phone number
+
+    RegisterAdminRequest:
+      type: object
+      required:
+        - email
+        - password
+        - name
+      properties:
+        email:
+          type: string
+          format: email
+          description: Admin email address
+        password:
+          type: string
+          minLength: 8
+          description: Password (min 8 chars, 1 digit, 1 letter)
+        name:
+          type: string
+          minLength: 2
+          description: Full name
+
+    MessageResponse:
+      type: object
+      required:
+        - message
+      properties:
+        message:
+          type: string
+          description: Response message
+
+    UserResponse:
+      type: object
+      required:
+        - id
+        - email
+        - name
+        - user_type
+        - is_active
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: User UUID
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        user_type:
+          type: string
+          enum: [ADMIN, STUDENT]
+        is_active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        last_login:
+          type: string
+          format: date-time
+          nullable: true
+
+    # --- Activity Schemas ---
+    ActivityType:
+      type: string
+      enum: [WORKSHOP, SEMINAR, COMPETITION, CLUB_ACTIVITY, OTHER]
+      description: Type of activity
+
+    ActivityStatus:
+      type: string
+      enum: [DRAFT, PUBLISHED, CANCELLED, COMPLETED]
+      description: Status of activity
+
+    ActivityCreateRequest:
+      type: object
+      required:
+        - org_id
+        - title
+        - type
+        - start_date
+        - end_date
+      properties:
+        org_id:
+          type: integer
+          description: Organization ID creating this activity
+        title:
+          type: string
+          minLength: 3
+          maxLength: 255
+        description:
+          type: string
+          nullable: true
+        location:
+          type: string
+          maxLength: 500
+          nullable: true
+        category:
+          type: string
+          maxLength: 100
+          nullable: true
+        type:
+          $ref: '#/components/schemas/ActivityType'
+        max_participants:
+          type: integer
+          minimum: 1
+          nullable: true
+          description: Max participants (null = unlimited)
+        has_waitlist:
+          type: boolean
+          default: false
+        waitlist_max:
+          type: integer
+          minimum: 1
+          nullable: true
+        registration_open:
+          type: string
+          format: date-time
+          nullable: true
+        registration_close:
+          type: string
+          format: date-time
+          nullable: true
+        start_date:
+          type: string
+          format: date-time
+        end_date:
+          type: string
+          format: date-time
+
+    ActivityResponse:
+      type: object
+      required:
+        - id
+        - org_id
+        - created_by
+        - title
+        - type
+        - has_waitlist
+        - start_date
+        - end_date
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: integer
+        org_id:
+          type: integer
+        created_by:
+          type: string
+          description: Creator user ID
+        title:
+          type: string
+        description:
+          type: string
+          nullable: true
+        location:
+          type: string
+          nullable: true
+        category:
+          type: string
+          nullable: true
+        type:
+          $ref: '#/components/schemas/ActivityType'
+        max_participants:
+          type: integer
+          nullable: true
+        has_waitlist:
+          type: boolean
+        waitlist_max:
+          type: integer
+          nullable: true
+        registration_open:
+          type: string
+          format: date-time
+          nullable: true
+        registration_close:
+          type: string
+          format: date-time
+          nullable: true
+        start_date:
+          type: string
+          format: date-time
+        end_date:
+          type: string
+          format: date-time
+        status:
+          $ref: '#/components/schemas/ActivityStatus'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        published_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    ActivitySessionCreateRequest:
+      type: object
+      required:
+        - session_date
+      properties:
+        session_date:
+          type: string
+          format: date
+          description: The date this session occurs
+        total_windows:
+          type: integer
+          minimum: 1
+          default: 1
+          description: Required QR check-ins for this session
+
+    ActivitySessionResponse:
+      type: object
+      required:
+        - id
+        - activity_id
+        - session_number
+        - session_date
+        - total_windows
+        - status
+        - created_at
+      properties:
+        id:
+          type: integer
+        activity_id:
+          type: integer
+        session_number:
+          type: integer
+        session_date:
+          type: string
+          format: date
+        total_windows:
+          type: integer
+        status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    StampRuleType:
+      type: string
+      enum: [MIN_SESSIONS, ALL_SESSIONS, SESSION_RANGE, MANUAL]
+
+    StampRuleCreateRequest:
+      type: object
+      required:
+        - rule_type
+        - name
+      properties:
+        rule_type:
+          $ref: '#/components/schemas/StampRuleType'
+        name:
+          type: string
+          minLength: 3
+          maxLength: 255
+        description:
+          type: string
+          nullable: true
+        required_sessions:
+          type: integer
+          minimum: 1
+          nullable: true
+        from_session_number:
+          type: integer
+          minimum: 1
+          nullable: true
+        to_session_number:
+          type: integer
+          minimum: 1
+          nullable: true
+        dependent_on_rule_id:
+          type: integer
+          nullable: true
+        display_order:
+          type: integer
+          minimum: 1
+          default: 1
+
+    StampRuleResponse:
+      type: object
+      required:
+        - id
+        - activity_id
+        - rule_type
+        - name
+        - display_order
+        - created_at
+      properties:
+        id:
+          type: integer
+        activity_id:
+          type: integer
+        rule_type:
+          $ref: '#/components/schemas/StampRuleType'
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        required_sessions:
+          type: integer
+          nullable: true
+        from_session_number:
+          type: integer
+          nullable: true
+        to_session_number:
+          type: integer
+          nullable: true
+        dependent_on_rule_id:
+          type: integer
+          nullable: true
+        display_order:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+
+    ActivityDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/ActivityResponse'
+        - type: object
+          properties:
+            sessions:
+              type: array
+              items:
+                $ref: '#/components/schemas/ActivitySessionResponse'
+            stamp_rules:
+              type: array
+              items:
+                $ref: '#/components/schemas/StampRuleResponse'
+
+security:
+  - basicAuth: []
+
+paths:
+  # ==================== Auth Endpoints ====================
+  /api/auth/me:
+    get:
+      tags:
+        - Authentication
+      summary: Get current user
+      description: Returns the currently authenticated user's information.
+      security:
+        - basicAuth: []
+      responses:
+        '200':
+          description: Current user details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '401':
+          description: Unauthorized (Invalid credentials)
+
+  /api/auth/register:
+    post:
+      tags:
+        - Authentication
+      summary: Register a new student
+      security: [] # Public endpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Registration successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '422':
+          description: Validation Error
+
+  /api/auth/register/admin:
+    post:
+      tags:
+        - Authentication
+      summary: Register a new admin
+      security: [] # Public endpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterAdminRequest'
+      responses:
+        '201':
+          description: Admin registration successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '422':
+          description: Validation Error
+
+  # ==================== Activity Endpoints ====================
+  /api/activities/:
+    post:
+      tags:
+        - Activities
+      summary: Create a new activity
+      description: |
+        Create a new activity in DRAFT status.
+        **Permission**: President or Admin
+      security:
+        - basicAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActivityCreateRequest'
+      responses:
+        '201':
+          description: Activity created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityResponse'
+        '403':
+          description: Forbidden (Not authorized for this organization)
+        '422':
+          description: Validation Error
+
+  /api/activities/{activity_id}:
+    get:
+      tags:
+        - Activities
+      summary: Get activity details
+      description: |
+        Get activity details with sessions and stamp rules.
+        **Permission**: Any authenticated user
+      security:
+        - basicAuth: []
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Activity details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityDetailResponse'
+        '404':
+          description: Activity not found
+
+  /api/activities/{activity_id}/sessions:
+    post:
+      tags:
+        - Activities
+      summary: Add a session to an activity
+      description: |
+        Add a session (specific date) to an activity.
+        **Permission**: President or Admin (creator of activity)
+      security:
+        - basicAuth: []
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActivitySessionCreateRequest'
+      responses:
+        '201':
+          description: Session added successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivitySessionResponse'
+        '403':
+          description: Forbidden (Not creator or admin)
+        '404':
+          description: Activity not found
+
+  /api/activities/{activity_id}/stamp-rules:
+    post:
+      tags:
+        - Activities
+      summary: Add a stamp rule
+      description: |
+        Add a stamp rule to an activity.
+        **Permission**: President or Admin (creator of activity)
+      security:
+        - basicAuth: []
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StampRuleCreateRequest'
+      responses:
+        '201':
+          description: Stamp rule added successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StampRuleResponse'
+        '403':
+          description: Forbidden
+        '404':
+          description: Activity not found
+
+  /api/activities/{activity_id}/publish:
+    patch:
+      tags:
+        - Activities
+      summary: Publish an activity
+      description: |
+        Publish an activity, making it visible to students.
+        **Permission**: President or Admin (creator of activity)
+      security:
+        - basicAuth: []
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Activity published successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityResponse'
+        '403':
+          description: Forbidden
+        '404':
+          description: Activity not found

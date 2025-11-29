@@ -128,7 +128,7 @@ Currently assumes all datetimes are UTC.
      "start_date": "2025-01-20",
      "end_date": "2025-01-23"
    }
-   ```
+   ```  
 
 2. **Add Sessions** (President)
    ```json
