@@ -541,6 +541,122 @@ class RegistrationService:
             total_waitlisted=len(waitlist_responses)
         )
     
+    @staticmethod
+    async def get_activity_registrations(
+        session: AsyncSession,
+        activity_id: int,
+        status_filter: Optional[RegistrationStatus] = None
+    ) -> ActivityRegistrationsResponse:
+        """
+        Get all registrations for an activity (president/admin view).
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            status_filter: Optional filter by status
+            
+        Returns:
+            ActivityRegistrationsResponse with all registrations and stats
+        """
+        # Fetch activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Fetch registrations with student info
+        reg_stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.student)  # type: ignore[arg-type]
+                .selectinload(Student.user)  # type: ignore[arg-type]
+            )
+            .where(ActivityRegistration.activity_id == activity_id)
+        )
+        
+        if status_filter:
+            reg_stmt = reg_stmt.where(ActivityRegistration.status == status_filter)
+        
+        reg_stmt = reg_stmt.order_by(col(ActivityRegistration.registered_at).asc())
+        
+        reg_result = await session.exec(reg_stmt)
+        registrations = reg_result.all()
+        
+        # Fetch waitlist entries with student info
+        wait_stmt = (
+            select(RegistrationWaitlist)
+            .options(
+                selectinload(RegistrationWaitlist.student)  # type: ignore[arg-type]
+                .selectinload(Student.user)  # type: ignore[arg-type]
+            )
+            .where(
+                RegistrationWaitlist.activity_id == activity_id,
+                RegistrationWaitlist.status == WaitlistStatus.WAITING
+            )
+            .order_by(col(RegistrationWaitlist.joined_at).asc())
+        )
+        
+        wait_result = await session.exec(wait_stmt)
+        waitlist_entries = wait_result.all()
+        
+        # Build response
+        registration_infos = [
+            ActivityRegistrationInfo(
+                id=reg.id,  # type: ignore
+                student_id=reg.student_id,
+                student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
+                student_university_id=reg.student.student_id if reg.student else "Unknown",
+                student_department=reg.student.department if reg.student else "Unknown",
+                status=reg.status,
+                registered_at=reg.registered_at,
+                withdrawn_at=reg.withdrawn_at,
+                cancelled_at=reg.cancelled_at,
+                cancellation_reason=reg.cancellation_reason
+            )
+            for reg in registrations
+        ]
+        
+        waitlist_infos = [
+            ActivityWaitlistInfo(
+                id=entry.id,  # type: ignore
+                student_id=entry.student_id,
+                student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
+                student_university_id=entry.student.student_id if entry.student else "Unknown",
+                student_department=entry.student.department if entry.student else "Unknown",
+                position=entry.position,
+                status=entry.status,
+                joined_at=entry.joined_at
+            )
+            for entry in waitlist_entries
+        ]
+        
+        # Calculate counts
+        registered_count = len([r for r in registrations 
+                                if r.status == RegistrationStatus.REGISTERED])
+        withdrawn_count = len([r for r in registrations 
+                               if r.status == RegistrationStatus.WITHDRAWN])
+        cancelled_count = len([r for r in registrations 
+                               if r.status == RegistrationStatus.CANCELLED])
+        
+        # Calculate available spots
+        available_spots = None
+        if activity.max_participants is not None:
+            available_spots = max(0, activity.max_participants - registered_count)
+        
+        return ActivityRegistrationsResponse(
+            activity_id=activity_id,
+            activity_title=activity.title,
+            max_participants=activity.max_participants,
+            has_waitlist=activity.has_waitlist,
+            waitlist_max=activity.waitlist_max,
+            registrations=registration_infos,
+            waitlist_entries=waitlist_infos,
+            registered_count=registered_count,
+            withdrawn_count=withdrawn_count,
+            cancelled_count=cancelled_count,
+            waitlist_count=len(waitlist_infos),
+            available_spots=available_spots
+        )
+    
     # =========================================================================
     # PRIVATE HELPERS
     # =========================================================================
