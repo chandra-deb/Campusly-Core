@@ -31,8 +31,7 @@ class ActivityService:
         request: ActivityCreateRequest,
         created_by_user_id: str
     ) -> Activity:
-        # TODO: I think we are not checking whether the user has permission to create
-        # activities in the given organization. I mean whether the user is a president/admin
+       
         """
         Create a new activity in DRAFT status.
         
@@ -154,7 +153,7 @@ class ActivityService:
             session_date=request.session_date,
             total_windows=request.total_windows,
             status=SessionStatus.SCHEDULED,
-            created_at=datetime.utcnow()
+            created_at=datetime.now()
         )
         
         session.add(activity_session)
