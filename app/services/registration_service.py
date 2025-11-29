@@ -448,6 +448,100 @@ class RegistrationService:
         return registration
     
     # =========================================================================
+    # QUERY METHODS
+    # =========================================================================
+    
+    @staticmethod
+    async def get_student_registrations(
+        session: AsyncSession,
+        student_id: int,
+        include_withdrawn: bool = False
+    ) -> MyRegistrationsResponse:
+        """
+        Get all registrations and waitlist entries for a student.
+        
+        Args:
+            session: Database session
+            student_id: Student ID
+            include_withdrawn: Include withdrawn/cancelled registrations
+            
+        Returns:
+            MyRegistrationsResponse with registrations and waitlist entries
+        """
+        # Fetch registrations with activity info
+        reg_stmt = (
+            select(ActivityRegistration)
+            .options(selectinload(ActivityRegistration.activity))  # type: ignore
+            .where(ActivityRegistration.student_id == student_id)
+        )
+        
+        if not include_withdrawn:
+            reg_stmt = reg_stmt.where(
+                ActivityRegistration.status == RegistrationStatus.REGISTERED
+            )
+        
+        reg_stmt = reg_stmt.order_by(col(ActivityRegistration.registered_at).desc())
+        
+        reg_result = await session.exec(reg_stmt)
+        registrations = reg_result.all()
+        
+        # Fetch waitlist entries with activity info
+        wait_stmt = (
+            select(RegistrationWaitlist)
+            .options(selectinload(RegistrationWaitlist.activity))  # type: ignore
+            .where(
+                RegistrationWaitlist.student_id == student_id,
+                RegistrationWaitlist.status == WaitlistStatus.WAITING
+            )
+            .order_by(col(RegistrationWaitlist.joined_at).desc())
+        )
+        
+        wait_result = await session.exec(wait_stmt)
+        waitlist_entries = wait_result.all()
+        
+        # Build response
+        registration_responses = [
+            RegistrationResponse(
+                id=reg.id,  # type: ignore
+                activity_id=reg.activity_id,
+                student_id=reg.student_id,
+                status=reg.status,
+                registered_at=reg.registered_at,
+                withdrawn_at=reg.withdrawn_at,
+                cancelled_at=reg.cancelled_at,
+                cancellation_reason=reg.cancellation_reason,
+                activity_title=reg.activity.title if reg.activity else None,
+                activity_status=reg.activity.status if reg.activity else None,
+                activity_start_date=reg.activity.start_date if reg.activity else None,
+                activity_end_date=reg.activity.end_date if reg.activity else None
+            )
+            for reg in registrations
+        ]
+        
+        waitlist_responses = [
+            WaitlistPositionResponse(
+                id=entry.id,  # type: ignore
+                activity_id=entry.activity_id,
+                student_id=entry.student_id,
+                position=entry.position,
+                status=entry.status,
+                joined_at=entry.joined_at,
+                promoted_at=entry.promoted_at,
+                activity_title=entry.activity.title if entry.activity else None,
+                activity_status=entry.activity.status if entry.activity else None
+            )
+            for entry in waitlist_entries
+        ]
+        
+        return MyRegistrationsResponse(
+            registrations=registration_responses,
+            waitlist_entries=waitlist_responses,
+            total_registered=len([r for r in registration_responses 
+                                  if r.status == RegistrationStatus.REGISTERED]),
+            total_waitlisted=len(waitlist_responses)
+        )
+    
+    # =========================================================================
     # PRIVATE HELPERS
     # =========================================================================
     
