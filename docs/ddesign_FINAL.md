@@ -53,7 +53,7 @@ erDiagram
     }
 
     STUDENTS {
-        string id PK
+        int id PK
         string user_id FK
         string student_id UK
         string department
@@ -63,7 +63,7 @@ erDiagram
     }
 
     ORGANIZATIONS {
-        string id PK
+        int id PK
         string name UK
         string description
         string created_by FK
@@ -72,7 +72,7 @@ erDiagram
     }
 
     ORGANIZATION_ROLES {
-        string id PK
+        int id PK
         string student_id FK
         string org_id FK
         string role
@@ -83,21 +83,20 @@ erDiagram
     }
 
     ACTIVITIES {
-        string id PK
+        int id PK
         string org_id FK
         string created_by FK
         string title
         string description
-        string location
         string category
         string type
         int max_participants
         boolean has_waitlist
         int waitlist_max
-        date registration_open
-        date registration_close
-        date start_date
-        date end_date
+        datetime registration_open
+        datetime registration_close
+        datetime start_date
+        datetime end_date
         string status
         datetime created_at
         datetime updated_at
@@ -105,17 +104,18 @@ erDiagram
     }
 
     ACTIVITY_SESSIONS {
-        string id PK
+        int id PK
         string activity_id FK
         int session_number
         date session_date
+        string location
         int total_windows
         string status
         datetime created_at
     }
 
     STAMP_RULES {
-        string id PK
+        int id PK
         string activity_id FK
         string rule_type
         int required_sessions
@@ -129,7 +129,7 @@ erDiagram
     }
 
     REGISTRATION_WAITLIST {
-        string id PK
+        int id PK
         string activity_id FK
         string student_id FK
         int position
@@ -139,7 +139,7 @@ erDiagram
     }
 
     ATTENDANCE_WINDOWS {
-        string id PK
+        int id PK
         string session_id FK
         int window_number
         string qr_token
@@ -150,7 +150,7 @@ erDiagram
     }
 
     ATTENDANCE_CHECKS {
-        string id PK
+        int id PK
         string window_id FK
         string student_id FK
         datetime scanned_at
@@ -159,7 +159,7 @@ erDiagram
     }
 
     ACTIVITY_REGISTRATIONS {
-        string id PK
+        int id PK
         string activity_id FK
         string student_id FK
         datetime registered_at
@@ -171,17 +171,21 @@ erDiagram
     }
 
     STAMPS {
-        string id PK
+        int id PK
         string student_id FK
         string activity_id FK
         string stamp_rule_id FK
         datetime earned_on
         string issue_type
         string issued_by FK
+        boolean is_revoked
+        datetime revoked_at
+        string revoked_by FK
+        string revocation_reason
     }
 
     CERTIFICATES {
-        string id PK
+        int id PK
         string activity_id FK
         string student_id FK
         string type
@@ -231,6 +235,8 @@ erDiagram
 #### STAMPS:
 - ✅ `issue_type` - "AUTO" or "MANUAL"
 - ✅ Changed `issued_by` to FK (was string)
+- ✅ `is_revoked` - Can be revoked if fraud detected
+- ✅ `revoked_at`, `revoked_by`, `revocation_reason` - Revocation tracking
 
 #### CERTIFICATES:
 - ✅ `issued_by` - Who issued
@@ -386,7 +392,9 @@ STAMP_ISSUE_TYPE = Enum("AUTO", "MANUAL")
 ### **SET NULL (Set to NULL on delete):**
 - `ACTIVITY_REGISTRATIONS.cancelled_by` → If user deleted, set to NULL
 - `STAMPS.issued_by` → If user deleted, set to NULL
+- `STAMPS.revoked_by` → If user deleted, set to NULL
 - `CERTIFICATES.issued_by` → If user deleted, set to NULL
+- `CERTIFICATES.revoked_by` → If user deleted, set to NULL
 
 ---
 
