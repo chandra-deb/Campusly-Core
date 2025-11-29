@@ -1,17 +1,20 @@
 """
 Activity management endpoints.
 Allows presidents to create activities, add sessions, configure stamp rules, and publish.
+Also includes student registration endpoints.
 """
-from typing import Annotated
-from fastapi import APIRouter, Depends, status
+from typing import Annotated, Optional
+from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.database import get_session
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
-from app.models.enums import ActivityStatus
+from app.models.student import Student
+from app.models.enums import ActivityStatus, RegistrationStatus
 from app.services.activity_service import ActivityService
+from app.services.registration_service import RegistrationService
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
@@ -21,10 +24,44 @@ from app.schemas.activity import (
     StampRuleResponse,
     ActivityDetailResponse
 )
+from app.schemas.registration import (
+    RegistrationResultResponse,
+    WithdrawResponse,
+    MyRegistrationsResponse,
+    ActivityRegistrationsResponse,
+    CancelRegistrationRequest,
+    CancelRegistrationResponse
+)
 from app.exceptions import ValidationError, NotFoundError
 
 
 router = APIRouter()
+
+
+@router.get("/", response_model=list[ActivityResponse])
+async def list_activities(
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    skip: int = Query(0, ge=0, description="Number of records to skip"),
+    limit: int = Query(20, ge=1, le=100, description="Max number of records to return"),
+    status: ActivityStatus = Query(ActivityStatus.PUBLISHED, description="Filter by activity status"),
+    org_id: Optional[int] = Query(None, description="Filter by organization ID")
+):
+    """
+    List activities with pagination and filtering.
+    
+    **Permission**: Any authenticated user
+    
+    Defaults to showing PUBLISHED activities.
+    """
+    activities = await ActivityService.list_activities(
+        session=session,
+        skip=skip,
+        limit=limit,
+        status=status,
+        org_id=org_id
+    )
+    return activities
 
 
 @router.post("/", response_model=ActivityResponse, status_code=status.HTTP_201_CREATED)
@@ -161,3 +198,144 @@ async def get_activity(
         raise NotFoundError(f"Activity with id {activity_id} not found")
     
     return activity
+
+
+# =============================================================================
+# REGISTRATION ENDPOINTS (Student)
+# =============================================================================
+
+@router.post(
+    "/{activity_id}/register",
+    response_model=RegistrationResultResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register for an activity"
+)
+async def register_for_activity(
+    activity_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Register the current student for an activity.
+    
+    **Permission**: Student only
+    
+    **Business Rules**:
+    - Activity must be PUBLISHED
+    - Registration window must be open
+    - Student cannot re-register after withdrawal
+    - If activity is full and has waitlist, student is added to waitlist
+    
+    **Returns**:
+    - `is_registered=True`: Student got a spot
+    - `is_registered=False`: Student added to waitlist
+    """
+    assert student.id is not None, "Student must have an ID"
+    
+    return await RegistrationService.register_for_activity(
+        session=session,
+        activity_id=activity_id,
+        student_id=student.id
+    )
+
+
+@router.post(
+    "/{activity_id}/withdraw",
+    response_model=WithdrawResponse,
+    summary="Withdraw from an activity"
+)
+async def withdraw_from_activity(
+    activity_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Withdraw the current student's registration from an activity.
+    
+    **Permission**: Student only
+    
+    **Business Rules**:
+    - Must have an active registration (REGISTERED status)
+    - Cannot re-register after withdrawal
+    - If waitlist exists, next person will be automatically promoted
+    """
+    assert student.id is not None, "Student must have an ID"
+    
+    return await RegistrationService.withdraw_registration(
+        session=session,
+        activity_id=activity_id,
+        student_id=student.id
+    )
+
+
+# =============================================================================
+# REGISTRATION MANAGEMENT (President/Admin)
+# =============================================================================
+
+@router.get(
+    "/{activity_id}/registrations",
+    response_model=ActivityRegistrationsResponse,
+    summary="List activity registrations"
+)
+async def list_activity_registrations(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    status_filter: Optional[RegistrationStatus] = Query(
+        None, 
+        alias="status",
+        description="Filter by registration status"
+    )
+):
+    """
+    List all registrations and waitlist entries for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    Returns registration details including student information,
+    counts, and available spots.
+    """
+    # Verify the user has permission to view this activity's registrations
+    await verifier.verify_modification_permission(activity_id)
+    
+    return await RegistrationService.get_activity_registrations(
+        session=session,
+        activity_id=activity_id,
+        status_filter=status_filter
+    )
+
+
+@router.post(
+    "/{activity_id}/registrations/{student_id}/cancel",
+    response_model=CancelRegistrationResponse,
+    summary="Cancel a student's registration"
+)
+async def cancel_student_registration(
+    activity_id: int,
+    student_id: int,
+    request: CancelRegistrationRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Cancel a student's registration (by president/admin).
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Business Rules**:
+    - Student must have an active registration
+    - Reason is required
+    - If waitlist exists, next person will be automatically promoted
+    """
+    # Verify the user has permission to manage this activity's registrations
+    await verifier.verify_modification_permission(activity_id)
+    
+    return await RegistrationService.cancel_registration(
+        session=session,
+        activity_id=activity_id,
+        student_id=student_id,
+        cancelled_by_user_id=current_user.id,
+        reason=request.reason
+    )
