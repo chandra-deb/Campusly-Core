@@ -232,6 +232,94 @@ class RegistrationService:
             )
     
     # =========================================================================
+    # WAITLIST PROMOTION (Internal Helper)
+    # =========================================================================
+    
+    @staticmethod
+    async def _promote_from_waitlist(
+        session: AsyncSession,
+        activity_id: int,
+        auto_commit: bool = False
+    ) -> Optional[ActivityRegistration]:
+        """
+        Promote the next person from waitlist to registered.
+        
+        Uses FIFO ordering (joined_at ASC).
+        Includes lazy expiry check - if registration window closed,
+        expires all waiting entries instead of promoting.
+        
+        Args:
+            session: Database session
+            activity_id: Activity to promote for
+            auto_commit: If True, commits changes. If False, caller is responsible for commit.
+                         Default False to support atomic transactions with caller.
+        
+        ACQUIRES LOCK: Locks the Activity row to serialize promotions
+        and prevent race conditions with concurrent registrations/withdrawals.
+        """
+        # Lock activity to serialize promotions
+        stmt = select(Activity).where(Activity.id == activity_id).with_for_update()
+        result = await session.exec(stmt)
+        activity = result.first()
+
+        if not activity:
+            return None
+        
+        # Lazy expiry: if registration closed, expire all waiting entries
+        if activity.registration_close and datetime.now() > activity.registration_close:
+            stmt = (
+                update(RegistrationWaitlist)
+                .where(
+                    RegistrationWaitlist.activity_id == activity_id,  # type: ignore[arg-type]
+                    RegistrationWaitlist.status == WaitlistStatus.WAITING  # type: ignore[arg-type]
+                )
+                .values(status=WaitlistStatus.EXPIRED)
+            )
+            await session.exec(stmt)  # type: ignore
+            if auto_commit:
+                await session.commit()
+            return None
+        
+        # Get first waiting entry (FIFO by joined_at)
+        stmt = (
+            select(RegistrationWaitlist)
+            .where(
+                RegistrationWaitlist.activity_id == activity_id,
+                RegistrationWaitlist.status == WaitlistStatus.WAITING
+            )
+            .order_by(col(RegistrationWaitlist.joined_at).asc())
+            .limit(1)
+        )
+        result = await session.exec(stmt)
+        next_in_queue = result.first()
+        
+        if not next_in_queue:
+            return None  # Waitlist is empty
+        
+        # Update waitlist entry
+        next_in_queue.status = WaitlistStatus.PROMOTED
+        next_in_queue.promoted_at = datetime.utcnow()
+        session.add(next_in_queue)
+        
+        # Create registration for promoted student
+        registration = ActivityRegistration(
+            activity_id=activity_id,
+            student_id=next_in_queue.student_id,
+            status=RegistrationStatus.REGISTERED,
+            registered_at=datetime.now()
+        )
+        session.add(registration)
+        
+        if auto_commit:
+            await session.commit()
+            await session.refresh(registration)
+        
+        # NOTE: Future enhancement - emit notification event here
+        # await event_bus.publish(WaitlistPromotedEvent(...))
+        
+        return registration
+    
+    # =========================================================================
     # PRIVATE HELPERS
     # =========================================================================
     
