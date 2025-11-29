@@ -8,6 +8,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.database import get_session
+from app.exceptions import NotFoundError
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType
@@ -157,3 +158,51 @@ async def get_org_for_admin(
         )
     
     return org
+
+
+async def get_student_profile(
+    current_user: Annotated[User, Depends(require_student)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> Student:
+    """
+    Get the Student profile for the authenticated student user.
+    
+    This dependency chains after require_student to also fetch the Student
+    record from the database. Use this when you need the student.id for
+    database operations (e.g., registrations).
+    
+    Args:
+        current_user: Current authenticated user (verified as student)
+        session: Database session
+    
+    Returns:
+        Student profile object
+    
+    Raises:
+        HTTPException 404: If student profile doesn't exist (data integrity issue)
+    
+    Usage:
+        ```python
+        @router.post("/activities/{activity_id}/register")
+        async def register_for_activity(
+            activity_id: int,
+            student: Annotated[Student, Depends(get_student_profile)],
+            session: Annotated[AsyncSession, Depends(get_session)]
+        ):
+            # student.id is available for registration
+            return await registration_service.register(session, activity_id, student.id)
+        ```
+    """
+    result = await session.exec(
+        select(Student).where(Student.user_id == current_user.id)
+    )
+    student = result.first()
+    
+    if not student:
+        # This shouldn't happen if data integrity is maintained
+        # Every STUDENT user should have a Student profile
+        raise NotFoundError(
+            message="Student profile not found for the current user"
+        )
+    
+    return student
