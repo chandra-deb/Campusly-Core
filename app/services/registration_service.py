@@ -50,6 +50,188 @@ class RegistrationService:
     """Service for managing activity registrations."""
     
     # =========================================================================
+    # MAIN REGISTRATION FLOW
+    # =========================================================================
+    
+    @staticmethod
+    async def register_for_activity(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int
+    ) -> RegistrationResultResponse:
+        """
+        Register a student for an activity.
+        
+        Uses two-phase approach:
+        - Phase 1: Quick validation (no lock) - fail fast for common errors
+        - Phase 2: Capacity check with lock - ensures accurate count
+        
+        Args:
+            session: Database session
+            activity_id: Activity to register for
+            student_id: Student registering
+            
+        Returns:
+            RegistrationResultResponse with registration or waitlist entry
+            
+        Raises:
+            NotFoundError: Activity doesn't exist
+            ValidationError: Activity not published, window closed, etc.
+            ConflictError: Already registered
+        """
+        # =====================================================================
+        # PHASE 1: Quick Validation (NO LOCK)
+        # Fail fast for common errors without acquiring expensive locks
+        # =====================================================================
+        
+        # 1. Fetch activity (simple SELECT)
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # 2. Check activity is published
+        if activity.status != ActivityStatus.PUBLISHED:
+            raise ValidationError(
+                f"Cannot register for activity with status '{activity.status.value}'. "
+                "Only PUBLISHED activities accept registrations."
+            )
+        
+        # 3. Check registration window
+        now = datetime.utcnow()
+        if activity.registration_open and now < activity.registration_open:
+            raise ValidationError(
+                f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
+                "Please try again later."
+            )
+        if activity.registration_close and now > activity.registration_close:
+            raise ValidationError(
+                f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
+            )
+        
+        # 4. Check for existing registration (including withdrawn)
+        existing_reg = await RegistrationService._get_existing_registration(
+            session, activity_id, student_id
+        )
+        if existing_reg:
+            if existing_reg.status == RegistrationStatus.WITHDRAWN:
+                raise ValidationError(
+                    "You previously withdrew from this activity. "
+                    "Re-registration is not allowed."
+                )
+            if existing_reg.status == RegistrationStatus.REGISTERED:
+                raise ConflictError("You are already registered for this activity.")
+            if existing_reg.status == RegistrationStatus.CANCELLED:
+                raise ValidationError(
+                    "Your registration was cancelled. "
+                    "Please contact the organizers for more information."
+                )
+        
+        # 5. Check if already on waitlist
+        existing_waitlist = await RegistrationService._get_existing_waitlist_entry(
+            session, activity_id, student_id
+        )
+        if existing_waitlist and existing_waitlist.status == WaitlistStatus.WAITING:
+            raise ConflictError(
+                f"You are already on the waitlist at position {existing_waitlist.position}."
+            )
+        
+        # =====================================================================
+        # PHASE 2: Capacity Check (WITH LOCK)
+        # Only reached if all quick checks pass
+        # =====================================================================
+        
+        # 6. Lock activity row - serializes concurrent registrations
+        stmt = select(Activity).where(Activity.id == activity_id).with_for_update()
+        result = await session.exec(stmt)
+        locked_activity = result.first()
+        
+        assert locked_activity is not None, "Activity should exist after Phase 1 check"
+        
+        # 7. Count current registrations (accurate because we hold the lock)
+        current_count = await RegistrationService._count_active_registrations(
+            session, activity_id
+        )
+
+        # 8. Check waitlist status
+        # If there are people waiting, new users must join the waitlist (FIFO),
+        # even if there is a spot available (it belongs to the first person in line).
+        waitlist_count = await RegistrationService._count_waiting_entries(
+            session, activity_id
+        )
+        
+        # 9. Make decision based on capacity and waitlist
+        # Can register if:
+        # 1. Unlimited capacity OR
+        # 2. Has capacity AND No one is waiting
+        can_register = (
+            locked_activity.max_participants is None or 
+            (current_count < locked_activity.max_participants and waitlist_count == 0)
+        )
+        
+        if can_register:
+            # ✅ Spot available - register the student
+            registration = ActivityRegistration(
+                activity_id=activity_id,
+                student_id=student_id,
+                status=RegistrationStatus.REGISTERED,
+                registered_at=datetime.utcnow()
+            )
+            session.add(registration)
+            await session.commit()
+            await session.refresh(registration)
+            
+            return RegistrationResultResponse(
+                success=True,
+                message="Successfully registered for the activity!",
+                is_registered=True,
+                registration=RegistrationResponse(
+                    id=registration.id,  # type: ignore
+                    activity_id=registration.activity_id,
+                    student_id=registration.student_id,
+                    status=registration.status,
+                    registered_at=registration.registered_at,
+                    activity_title=locked_activity.title,
+                    activity_status=locked_activity.status,
+                    activity_start_date=locked_activity.start_date,
+                    activity_end_date=locked_activity.end_date
+                )
+            )
+        else:
+            # Activity is full - check waitlist
+            if not locked_activity.has_waitlist:
+                raise ValidationError(
+                    "This activity is full and does not have a waitlist."
+                )
+            
+            # Check waitlist capacity (reuse waitlist_count from step 8)
+            if locked_activity.waitlist_max is not None:
+                if waitlist_count >= locked_activity.waitlist_max:
+                    raise ValidationError(
+                        "This activity is full and the waitlist is also full."
+                    )
+            
+            # Add to waitlist
+            waitlist_entry = await RegistrationService._add_to_waitlist(
+                session, activity_id, student_id
+            )
+            
+            return RegistrationResultResponse(
+                success=True,
+                message=f"Activity is full. You have been added to the waitlist at position {waitlist_entry.position}.",
+                is_registered=False,
+                waitlist_entry=WaitlistPositionResponse(
+                    id=waitlist_entry.id,  # type: ignore
+                    activity_id=waitlist_entry.activity_id,
+                    student_id=waitlist_entry.student_id,
+                    position=waitlist_entry.position,
+                    status=waitlist_entry.status,
+                    joined_at=waitlist_entry.joined_at,
+                    activity_title=locked_activity.title,
+                    activity_status=locked_activity.status
+                )
+            )
+    
+    # =========================================================================
     # PRIVATE HELPERS
     # =========================================================================
     
