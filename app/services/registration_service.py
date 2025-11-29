@@ -244,6 +244,10 @@ class RegistrationService:
         """
         Withdraw a student's registration from an activity.
         
+        Rules:
+        - Activity must be in PUBLISHED status
+        - Withdrawal must be at least 1 day before activity start date
+        
         After withdrawal:
         - Status changes to WITHDRAWN
         - withdrawn_at is set
@@ -258,9 +262,35 @@ class RegistrationService:
             WithdrawResponse confirming withdrawal
             
         Raises:
-            NotFoundError: No active registration found
+            NotFoundError: Activity or registration not found
+            ValidationError: Activity not published or too close to start date
         """
-        # Find active registration
+        # 1. Fetch activity and validate status
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # 2. Validate activity is in PUBLISHED status
+        if activity.status != ActivityStatus.PUBLISHED:
+            raise ValidationError(
+                f"Cannot withdraw from activity with status '{activity.status.value}'. "
+                "Withdrawal is only allowed for PUBLISHED activities."
+            )
+        
+        # 3. Validate withdrawal is at least 1 day before start date
+        if activity.start_date:
+            from datetime import timedelta
+            now = datetime.utcnow()
+            withdrawal_deadline = activity.start_date - timedelta(days=1)
+            
+            if now >= withdrawal_deadline:
+                raise ValidationError(
+                    f"Withdrawal deadline has passed. "
+                    f"Withdrawals must be made at least 1 day before the activity starts "
+                    f"(deadline was {withdrawal_deadline.strftime('%Y-%m-%d %H:%M')})."
+                )
+        
+        # 4. Find active registration
         stmt = select(ActivityRegistration).where(
             ActivityRegistration.activity_id == activity_id,
             ActivityRegistration.student_id == student_id,
