@@ -314,6 +314,40 @@ app/
 
 ---
 
+## 10. **URL Design Patterns Cheatsheet**
+
+### URL Structure
+```
+GET    /resources              → List
+POST   /resources              → Create (or POST /parents/{id}/children)
+GET    /resources/{id}         → Get one
+PATCH  /resources/{id}         → Update
+DELETE /resources/{id}         → Delete
+POST   /resources/{id}/action  → State change (publish, cancel)
+```
+
+### Where to Put Data
+| Data | Location |
+|------|----------|
+| Resource ID | Path (`/activities/{id}`) |
+| Parent ID for creation | Path (`/organizations/{org_id}/activities`) |
+| Filters, pagination, search | Query (`?status=published&skip=0&limit=20`) |
+| Create/update data | Body |
+| Sensitive data | Body (NEVER in URL) |
+
+### CAMS URL Patterns
+```
+POST   /organizations/{org_id}/activities   # Create activity
+GET    /activities?status=published         # List with filters
+GET    /activities/{id}                     # Get one
+PATCH  /activities/{id}                     # Update
+POST   /activities/{id}/publish             # Action
+POST   /activities/{id}/sessions            # Add sub-resource
+GET    /me/registrations                    # Current user's data
+```
+
+---
+
 # 📘 Teaching Expectations
 
 Copilot must always:
