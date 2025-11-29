@@ -232,6 +232,68 @@ class RegistrationService:
             )
     
     # =========================================================================
+    # WITHDRAWAL
+    # =========================================================================
+    
+    @staticmethod
+    async def withdraw_registration(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int
+    ) -> WithdrawResponse:
+        """
+        Withdraw a student's registration from an activity.
+        
+        After withdrawal:
+        - Status changes to WITHDRAWN
+        - withdrawn_at is set
+        - If waitlist exists, promotes next person
+        
+        Args:
+            session: Database session
+            activity_id: Activity to withdraw from
+            student_id: Student withdrawing
+            
+        Returns:
+            WithdrawResponse confirming withdrawal
+            
+        Raises:
+            NotFoundError: No active registration found
+        """
+        # Find active registration
+        stmt = select(ActivityRegistration).where(
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.student_id == student_id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED
+        )
+        result = await session.exec(stmt)
+        registration = result.first()
+        
+        if not registration:
+            raise NotFoundError(
+                "No active registration found for this activity."
+            )
+        
+        # Update registration
+        registration.status = RegistrationStatus.WITHDRAWN
+        registration.withdrawn_at = datetime.now()
+        
+        session.add(registration)
+        
+        # Promote from waitlist if someone is waiting (same transaction)
+        await RegistrationService._promote_from_waitlist(session, activity_id)
+        
+        # Single commit for both withdrawal and promotion
+        await session.commit()
+        
+        assert registration.id is not None
+        return WithdrawResponse(
+            success=True,
+            message="Successfully withdrawn from the activity.",
+            registration_id=registration.id
+        )
+    
+    # =========================================================================
     # WAITLIST PROMOTION (Internal Helper)
     # =========================================================================
     
