@@ -6,7 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 
 from app.core.config import settings
-from app.core.database import init_db, close_db
+from app.core.database import init_db, close_db, async_session_maker
+from app.core.scheduler import scheduler
 from app.api.routes import api_router
 from app.exceptions import (
     ValidationError,
@@ -22,6 +23,7 @@ from app.api.exception_handlers import (
     authentication_exception_handler,
     conflict_exception_handler
 )
+from app.services.scheduler_service import reschedule_all_pending_expirations
 
 
 @asynccontextmanager
@@ -35,10 +37,23 @@ async def lifespan(app: FastAPI):
     await init_db()
     print("✅ Database initialized")
     
+    # Start APScheduler
+    scheduler.start()
+    print("✅ Background scheduler started")
+    
+    # Re-schedule pending waitlist expirations
+    async with async_session_maker() as session:
+        await reschedule_all_pending_expirations(session)
+    
     yield
     
     # Shutdown
     print("👋 Shutting down CAMS application...")
+    
+    # Shutdown scheduler gracefully
+    scheduler.shutdown(wait=False)
+    print("✅ Background scheduler stopped")
+    
     await close_db()
     print("✅ Database connections closed")
 
