@@ -20,6 +20,7 @@ from app.schemas.activity import (
     StampRuleCreateRequest
 )
 from app.exceptions import ValidationError, NotFoundError
+from app.services.scheduler_service import schedule_waitlist_expiration
 
 
 class ActivityService:
@@ -489,6 +490,15 @@ class ActivityService:
         session.add(activity)
         await session.commit()
         await session.refresh(activity)
+        
+        # Schedule waitlist expiration job
+        # This job runs at registration_close to expire all WAITING entries
+        assert activity.id is not None, "Activity must have an ID after commit"
+        assert activity.registration_close is not None, "Activity must have registration_close"
+        schedule_waitlist_expiration(
+            activity_id=activity.id,
+            registration_close=activity.registration_close
+        )
         
         return activity
     
