@@ -62,7 +62,7 @@ class AttendanceCheck(SQLModel, table=True):
     
     # Scan Details
     scanned_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=datetime.now,
         description="When the QR code was scanned"
     )
     
