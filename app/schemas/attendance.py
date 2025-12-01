@@ -79,8 +79,8 @@ class QRScanRequest(BaseModel):
 class AttendanceWindowResponse(BaseModel):
     """Response for an attendance window."""
     
-    id: str = Field(..., description="Window UUID")
-    session_id: str = Field(..., description="Parent session ID")
+    id: int = Field(..., description="Window ID")
+    session_id: int = Field(..., description="Parent session ID")
     window_number: int = Field(..., description="Window number within session")
     qr_token: str = Field(..., description="QR token for scanning")
     opens_at: datetime = Field(..., description="Window opens at")
@@ -96,7 +96,7 @@ class QRScanResponse(BaseModel):
     
     success: bool = Field(..., description="Whether scan was successful")
     message: str = Field(..., description="Human-readable message")
-    attendance_check_id: Optional[str] = Field(None, description="Attendance check record ID if successful")
+    attendance_check_id: Optional[int] = Field(None, description="Attendance check record ID if successful")
     
     # Helpful context
     session_number: Optional[int] = Field(None, description="Which session this was for")
@@ -110,7 +110,7 @@ class QRScanResponse(BaseModel):
                     "value": {
                         "success": True,
                         "message": "Attendance recorded successfully!",
-                        "attendance_check_id": "check_123",
+                        "attendance_check_id": 123,
                         "session_number": 1,
                         "window_number": 2
                     }
@@ -133,9 +133,9 @@ class QRScanResponse(BaseModel):
 class AttendanceCheckResponse(BaseModel):
     """Response for a single attendance check record."""
     
-    id: str = Field(..., description="Check UUID")
-    window_id: str = Field(..., description="Window ID")
-    student_id: str = Field(..., description="Student ID")
+    id: int = Field(..., description="Check ID")
+    window_id: int = Field(..., description="Window ID")
+    student_id: int = Field(..., description="Student ID")
     scanned_at: datetime = Field(..., description="When student scanned")
     
     model_config = {"from_attributes": True}
