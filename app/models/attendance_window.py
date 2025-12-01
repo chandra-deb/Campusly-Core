@@ -71,7 +71,7 @@ class AttendanceWindow(SQLModel, table=True):
     
     # Timestamps
     created_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=datetime.now,
         description="When window was created"
     )
     
