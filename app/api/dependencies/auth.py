@@ -11,7 +11,8 @@ from app.core.database import get_session
 from app.exceptions import NotFoundError
 from app.models.user import User
 from app.models.student import Student
-from app.models.enums import UserType
+from app.models.enums import UserType, OrgRole
+from app.models.organization_role import OrganizationRole
 from sqlmodel import select
 
 from app.schemas.auth import LoginRequest
@@ -26,7 +27,7 @@ async def get_current_user(
     session: Annotated[AsyncSession, Depends(get_session)]
 ) -> User:
     login_data = LoginRequest(
-        name=credentials.username,
+        email=credentials.username,
         password=credentials.password
     )
     user = await authenticate_user(login_data=login_data, session=session)
@@ -206,3 +207,125 @@ async def get_student_profile(
         )
     
     return student
+
+
+# =============================================================================
+# President Role Dependencies
+# =============================================================================
+
+async def require_president(
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> tuple[Student, OrganizationRole]:
+    """
+    Require current user to be a president of ANY organization.
+    
+    This dependency chains after get_student_profile and verifies the student
+    has an active PRESIDENT role in at least one organization.
+    
+    Args:
+        student: Current student profile (verified as student user)
+        session: Database session
+    
+    Returns:
+        Tuple of (Student, OrganizationRole) - the student and their president role
+    
+    Raises:
+        HTTPException 403: If student is not a president of any organization
+    
+    Usage:
+        ```python
+        @router.get("/president/dashboard")
+        async def president_dashboard(
+            president_data: Annotated[tuple[Student, OrganizationRole], Depends(require_president)]
+        ):
+            student, role = president_data
+            return {"org_id": role.org_id, "student_id": student.id}
+        ```
+    """
+    assert student.id is not None, "Student ID should not be None for existing student"
+    
+    result = await session.exec(
+        select(OrganizationRole).where(
+            OrganizationRole.student_id == student.id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
+            OrganizationRole.is_active == True,
+        )
+    )
+    role = result.first()
+    
+    if not role:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="President access required. You are not a president of any organization."
+        )
+    
+    return student, role
+
+
+async def require_president_of_org(
+    org_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> tuple[Student, OrganizationRole, Organization]:
+    """
+    Require current user to be president of a SPECIFIC organization.
+    
+    Use this for endpoints that operate on a specific organization's resources,
+    like creating activities or managing attendance for that org.
+    
+    Args:
+        org_id: The organization ID from the path parameter
+        student: Current student profile (verified as student user)
+        session: Database session
+    
+    Returns:
+        Tuple of (Student, OrganizationRole, Organization)
+    
+    Raises:
+        HTTPException 404: If organization doesn't exist
+        HTTPException 403: If student is not president of this organization
+    
+    Usage:
+        ```python
+        @router.post("/organizations/{org_id}/activities")
+        async def create_activity(
+            org_id: int,
+            president_data: Annotated[
+                tuple[Student, OrganizationRole, Organization], 
+                Depends(require_president_of_org)
+            ],
+            session: Annotated[AsyncSession, Depends(get_session)]
+        ):
+            student, role, org = president_data
+            # Create activity for org
+        ```
+    """
+    # 1. Verify organization exists
+    org = await session.get(Organization, org_id)
+    if not org:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found"
+        )
+    
+    # 2. Verify student is president of THIS organization
+    assert student.id is not None, "Student ID should not be None for existing student"
+    
+    result = await session.exec(
+        select(OrganizationRole).where(
+            OrganizationRole.student_id == student.id,
+            OrganizationRole.org_id == org_id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
+            OrganizationRole.is_active == True,
+        )
+    )
+    role = result.first()
+    
+    if not role:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You are not the president of this organization"
+        )
+    
+    return student, role, org
