@@ -15,18 +15,40 @@ from app.schemas.auth import (
     TokenResponse,
     MessageResponse
 )
-from app.schemas.user import UserResponse, StudentProfileResponse
+from app.schemas.user import UserResponse, StudentProfileResponse, MeResponse
 from app.services.auth_service import register_student, register_admin
-from app.api.dependencies.auth import  get_current_user, require_student
+from app.services.user_service import get_me_data
+from app.api.dependencies.auth import get_current_user, require_student
 from app.models.user import User
 from app.models.student import Student
 
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
-@router.get('/me')
-async def test(current_user: Annotated[User, Depends(get_current_user)]):
-    return  current_user
+
+@router.get(
+    "/me",
+    response_model=MeResponse,
+    summary="Get current user profile with role context"
+)
+async def get_me(
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> MeResponse:
+    """
+    Get the authenticated user's profile with all context needed for Flutter UI.
+    
+    Returns:
+    - Basic user info (id, email, name, user_type, is_active, timestamps)
+    - Student profile if STUDENT (student_id, department, year)
+    - List of organization roles if student has any (org_id, org_name, role)
+    
+    Flutter UI Logic:
+    - user_type == "ADMIN" → Show Admin Dashboard
+    - user_type == "STUDENT" with organization_roles containing "PRESIDENT" → Show President View
+    - user_type == "STUDENT" without PRESIDENT role → Show Student Dashboard
+    """
+    return await get_me_data(current_user, session)
 
 
 @router.post(
