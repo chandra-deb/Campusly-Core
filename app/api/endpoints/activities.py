@@ -38,7 +38,7 @@ from app.exceptions import ValidationError, NotFoundError
 router = APIRouter()
 
 
-@router.get("/", response_model=list[ActivityResponse])
+@router.get("", response_model=list[ActivityResponse])
 async def list_activities(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
@@ -64,7 +64,7 @@ async def list_activities(
     return activities
 
 
-@router.post("/", response_model=ActivityResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=ActivityResponse, status_code=status.HTTP_201_CREATED)
 async def create_activity(
     request: ActivityCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
