@@ -140,7 +140,7 @@ async def authenticate_user(
     """
     # Find user by email
     result = await session.exec(
-        select(User).where(User.name == login_data.name)
+        select(User).where(User.email == login_data.email)
     )
     user: User|None = result.first()
     
