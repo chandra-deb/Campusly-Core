@@ -74,6 +74,17 @@ class RegistrationResultResponse(BaseModel):
     )
 
 
+class RegistrationQueuedResponse(BaseModel):
+    """
+    Response when registration is queued via Redis Stream.
+    Student must poll for final status.
+    """
+    success: bool = True
+    message: str = "Registration request queued. Please wait while we process your spot."
+    request_id: str
+    status: str = "PENDING"
+
+
 class MyRegistrationsResponse(BaseModel):
     """
     Response for /me/registrations endpoint.
