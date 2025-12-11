@@ -42,15 +42,14 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     """Request schema for user login."""
     
-    # email: EmailStr = Field(..., description="Email address")
-    name: str = Field(..., description="Email address or username")
+    email: EmailStr = Field(..., description="Email address")
     password: str = Field(..., description="Password")
     
-    # @field_validator('email')
-    # @classmethod
-    # def validate_email(cls, v: str) -> str:
-    #     """Ensure email is lowercase."""
-    #     return v.lower()
+    @field_validator('email')
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        """Ensure email is lowercase."""
+        return v.lower()
 
 
 class RefreshRequest(BaseModel):
