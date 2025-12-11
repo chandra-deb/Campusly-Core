@@ -200,6 +200,59 @@ async def get_activity(
     return activity
 
 
+@router.get(
+    "/{activity_id}/for-student",
+    response_model=ActivityDetailWithStatusResponse,
+    summary="Get activity details with student's registration status"
+)
+async def get_activity_for_student(
+    activity_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get activity details along with the current student's registration status.
+    
+    **Permission**: Student only
+    
+    Returns complete activity information (sessions, stamp rules) plus
+    the student's registration status which determines what action they can take:
+    
+    - `NOT_REGISTERED` → Can register
+    - `REGISTERED` → Can withdraw
+    - `WAITLISTED` → On waitlist (includes position)
+    - `CAPACITY_FULL` → Can join waitlist
+    - `WAITLIST_FULL` → No action available
+    - `REGISTRATION_CLOSED` → Registration deadline passed
+    - `ACTIVITY_ENDED` → Activity is over
+    - `NOT_AVAILABLE` → Activity not published
+    - `PREVIOUSLY_WITHDRAWN` → Cannot re-register
+    """
+    # Fetch activity with details
+    activity = await ActivityService.get_activity_with_details(
+        session=session,
+        activity_id=activity_id
+    )
+    
+    if not activity:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+    
+    # Get student's registration status
+    assert student.id is not None, "Student must have an ID"
+    registration_status = await ActivityService.get_student_registration_status(
+        session=session,
+        activity_id=activity_id,
+        student_id=student.id,
+        activity=activity  # Pass pre-fetched activity to avoid duplicate query
+    )
+    
+    # Build response: convert activity to dict, add registration_status
+    activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
+    activity_dict["registration_status"] = registration_status
+    
+    return ActivityDetailWithStatusResponse(**activity_dict)
+
+
 # =============================================================================
 # REGISTRATION ENDPOINTS (Student)
 # =============================================================================
