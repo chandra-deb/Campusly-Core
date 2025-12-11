@@ -5,7 +5,12 @@ Used by presidents to create and manage activities.
 from datetime import datetime, date
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
-from app.models.enums import ActivityStatus, ActivityType, StampRuleType
+from app.models.enums import (
+    ActivityStatus,
+    ActivityType,
+    StampRuleType,
+    StudentRegistrationStatusForActivity
+)
 
 
 # ==================== Request Schemas ====================
@@ -231,3 +236,62 @@ class ActivityDetailResponse(ActivityResponse):
     
     sessions: list[ActivitySessionResponse] = Field(default_factory=list, description="Activity sessions")
     stamp_rules: list[StampRuleResponse] = Field(default_factory=list, description="Stamp rules")
+
+
+# ==================== Student Registration Status ====================
+
+class StudentRegistrationStatusResponse(BaseModel):
+    """
+    Response schema for a student's registration status on an activity.
+    
+    📚 LEARNING NOTE:
+    This is a "calculated" response - the status is not stored directly,
+    but computed from multiple factors:
+    - Activity state (PUBLISHED/ACTIVE, end_date)
+    - Registration window (registration_close)
+    - Existing registrations (REGISTERED, WITHDRAWN)
+    - Waitlist entries (WAITING)
+    - Capacity (max_participants, waitlist_max)
+    
+    The frontend uses the status enum to determine what action button to show.
+    """
+    
+    status: StudentRegistrationStatusForActivity = Field(
+        ...,
+        description="Calculated registration status for the student"
+    )
+    
+    # Only populated if student is waitlisted - this data isn't derivable from status alone
+    waitlist_position: Optional[int] = Field(
+        None,
+        description="Student's position in waitlist (1 = next to be promoted). Only set when status is WAITLISTED."
+    )
+    
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "status": "NOT_REGISTERED",
+                    "waitlist_position": None
+                },
+                {
+                    "status": "WAITLISTED",
+                    "waitlist_position": 3
+                }
+            ]
+        }
+    }
+
+
+class ActivityDetailWithStatusResponse(ActivityDetailResponse):
+    """
+    Activity details plus student's registration status.
+    
+    Used when a student views an activity - includes all activity info
+    plus their personal registration status.
+    """
+    
+    registration_status: Optional[StudentRegistrationStatusResponse] = Field(
+        None,
+        description="Student's registration status (only included for authenticated students)"
+    )
