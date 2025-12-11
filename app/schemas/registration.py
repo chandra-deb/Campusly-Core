@@ -175,3 +175,74 @@ class CancelRegistrationResponse(BaseModel):
     student_id: int
     cancelled_by: str
     reason: str
+
+
+# =============================================================================
+# PUBLIC/STUDENT-FACING PARTICIPANT SCHEMAS
+# =============================================================================
+
+
+class PublicParticipantInfo(BaseModel):
+    """
+    Public info about a participant (minimal, privacy-conscious).
+    
+    Does NOT include:
+    - student_university_id (sensitive)
+    - phone/email (sensitive)
+    - registration timestamps (not needed for public view)
+    """
+    student_name: str = Field(..., description="Participant's name")
+    student_department: Optional[str] = Field(None, description="Department (optional)")
+
+    class Config:
+        from_attributes = True
+
+
+class PublicWaitlistEntry(BaseModel):
+    """
+    Public info about a waitlist entry (for transparency during testing).
+    
+    Shows position so students can see the queue order.
+    """
+    position: int = Field(..., description="Position in waitlist (1 = first)")
+    student_name: str = Field(..., description="Student's name")
+    student_department: Optional[str] = Field(None, description="Department (optional)")
+
+    class Config:
+        from_attributes = True
+
+
+class ActivityParticipantsResponse(BaseModel):
+    """
+    Public-facing participants list for any authenticated user.
+    
+    This endpoint is accessible by ANY logged-in student (not just presidents).
+    Returns minimal data for privacy while maintaining transparency.
+    
+    Use case: Students want to see "who's attending" before deciding to register.
+    """
+    activity_id: int
+    activity_title: str
+    max_participants: Optional[int] = None
+    
+    # Confirmed participants (REGISTERED status only)
+    participants: list[PublicParticipantInfo] = Field(
+        default_factory=list,
+        description="List of confirmed participants (names + department only)"
+    )
+    participant_count: int = Field(0, description="Number of confirmed participants")
+    
+    # Waitlist transparency (for testing phase)
+    waitlist_enabled: bool = Field(False, description="Whether activity has waitlist")
+    waitlist: list[PublicWaitlistEntry] = Field(
+        default_factory=list,
+        description="Waitlist entries with positions (for transparency)"
+    )
+    waitlist_count: int = Field(0, description="Number of students on waitlist")
+    
+    # Capacity info
+    available_spots: Optional[int] = Field(
+        None,
+        description="Remaining spots (None if unlimited)"
+    )
+    is_full: bool = Field(False, description="Whether activity is at capacity")
