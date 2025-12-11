@@ -101,6 +101,7 @@ class StudentRegistrationStatusForActivity(str, Enum):
     waitlist entries, capacity, etc.).
     
     Used to determine what UI action to show the student:
+    - PENDING → Registration being processed (show spinner)
     - NOT_REGISTERED → "Register" button
     - REGISTERED → "Withdraw" button
     - WAITLISTED → "Leave Waitlist" button
@@ -111,6 +112,7 @@ class StudentRegistrationStatusForActivity(str, Enum):
     - NOT_AVAILABLE → No action (activity not published)
     - PREVIOUSLY_WITHDRAWN → No action (cannot re-register)
     """
+    PENDING = "PENDING"                         # Registration queued in Redis, being processed
     NOT_REGISTERED = "NOT_REGISTERED"           # Seats available, can register
     REGISTERED = "REGISTERED"                   # Student has active registration
     WAITLISTED = "WAITLISTED"                   # Student is on waitlist (WAITING status)
