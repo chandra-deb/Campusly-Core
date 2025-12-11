@@ -4,14 +4,19 @@ Allows presidents to create activities, add sessions, configure stamp rules, and
 Also includes student registration endpoints.
 """
 from typing import Annotated, Optional
+from datetime import datetime
 from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
+import redis.asyncio as redis
 
 from app.core.database import get_session
+from app.api.dependencies.core import get_redis
+from app.core.config import settings
 from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
 from app.models.student import Student
+from app.models.activity import Activity
 from app.models.enums import ActivityStatus, RegistrationStatus
 from app.schemas import registration
 from app.services.activity_service import ActivityService
@@ -29,6 +34,7 @@ from app.schemas.activity import (
 )
 from app.schemas.registration import (
     RegistrationResultResponse,
+    RegistrationQueuedResponse,
     WithdrawResponse,
     MyRegistrationsResponse,
     ActivityRegistrationsResponse,
@@ -213,7 +219,8 @@ async def get_activity(
 async def get_activity_for_student(
     activity_id: int,
     student: Annotated[Student, Depends(get_student_profile)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Get activity details along with the current student's registration status.
@@ -223,6 +230,7 @@ async def get_activity_for_student(
     Returns complete activity information (sessions, stamp rules) plus
     the student's registration status which determines what action they can take:
     
+    - `PENDING` → Registration being processed (check Redis)
     - `NOT_REGISTERED` → Can register
     - `REGISTERED` → Can withdraw
     - `WAITLISTED` → On waitlist (includes position)
@@ -242,7 +250,7 @@ async def get_activity_for_student(
     if not activity:
         raise NotFoundError(f"Activity with id {activity_id} not found")
     
-    # Get student's registration status
+    # Get student's registration status from DB
     assert student.id is not None, "Student must have an ID"
     registration_status = await ActivityService.get_student_registration_status(
         session=session,
@@ -250,6 +258,14 @@ async def get_activity_for_student(
         student_id=student.id,
         activity=activity  # Pass pre-fetched activity to avoid duplicate query
     )
+    
+    # Check for pending registration in Redis
+    # If DB says NOT_REGISTERED but Redis has a pending key, override to PENDING
+    if registration_status in ["NOT_REGISTERED", "CAPACITY_FULL", "WAITLIST_FULL"]:
+        pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
+        is_pending = await redis_client.exists(pending_key)
+        if is_pending:
+            registration_status = "PENDING"
     
     # Build response: convert activity to dict, add registration_status
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
@@ -264,36 +280,78 @@ async def get_activity_for_student(
 
 @router.post(
     "/{activity_id}/register",
-    response_model=RegistrationResultResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=RegistrationQueuedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     summary="Register for an activity"
 )
 async def register_for_activity(
     activity_id: int,
     student: Annotated[Student, Depends(get_student_profile)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
-    Register the current student for an activity.
+    Queue a registration request for an activity.
     
     **Permission**: Student only
+    
+    **Mechanism**:
+    1. Performs fast validation (activity status, registration window) synchronously
+    2. Pushes valid requests to Redis Stream for processing
+    3. Returns 202 Accepted immediately
+    4. Background worker processes the request
     
     **Business Rules**:
     - Activity must be PUBLISHED
     - Registration window must be open
     - Student cannot re-register after withdrawal
-    - If activity is full and has waitlist, student is added to waitlist
     
     **Returns**:
-    - `is_registered=True`: Student got a spot
-    - `is_registered=False`: Student added to waitlist
+    - 202 Accepted with request_id
+    - Frontend should poll GET /{activity_id}/for-student to check final status
     """
     assert student.id is not None, "Student must have an ID"
     
-    return await RegistrationService.register_for_activity(
-        session=session,
-        activity_id=activity_id,
-        student_id=student.id
+    # PHASE 1: Fast Validation (Synchronous) - Fail Fast
+    # Check activity exists and is available for registration
+    activity = await session.get(Activity, activity_id)
+    if not activity:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+    
+    if activity.status != ActivityStatus.PUBLISHED:
+        raise ValidationError(
+            f"Cannot register for activity with status '{activity.status.value}'. "
+            "Only PUBLISHED activities accept registrations."
+        )
+    
+    # Check registration window
+    now = datetime.now()
+    if activity.registration_open and now < activity.registration_open:
+        raise ValidationError(
+            f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
+            "Please try again later."
+        )
+    if activity.registration_close and now > activity.registration_close:
+        raise ValidationError(
+            f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
+        )
+    
+    # PHASE 2: Set Pending Key and Push to Redis Stream
+    # Set pending key with TTL to prevent stuck keys
+    pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
+    await redis_client.set(pending_key, "queued", ex=settings.REDIS_PENDING_KEY_TTL)
+    
+    # Push to stream for worker to process
+    payload: dict[str, str] = {
+        "activity_id": str(activity_id),
+        "student_id": str(student.id),
+        "timestamp": str(datetime.now().timestamp())
+    }
+    message_id = await redis_client.xadd(settings.REDIS_REGISTRATION_STREAM, payload)  # type: ignore
+    
+    return RegistrationQueuedResponse(
+        request_id=message_id,
+        message="Registration request received. Processing your spot..."
     )
 
 
