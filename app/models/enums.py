@@ -89,3 +89,34 @@ class StampIssueType(str, Enum):
     """How a stamp was issued."""
     AUTO = "AUTO"      # Automatically by system
     MANUAL = "MANUAL"  # Manually by president
+
+
+class StudentRegistrationStatusForActivity(str, Enum):
+    """
+    Calculated registration status for a student viewing an activity.
+    
+    📚 LEARNING NOTE:
+    This enum is NOT stored in the database - it's computed on-the-fly
+    based on multiple factors (activity state, registration records, 
+    waitlist entries, capacity, etc.).
+    
+    Used to determine what UI action to show the student:
+    - NOT_REGISTERED → "Register" button
+    - REGISTERED → "Withdraw" button
+    - WAITLISTED → "Leave Waitlist" button
+    - CAPACITY_FULL → "Join Waitlist" button
+    - WAITLIST_FULL → Disabled button ("No slots available")
+    - REGISTRATION_CLOSED → No action (deadline passed)
+    - ACTIVITY_ENDED → No action (activity is over)
+    - NOT_AVAILABLE → No action (activity not published)
+    - PREVIOUSLY_WITHDRAWN → No action (cannot re-register)
+    """
+    NOT_REGISTERED = "NOT_REGISTERED"           # Seats available, can register
+    REGISTERED = "REGISTERED"                   # Student has active registration
+    WAITLISTED = "WAITLISTED"                   # Student is on waitlist (WAITING status)
+    CAPACITY_FULL = "CAPACITY_FULL"             # Seats full, but waitlist has space
+    WAITLIST_FULL = "WAITLIST_FULL"             # Seats full AND waitlist full
+    REGISTRATION_CLOSED = "REGISTRATION_CLOSED" # Registration deadline passed
+    ACTIVITY_ENDED = "ACTIVITY_ENDED"           # Activity end_date has passed
+    NOT_AVAILABLE = "NOT_AVAILABLE"             # Activity not PUBLISHED/ACTIVE
+    PREVIOUSLY_WITHDRAWN = "PREVIOUSLY_WITHDRAWN"  # Student withdrew, cannot re-register
