@@ -4,7 +4,7 @@ Used by presidents to manage attendance and students to check in.
 """
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 # ==================== Request Schemas ====================
@@ -12,44 +12,48 @@ from pydantic import BaseModel, Field, field_validator
 class AttendanceWindowCreateRequest(BaseModel):
     """
     Create an attendance window for a session.
-    Supports both pre-scheduled and live/ad-hoc creation.
+    Strictly enforces either 'Scheduled' (specific times) OR 'Live' (duration only).
     """
     
-    # For scheduled windows, provide both times
-    opens_at: Optional[datetime] = Field(None, description="When window opens (leave empty for 'now')")
-    closes_at: Optional[datetime] = Field(None, description="When window closes")
+    # Mode 1: Scheduled
+    opens_at: Optional[datetime] = Field(None, description="Required for scheduled mode")
+    closes_at: Optional[datetime] = Field(None, description="Required for scheduled mode")
     
-    # For live windows, just provide duration
-    is_live: bool = Field(default=False, description="Create window starting now")
-    duration_minutes: Optional[int] = Field(None, ge=1, le=60, description="Duration in minutes (for live windows)")
-    
-    @field_validator('closes_at')
-    @classmethod
-    def validate_window_times(cls, v: Optional[datetime], info) -> Optional[datetime]:
-        """Ensure closes_at is after opens_at."""
-        if v is not None and 'opens_at' in info.data:
-            opens = info.data['opens_at']
-            if opens is not None and v <= opens:
+    # Mode 2: Live
+    is_live: bool = Field(default=False, description="If True, ignores dates and uses server time")
+    duration_minutes: Optional[int] = Field(None, ge=1, le=60, description="Required if is_live is True")
+
+    @model_validator(mode='after')
+    def check_consistency(self) -> 'AttendanceWindowCreateRequest':
+        """
+        Ensure the request is either strictly Live or strictly Scheduled.
+        """
+        if self.is_live:
+            # LIVE MODE RULES
+            if not self.duration_minutes:
+                raise ValueError("Live windows must have a 'duration_minutes'")
+            if self.opens_at or self.closes_at:
+                raise ValueError("Live windows should not have specific start/end times (server sets these)")
+        else:
+            # SCHEDULED MODE RULES
+            if not self.opens_at or not self.closes_at:
+                raise ValueError("Scheduled windows must have both 'opens_at' and 'closes_at'")
+            if self.closes_at <= self.opens_at:
                 raise ValueError("closes_at must be after opens_at")
-        return v
+            
+        return self
     
     model_config = {
         "json_schema_extra": {
             "examples": [
                 {
-                    "description": "Scheduled window",
-                    "value": {
-                        "opens_at": "2025-01-20T09:00:00",
-                        "closes_at": "2025-01-20T09:30:00",
-                        "is_live": False
-                    }
+                    "opens_at": "2026-01-20T09:00:00",
+                    "closes_at": "2026-01-20T09:30:00",
+                    "is_live": False
                 },
                 {
-                    "description": "Live window (create now, 10 min duration)",
-                    "value": {
-                        "is_live": True,
-                        "duration_minutes": 10
-                    }
+                    "is_live": True,
+                    "duration_minutes": 10
                 }
             ]
         }
@@ -91,43 +95,45 @@ class AttendanceWindowResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class QRScanSuccessResponse(BaseModel):
+    """
+    Successful QR scan response (200 OK).
+    
+    Errors are returned via HTTP status codes:
+    - 400: Window closed or QR expired
+    - 403: Not registered for activity
+    - 404: Invalid QR code
+    - 409: Already scanned this window
+    """
+    
+    message: str = Field(
+        default="Attendance recorded successfully!",
+        description="Success message"
+    )
+    attendance_check_id: int = Field(..., description="Attendance check record ID")
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "message": "Attendance recorded successfully!",
+                "attendance_check_id": 123
+            }
+        }
+    }
+
+
+# Kept for backwards compatibility - may be removed in future
 class QRScanResponse(BaseModel):
-    """Response after a student scans a QR code."""
+    """
+    Legacy response schema (deprecated).
+    Use QRScanSuccessResponse for success, exceptions for errors.
+    """
     
     success: bool = Field(..., description="Whether scan was successful")
     message: str = Field(..., description="Human-readable message")
     attendance_check_id: Optional[int] = Field(None, description="Attendance check record ID if successful")
-    
-    # Helpful context
     session_number: Optional[int] = Field(None, description="Which session this was for")
     window_number: Optional[int] = Field(None, description="Which window within the session")
-    
-    model_config = {
-        "json_schema_extra": {
-            "examples": [
-                {
-                    "description": "Successful scan",
-                    "value": {
-                        "success": True,
-                        "message": "Attendance recorded successfully!",
-                        "attendance_check_id": 123,
-                        "session_number": 1,
-                        "window_number": 2
-                    }
-                },
-                {
-                    "description": "Failed scan (already scanned)",
-                    "value": {
-                        "success": False,
-                        "message": "You have already scanned this QR code.",
-                        "attendance_check_id": None,
-                        "session_number": 1,
-                        "window_number": 2
-                    }
-                }
-            ]
-        }
-    }
 
 
 class AttendanceCheckResponse(BaseModel):
@@ -139,3 +145,47 @@ class AttendanceCheckResponse(BaseModel):
     scanned_at: datetime = Field(..., description="When student scanned")
     
     model_config = {"from_attributes": True}
+
+
+# ==================== Progress Response Schemas ====================
+
+class WindowAttendanceDetail(BaseModel):
+    """Detail for a single window in attendance progress."""
+    
+    window_id: int = Field(..., description="Window ID")
+    window_number: int = Field(..., description="Window number within session")
+    attended: bool = Field(..., description="Whether student attended this window")
+    scanned_at: Optional[datetime] = Field(None, description="When student scanned (if attended)")
+
+
+class SessionAttendanceDetail(BaseModel):
+    """Detail for a single session in attendance progress."""
+    
+    session_id: int = Field(..., description="Session ID")
+    session_number: int = Field(..., description="Session number (1, 2, 3...)")
+    session_date: str = Field(..., description="Date of the session")
+    total_windows: int = Field(..., description="Total windows in this session")
+    attended_windows: int = Field(..., description="Windows attended by student")
+    is_complete: bool = Field(..., description="Whether all windows were attended")
+    windows: list[WindowAttendanceDetail] = Field(..., description="Per-window details")
+
+
+class AttendanceSummary(BaseModel):
+    """Summary of overall attendance progress."""
+    
+    total_sessions: int = Field(..., description="Total sessions in activity")
+    completed_sessions: int = Field(..., description="Sessions fully attended")
+    total_windows: int = Field(..., description="Total windows across all sessions")
+    attended_windows: int = Field(..., description="Total windows attended")
+
+
+class AttendanceProgressResponse(BaseModel):
+    """
+    Full attendance progress for a student in an activity.
+    Shows per-session and per-window attendance status.
+    """
+    
+    activity_id: int = Field(..., description="Activity ID")
+    activity_title: str = Field(..., description="Activity title")
+    sessions: list[SessionAttendanceDetail] = Field(..., description="Per-session details")
+    summary: AttendanceSummary = Field(..., description="Overall summary")
