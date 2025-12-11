@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 
 class Student(SQLModel, table=True):
+    # TODO: Add device binding later
     """
     Student profile linked to a User account.
     Contains university-specific student information.
