@@ -13,6 +13,7 @@ from app.api.dependencies.activities import get_activity_verifier, ActivityPermi
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import ActivityStatus, RegistrationStatus
+from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
 from app.schemas.activity import (
@@ -22,7 +23,9 @@ from app.schemas.activity import (
     ActivityResponse,
     ActivitySessionResponse,
     StampRuleResponse,
-    ActivityDetailResponse
+    ActivityDetailResponse,
+    StudentRegistrationStatusResponse,
+    ActivityDetailWithStatusResponse
 )
 from app.schemas.registration import (
     RegistrationResultResponse,
@@ -30,14 +33,16 @@ from app.schemas.registration import (
     MyRegistrationsResponse,
     ActivityRegistrationsResponse,
     CancelRegistrationRequest,
-    CancelRegistrationResponse
+    CancelRegistrationResponse,
+    # Public participant view
+    ActivityParticipantsResponse,
 )
 from app.exceptions import ValidationError, NotFoundError
 
 
 router = APIRouter()
 
-
+    
 @router.get("", response_model=list[ActivityResponse])
 async def list_activities(
     current_user: Annotated[User, Depends(get_current_user)],
@@ -352,12 +357,53 @@ async def list_activity_registrations(
     # Verify the user has permission to view this activity's registrations
     await verifier.verify_modification_permission(activity_id)
     
-    return await RegistrationService.get_activity_registrations(
+    registrations =  await RegistrationService.get_activity_registrations(
         session=session,
         activity_id=activity_id,
         status_filter=status_filter
     )
+    return registrations
 
+
+# =============================================================================
+# PUBLIC PARTICIPANT VIEW (FOR ANY AUTHENTICATED USER)
+# =============================================================================
+
+@router.get(
+    "/{activity_id}/participants",
+    response_model=ActivityParticipantsResponse,
+    summary="View activity participants (public)"
+)
+async def get_activity_participants(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get public participant list for an activity.
+    
+    **Permission**: Any authenticated user (students, presidents, admins)
+    
+    This is the student-facing view of who's attending an activity.
+    Returns minimal data for privacy:
+    - Participant names and departments only
+    - Waitlist with positions (for transparency during testing phase)
+    
+    **Note**: This is different from the president's `/registrations` endpoint:
+    - No sensitive data (student IDs, timestamps, withdrawn students)
+    - Accessible by ALL authenticated users, not just activity owners
+    
+    Use case: Students want to see "who's attending" before deciding to register.
+    """
+    return await RegistrationService.get_activity_participants(
+        session=session,
+        activity_id=activity_id
+    )
+
+
+# =============================================================================
+# REGISTRATION MANAGEMENT (PRESIDENT/ADMIN ONLY)
+# =============================================================================
 
 @router.post(
     "/{activity_id}/registrations/{student_id}/cancel",
