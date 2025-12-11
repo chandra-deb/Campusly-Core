@@ -37,7 +37,11 @@ from app.schemas.registration import (
     ActivityRegistrationInfo,
     ActivityWaitlistInfo,
     WithdrawResponse,
-    CancelRegistrationResponse
+    CancelRegistrationResponse,
+    # Public participant schemas
+    ActivityParticipantsResponse,
+    PublicParticipantInfo,
+    PublicWaitlistEntry,
 )
 from app.exceptions import (
     NotFoundError,
@@ -685,6 +689,118 @@ class RegistrationService:
             cancelled_count=cancelled_count,
             waitlist_count=len(waitlist_infos),
             available_spots=available_spots
+        )
+    
+    # =========================================================================
+    # PUBLIC PARTICIPANT VIEW (FOR ANY AUTHENTICATED USER)
+    # =========================================================================
+    
+    @staticmethod
+    async def get_activity_participants(
+        session: AsyncSession,
+        activity_id: int
+    ) -> ActivityParticipantsResponse:
+        """
+        Get public participant list for an activity.
+        
+        This is the student-facing view of participants - returns minimal data
+        for privacy while maintaining transparency (especially for testing phase).
+        
+        Differences from get_activity_registrations (president view):
+        - No student_university_id (privacy)
+        - No registration timestamps (not needed)
+        - No withdrawn/cancelled registrations
+        - Accessible by ANY authenticated user, not just presidents
+        
+        Args:
+            session: Database session
+            activity_id: Activity to view participants for
+            
+        Returns:
+            ActivityParticipantsResponse with minimal participant data
+            
+        Raises:
+            NotFoundError: Activity doesn't exist
+        """
+        # Fetch activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Fetch REGISTERED participants only (not withdrawn/cancelled)
+        reg_stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.student)  # type: ignore[arg-type]
+                .selectinload(Student.user)  # type: ignore[arg-type]
+            )
+            .where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED
+            )
+            .order_by(col(ActivityRegistration.registered_at).asc())
+        )
+        reg_result = await session.exec(reg_stmt)
+        registrations = reg_result.all()
+        
+        # Build public participant list (minimal data)
+        participants = [
+            PublicParticipantInfo(
+                student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
+                student_department=reg.student.department if reg.student else None
+            )
+            for reg in registrations
+        ]
+        
+        # Fetch waitlist if enabled (WAITING status only)
+        # Order by joined_at for true FIFO ordering (position can have gaps after promotions)
+        waitlist_entries: list[PublicWaitlistEntry] = []
+        if activity.has_waitlist:
+            wait_stmt = (
+                select(RegistrationWaitlist)
+                .options(
+                    selectinload(RegistrationWaitlist.student)  # type: ignore[arg-type]
+                    .selectinload(Student.user)  # type: ignore[arg-type]
+                )
+                .where(
+                    RegistrationWaitlist.activity_id == activity_id,
+                    RegistrationWaitlist.status == WaitlistStatus.WAITING
+                )
+                .order_by(col(RegistrationWaitlist.joined_at).asc())
+            )
+            wait_result = await session.exec(wait_stmt)
+            waitlist_data = wait_result.all()
+            
+            # Generate sequential positions based on FIFO order (joined_at)
+            waitlist_entries = [
+                PublicWaitlistEntry(
+                    position=idx + 1,  # 1-based position from FIFO order
+                    student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
+                    student_department=entry.student.department if entry.student else None
+                )
+                for idx, entry in enumerate(waitlist_data)
+            ]
+        
+        # Calculate capacity info
+        participant_count = len(participants)
+        available_spots = None
+        is_full = False
+        
+        if activity.max_participants is not None:
+            available_spots = max(0, activity.max_participants - participant_count)
+            is_full = participant_count >= activity.max_participants
+        
+        return ActivityParticipantsResponse(
+            activity_id=activity_id,
+            activity_title=activity.title,
+            max_participants=activity.max_participants,
+            participants=participants,
+            participant_count=participant_count,
+            waitlist_enabled=activity.has_waitlist,
+            waitlist=waitlist_entries,
+            waitlist_count=len(waitlist_entries),
+            available_spots=available_spots,
+            is_full=is_full
         )
     
     # =========================================================================
