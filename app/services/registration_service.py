@@ -97,7 +97,7 @@ class RegistrationService:
             )
         
         # 3. Check registration window
-        now = datetime.utcnow()
+        now = datetime.now()
         if activity.registration_open and now < activity.registration_open:
             raise ValidationError(
                 f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
@@ -174,7 +174,7 @@ class RegistrationService:
                 activity_id=activity_id,
                 student_id=student_id,
                 status=RegistrationStatus.REGISTERED,
-                registered_at=datetime.utcnow()
+                registered_at=datetime.now()
             )
             session.add(registration)
             await session.commit()
