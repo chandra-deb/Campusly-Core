@@ -19,6 +19,12 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://user:password@localhost:5432/cams_db"
     
+    # Redis Configuration
+    REDIS_URL: str = "redis://localhost:6379"
+    REDIS_REGISTRATION_STREAM: str = "cams:registration:events"
+    REDIS_PENDING_KEY_PREFIX: str = "cams:pending_reg"
+    REDIS_PENDING_KEY_TTL: int = 120  # 2 minutes
+    
     # JWT Configuration
     SECRET_KEY: str = "your-secret-key-change-in-production"
     ALGORITHM: str = "HS256"
