@@ -1,9 +1,11 @@
 """
 Main FastAPI application entry point.
 """
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+
+from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.database import init_db, close_db, async_session_maker
@@ -24,7 +26,11 @@ from app.api.exception_handlers import (
     conflict_exception_handler
 )
 from app.services.scheduler_service import reschedule_all_pending_expirations
+import redis.asyncio as redis
 
+
+# Global Redis client
+r = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -36,6 +42,12 @@ async def lifespan(app: FastAPI):
     print("🚀 Starting CAMS application...")
     await init_db()
     print("✅ Database initialized")
+
+    # Redis
+    # STARTUP: Connect to Redis
+    global r
+    r = redis.from_url(settings.REDIS_URL, decode_responses=True)
+    print(f"✅ Connected to Redis at {settings.REDIS_URL}")
     
     # Start APScheduler
     scheduler.start()
@@ -56,6 +68,11 @@ async def lifespan(app: FastAPI):
     
     await close_db()
     print("✅ Database connections closed")
+
+
+    # SHUTDOWN: Close connection
+    await r.close()
+    print("❌ Disconnected from Redis")
 
 
 # Create FastAPI application
