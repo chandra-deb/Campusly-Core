@@ -1,6 +1,7 @@
 """
 Main FastAPI application entry point.
 """
+import logging
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -29,6 +30,11 @@ from app.services.scheduler_service import reschedule_all_pending_expirations
 import redis.asyncio as redis
 
 
+# Configure logging to reduce verbosity for stress testing
+logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
+logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+
+
 # Global Redis client
 r = None
 
@@ -44,9 +50,13 @@ async def lifespan(app: FastAPI):
     print("✅ Database initialized")
 
     # Redis
-    # STARTUP: Connect to Redis
+    # STARTUP: Connect to Redis with connection pool
     global r
-    r = redis.from_url(settings.REDIS_URL, decode_responses=True)
+    r = redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        max_connections=50
+    )
     print(f"✅ Connected to Redis at {settings.REDIS_URL}")
     
     # Start APScheduler
@@ -80,7 +90,8 @@ app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     description="Campus Activity Management System API",
-    lifespan=lifespan
+    lifespan=lifespan,
+
 )
 
 # Register Exception Handlers
