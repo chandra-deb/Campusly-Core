@@ -16,7 +16,7 @@ from app.api.dependencies.activities import get_activity_verifier, ActivityPermi
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
-from app.models.enums import ActivityStatus, RegistrationStatus
+from app.models.enums import ActivityStatus, RegistrationStatus, StudentRegistrationStatusForActivity
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
@@ -251,7 +251,7 @@ async def get_activity_for_student(
     
     # Get student's registration status from DB
     assert student.id is not None, "Student must have an ID"
-    registration_status = await ActivityService.get_student_registration_status(
+    registration_status_response = await ActivityService.get_student_registration_status(
         session=session,
         activity_id=activity_id,
         student_id=student.id,
@@ -259,18 +259,29 @@ async def get_activity_for_student(
     )
     
     # Check for pending registration in Redis
-    # If DB says NOT_REGISTERED but Redis has a pending key, override to PENDING
-    if registration_status in ["NOT_REGISTERED", "CAPACITY_FULL", "WAITLIST_FULL"]:
+    # If DB says NOT_REGISTERED/CAPACITY_FULL/WAITLIST_FULL but Redis has a pending key, override to PENDING
+    statuses_that_can_be_pending = [
+        StudentRegistrationStatusForActivity.NOT_REGISTERED,
+        StudentRegistrationStatusForActivity.CAPACITY_FULL,
+        StudentRegistrationStatusForActivity.WAITLIST_FULL,
+    ]
+    
+    if registration_status_response.status in statuses_that_can_be_pending:
         pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
         is_pending = await redis_client.exists(pending_key)
         if is_pending:
-            registration_status = "PENDING"
+            # Override to PENDING status
+            registration_status_response = StudentRegistrationStatusResponse(
+                status=StudentRegistrationStatusForActivity.PENDING,
+                waitlist_position=None
+            )
     
     # Build response: convert activity to dict, add registration_status
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
-    activity_dict["registration_status"] = registration_status
+    activity_dict["registration_status"] = registration_status_response
     
-    return ActivityDetailWithStatusResponse(**activity_dict)
+    result = ActivityDetailWithStatusResponse(**activity_dict)
+    return result
 
 
 # =============================================================================
