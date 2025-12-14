@@ -18,11 +18,22 @@ if "sqlite" in settings.DATABASE_URL:
     # SQLite needs check_same_thread=False for async operations
     connect_args = {"check_same_thread": False}
 
+# 🚀 PERFORMANCE: Explicit connection pool configuration for high concurrency
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,  # Log SQL queries in debug mode
+    # echo=settings.DEBUG,  # Log SQL queries in debug mode
     future=True,
-    connect_args=connect_args
+    connect_args=connect_args,
+    
+    # Connection pool settings
+    pool_size=20,           # 20 persistent connections per worker
+    max_overflow=30,        # Up to 30 extra connections during traffic spikes
+    pool_timeout=30,        # Wait 30 seconds for a connection before timing out
+    pool_recycle=3600,      # Recycle connections after 1 hour (prevents stale connections)
+    pool_pre_ping=True,     # Health check before using connection (prevents "connection lost" errors)
+    
+    # Total capacity per worker: 50 connections (20 + 30)
+    # With 4 workers: 200 connections total (fits within PostgreSQL 100-200 connection limit)
 )
 
 # Create async session factory
@@ -31,15 +42,6 @@ async_session_maker = async_sessionmaker(
     class_=AsyncSession,
     expire_on_commit=False
 )
-
-
-async def get_session() -> AsyncGenerator[AsyncSession, None]:
-    """
-    Dependency to get database session.
-    Usage in endpoints: session: AsyncSession = Depends(get_session)
-    """
-    async with async_session_maker() as session:
-        yield session
 
 
 async def init_db() -> None:

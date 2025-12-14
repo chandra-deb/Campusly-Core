@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.database import get_session
+from app.api.dependencies.core import get_session
 from app.api.dependencies.auth import get_student_profile
 from app.models.student import Student
 from app.services.registration_service import RegistrationService

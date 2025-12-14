@@ -7,7 +7,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.database import get_session
+from app.api.dependencies.core import get_session
 from app.exceptions import NotFoundError
 from app.models.user import User
 from app.models.student import Student

@@ -9,8 +9,7 @@ from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
 
-from app.core.database import get_session
-from app.api.dependencies.core import get_redis
+from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
 from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier

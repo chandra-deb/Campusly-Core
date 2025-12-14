@@ -6,10 +6,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, status, Request
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.database import get_session
-from app.api.dependencies.auth import get_current_user, require_student
-from app.models.user import User
-from app.models.enums import UserType
+from app.api.dependencies.core import get_session
+from app.api.dependencies.auth import get_student_profile
 from app.services.attendance_service import AttendanceService
 from app.schemas.attendance import (
     AttendanceWindowCreateRequest,

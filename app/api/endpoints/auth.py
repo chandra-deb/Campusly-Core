@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.database import get_session
+from app.api.dependencies.core import get_session
 from app.schemas.auth import (
     RegisterRequest,
     RegisterAdminRequest,

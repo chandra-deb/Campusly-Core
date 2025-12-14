@@ -7,7 +7,7 @@ from fastapi import Depends
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.database import get_session
+from app.api.dependencies.core import get_session
 from app.api.dependencies.auth import get_current_user
 from app.models.user import User
 from app.models.student import Student
