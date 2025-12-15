@@ -2,7 +2,7 @@
 Activity service - Business logic for activity creation and management.
 Handles draft creation, sessions, stamp rules, and publishing.
 """
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from typing import Optional
 from uuid import uuid4
 from sqlmodel import select, col, func
@@ -75,7 +75,7 @@ class ActivityService:
             start_date=request.start_date,
             end_date=request.end_date,
             status=ActivityStatus.DRAFT,
-            created_at=datetime.now(),
+            created_at=datetime.now(timezone.utc),
             updated_at=datetime.now()
         )
         
@@ -162,9 +162,10 @@ class ActivityService:
             activity_id=activity_id,
             session_number=next_session_number,
             session_date=request.session_date,
-            total_windows=request.total_windows,
+            start_time=request.start_time,
+            end_time=request.end_time,
             status=SessionStatus.SCHEDULED,
-            created_at=datetime.now()
+            created_at=datetime.now(timezone.utc)
         )
         
         session.add(activity_session)
