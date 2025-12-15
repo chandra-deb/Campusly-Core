@@ -81,52 +81,70 @@ async def register_admin_user(
     return MessageResponse(message="Admin registration successful! Please login.")
 
 
-# @router.post(
-#     "/login",
-#     response_model=TokenResponse,
-#     summary="Login with email and password",
-#     description="""
-#     Authenticate a user and receive JWT tokens.
+@router.post(
+    "/login",
+    response_model=TokenResponse,
+    summary="Login with email and password",
+    description="""
+    Authenticate a user and receive JWT tokens.
     
-#     This endpoint:
-#     - Validates email and password
-#     - Checks if account is active
-#     - Updates last_login timestamp
-#     - Returns access token (15 min expiry) and refresh token (7 day expiry)
+    This endpoint:
+    - Validates email and password
+    - Checks if account is active
+    - Updates last_login timestamp
+    - Returns access token (15 min expiry) and refresh token (7 day expiry)
     
-#     Use the access token in the Authorization header: `Bearer <token>`
-#     """
-# )
-# async def login(
-#     login_data: LoginRequest,
-#     session: Annotated[AsyncSession, Depends(get_session)]
-# ) -> TokenResponse:
-#     """Login and receive JWT tokens."""
-#     # Authenticate user
-#     user = await auth_service.authenticate_user(login_data, session)
+    Use the access token in the Authorization header: `Bearer <token>`
+    """
+)
+async def login(
+    login_data: LoginRequest,
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> TokenResponse:
+    """Login and receive JWT tokens."""
+    from app.services.auth_service import authenticate_and_create_tokens
     
-#     # Create tokens
-#     access_token, refresh_token = auth_service.create_tokens(user)
+    # Authenticate user and create tokens
+    access_token, refresh_token = await authenticate_and_create_tokens(login_data, session)
     
-#     return TokenResponse(
-#         access_token=access_token,
-#         refresh_token=refresh_token
-#     )
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer"
+    )
 
 
-# @router.post(
-#     "/refresh",
-#     response_model=TokenResponse,
-#     summary="Refresh access token",
-#     description="""
-#     Generate a new access token using a refresh token.
+@router.post(
+    "/refresh",
+    response_model=TokenResponse,
+    summary="Refresh access token",
+    description="""
+    Generate a new access token using a refresh token.
     
-#     When the access token expires (after 15 minutes), use this endpoint
-#     to get a new access token without requiring the user to login again.
+    When the access token expires (after 15 minutes), use this endpoint
+    to get a new access token without requiring the user to login again.
     
-#     The refresh token remains valid for 7 days.
-#     """
-# )
+    The refresh token remains valid for 7 days.
+    """
+)
+async def refresh_token(
+    refresh_request: RefreshRequest,
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> TokenResponse:
+    """Refresh access token using refresh token."""
+    from app.services.auth_service import refresh_user_tokens
+    
+    # Validate refresh token and create new access token
+    access_token, refresh_token = await refresh_user_tokens(
+        refresh_request.refresh_token,
+        session
+    )
+    
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer"
+    )
 
     
 
