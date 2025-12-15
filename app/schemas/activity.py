@@ -2,7 +2,7 @@
 Activity schemas for request validation and responses.
 Used by presidents to create and manage activities.
 """
-from datetime import datetime, date
+from datetime import datetime, date, time
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 from app.models.enums import (
@@ -71,13 +71,15 @@ class ActivitySessionCreateRequest(BaseModel):
     """Add a session (specific date) to an activity."""
     
     session_date: date = Field(..., description="The date this session occurs")
-    total_windows: int = Field(default=1, ge=1, description="Required QR check-ins for this session")
+    start_time: Optional[time] = Field(default=None, description="Time of day when session starts")
+    end_time: Optional[time] = Field(default=None, description="Time of day when session ends")
     
     model_config = {
         "json_schema_extra": {
             "example": {
                 "session_date": "2025-01-20",
-                "total_windows": 2
+                "start_time": "09:00:00",
+                "end_time": "17:00:00"
             }
         }
     }
@@ -176,7 +178,8 @@ class ActivitySessionResponse(BaseModel):
     activity_id: int = Field(..., description="Parent activity ID")
     session_number: int = Field(..., description="Sequential session number")
     session_date: date = Field(..., description="Date of this session")
-    total_windows: int = Field(..., description="Required QR windows")
+    start_time: Optional[time] = Field(default=None, description="Time of day when session starts")
+    end_time: Optional[time] = Field(default=None, description="Time of day when session ends")
     status: str = Field(..., description="Session status")
     created_at: datetime = Field(..., description="Creation timestamp")
     

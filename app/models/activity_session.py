@@ -2,7 +2,7 @@
 ActivitySession model - Represents individual days/sessions within an activity.
 """
 
-from datetime import datetime, date
+from datetime import datetime, date, time
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship
 from sqlalchemy import Column, Integer, ForeignKey
@@ -37,7 +37,8 @@ class ActivitySession(SQLModel, table=True):
     session_number: int = Field(ge=1)  # 1, 2, 3, ... (sequential)
     session_date: date = Field(index=True)
     location: Optional[str] = Field(default=None, max_length=500)  # Where this session takes place
-    total_windows: int = Field(ge=1)  # How many QR windows required for this session
+    start_time: Optional[time] = Field(default=None, description="Time of day when session starts")
+    end_time: Optional[time] = Field(default=None, description="Time of day when session ends")
     
     # Status
     status: SessionStatus = Field(
