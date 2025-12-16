@@ -5,8 +5,8 @@ Multiple rules per activity allow for flexible stamp systems.
 
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship, Index
-from sqlalchemy import Column, Integer, ForeignKey
+from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+from sqlalchemy import Integer, ForeignKey, DateTime
 from app.models.enums import StampRuleType
 
 if TYPE_CHECKING:
@@ -87,6 +87,7 @@ class StampRule(SQLModel, table=True):
     
     # Timestamps
     created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
         default_factory=lambda: datetime.now(timezone.utc),
         description="When rule was created"
     )

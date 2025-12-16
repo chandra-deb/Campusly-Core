@@ -4,7 +4,8 @@
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from pydantic import EmailStr
-from sqlmodel import Field, SQLModel, Relationship, Index
+from sqlmodel import Field, SQLModel, Relationship, Index, Column, func
+from sqlalchemy import DateTime
 
 from app.models.enums import UserType
 
@@ -52,11 +53,13 @@ class User(SQLModel, table=True):
     
     # Timestamps
     created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
         default_factory=lambda: datetime.now(timezone.utc),
         description="When user account was created"
     )
     last_login: Optional[datetime] = Field(
         default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
         description="Last login timestamp"
     )
     

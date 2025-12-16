@@ -4,8 +4,8 @@ ActivitySession model - Represents individual days/sessions within an activity.
 
 from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship
-from sqlalchemy import Column, Integer, ForeignKey
+from sqlmodel import SQLModel, Field, Relationship, Column, func
+from sqlalchemy import Integer, ForeignKey, DateTime
 from app.models.enums import SessionStatus
 
 if TYPE_CHECKING:
@@ -37,8 +37,14 @@ class ActivitySession(SQLModel, table=True):
     session_number: int = Field(ge=1)  # 1, 2, 3, ... (sequential)
     session_date: date = Field(index=True)
     location: Optional[str] = Field(default=None, max_length=500)  # Where this session takes place
-    start_time: datetime = Field(description="When session starts (UTC)")
-    end_time: datetime = Field(description="When session ends (UTC)")
+    start_time: datetime = Field(
+        description="When session starts (UTC)",
+        sa_column=Column(DateTime(timezone=True))
+    )
+    end_time: datetime = Field(
+        description="When session ends (UTC)",
+        sa_column=Column(DateTime(timezone=True))
+    )
     
     # Status
     status: SessionStatus = Field(
@@ -47,7 +53,10 @@ class ActivitySession(SQLModel, table=True):
     )
     
     # Timestamps
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
     
     # Relationships
     activity: Optional["Activity"] = Relationship(back_populates="sessions")

@@ -5,8 +5,8 @@ Key model for RBAC - determines who is president of which org.
 
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship, Index
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+from sqlalchemy import Integer, String, ForeignKey, DateTime
 from app.models.enums import OrgRole
 
 if TYPE_CHECKING:
@@ -66,6 +66,7 @@ class OrganizationRole(SQLModel, table=True):
     
     # Timestamps
     assigned_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
         default_factory=lambda: datetime.now(timezone.utc),
         description="When role was assigned"
     )
@@ -77,6 +78,7 @@ class OrganizationRole(SQLModel, table=True):
     )
     deactivated_at: Optional[datetime] = Field(
         default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
         description="When role was deactivated"
     )
     

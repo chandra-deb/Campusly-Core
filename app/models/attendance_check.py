@@ -11,7 +11,8 @@ Design Notes:
 
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship, Index
+from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+from sqlalchemy import DateTime
 
 if TYPE_CHECKING:
     from app.models.student import Student
@@ -62,6 +63,7 @@ class AttendanceCheck(SQLModel, table=True):
     
     # Scan Details
     scanned_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
         default_factory=lambda: datetime.now(timezone.utc),
         description="When the QR code was scanned"
     )

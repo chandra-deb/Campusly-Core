@@ -5,8 +5,8 @@ Issued to students after activity completion.
 
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship, Index
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+from sqlalchemy import Integer, String, ForeignKey, DateTime
 from app.models.enums import CertificateType
 
 if TYPE_CHECKING:
@@ -94,6 +94,7 @@ class Certificate(SQLModel, table=True):
     
     # Timestamps
     issued_on: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
         default_factory=lambda: datetime.now(timezone.utc),
         description="When certificate was issued"
     )
@@ -105,6 +106,7 @@ class Certificate(SQLModel, table=True):
     )
     revoked_at: Optional[datetime] = Field(
         default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
         description="When certificate was revoked"
     )
     revoked_by: Optional[str] = Field(

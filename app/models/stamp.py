@@ -5,8 +5,8 @@ Issued based on StampRule completion or manual issuance.
 
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship, Index
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+from sqlalchemy import Integer, String, ForeignKey, DateTime
 from app.models.enums import StampIssueType
 
 if TYPE_CHECKING:
@@ -66,6 +66,7 @@ class Stamp(SQLModel, table=True):
     
     # Timestamps
     earned_on: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
         default_factory=lambda: datetime.now(timezone.utc),
         description="When stamp was earned"
     )
@@ -92,6 +93,7 @@ class Stamp(SQLModel, table=True):
     )
     revoked_at: Optional[datetime] = Field(
         default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
         description="When stamp was revoked"
     )
     revoked_by: Optional[str] = Field(
