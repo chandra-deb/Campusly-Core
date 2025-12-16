@@ -16,6 +16,7 @@ from app.models.activity_registration import ActivityRegistration
 from app.models.enums import RegistrationStatus
 from app.schemas.attendance import AttendanceWindowCreateRequest, QRScanRequest, AttendanceCheckResponse
 from app.exceptions import ValidationError, NotFoundError, AuthorizationError, ConflictError
+from app.utils.datetime_utils import ensure_timezone_aware
 
 
 class AttendanceService:
@@ -244,10 +245,10 @@ class AttendanceService:
         
         # 4. Check time validity (400 Bad Request)
         now = datetime.now(timezone.utc)
-        if now < window.opens_at:
+        if now < ensure_timezone_aware(window.opens_at):
             raise ValidationError("This QR code is not yet active. Please wait.")
         
-        if now > window.closes_at:
+        if now > ensure_timezone_aware(window.closes_at):
             raise ValidationError("This QR code has expired. Please contact the organizer.")
         
         # 5. Check for duplicate scan (409 Conflict - anti-cheat)
@@ -490,7 +491,7 @@ class AttendanceService:
             sessions_data.append({
                 "session_id": activity_session.id,
                 "session_number": activity_session.session_number,
-                "session_date": activity_session.session_date,
+                "session_date": activity_session.session_date.isoformat(),
                 "total_windows": session_total,
                 "attended_windows": session_attended,
                 "is_complete": is_complete,
