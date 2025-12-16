@@ -23,6 +23,7 @@ from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
+from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
     RegistrationStatus,
@@ -102,12 +103,12 @@ class RegistrationService:
         
         # 3. Check registration window
         now = datetime.now(timezone.utc)
-        if activity.registration_open and now < activity.registration_open:
+        if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
             raise ValidationError(
                 f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
                 "Please try again later."
             )
-        if activity.registration_close and now > activity.registration_close:
+        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
             raise ValidationError(
                 f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
             )
@@ -428,7 +429,8 @@ class RegistrationService:
             return None
         
         # Lazy expiry: if registration closed, expire all waiting entries
-        if activity.registration_close and datetime.now(timezone.utc) > activity.registration_close:
+        now = datetime.now(timezone.utc)
+        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
             stmt = (
                 update(RegistrationWaitlist)
                 .where(

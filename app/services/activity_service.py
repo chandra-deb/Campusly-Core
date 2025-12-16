@@ -16,6 +16,7 @@ from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.stamp_rule import StampRule
+from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
     SessionStatus,
@@ -645,7 +646,7 @@ class ActivityService:
         # =====================================================================
         # Step 2: Check if activity has ended
         # =====================================================================
-        if activity.end_date < now:
+        if ensure_timezone_aware(activity.end_date) < now:
             return ActivityService._build_status_response(
                 status=StudentRegistrationStatusForActivity.ACTIVITY_ENDED
             )
@@ -653,7 +654,7 @@ class ActivityService:
         # =====================================================================
         # Step 3: Check if registration is closed
         # =====================================================================
-        if activity.registration_close and activity.registration_close < now:
+        if activity.registration_close and ensure_timezone_aware(activity.registration_close) < now:
             return ActivityService._build_status_response(
                 status=StudentRegistrationStatusForActivity.REGISTRATION_CLOSED
             )
