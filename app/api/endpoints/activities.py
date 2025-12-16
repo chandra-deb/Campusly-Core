@@ -20,6 +20,7 @@ from app.models.enums import ActivityStatus, RegistrationStatus, StudentRegistra
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
+from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
@@ -336,12 +337,12 @@ async def register_for_activity(
     
     # Check registration window
     now = datetime.now(timezone.utc)
-    if activity.registration_open and now < activity.registration_open:
+    if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
         raise ValidationError(
             f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
             "Please try again later."
         )
-    if activity.registration_close and now > activity.registration_close:
+    if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
         raise ValidationError(
             f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
         )
