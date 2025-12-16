@@ -9,7 +9,7 @@ Design Notes:
 - Can be marked as invalid if fraud is detected
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 
@@ -62,7 +62,7 @@ class AttendanceCheck(SQLModel, table=True):
     
     # Scan Details
     scanned_at: datetime = Field(
-        default_factory=datetime.now,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When the QR code was scanned"
     )
     
