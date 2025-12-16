@@ -3,7 +3,7 @@ ActivityRegistration model - Student registrations for activities.
 Tracks who registered for which activity, their status, and timestamps.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, UniqueConstraint, Index
 from sqlalchemy import Column, Integer, String, ForeignKey
@@ -71,7 +71,7 @@ class ActivityRegistration(SQLModel, table=True):
     )
     
     # Timestamps
-    registered_at: datetime = Field(default_factory=datetime.utcnow)
+    registered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     withdrawn_at: Optional[datetime] = Field(default=None)  # When student withdrew
     cancelled_at: Optional[datetime] = Field(default=None)  # When cancelled by admin/president
     

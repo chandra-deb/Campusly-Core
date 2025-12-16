@@ -3,7 +3,7 @@ Stamp model - Achievement stamps earned by students.
 Issued based on StampRule completion or manual issuance.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 from sqlalchemy import Column, Integer, String, ForeignKey
@@ -66,7 +66,7 @@ class Stamp(SQLModel, table=True):
     
     # Timestamps
     earned_on: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When stamp was earned"
     )
     

@@ -13,7 +13,7 @@ Design Decisions:
 - Lazy waitlist expiry (checked during promotion)
 - Leave position gaps after promotion (simplicity)
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 from sqlmodel import select, func, col, update
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -101,7 +101,7 @@ class RegistrationService:
             )
         
         # 3. Check registration window
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         if activity.registration_open and now < activity.registration_open:
             raise ValidationError(
                 f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
@@ -178,7 +178,7 @@ class RegistrationService:
                 activity_id=activity_id,
                 student_id=student_id,
                 status=RegistrationStatus.REGISTERED,
-                registered_at=datetime.now()
+                registered_at=datetime.now(timezone.utc)
             )
             session.add(registration)
             await session.commit()
@@ -284,7 +284,7 @@ class RegistrationService:
         # 3. Validate withdrawal is at least 1 day before start date
         if activity.start_date:
             from datetime import timedelta
-            now = datetime.utcnow()
+            now = datetime.now(timezone.utc)
             withdrawal_deadline = activity.start_date - timedelta(days=1)
             
             if now >= withdrawal_deadline:
@@ -310,7 +310,7 @@ class RegistrationService:
         
         # Update registration
         registration.status = RegistrationStatus.WITHDRAWN
-        registration.withdrawn_at = datetime.now()
+        registration.withdrawn_at = datetime.now(timezone.utc)
         
         session.add(registration)
         
@@ -371,7 +371,7 @@ class RegistrationService:
         
         # Update registration
         registration.status = RegistrationStatus.CANCELLED
-        registration.cancelled_at = datetime.utcnow()
+        registration.cancelled_at = datetime.now(timezone.utc)
         registration.cancelled_by = cancelled_by_user_id
         registration.cancellation_reason = reason
         
@@ -428,7 +428,7 @@ class RegistrationService:
             return None
         
         # Lazy expiry: if registration closed, expire all waiting entries
-        if activity.registration_close and datetime.now() > activity.registration_close:
+        if activity.registration_close and datetime.now(timezone.utc) > activity.registration_close:
             stmt = (
                 update(RegistrationWaitlist)
                 .where(
@@ -460,7 +460,7 @@ class RegistrationService:
         
         # Update waitlist entry
         next_in_queue.status = WaitlistStatus.PROMOTED
-        next_in_queue.promoted_at = datetime.utcnow()
+        next_in_queue.promoted_at = datetime.now(timezone.utc)
         session.add(next_in_queue)
         
         # Create registration for promoted student
@@ -468,7 +468,7 @@ class RegistrationService:
             activity_id=activity_id,
             student_id=next_in_queue.student_id,
             status=RegistrationStatus.REGISTERED,
-            registered_at=datetime.now()
+            registered_at=datetime.now(timezone.utc)
         )
         session.add(registration)
         
@@ -888,7 +888,7 @@ class RegistrationService:
             student_id=student_id,
             position=next_position,
             status=WaitlistStatus.WAITING,
-            joined_at=datetime.now()
+            joined_at=datetime.now(timezone.utc)
         )
         
         session.add(waitlist_entry)

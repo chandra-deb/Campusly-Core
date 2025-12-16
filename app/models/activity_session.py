@@ -2,7 +2,7 @@
 ActivitySession model - Represents individual days/sessions within an activity.
 """
 
-from datetime import datetime, date, time
+from datetime import datetime, date, time, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship
 from sqlalchemy import Column, Integer, ForeignKey
@@ -47,7 +47,7 @@ class ActivitySession(SQLModel, table=True):
     )
     
     # Timestamps
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     
     # Relationships
     activity: Optional["Activity"] = Relationship(back_populates="sessions")

@@ -194,7 +194,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> int:
     Called from:
         app/main.py on application startup
     """
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     
     # Find all PUBLISHED activities with registration_close in the future
     # Only select activities that have a registration_close set

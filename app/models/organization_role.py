@@ -3,7 +3,7 @@ OrganizationRole model - Assigns students roles within organizations.
 Key model for RBAC - determines who is president of which org.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 from sqlalchemy import Column, Integer, String, ForeignKey
@@ -66,7 +66,7 @@ class OrganizationRole(SQLModel, table=True):
     
     # Timestamps
     assigned_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When role was assigned"
     )
     

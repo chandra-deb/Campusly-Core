@@ -3,7 +3,7 @@ StampRule model - Defines how stamps are earned for an activity.
 Multiple rules per activity allow for flexible stamp systems.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 from sqlalchemy import Column, Integer, ForeignKey
@@ -87,7 +87,7 @@ class StampRule(SQLModel, table=True):
     
     # Timestamps
     created_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When rule was created"
     )
     

@@ -21,7 +21,7 @@ POST /api/activities/{activity_id}/register endpoint.
 import asyncio
 import sys
 import signal
-from datetime import datetime
+from datetime import datetime, timezone
 import redis.asyncio as redis
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -34,7 +34,7 @@ from app.exceptions import ValidationError, NotFoundError, ConflictError
 
 # Worker configuration
 CONSUMER_GROUP = "registration_workers"
-CONSUMER_NAME = f"worker_{datetime.now().timestamp()}"
+CONSUMER_NAME = f"worker_{datetime.now(timezone.utc).timestamp()}"
 STREAM_KEY = settings.REDIS_REGISTRATION_STREAM
 PENDING_KEY_PREFIX = settings.REDIS_PENDING_KEY_PREFIX
 BATCH_SIZE = 10  # Process up to 10 messages at a time
@@ -179,7 +179,7 @@ async def run_worker():
                     student_id = int(fields["student_id"])
                     timestamp = float(fields["timestamp"])
                     
-                    age_seconds = datetime.now().timestamp() - timestamp
+                    age_seconds = datetime.now(timezone.utc).timestamp() - timestamp
                     print(f"🔄 Processing registration (age: {age_seconds:.1f}s, message_id: {message_id})")
                     
                     # Process in a database transaction

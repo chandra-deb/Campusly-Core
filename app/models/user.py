@@ -1,7 +1,7 @@
 """User model - Base authentication and user management.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from pydantic import EmailStr
 from sqlmodel import Field, SQLModel, Relationship, Index
@@ -52,7 +52,7 @@ class User(SQLModel, table=True):
     
     # Timestamps
     created_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When user account was created"
     )
     last_login: Optional[datetime] = Field(

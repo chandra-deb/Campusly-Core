@@ -76,7 +76,7 @@ class ActivityService:
             end_date=request.end_date,
             status=ActivityStatus.DRAFT,
             created_at=datetime.now(timezone.utc),
-            updated_at=datetime.now()
+            updated_at=datetime.now(timezone.utc)
         )
         
         session.add(activity)
@@ -315,7 +315,7 @@ class ActivityService:
             to_session_number=request.to_session_number,
             dependent_on_rule_id=request.dependent_on_rule_id,
             display_order=next_display_order,
-            created_at=datetime.utcnow()
+            created_at=datetime.now(timezone.utc)
         )
         
         session.add(stamp_rule)
@@ -495,8 +495,8 @@ class ActivityService:
         
         # Update status
         activity.status = ActivityStatus.PUBLISHED
-        activity.published_at = datetime.utcnow()
-        activity.updated_at = datetime.utcnow()
+        activity.published_at = datetime.now(timezone.utc)
+        activity.updated_at = datetime.now(timezone.utc)
         
         session.add(activity)
         await session.commit()
@@ -632,7 +632,7 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
         
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         
         # =====================================================================
         # Step 1: Check if activity is available (PUBLISHED or ACTIVE)

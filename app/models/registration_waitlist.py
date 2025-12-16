@@ -3,7 +3,7 @@ RegistrationWaitlist model - Waitlist queue when activities are full.
 Manages queue position and auto-promotion when spots open.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 from sqlalchemy import Column, Integer, ForeignKey
@@ -68,7 +68,7 @@ class RegistrationWaitlist(SQLModel, table=True):
     
     # Timestamps
     joined_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When student joined waitlist (for FIFO ordering)"
     )
     promoted_at: Optional[datetime] = Field(

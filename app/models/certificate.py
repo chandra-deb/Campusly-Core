@@ -3,7 +3,7 @@ Certificate model - Official participation/achievement certificates.
 Issued to students after activity completion.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 from sqlalchemy import Column, Integer, String, ForeignKey
@@ -94,7 +94,7 @@ class Certificate(SQLModel, table=True):
     
     # Timestamps
     issued_on: datetime = Field(
-        default_factory=datetime.utcnow,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When certificate was issued"
     )
     

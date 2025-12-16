@@ -2,7 +2,8 @@
 Authentication service - Business logic for user authentication.
 Handles registration, login, token creation, and validation.
 """
-from datetime import datetime
+import logging
+from datetime import datetime, timezone
 import uuid
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -12,6 +13,8 @@ from app.models.enums import UserType
 from app.core.security import hash_password, verify_password, create_tokens_for_user, verify_token
 from app.schemas.auth import LoginRequest, RegisterRequest, RegisterAdminRequest
 from app.exceptions import ConflictError, AuthenticationError
+
+logger = logging.getLogger(__name__)
 
 async def register_admin(
     registration_data: RegisterAdminRequest,
@@ -152,10 +155,31 @@ async def authenticate_user(
     if not user.is_active:
         raise AuthenticationError("Account is inactive")
     
-    # Update last_login timestamp
-    user.last_login = datetime.utcnow()
-    session.add(user)
-    await session.commit()
+    # Update last_login timestamp (non-blocking - don't fail auth if this fails)
+    # This can fail under high concurrency, especially with SQLite which only allows one writer.
+    # Authentication should still succeed even if timestamp update fails.
+    # We use a separate try-except to isolate the update from the main auth flow.
+    last_login_time = datetime.now(timezone.utc)
+    try:
+        user.last_login = last_login_time
+        session.add(user)
+        await session.commit()
+    except Exception as e:
+        # Log the error but don't fail authentication
+        # The last_login update is not critical for authentication to succeed
+        logger.warning(f"Failed to update last_login for user {user.email}: {e}")
+        try:
+            # Rollback the failed transaction
+            await session.rollback()
+            # Expire the user object to detach it from the failed transaction
+            # This prevents the session from being in a bad state
+            # Note: We don't refresh here as that would try to use the session again
+            # and could trigger PendingRollbackError. FastAPI will clean up the session.
+            session.expire(user)
+        except Exception as cleanup_error:
+            # If cleanup fails, log it but continue - authentication should still work
+            # The session will be cleaned up by FastAPI's dependency injection
+            logger.debug(f"Session cleanup failed for user {user.email} (non-critical): {cleanup_error}")
     
     return user
 

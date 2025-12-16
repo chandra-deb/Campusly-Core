@@ -4,7 +4,7 @@ Allows presidents to create activities, add sessions, configure stamp rules, and
 Also includes student registration endpoints.
 """
 from typing import Annotated, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
@@ -335,7 +335,7 @@ async def register_for_activity(
         )
     
     # Check registration window
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     if activity.registration_open and now < activity.registration_open:
         raise ValidationError(
             f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
@@ -355,7 +355,7 @@ async def register_for_activity(
     payload: dict[str, str] = {
         "activity_id": str(activity_id),
         "student_id": str(student.id),
-        "timestamp": str(datetime.now().timestamp())
+        "timestamp": str(datetime.now(timezone.utc).timestamp())
     }
     message_id = await redis_client.xadd(settings.REDIS_REGISTRATION_STREAM, payload)  # type: ignore
     

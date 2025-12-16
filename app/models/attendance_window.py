@@ -3,7 +3,7 @@ AttendanceWindow model - QR code scanning windows within a session.
 Multiple windows per session prevent cheating (e.g., check-in, mid-event, check-out).
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index
 from sqlalchemy import Column, Integer, ForeignKey
@@ -71,7 +71,7 @@ class AttendanceWindow(SQLModel, table=True):
     
     # Timestamps
     created_at: datetime = Field(
-        default_factory=datetime.now,
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When window was created"
     )
     
