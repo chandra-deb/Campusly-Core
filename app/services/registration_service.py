@@ -288,11 +288,11 @@ class RegistrationService:
             now = datetime.now(timezone.utc)
             withdrawal_deadline = activity.start_date - timedelta(days=1)
             
-            if now >= withdrawal_deadline:
+            if now >= ensure_timezone_aware(withdrawal_deadline):
                 raise ValidationError(
                     f"Withdrawal deadline has passed. "
                     f"Withdrawals must be made at least 1 day before the activity starts "
-                    f"(deadline was {withdrawal_deadline.strftime('%Y-%m-%d %H:%M')})."
+                    f"(deadline was {ensure_timezone_aware(withdrawal_deadline).strftime('%Y-%m-%d %H:%M')})."
                 )
         
         # 4. Find active registration
