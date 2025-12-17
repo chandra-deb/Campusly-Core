@@ -1,5 +1,6 @@
 # Python-generated files
 __pycache__/
+.pytest_cache/
 *.py[oc]
 build/
 dist/
@@ -7,6 +8,10 @@ wheels/
 *.egg-info
 .cursor/*
 .github/*
+learning
+data
+
+
 
 # Virtual environments
 .venv
@@ -45,3 +50,5 @@ logs/
 # Alembic
 # Keep alembic/ folder but ignore env.py if sensitive
 
+.github/agents/docs-writer.md
+.github/agents/learning-recorder.md
