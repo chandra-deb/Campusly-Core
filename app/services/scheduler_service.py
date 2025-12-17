@@ -25,6 +25,7 @@ from app.core.database import async_session_maker
 from app.models.activity import Activity
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.enums import ActivityStatus, WaitlistStatus
+from app.utils.datetime_utils import ensure_timezone_aware
 
 
 def get_waitlist_expiration_job_id(activity_id: int) -> str:
@@ -64,8 +65,9 @@ def schedule_waitlist_expiration(
     job_id = get_waitlist_expiration_job_id(activity_id)
     
     # Ensure registration_close is timezone-aware (UTC)
-    if registration_close.tzinfo is None:
-        registration_close = registration_close.replace(tzinfo=timezone.utc)
+    registration_close = ensure_timezone_aware(registration_close)
+    if registration_close is None:
+        return None
     
     # Don't schedule if already in the past
     now = datetime.now(timezone.utc)
@@ -194,7 +196,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> int:
     Called from:
         app/main.py on application startup
     """
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     
     # Find all PUBLISHED activities with registration_close in the future
     # Only select activities that have a registration_close set

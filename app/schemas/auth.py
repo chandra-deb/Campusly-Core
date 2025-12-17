@@ -11,7 +11,7 @@ class RegisterRequest(BaseModel):
     
     # User info
     email: EmailStr = Field(..., description="University email address")
-    password: str = Field(..., min_length=8, max_length=100, description="Password (min 8 characters)")
+    password: str = Field(..., min_length=8, max_length=72, description="Password (8-72 characters)")
     name: str = Field(..., min_length=2, max_length=255, description="Full name")
     
     # Student info
@@ -23,13 +23,22 @@ class RegisterRequest(BaseModel):
     @field_validator('password')
     @classmethod
     def validate_password(cls, v: str) -> str:
-        """Validate password strength."""
+        """Validate password strength and bcrypt compatibility."""
+        # Check character length
         if len(v) < 8:
             raise ValueError("Password must be at least 8 characters long")
+        
+        # Check byte length (bcrypt has 72-byte limit)
+        password_bytes = v.encode('utf-8')
+        if len(password_bytes) > 72:
+            raise ValueError("Password is too long (max 72 bytes in UTF-8)")
+        
+        # Check password strength
         if not any(char.isdigit() for char in v):
             raise ValueError("Password must contain at least one digit")
         if not any(char.isalpha() for char in v):
             raise ValueError("Password must contain at least one letter")
+        
         return v
     
     @field_validator('email')
@@ -95,19 +104,22 @@ class RegisterAdminRequest(BaseModel):
     
     # User info
     email: EmailStr = Field(..., description="Admin email address")
-    password: str = Field(..., min_length=8, max_length=100, description="Password (min 8 characters)")
+    password: str = Field(..., min_length=8, max_length=72, description="Password (8-72 characters)")
     name: str = Field(..., min_length=2, max_length=255, description="Full name")
     
     @field_validator('password')
     @classmethod
     def validate_password(cls, v: str) -> str:
-        """Validate password strength."""
+        """Validate password strength and bcrypt compatibility."""
         if len(v) < 8:
             raise ValueError("Password must be at least 8 characters long")
         if not any(char.isdigit() for char in v):
             raise ValueError("Password must contain at least one digit")
         if not any(char.isalpha() for char in v):
             raise ValueError("Password must contain at least one letter")
+        # Bcrypt has a 72-byte limit
+        if len(v.encode('utf-8')) > 72:
+            raise ValueError("Password is too long (max 72 bytes)")
         return v
     
     @field_validator('email')

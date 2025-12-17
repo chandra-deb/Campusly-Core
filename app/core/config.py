@@ -3,7 +3,12 @@ Application configuration management.
 Loads settings from environment variables.
 """
 from typing import List
+from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Get the project root directory (where .env file is located)
+PROJECT_ROOT = Path(__file__).parent.parent.parent
+ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
 
 class Settings(BaseSettings):
@@ -14,7 +19,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = True
     # ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:8000"  # Comma-separated string
-    ALLOWED_ORIGINS: str = "http://localhost:42975,http://localhost:8000,http://localhost:3000"  # Comma-separated string
+    ALLOWED_ORIGINS: str = "*"  # Allow all origins in development. In production, set to specific domains.
     
     # Database
     DATABASE_URL: str = "postgresql+asyncpg://user:password@localhost:5432/cams_db"
@@ -39,10 +44,12 @@ class Settings(BaseSettings):
     @property
     def allowed_origins_list(self) -> List[str]:
         """Parse comma-separated origins into a list."""
+        if self.ALLOWED_ORIGINS == "*":
+            return ["*"]
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
     
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(ENV_FILE_PATH),
         env_file_encoding="utf-8",
         case_sensitive=True
     )

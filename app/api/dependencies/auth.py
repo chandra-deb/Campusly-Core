@@ -4,33 +4,59 @@ Provides middleware for protected endpoints and role-based access control.
 """
 from typing import Annotated
 from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.core import get_session
-from app.exceptions import NotFoundError
+from app.exceptions import NotFoundError, AuthenticationError
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType, OrgRole
 from app.models.organization_role import OrganizationRole
 from sqlmodel import select
 
-from app.schemas.auth import LoginRequest
-from app.services.auth_service import authenticate_user
+from app.core.security import verify_token
 from app.models.organization import Organization
 
-security = HTTPBasic() 
+security = HTTPBearer()
 
 
 async def get_current_user(
-    credentials: Annotated[HTTPBasicCredentials, Depends(security)],
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)],
     session: Annotated[AsyncSession, Depends(get_session)]
 ) -> User:
-    login_data = LoginRequest(
-        email=credentials.username,
-        password=credentials.password
-    )
-    user = await authenticate_user(login_data=login_data, session=session)
+    """
+    Get current authenticated user from JWT Bearer token.
+    
+    Extracts JWT from Authorization header, verifies it, and fetches user from database.
+    
+    Args:
+        credentials: HTTP Bearer credentials containing JWT token
+        session: Database session
+    
+    Returns:
+        Authenticated User object
+    
+    Raises:
+        AuthenticationError: If token is invalid or user not found
+    """
+    # Verify and decode JWT token
+    payload = verify_token(credentials.credentials, expected_type="access")
+    
+    # Extract user ID from token payload
+    user_id: str | None = payload.get("sub")
+    if not user_id:
+        raise AuthenticationError("Invalid token payload")
+    
+    # Fetch user from database
+    user = await session.get(User, user_id)
+    if not user:
+        raise AuthenticationError("User not found")
+    
+    # Check if user is active
+    if not user.is_active:
+        raise AuthenticationError("User account is inactive")
+    
     return user
 
 

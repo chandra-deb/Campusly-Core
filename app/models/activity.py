@@ -2,10 +2,10 @@
 Activity model - Main entity for events/activities organized by student organizations.
 """
 
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship, Index
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+from sqlalchemy import Integer, String, ForeignKey, DateTime
 from app.models.enums import ActivityStatus, ActivityType
 
 if TYPE_CHECKING:
@@ -66,12 +66,23 @@ class Activity(SQLModel, table=True):
     waitlist_max: Optional[int] = Field(default=None)  # NULL = unlimited waitlist
     
     # Registration Period
-    registration_open: Optional[datetime] = Field(default=None)
-    registration_close: Optional[datetime] = Field(default=None)
+    registration_open: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    registration_close: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     
     # Activity Period
-    start_date: datetime = Field(index=True)
-    end_date: datetime
+    start_date: datetime = Field(
+        sa_column=Column(DateTime(timezone=True),        index=True,
+)
+    )
+    end_date: datetime = Field(
+        sa_column=Column(DateTime(timezone=True))
+    )
     
     # Status
     status: ActivityStatus = Field(
@@ -81,9 +92,18 @@ class Activity(SQLModel, table=True):
     )
     
     # Timestamps
-    created_at: datetime = Field(default_factory=datetime.utcnow)
-    updated_at: datetime = Field(default_factory=datetime.utcnow)
-    published_at: Optional[datetime] = Field(default=None)
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    updated_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    published_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     
     # Relationships
     organization: Optional["Organization"] = Relationship(back_populates="activities")

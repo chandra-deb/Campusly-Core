@@ -4,7 +4,7 @@ Allows presidents to create activities, add sessions, configure stamp rules, and
 Also includes student registration endpoints.
 """
 from typing import Annotated, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
@@ -20,6 +20,7 @@ from app.models.enums import ActivityStatus, RegistrationStatus, StudentRegistra
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
+from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
@@ -335,13 +336,13 @@ async def register_for_activity(
         )
     
     # Check registration window
-    now = datetime.now()
-    if activity.registration_open and now < activity.registration_open:
+    now = datetime.now(timezone.utc)
+    if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
         raise ValidationError(
             f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
             "Please try again later."
         )
-    if activity.registration_close and now > activity.registration_close:
+    if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
         raise ValidationError(
             f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
         )
@@ -355,7 +356,7 @@ async def register_for_activity(
     payload: dict[str, str] = {
         "activity_id": str(activity_id),
         "student_id": str(student.id),
-        "timestamp": str(datetime.now().timestamp())
+        "timestamp": str(datetime.now(timezone.utc).timestamp())
     }
     message_id = await redis_client.xadd(settings.REDIS_REGISTRATION_STREAM, payload)  # type: ignore
     

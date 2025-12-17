@@ -2,7 +2,7 @@
 Activity service - Business logic for activity creation and management.
 Handles draft creation, sessions, stamp rules, and publishing.
 """
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 from typing import Optional
 from uuid import uuid4
 from sqlmodel import select, col, func
@@ -16,6 +16,7 @@ from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.stamp_rule import StampRule
+from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
     SessionStatus,
@@ -75,8 +76,8 @@ class ActivityService:
             start_date=request.start_date,
             end_date=request.end_date,
             status=ActivityStatus.DRAFT,
-            created_at=datetime.now(),
-            updated_at=datetime.now()
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc)
         )
         
         session.add(activity)
@@ -162,9 +163,10 @@ class ActivityService:
             activity_id=activity_id,
             session_number=next_session_number,
             session_date=request.session_date,
-            total_windows=request.total_windows,
+            start_time=request.start_time,
+            end_time=request.end_time,
             status=SessionStatus.SCHEDULED,
-            created_at=datetime.now()
+            created_at=datetime.now(timezone.utc)
         )
         
         session.add(activity_session)
@@ -314,7 +316,7 @@ class ActivityService:
             to_session_number=request.to_session_number,
             dependent_on_rule_id=request.dependent_on_rule_id,
             display_order=next_display_order,
-            created_at=datetime.utcnow()
+            created_at=datetime.now(timezone.utc)
         )
         
         session.add(stamp_rule)
@@ -494,8 +496,8 @@ class ActivityService:
         
         # Update status
         activity.status = ActivityStatus.PUBLISHED
-        activity.published_at = datetime.utcnow()
-        activity.updated_at = datetime.utcnow()
+        activity.published_at = datetime.now(timezone.utc)
+        activity.updated_at = datetime.now(timezone.utc)
         
         session.add(activity)
         await session.commit()
@@ -631,7 +633,7 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
         
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         
         # =====================================================================
         # Step 1: Check if activity is available (PUBLISHED or ACTIVE)
@@ -644,7 +646,7 @@ class ActivityService:
         # =====================================================================
         # Step 2: Check if activity has ended
         # =====================================================================
-        if activity.end_date < now:
+        if ensure_timezone_aware(activity.end_date) < now:
             return ActivityService._build_status_response(
                 status=StudentRegistrationStatusForActivity.ACTIVITY_ENDED
             )
@@ -652,7 +654,7 @@ class ActivityService:
         # =====================================================================
         # Step 3: Check if registration is closed
         # =====================================================================
-        if activity.registration_close and activity.registration_close < now:
+        if activity.registration_close and ensure_timezone_aware(activity.registration_close) < now:
             return ActivityService._build_status_response(
                 status=StudentRegistrationStatusForActivity.REGISTRATION_CLOSED
             )

@@ -2,10 +2,10 @@
 Links to User via user_id (one-to-one relationship).
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
-from sqlmodel import SQLModel, Field, Relationship, Index
-from sqlalchemy import Column, String, ForeignKey
+from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+from sqlalchemy import String, ForeignKey, DateTime
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -66,7 +66,8 @@ class Student(SQLModel, table=True):
     
     # Timestamps
     created_at: datetime = Field(
-        default_factory=datetime.utcnow,
+        sa_column=Column(DateTime(timezone=True), server_default=func.now()),
+        default_factory=lambda: datetime.now(timezone.utc),
         description="When student profile was created"
     )
     

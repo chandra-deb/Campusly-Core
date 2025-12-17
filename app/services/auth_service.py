@@ -2,16 +2,19 @@
 Authentication service - Business logic for user authentication.
 Handles registration, login, token creation, and validation.
 """
-from datetime import datetime
+import logging
+from datetime import datetime, timezone
 import uuid
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType
-from app.core.security import hash_password, verify_password
+from app.core.security import hash_password, verify_password, create_tokens_for_user, verify_token
 from app.schemas.auth import LoginRequest, RegisterRequest, RegisterAdminRequest
 from app.exceptions import ConflictError, AuthenticationError
+
+logger = logging.getLogger(__name__)
 
 async def register_admin(
     registration_data: RegisterAdminRequest,
@@ -148,7 +151,103 @@ async def authenticate_user(
     if not user or not verify_password(login_data.password, user.password_hash):
         raise AuthenticationError("Incorrect email or password")
     
+    # Check if account is active
+    if not user.is_active:
+        raise AuthenticationError("Account is inactive")
+    
+    # Update last_login timestamp (non-blocking - don't fail auth if this fails)
+    # This can fail under high concurrency, especially with SQLite which only allows one writer.
+    # Authentication should still succeed even if timestamp update fails.
+    # We use a separate try-except to isolate the update from the main auth flow.
+    last_login_time = datetime.now(timezone.utc)
+    try:
+        user.last_login = last_login_time
+        session.add(user)
+        await session.commit()
+    except Exception as e:
+        # Log the error but don't fail authentication
+        # The last_login update is not critical for authentication to succeed
+        logger.warning(f"Failed to update last_login for user {user.email}: {e}")
+        try:
+            # Rollback the failed transaction
+            await session.rollback()
+            # Expire the user object to detach it from the failed transaction
+            # This prevents the session from being in a bad state
+            # Note: We don't refresh here as that would try to use the session again
+            # and could trigger PendingRollbackError. FastAPI will clean up the session.
+            session.expire(user)
+        except Exception as cleanup_error:
+            # If cleanup fails, log it but continue - authentication should still work
+            # The session will be cleaned up by FastAPI's dependency injection
+            logger.debug(f"Session cleanup failed for user {user.email} (non-critical): {cleanup_error}")
+    
     return user
+
+
+async def authenticate_and_create_tokens(
+    login_data: LoginRequest,
+    session: AsyncSession
+) -> tuple[str, str]:
+    """
+    Authenticate user and create JWT tokens.
+    
+    Args:
+        login_data: Login credentials
+        session: Database session
+    
+    Returns:
+        Tuple of (access_token, refresh_token)
+    
+    Raises:
+        AuthenticationError: If authentication fails
+    """
+    # Authenticate user
+    user = await authenticate_user(login_data, session)
+    
+    # Create tokens
+    access_token, refresh_token = create_tokens_for_user(user.id)
+    
+    return access_token, refresh_token
+
+
+async def refresh_user_tokens(
+    refresh_token: str,
+    session: AsyncSession
+) -> tuple[str, str]:
+    """
+    Validate refresh token and issue new access token.
+    
+    Args:
+        refresh_token: JWT refresh token
+        session: Database session
+    
+    Returns:
+        Tuple of (new_access_token, same_refresh_token)
+    
+    Raises:
+        AuthenticationError: If refresh token is invalid or user not found
+    """
+    # Verify refresh token
+    payload = verify_token(refresh_token, expected_type="refresh")
+    
+    # Extract user ID
+    user_id: str | None = payload.get("sub")
+    if not user_id:
+        raise AuthenticationError("Invalid token payload")
+    
+    # Fetch user from database
+    user = await session.get(User, user_id)
+    if not user:
+        raise AuthenticationError("User not found")
+    
+    # Check if user is active
+    if not user.is_active:
+        raise AuthenticationError("User account is inactive")
+    
+    # Create new access token (keep same refresh token)
+    access_token, _ = create_tokens_for_user(user.id)
+    
+    return access_token, refresh_token
 
 
 
