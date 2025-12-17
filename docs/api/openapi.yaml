@@ -1,0 +1,2722 @@
+openapi: 3.1.0
+info:
+  title: Campus Activity Management System
+  description: '
+
+    # Campus Activity Management System API
+
+
+    ## Overview
+
+    This API provides endpoints for managing university student activities, organizations,
+    attendance tracking, and stamp/certificate issuance.
+
+
+    ## Authentication
+
+    All endpoints require **HTTP Basic Authentication** unless otherwise noted.
+
+
+    **Format**: `Authorization: Basic base64(username:password)`
+
+
+    ### How to Authenticate
+
+    1. Encode `username:password` in Base64
+
+    2. Add header: `Authorization: Basic <encoded_credentials>`
+
+
+    **Example (curl)**:
+
+    ```bash
+
+    curl -u "username:password" https://api.cams.university.edu/api/activities
+
+    ```
+
+
+    **Example (JavaScript/Flutter)**:
+
+    ```dart
+
+    import ''dart:convert'';
+
+    final credentials = base64Encode(utf8.encode(''$username:$password''));
+
+    headers[''Authorization''] = ''Basic $credentials'';
+
+    ```
+
+
+    ## Authorization Roles
+
+    | Role | Description | Access Level |
+
+    |------|-------------|--------------|
+
+    | **ADMIN** | University administrators | Full system access, org management |
+
+    | **STUDENT** | Regular students | View activities, register, scan QR |
+
+    | **PRESIDENT** | Students with org leadership | Create/manage org activities
+    |
+
+
+    ## Common Response Codes
+
+    | Code | Description |
+
+    |------|-------------|
+
+    | 200 | Success |
+
+    | 201 | Created |
+
+    | 400 | Validation error |
+
+    | 401 | Authentication required |
+
+    | 403 | Insufficient permissions |
+
+    | 404 | Resource not found |
+
+    | 409 | Conflict (duplicate) |
+
+
+    ## Date/Time Format
+
+    - All datetime: ISO 8601 (`YYYY-MM-DDTHH:mm:ss`)
+
+    - All dates: `YYYY-MM-DD`
+
+    - Timezone: UTC
+
+
+    ## Pagination
+
+    Use query parameters:
+
+    - `skip`: Number of records to skip (default: 0)
+
+    - `limit`: Max records to return (default: 20, max: 100)
+
+    '
+  version: 0.1.0
+paths:
+  /api/auth/me:
+    get:
+      tags:
+      - Authentication
+      summary: Test
+      operationId: test_api_auth_me_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '400': &id001
+          description: Validation Error - Invalid request data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Invalid field value
+        '401': &id002
+          description: Unauthorized - Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Not authenticated
+        '403': &id003
+          description: Forbidden - Insufficient permissions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Admin access required
+        '404': &id004
+          description: Not Found - Resource does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Resource not found
+        '409': &id005
+          description: Conflict - Resource already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Resource already exists
+      security:
+      - HTTPBasic: []
+  /api/auth/register:
+    post:
+      tags:
+      - Authentication
+      summary: Register a new student account
+      description: Register a new student user.
+      operationId: register_api_auth_register_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+      security:
+      - basicAuth: []
+  /api/auth/register/admin:
+    post:
+      tags:
+      - Authentication
+      summary: Register a new admin account
+      description: Register a new admin user.
+      operationId: register_admin_user_api_auth_register_admin_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterAdminRequest'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+      security:
+      - basicAuth: []
+  /api/admin/organizations:
+    get:
+      tags:
+      - Admin
+      summary: Get all organizations
+      description: 'Get a list of all organizations.
+
+        Only admins can perform this action.'
+      operationId: get_organizations_api_admin_organizations_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/OrganizationResponse'
+                type: array
+                title: Response Get Organizations Api Admin Organizations Get
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+      security:
+      - HTTPBasic: []
+    post:
+      tags:
+      - Admin
+      summary: Create a new organization
+      description: 'Create a new organization.
+
+        Only admins can perform this action.'
+      operationId: create_new_org_api_admin_organizations_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationCreate'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+      security:
+      - HTTPBasic: []
+  /api/admin/organizations/{org_id}/president:
+    post:
+      tags:
+      - Admin
+      summary: Assign a president to an organization
+      description: 'Assign a student as the president of an organization.
+
+        Only admins can perform this action.'
+      operationId: assign_org_president_api_admin_organizations__org_id__president_post
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: org_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Org Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AssignPresidentRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationRoleResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+    get:
+      tags:
+      - Admin
+      summary: Get president information for an organization
+      description: 'Get detailed president information for an organization.
+
+
+        Returns the president''s role details, student profile, and user information.
+
+        Only admins who created the organization can access this endpoint.'
+      operationId: get_org_president_api_admin_organizations__org_id__president_get
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: org_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Org Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresidentInfoResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/:
+    get:
+      tags:
+      - Activities
+      summary: List Activities
+      description: 'List activities with pagination and filtering.
+
+
+        **Permission**: Any authenticated user
+
+
+        Defaults to showing PUBLISHED activities.'
+      operationId: list_activities_api_activities__get
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: skip
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          description: Number of records to skip
+          default: 0
+          title: Skip
+        description: Number of records to skip
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          maximum: 100
+          minimum: 1
+          description: Max number of records to return
+          default: 20
+          title: Limit
+        description: Max number of records to return
+      - name: status
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/ActivityStatus'
+          description: Filter by activity status
+          default: PUBLISHED
+        description: Filter by activity status
+      - name: org_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: Filter by organization ID
+          title: Org Id
+        description: Filter by organization ID
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ActivityResponse'
+                title: Response List Activities Api Activities  Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+    post:
+      tags:
+      - Activities
+      summary: Create Activity
+      description: 'Create a new activity in DRAFT status.
+
+
+        **Permission**: President or Admin
+
+
+        Creates the activity container without sessions. Sessions must be added separately.'
+      operationId: create_activity_api_activities__post
+      security:
+      - HTTPBasic: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActivityCreateRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}/sessions:
+    post:
+      tags:
+      - Activities
+      summary: Add Session
+      description: 'Add a session (specific date) to an activity.
+
+
+        **Permission**: President or Admin (creator of activity)
+
+
+        **Validation**:
+
+        - Session date must be within activity''s start/end range
+
+        - Cannot add duplicate sessions on the same date'
+      operationId: add_session_api_activities__activity_id__sessions_post
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActivitySessionCreateRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivitySessionResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}/stamp-rules:
+    post:
+      tags:
+      - Activities
+      summary: Add Stamp Rule
+      description: 'Add a stamp rule to an activity.
+
+
+        **Permission**: President or Admin (creator of activity)
+
+
+        Stamp rules define how students earn stamps (e.g., attend 2 out of 3 sessions).
+
+
+        **Rule Types**:
+
+        - `SESSION_RANGE`: Student must attend X sessions within a range (requires
+        from/to/required_sessions)
+
+        - `ALL_SESSIONS`: Student must attend all sessions
+
+        - `PER_SESSION`: One stamp per session attended
+
+        - `MANUAL`: President manually issues stamps'
+      operationId: add_stamp_rule_api_activities__activity_id__stamp_rules_post
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StampRuleCreateRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StampRuleResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}/publish:
+    patch:
+      tags:
+      - Activities
+      summary: Publish Activity
+      description: 'Publish an activity, making it visible to students.
+
+
+        **Permission**: President or Admin (creator of activity)
+
+
+        **Validation**:
+
+        - Activity must be in DRAFT status
+
+        - Activity must have at least one session
+
+
+        Once published, the activity becomes visible for student registration.'
+      operationId: publish_activity_api_activities__activity_id__publish_patch
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}:
+    get:
+      tags:
+      - Activities
+      summary: Get Activity
+      description: 'Get activity details with sessions and stamp rules.
+
+
+        **Permission**: Any authenticated user
+
+
+        Returns complete activity information including all sessions and configured
+        stamp rules.'
+      operationId: get_activity_api_activities__activity_id__get
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityDetailResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}/register:
+    post:
+      tags:
+      - Activities
+      summary: Register for an activity
+      description: 'Register the current student for an activity.
+
+
+        **Permission**: Student only
+
+
+        **Business Rules**:
+
+        - Activity must be PUBLISHED
+
+        - Registration window must be open
+
+        - Student cannot re-register after withdrawal
+
+        - If activity is full and has waitlist, student is added to waitlist
+
+
+        **Returns**:
+
+        - `is_registered=True`: Student got a spot
+
+        - `is_registered=False`: Student added to waitlist'
+      operationId: register_for_activity_api_activities__activity_id__register_post
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationResultResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}/withdraw:
+    post:
+      tags:
+      - Activities
+      summary: Withdraw from an activity
+      description: 'Withdraw the current student''s registration from an activity.
+
+
+        **Permission**: Student only
+
+
+        **Business Rules**:
+
+        - Must have an active registration (REGISTERED status)
+
+        - Cannot re-register after withdrawal
+
+        - If waitlist exists, next person will be automatically promoted'
+      operationId: withdraw_from_activity_api_activities__activity_id__withdraw_post
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WithdrawResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}/registrations:
+    get:
+      tags:
+      - Activities
+      summary: List activity registrations
+      description: 'List all registrations and waitlist entries for an activity.
+
+
+        **Permission**: President or Admin (activity owner)
+
+
+        Returns registration details including student information,
+
+        counts, and available spots.'
+      operationId: list_activity_registrations_api_activities__activity_id__registrations_get
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      - name: status
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - $ref: '#/components/schemas/RegistrationStatus'
+          - type: 'null'
+          description: Filter by registration status
+          title: Status
+        description: Filter by registration status
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityRegistrationsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/activities/{activity_id}/participants:
+    get:
+      tags:
+      - Activities
+      summary: View activity participants (public)
+      description: |
+        Get public participant list for an activity.
+
+        **Permission**: Any authenticated user (students, presidents, admins)
+
+        This is the student-facing view of who's attending an activity.
+        Returns minimal data for privacy:
+        - Participant names and departments only
+        - Waitlist with positions (ordered by join time for FIFO transparency)
+
+        **Note**: This is different from the president's `/registrations` endpoint:
+        - No sensitive data (student IDs, timestamps, withdrawn students)
+        - Accessible by ALL authenticated users, not just activity owners
+
+        **Use case**: Students want to see "who's attending" before deciding to register.
+      operationId: get_activity_participants_api_activities__activity_id__participants_get
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+          description: The ID of the activity to view participants for
+          example: 9
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityParticipantsResponse'
+              example:
+                activity_id: 9
+                activity_title: "Winter Coding Bootcamp"
+                max_participants: 50
+                participants:
+                  - student_name: "John Doe"
+                    student_department: "CST"
+                  - student_name: "Jane Smith"
+                    student_department: "EE"
+                participant_count: 2
+                waitlist_enabled: true
+                waitlist: []
+                waitlist_count: 0
+                available_spots: 48
+                is_full: false
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '404': *id004
+  /api/activities/{activity_id}/registrations/{student_id}/cancel:
+    post:
+      tags:
+      - Activities
+      summary: Cancel a student's registration
+      description: 'Cancel a student''s registration (by president/admin).
+
+
+        **Permission**: President or Admin (activity owner)
+
+
+        **Business Rules**:
+
+        - Student must have an active registration
+
+        - Reason is required
+
+        - If waitlist exists, next person will be automatically promoted'
+      operationId: cancel_student_registration_api_activities__activity_id__registrations__student_id__cancel_post
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: activity_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Activity Id
+      - name: student_id
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Student Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelRegistrationRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelRegistrationResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/attendance/sessions/{session_id}/windows:
+    post:
+      tags:
+      - Attendance
+      summary: Create Attendance Window
+      description: "Create an attendance window for a session.\n\n**Permission**:\
+        \ President or Admin\n\n**Modes**:\n1. **Scheduled**: Provide `opens_at` and\
+        \ `closes_at`\n2. **Live**: Set `is_live=true` and provide `duration_minutes`\
+        \ (creates window starting now)\n\n**Example (Live)**:\n```json\n{\n  \"is_live\"\
+        : true,\n  \"duration_minutes\": 10\n}\n```\n\n**Example (Scheduled)**:\n\
+        ```json\n{\n  \"opens_at\": \"2025-01-20T09:00:00\",\n  \"closes_at\": \"\
+        2025-01-20T09:30:00\",\n  \"is_live\": false\n}\n```"
+      operationId: create_attendance_window_api_attendance_sessions__session_id__windows_post
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Session Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttendanceWindowCreateRequest'
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttendanceWindowResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+    get:
+      tags:
+      - Attendance
+      summary: Get Session Windows
+      description: 'Get all attendance windows for a session.
+
+
+        **Permission**: President or Admin
+
+
+        Useful for viewing the QR windows configured for a session.'
+      operationId: get_session_windows_api_attendance_sessions__session_id__windows_get
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Session Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AttendanceWindowResponse'
+                title: Response Get Session Windows Api Attendance Sessions  Session
+                  Id  Windows Get
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/attendance/scan:
+    post:
+      tags:
+      - Attendance
+      summary: Scan Qr Code
+      description: 'Scan a QR code to record attendance.
+
+
+        **Permission**: Student only
+
+
+        **Validation**:
+
+        - QR token must be valid
+
+        - Window must be active
+
+        - Current time must be within window''s time range
+
+        - Student must not have already scanned this window (anti-cheat)
+
+
+        **Returns**:
+
+        - Success message if scan is valid
+
+        - Error message if scan is invalid (with reason)'
+      operationId: scan_qr_code_api_attendance_scan_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QRScanRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QRScanResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+      security:
+      - HTTPBasic: []
+  /api/attendance/windows/{window_id}/deactivate:
+    patch:
+      tags:
+      - Attendance
+      summary: Deactivate Window
+      description: 'Deactivate an attendance window.
+
+
+        **Permission**: President or Admin
+
+
+        Prevents further scans for this window. Useful if the window was created by
+        mistake
+
+        or needs to be closed early.'
+      operationId: deactivate_window_api_attendance_windows__window_id__deactivate_patch
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: window_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Window Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttendanceWindowResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /api/me/registrations:
+    get:
+      tags:
+      - Student (Me)
+      summary: Get my registrations and waitlist entries
+      description: 'Get the current student''s registrations and waitlist entries.
+
+
+        **Permission**: Student only
+
+
+        Returns:
+
+        - **registrations**: List of activity registrations (confirmed)
+
+        - **waitlist_entries**: List of waitlist positions (pending)
+
+        - **total_registered**: Count of active registrations
+
+        - **total_waitlisted**: Count of waitlist entries'
+      operationId: get_my_registrations_api_me_registrations_get
+      security:
+      - HTTPBasic: []
+      parameters:
+      - name: include_withdrawn
+        in: query
+        required: false
+        schema:
+          type: boolean
+          description: Include withdrawn and cancelled registrations
+          default: false
+          title: Include Withdrawn
+        description: Include withdrawn and cancelled registrations
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MyRegistrationsResponse'
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+  /:
+    get:
+      summary: Root
+      description: Root endpoint - health check.
+      operationId: root__get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '400': *id001
+        '401': *id002
+        '403': *id003
+        '404': *id004
+        '409': *id005
+      security:
+      - basicAuth: []
+components:
+  schemas:
+    ActivityCreateRequest:
+      properties:
+        org_id:
+          type: integer
+          title: Org Id
+          description: Organization ID creating this activity
+        title:
+          type: string
+          maxLength: 255
+          minLength: 3
+          title: Title
+          description: Activity title
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+          description: Activity description
+        location:
+          anyOf:
+          - type: string
+            maxLength: 500
+          - type: 'null'
+          title: Location
+          description: Activity location
+        category:
+          anyOf:
+          - type: string
+            maxLength: 100
+          - type: 'null'
+          title: Category
+          description: Category (e.g., Technology, Business)
+        type:
+          $ref: '#/components/schemas/ActivityType'
+          description: Activity type
+        max_participants:
+          anyOf:
+          - type: integer
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Max Participants
+          description: Max participants (NULL = unlimited)
+        has_waitlist:
+          type: boolean
+          title: Has Waitlist
+          description: Enable waitlist feature
+          default: false
+        waitlist_max:
+          anyOf:
+          - type: integer
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Waitlist Max
+          description: Max waitlist size (NULL = unlimited)
+        registration_open:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Registration Open
+          description: Registration opens at
+        registration_close:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Registration Close
+          description: Registration closes at
+        start_date:
+          type: string
+          format: date-time
+          title: Start Date
+          description: Start date and time of activity
+        end_date:
+          type: string
+          format: date-time
+          title: End Date
+          description: End date and time of activity
+      type: object
+      required:
+      - org_id
+      - title
+      - type
+      - start_date
+      - end_date
+      title: ActivityCreateRequest
+      description: Create a new activity in DRAFT status.
+      example:
+        category: Technology
+        description: A 4-day intensive workshop on modern web development
+        end_date: '2025-01-23T17:00:00'
+        has_waitlist: true
+        location: Engineering Building, Room 301
+        max_participants: 50
+        org_id: 123
+        registration_close: '2025-01-15T23:59:59'
+        registration_open: '2025-01-01T00:00:00'
+        start_date: '2025-01-20T09:00:00'
+        title: Winter Coding Bootcamp
+        type: WORKSHOP
+        waitlist_max: 20
+    ActivityDetailResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Activity ID
+        org_id:
+          type: integer
+          title: Org Id
+          description: Organization ID
+        created_by:
+          type: string
+          title: Created By
+          description: Creator user ID
+        title:
+          type: string
+          title: Title
+          description: Activity title
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+          description: Activity description
+        location:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Location
+          description: Location
+        category:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Category
+          description: Category
+        type:
+          $ref: '#/components/schemas/ActivityType'
+          description: Activity type
+        max_participants:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Max Participants
+          description: Max participants
+        has_waitlist:
+          type: boolean
+          title: Has Waitlist
+          description: Waitlist enabled
+        waitlist_max:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Waitlist Max
+          description: Max waitlist size
+        registration_open:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Registration Open
+          description: Registration opens at
+        registration_close:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Registration Close
+          description: Registration closes at
+        start_date:
+          type: string
+          format: date-time
+          title: Start Date
+          description: Start date
+        end_date:
+          type: string
+          format: date-time
+          title: End Date
+          description: End date
+        status:
+          $ref: '#/components/schemas/ActivityStatus'
+          description: Activity status
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Creation timestamp
+        updated_at:
+          type: string
+          format: date-time
+          title: Updated At
+          description: Last update timestamp
+        published_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Published At
+          description: Publication timestamp
+        sessions:
+          items:
+            $ref: '#/components/schemas/ActivitySessionResponse'
+          type: array
+          title: Sessions
+          description: Activity sessions
+        stamp_rules:
+          items:
+            $ref: '#/components/schemas/StampRuleResponse'
+          type: array
+          title: Stamp Rules
+          description: Stamp rules
+      type: object
+      required:
+      - id
+      - org_id
+      - created_by
+      - title
+      - type
+      - has_waitlist
+      - start_date
+      - end_date
+      - status
+      - created_at
+      - updated_at
+      title: ActivityDetailResponse
+      description: Detailed activity response including sessions and rules.
+    ActivityRegistrationInfo:
+      properties:
+        id:
+          type: integer
+          title: Id
+        student_id:
+          type: integer
+          title: Student Id
+        student_name:
+          type: string
+          title: Student Name
+        student_university_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Student University Id
+        student_department:
+          type: string
+          title: Student Department
+        status:
+          $ref: '#/components/schemas/RegistrationStatus'
+        registered_at:
+          type: string
+          format: date-time
+          title: Registered At
+        withdrawn_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Withdrawn At
+        cancelled_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Cancelled At
+        cancellation_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cancellation Reason
+      type: object
+      required:
+      - id
+      - student_id
+      - student_name
+      - student_university_id
+      - student_department
+      - status
+      - registered_at
+      title: ActivityRegistrationInfo
+      description: Registration info with student details for president/admin view.
+    ActivityRegistrationsResponse:
+      properties:
+        activity_id:
+          type: integer
+          title: Activity Id
+        activity_title:
+          type: string
+          title: Activity Title
+        max_participants:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Max Participants
+        has_waitlist:
+          type: boolean
+          title: Has Waitlist
+        waitlist_max:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Waitlist Max
+        registrations:
+          items:
+            $ref: '#/components/schemas/ActivityRegistrationInfo'
+          type: array
+          title: Registrations
+        waitlist_entries:
+          items:
+            $ref: '#/components/schemas/ActivityWaitlistInfo'
+          type: array
+          title: Waitlist Entries
+        registered_count:
+          type: integer
+          title: Registered Count
+          default: 0
+        withdrawn_count:
+          type: integer
+          title: Withdrawn Count
+          default: 0
+        cancelled_count:
+          type: integer
+          title: Cancelled Count
+          default: 0
+        waitlist_count:
+          type: integer
+          title: Waitlist Count
+          default: 0
+        available_spots:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Available Spots
+      type: object
+      required:
+      - activity_id
+      - activity_title
+      - has_waitlist
+      title: ActivityRegistrationsResponse
+      description: 'Response for GET /activities/{id}/registrations (president/admin
+        view).
+
+        Lists all registrations and waitlist entries for an activity.'
+    PublicParticipantInfo:
+      properties:
+        student_name:
+          type: string
+          title: Student Name
+          description: Participant's name
+        student_department:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Student Department
+          description: Department (optional)
+      type: object
+      required:
+      - student_name
+      title: PublicParticipantInfo
+      description: |
+        Public info about a participant (minimal, privacy-conscious).
+
+        Does NOT include:
+        - student_university_id (sensitive)
+        - phone/email (sensitive)
+        - registration timestamps (not needed for public view)
+    PublicWaitlistEntry:
+      properties:
+        position:
+          type: integer
+          title: Position
+          description: Position in waitlist (1 = first, based on FIFO order)
+        student_name:
+          type: string
+          title: Student Name
+          description: Student's name
+        student_department:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Student Department
+          description: Department (optional)
+      type: object
+      required:
+      - position
+      - student_name
+      title: PublicWaitlistEntry
+      description: |
+        Public info about a waitlist entry (for transparency during testing).
+
+        Shows position so students can see the queue order.
+        Position is calculated from FIFO order (joined_at timestamp), not stored position.
+    ActivityParticipantsResponse:
+      properties:
+        activity_id:
+          type: integer
+          title: Activity Id
+        activity_title:
+          type: string
+          title: Activity Title
+        max_participants:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Max Participants
+        participants:
+          items:
+            $ref: '#/components/schemas/PublicParticipantInfo'
+          type: array
+          title: Participants
+          description: List of confirmed participants (names + department only)
+        participant_count:
+          type: integer
+          title: Participant Count
+          description: Number of confirmed participants
+          default: 0
+        waitlist_enabled:
+          type: boolean
+          title: Waitlist Enabled
+          description: Whether activity has waitlist
+          default: false
+        waitlist:
+          items:
+            $ref: '#/components/schemas/PublicWaitlistEntry'
+          type: array
+          title: Waitlist
+          description: Waitlist entries with positions (for transparency)
+        waitlist_count:
+          type: integer
+          title: Waitlist Count
+          description: Number of students on waitlist
+          default: 0
+        available_spots:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Available Spots
+          description: Remaining spots (None if unlimited)
+        is_full:
+          type: boolean
+          title: Is Full
+          description: Whether activity is at capacity
+          default: false
+      type: object
+      required:
+      - activity_id
+      - activity_title
+      title: ActivityParticipantsResponse
+      description: |
+        Public-facing participants list for any authenticated user.
+
+        This endpoint is accessible by ANY logged-in student (not just presidents).
+        Returns minimal data for privacy while maintaining transparency.
+
+        Use case: Students want to see "who's attending" before deciding to register.
+    ActivityResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Activity ID
+        org_id:
+          type: integer
+          title: Org Id
+          description: Organization ID
+        created_by:
+          type: string
+          title: Created By
+          description: Creator user ID
+        title:
+          type: string
+          title: Title
+          description: Activity title
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+          description: Activity description
+        location:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Location
+          description: Location
+        category:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Category
+          description: Category
+        type:
+          $ref: '#/components/schemas/ActivityType'
+          description: Activity type
+        max_participants:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Max Participants
+          description: Max participants
+        has_waitlist:
+          type: boolean
+          title: Has Waitlist
+          description: Waitlist enabled
+        waitlist_max:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Waitlist Max
+          description: Max waitlist size
+        registration_open:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Registration Open
+          description: Registration opens at
+        registration_close:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Registration Close
+          description: Registration closes at
+        start_date:
+          type: string
+          format: date-time
+          title: Start Date
+          description: Start date
+        end_date:
+          type: string
+          format: date-time
+          title: End Date
+          description: End date
+        status:
+          $ref: '#/components/schemas/ActivityStatus'
+          description: Activity status
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Creation timestamp
+        updated_at:
+          type: string
+          format: date-time
+          title: Updated At
+          description: Last update timestamp
+        published_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Published At
+          description: Publication timestamp
+      type: object
+      required:
+      - id
+      - org_id
+      - created_by
+      - title
+      - type
+      - has_waitlist
+      - start_date
+      - end_date
+      - status
+      - created_at
+      - updated_at
+      title: ActivityResponse
+      description: Response for an activity.
+    ActivitySessionCreateRequest:
+      properties:
+        session_date:
+          type: string
+          format: date
+          title: Session Date
+          description: The date this session occurs
+        total_windows:
+          type: integer
+          minimum: 1.0
+          title: Total Windows
+          description: Required QR check-ins for this session
+          default: 1
+      type: object
+      required:
+      - session_date
+      title: ActivitySessionCreateRequest
+      description: Add a session (specific date) to an activity.
+      example:
+        session_date: '2025-01-20'
+        total_windows: 2
+    ActivitySessionResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Session UUID
+        activity_id:
+          type: integer
+          title: Activity Id
+          description: Parent activity ID
+        session_number:
+          type: integer
+          title: Session Number
+          description: Sequential session number
+        session_date:
+          type: string
+          format: date
+          title: Session Date
+          description: Date of this session
+        total_windows:
+          type: integer
+          title: Total Windows
+          description: Required QR windows
+        status:
+          type: string
+          title: Status
+          description: Session status
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Creation timestamp
+      type: object
+      required:
+      - id
+      - activity_id
+      - session_number
+      - session_date
+      - total_windows
+      - status
+      - created_at
+      title: ActivitySessionResponse
+      description: Response for a single activity session.
+    ActivityStatus:
+      type: string
+      enum:
+      - DRAFT
+      - PUBLISHED
+      - ACTIVE
+      - COMPLETED
+      - ARCHIVED
+      - CANCELLED
+      title: ActivityStatus
+      description: Activity lifecycle status.
+    ActivityType:
+      type: string
+      enum:
+      - GENERAL
+      - COMPETITION
+      - WORKSHOP
+      - SEMINAR
+      - VOLUNTEER
+      title: ActivityType
+      description: Types of activities.
+    ActivityWaitlistInfo:
+      properties:
+        id:
+          type: integer
+          title: Id
+        student_id:
+          type: integer
+          title: Student Id
+        student_name:
+          type: string
+          title: Student Name
+        student_university_id:
+          type: string
+          title: Student University Id
+        student_department:
+          type: string
+          title: Student Department
+        position:
+          type: integer
+          title: Position
+        status:
+          $ref: '#/components/schemas/WaitlistStatus'
+        joined_at:
+          type: string
+          format: date-time
+          title: Joined At
+      type: object
+      required:
+      - id
+      - student_id
+      - student_name
+      - student_university_id
+      - student_department
+      - position
+      - status
+      - joined_at
+      title: ActivityWaitlistInfo
+      description: Waitlist info with student details for president/admin view.
+    AssignPresidentRequest:
+      properties:
+        student_user_id:
+          type: string
+          title: Student User Id
+          description: UUID of the student user to assign as president
+      type: object
+      required:
+      - student_user_id
+      title: AssignPresidentRequest
+    AttendanceWindowCreateRequest:
+      properties:
+        opens_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Opens At
+          description: When window opens (leave empty for 'now')
+        closes_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Closes At
+          description: When window closes
+        is_live:
+          type: boolean
+          title: Is Live
+          description: Create window starting now
+          default: false
+        duration_minutes:
+          anyOf:
+          - type: integer
+            maximum: 60.0
+            minimum: 1.0
+          - type: 'null'
+          title: Duration Minutes
+          description: Duration in minutes (for live windows)
+      type: object
+      title: AttendanceWindowCreateRequest
+      description: 'Create an attendance window for a session.
+
+        Supports both pre-scheduled and live/ad-hoc creation.'
+      examples:
+      - description: Scheduled window
+        value:
+          closes_at: '2025-01-20T09:30:00'
+          is_live: false
+          opens_at: '2025-01-20T09:00:00'
+      - description: Live window (create now, 10 min duration)
+        value:
+          duration_minutes: 10
+          is_live: true
+    AttendanceWindowResponse:
+      properties:
+        id:
+          type: string
+          title: Id
+          description: Window UUID
+        session_id:
+          type: string
+          title: Session Id
+          description: Parent session ID
+        window_number:
+          type: integer
+          title: Window Number
+          description: Window number within session
+        qr_token:
+          type: string
+          title: Qr Token
+          description: QR token for scanning
+        opens_at:
+          type: string
+          format: date-time
+          title: Opens At
+          description: Window opens at
+        closes_at:
+          type: string
+          format: date-time
+          title: Closes At
+          description: Window closes at
+        is_active:
+          type: boolean
+          title: Is Active
+          description: Whether window is active
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Creation timestamp
+      type: object
+      required:
+      - id
+      - session_id
+      - window_number
+      - qr_token
+      - opens_at
+      - closes_at
+      - is_active
+      - created_at
+      title: AttendanceWindowResponse
+      description: Response for an attendance window.
+    CancelRegistrationRequest:
+      properties:
+        reason:
+          type: string
+          maxLength: 500
+          minLength: 5
+          title: Reason
+          description: Reason for cancellation (required)
+      type: object
+      required:
+      - reason
+      title: CancelRegistrationRequest
+      description: Request body for president/admin to cancel a registration.
+    CancelRegistrationResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          default: true
+        message:
+          type: string
+          title: Message
+        registration_id:
+          type: integer
+          title: Registration Id
+        student_id:
+          type: integer
+          title: Student Id
+        cancelled_by:
+          type: string
+          title: Cancelled By
+        reason:
+          type: string
+          title: Reason
+      type: object
+      required:
+      - message
+      - registration_id
+      - student_id
+      - cancelled_by
+      - reason
+      title: CancelRegistrationResponse
+      description: Response after president/admin cancels a registration.
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: '#/components/schemas/ValidationError'
+          type: array
+          title: Detail
+      type: object
+      title: HTTPValidationError
+    MessageResponse:
+      properties:
+        message:
+          type: string
+          title: Message
+          description: Response message
+      type: object
+      required:
+      - message
+      title: MessageResponse
+      description: Generic message response.
+      example:
+        message: Registration successful! Please login.
+    MyRegistrationsResponse:
+      properties:
+        registrations:
+          items:
+            $ref: '#/components/schemas/RegistrationResponse'
+          type: array
+          title: Registrations
+          description: Confirmed registrations (REGISTERED status)
+        waitlist_entries:
+          items:
+            $ref: '#/components/schemas/WaitlistPositionResponse'
+          type: array
+          title: Waitlist Entries
+          description: Pending waitlist entries (WAITING status)
+        total_registered:
+          type: integer
+          title: Total Registered
+          default: 0
+        total_waitlisted:
+          type: integer
+          title: Total Waitlisted
+          default: 0
+      type: object
+      title: MyRegistrationsResponse
+      description: 'Response for /me/registrations endpoint.
+
+        Contains both confirmed registrations and waitlist entries.'
+    OrgRole:
+      type: string
+      enum:
+      - PRESIDENT
+      - VICE_PRESIDENT
+      - MEMBER
+      title: OrgRole
+      description: Organization role types.
+    OrganizationCreate:
+      properties:
+        name:
+          type: string
+          maxLength: 64
+          minLength: 3
+          title: Name
+          description: Name of the organization
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+          description: Description of the organization
+      type: object
+      required:
+      - name
+      title: OrganizationCreate
+    OrganizationResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+        name:
+          type: string
+          title: Name
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+        is_active:
+          type: boolean
+          title: Is Active
+        created_by:
+          type: string
+          title: Created By
+      type: object
+      required:
+      - id
+      - name
+      - description
+      - is_active
+      - created_by
+      title: OrganizationResponse
+    OrganizationRoleResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+        student_id:
+          type: integer
+          title: Student Id
+        org_id:
+          type: integer
+          title: Org Id
+        role:
+          $ref: '#/components/schemas/OrgRole'
+        is_active:
+          type: boolean
+          title: Is Active
+      type: object
+      required:
+      - id
+      - student_id
+      - org_id
+      - role
+      - is_active
+      title: OrganizationRoleResponse
+    PresidentInfoResponse:
+      properties:
+        role_id:
+          type: integer
+          title: Role Id
+        assigned_at:
+          type: string
+          title: Assigned At
+        is_active:
+          type: boolean
+          title: Is Active
+        student_id:
+          type: string
+          title: Student Id
+        department:
+          type: string
+          title: Department
+        year:
+          type: integer
+          title: Year
+        phone:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Phone
+        user_id:
+          type: string
+          title: User Id
+        name:
+          type: string
+          title: Name
+        email:
+          type: string
+          title: Email
+      type: object
+      required:
+      - role_id
+      - assigned_at
+      - is_active
+      - student_id
+      - department
+      - year
+      - user_id
+      - name
+      - email
+      title: PresidentInfoResponse
+      description: Response schema for organization president information.
+    QRScanRequest:
+      properties:
+        qr_token:
+          type: string
+          minLength: 1
+          title: Qr Token
+          description: The QR code token
+      type: object
+      required:
+      - qr_token
+      title: QRScanRequest
+      description: Student scans a QR code to mark attendance.
+      example:
+        qr_token: abc123xyz789
+    QRScanResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          description: Whether scan was successful
+        message:
+          type: string
+          title: Message
+          description: Human-readable message
+        attendance_check_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Attendance Check Id
+          description: Attendance check record ID if successful
+        session_number:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Session Number
+          description: Which session this was for
+        window_number:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Window Number
+          description: Which window within the session
+      type: object
+      required:
+      - success
+      - message
+      title: QRScanResponse
+      description: Response after a student scans a QR code.
+      examples:
+      - description: Successful scan
+        value:
+          attendance_check_id: check_123
+          message: Attendance recorded successfully!
+          session_number: 1
+          success: true
+          window_number: 2
+      - description: Failed scan (already scanned)
+        value:
+          message: You have already scanned this QR code.
+          session_number: 1
+          success: false
+          window_number: 2
+    RegisterAdminRequest:
+      properties:
+        email:
+          type: string
+          format: email
+          title: Email
+          description: Admin email address
+        password:
+          type: string
+          maxLength: 100
+          minLength: 8
+          title: Password
+          description: Password (min 8 characters)
+        name:
+          type: string
+          maxLength: 255
+          minLength: 2
+          title: Name
+          description: Full name
+      type: object
+      required:
+      - email
+      - password
+      - name
+      title: RegisterAdminRequest
+      description: Request schema for admin registration.
+    RegisterRequest:
+      properties:
+        email:
+          type: string
+          format: email
+          title: Email
+          description: University email address
+        password:
+          type: string
+          maxLength: 100
+          minLength: 8
+          title: Password
+          description: Password (min 8 characters)
+        name:
+          type: string
+          maxLength: 255
+          minLength: 2
+          title: Name
+          description: Full name
+        student_id:
+          type: string
+          maxLength: 50
+          minLength: 5
+          title: Student Id
+          description: University student ID
+        department:
+          type: string
+          maxLength: 255
+          minLength: 2
+          title: Department
+          description: Department name
+        year:
+          type: integer
+          maximum: 10.0
+          minimum: 1.0
+          title: Year
+          description: Current year (1-10)
+        phone:
+          type: string
+          maxLength: 20
+          title: Phone
+          description: Phone number is required
+      type: object
+      required:
+      - email
+      - password
+      - name
+      - student_id
+      - department
+      - year
+      - phone
+      title: RegisterRequest
+      description: Request schema for student registration.
+    RegistrationResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+        activity_id:
+          type: integer
+          title: Activity Id
+        student_id:
+          type: integer
+          title: Student Id
+        status:
+          $ref: '#/components/schemas/RegistrationStatus'
+        registered_at:
+          type: string
+          format: date-time
+          title: Registered At
+        withdrawn_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Withdrawn At
+        cancelled_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Cancelled At
+        cancellation_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Cancellation Reason
+        activity_title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Activity Title
+        activity_status:
+          anyOf:
+          - $ref: '#/components/schemas/ActivityStatus'
+          - type: 'null'
+        activity_start_date:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Activity Start Date
+        activity_end_date:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Activity End Date
+      type: object
+      required:
+      - id
+      - activity_id
+      - student_id
+      - status
+      - registered_at
+      title: RegistrationResponse
+      description: 'Response schema for a single registration.
+
+        Returned when a student registers or views their registration.'
+    RegistrationResultResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+        message:
+          type: string
+          title: Message
+        registration:
+          anyOf:
+          - $ref: '#/components/schemas/RegistrationResponse'
+          - type: 'null'
+        waitlist_entry:
+          anyOf:
+          - $ref: '#/components/schemas/WaitlistPositionResponse'
+          - type: 'null'
+        is_registered:
+          type: boolean
+          title: Is Registered
+          description: True if student got a spot, False if added to waitlist
+      type: object
+      required:
+      - success
+      - message
+      - is_registered
+      title: RegistrationResultResponse
+      description: 'Response after attempting to register.
+
+        Either registered successfully or added to waitlist.'
+    RegistrationStatus:
+      type: string
+      enum:
+      - REGISTERED
+      - WITHDRAWN
+      - CANCELLED
+      title: RegistrationStatus
+      description: Activity registration status.
+    StampRuleCreateRequest:
+      properties:
+        rule_type:
+          $ref: '#/components/schemas/StampRuleType'
+          description: Type of stamp rule
+        name:
+          type: string
+          maxLength: 255
+          minLength: 3
+          title: Name
+          description: Rule name (shown to students)
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+          description: Explanation of how to earn this stamp
+        required_sessions:
+          anyOf:
+          - type: integer
+            minimum: 1.0
+          - type: 'null'
+          title: Required Sessions
+          description: Number of sessions required (for SESSION_RANGE)
+        from_session_number:
+          anyOf:
+          - type: integer
+            minimum: 1.0
+          - type: 'null'
+          title: From Session Number
+          description: Start session (inclusive)
+        to_session_number:
+          anyOf:
+          - type: integer
+            minimum: 1.0
+          - type: 'null'
+          title: To Session Number
+          description: End session (inclusive)
+        dependent_on_rule_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Dependent On Rule Id
+          description: Rule ID that must be earned first (prerequisite)
+      type: object
+      required:
+      - rule_type
+      - name
+      title: StampRuleCreateRequest
+      description: 'Define a stamp rule for an activity.
+
+
+        📚 Rule Types Explained:
+
+        - SESSION_RANGE: Attend X sessions within a range (e.g., 2 out of sessions
+        1-3)
+
+        - ALL_SESSIONS: Must attend every session in the activity
+
+        - PER_SESSION: Earn one stamp per session attended
+
+        - MANUAL: President manually issues stamps'
+      example:
+        description: Attend both days of the first weekend
+        from_session_number: 1
+        name: Weekend 1 Completion
+        required_sessions: 2
+        rule_type: SESSION_RANGE
+        to_session_number: 2
+    StampRuleResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+          description: Rule UUID
+        activity_id:
+          type: integer
+          title: Activity Id
+          description: Parent activity ID
+        rule_type:
+          $ref: '#/components/schemas/StampRuleType'
+          description: Rule type
+        name:
+          type: string
+          title: Name
+          description: Rule name
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Description
+          description: Rule description
+        required_sessions:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Required Sessions
+          description: Required sessions count
+        from_session_number:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: From Session Number
+          description: Start session
+        to_session_number:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: To Session Number
+          description: End session
+        dependent_on_rule_id:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Dependent On Rule Id
+          description: Prerequisite rule ID
+        display_order:
+          type: integer
+          title: Display Order
+          description: Display order
+        created_at:
+          type: string
+          format: date-time
+          title: Created At
+          description: Creation timestamp
+      type: object
+      required:
+      - id
+      - activity_id
+      - rule_type
+      - name
+      - display_order
+      - created_at
+      title: StampRuleResponse
+      description: Response for a stamp rule.
+    StampRuleType:
+      type: string
+      enum:
+      - SESSION_RANGE
+      - ALL_SESSIONS
+      - PER_SESSION
+      - MANUAL
+      title: StampRuleType
+      description: Stamp rule issuance types.
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Location
+        msg:
+          type: string
+          title: Message
+        type:
+          type: string
+          title: Error Type
+      type: object
+      required:
+      - loc
+      - msg
+      - type
+      title: ValidationError
+    WaitlistPositionResponse:
+      properties:
+        id:
+          type: integer
+          title: Id
+        activity_id:
+          type: integer
+          title: Activity Id
+        student_id:
+          type: integer
+          title: Student Id
+        position:
+          type: integer
+          title: Position
+        status:
+          $ref: '#/components/schemas/WaitlistStatus'
+        joined_at:
+          type: string
+          format: date-time
+          title: Joined At
+        promoted_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Promoted At
+        activity_title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Activity Title
+        activity_status:
+          anyOf:
+          - $ref: '#/components/schemas/ActivityStatus'
+          - type: 'null'
+      type: object
+      required:
+      - id
+      - activity_id
+      - student_id
+      - position
+      - status
+      - joined_at
+      title: WaitlistPositionResponse
+      description: 'Response schema for a waitlist entry.
+
+        Returned when a student is added to waitlist or views their position.'
+    WaitlistStatus:
+      type: string
+      enum:
+      - WAITING
+      - PROMOTED
+      - EXPIRED
+      - CANCELLED
+      title: WaitlistStatus
+      description: Waitlist entry status.
+    WithdrawResponse:
+      properties:
+        success:
+          type: boolean
+          title: Success
+          default: true
+        message:
+          type: string
+          title: Message
+          default: Successfully withdrawn from activity
+        registration_id:
+          type: integer
+          title: Registration Id
+      type: object
+      required:
+      - registration_id
+      title: WithdrawResponse
+      description: Response after successful withdrawal.
+    ErrorResponse:
+      type: object
+      properties:
+        detail:
+          type: string
+          description: Error message
+      required:
+      - detail
+      example:
+        detail: Resource not found
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+      description: HTTP Basic Authentication. Provide username and password.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT Bearer Token (for future implementation)
+security:
+- basicAuth: []
