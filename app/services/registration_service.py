@@ -282,16 +282,16 @@ class RegistrationService:
                 "Withdrawal is only allowed for PUBLISHED activities."
             )
         
-        # 3. Validate withdrawal is at least 1 day before start date
+        # 3. Validate withdrawal is at least 1 hour before start date
         if activity.start_date:
             from datetime import timedelta
             now = datetime.now(timezone.utc)
-            withdrawal_deadline = activity.start_date - timedelta(days=1)
+            withdrawal_deadline = activity.start_date - timedelta(hours=1)
             
             if now >= ensure_timezone_aware(withdrawal_deadline):
                 raise ValidationError(
                     f"Withdrawal deadline has passed. "
-                    f"Withdrawals must be made at least 1 day before the activity starts "
+                    f"Withdrawals must be made at least 1 hour before the activity starts "
                     f"(deadline was {ensure_timezone_aware(withdrawal_deadline).strftime('%Y-%m-%d %H:%M')})."
                 )
         
