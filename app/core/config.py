@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: str = "*"  # Allow all origins in development. In production, set to specific domains.
     
     # Database
-    DATABASE_URL: str = "postgresql+asyncpg://user:password@localhost:5432/cams_db"
+    DATABASE_URL: str = "postgresql+asyncpg://chandra:unknown@localhost/chandra"
     
     # Redis Configuration
     REDIS_URL: str = "redis://localhost:6379"
