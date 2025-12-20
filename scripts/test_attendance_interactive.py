@@ -30,7 +30,7 @@ BASE_URL = "http://localhost:8000"
 API_BASE = f"{BASE_URL}/api"
 
 # Default credentials
-PRESIDENT_EMAIL = "bhj@g.com"
+PRESIDENT_EMAIL = "tusar@g.com"
 PRESIDENT_PASSWORD = "tusar123"
 DEFAULT_ORG_ID = 1
 
@@ -290,8 +290,7 @@ async def list_sessions(auth: JWTAuth, activity_id: int) -> list:
 async def create_activity(auth: JWTAuth, org_id: int, title: str) -> Optional[Dict[str, Any]]:
     """Create a test activity."""
     now = datetime.now(timezone.utc)
-    # Use today's date for start_date so live windows can work immediately
-    today = now.date()
+    # Use relative times so activity starts almost immediately
     payload = {
         "org_id": org_id,
         "title": title,
@@ -303,8 +302,8 @@ async def create_activity(auth: JWTAuth, org_id: int, title: str) -> Optional[Di
         "has_waitlist": False,
         "registration_open": (now - timedelta(days=1)).isoformat(),
         "registration_close": (now + timedelta(days=7)).isoformat(),
-        "start_date": datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc).isoformat(),
-        "end_date": datetime.combine(today + timedelta(days=1), datetime.min.time()).replace(tzinfo=timezone.utc).isoformat()
+        "start_date": (now + timedelta(minutes=1)).isoformat(),
+        "end_date": (now + timedelta(minutes=2)).isoformat()
     }
     
     try:
@@ -324,9 +323,10 @@ async def create_activity(auth: JWTAuth, org_id: int, title: str) -> Optional[Di
 
 async def create_session(auth: JWTAuth, activity_id: int, session_date: str) -> Optional[Dict[str, Any]]:
     """Create a session for an activity."""
-    # Combine session_date with time to create UTC datetime strings
-    start_datetime = f"{session_date}T09:00:00Z"
-    end_datetime = f"{session_date}T17:00:00Z"
+    # Use relative times so session starts almost immediately
+    now = datetime.now(timezone.utc)
+    start_datetime = (now + timedelta(minutes=1)).isoformat()
+    end_datetime = (now + timedelta(minutes=2)).isoformat()
     
     payload = {
         "session_date": session_date,
