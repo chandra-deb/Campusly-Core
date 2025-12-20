@@ -2,7 +2,7 @@
 Activity service - Business logic for activity creation and management.
 Handles draft creation, sessions, stamp rules, and publishing.
 """
-from datetime import datetime, date, timezone
+from datetime import datetime, date, timezone, timedelta
 from typing import Optional
 from uuid import uuid4
 from sqlmodel import select, col, func
@@ -148,6 +148,36 @@ class ActivityService:
                 f"A session already exists for {request.session_date}. "
                 f"Cannot add duplicate sessions on the same date."
             )
+        
+        # Validate registration_close is at least 1 day before the earliest session date
+        if activity.registration_close:
+            # Get all existing sessions to find the earliest session date
+            existing_sessions_stmt = select(ActivitySession).where(
+                ActivitySession.activity_id == activity_id
+            ).order_by(col(ActivitySession.session_date).asc())
+            existing_sessions_result = await session.exec(existing_sessions_stmt)
+            existing_sessions = existing_sessions_result.all()
+            
+            # Determine the earliest session date (including the new one being added)
+            earliest_session_date = request.session_date
+            
+            if existing_sessions:
+                earliest_existing_date = existing_sessions[0].session_date
+                if earliest_existing_date < request.session_date:
+                    earliest_session_date = earliest_existing_date
+            
+            # Validate registration_close date is at least 1 day before earliest session date
+            registration_close = ensure_timezone_aware(activity.registration_close)
+            registration_close_date = registration_close.date()
+            one_day_before_earliest = earliest_session_date - timedelta(days=1)
+            
+            if registration_close_date > one_day_before_earliest:
+                raise ValidationError(
+                    f"Registration must close at least 1 day before the first session date. "
+                    f"The earliest session is on {earliest_session_date}, "
+                    f"so registration must close on or before {one_day_before_earliest}. "
+                    f"Current registration_close is {registration_close_date}."
+                )
         
         # Calculate session number (next in sequence)
         stmt = select(ActivitySession).where(
