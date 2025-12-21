@@ -133,14 +133,23 @@ class RegistrationService:
                     "Please contact the organizers for more information."
                 )
         
-        # 5. Check if already on waitlist
-        existing_waitlist = await RegistrationService._get_existing_waitlist_entry(
-            session, activity_id, student_id
-        )
-        if existing_waitlist and existing_waitlist.status == WaitlistStatus.WAITING:
-            raise ConflictError(
-                f"You are already on the waitlist at position {existing_waitlist.position}."
+        # 5. Check if already on waitlist (only if waitlist is enabled)
+        # Since has_waitlist is set at creation and never changes, we can skip
+        # the query entirely if waitlist is disabled (no entries can exist).
+        if activity.has_waitlist:
+            existing_waitlist = await RegistrationService._get_existing_waitlist_entry(
+                session, activity_id, student_id
             )
+            if existing_waitlist:
+                if existing_waitlist.status == WaitlistStatus.WAITING:
+                    raise ConflictError(
+                        f"You are already on the waitlist at position {existing_waitlist.position}."
+                    )
+                if existing_waitlist.status == WaitlistStatus.CANCELLED:
+                    raise ValidationError(
+                        "You previously left the waitlist for this activity. "
+                        "Re-registration is not allowed."
+                    )
         
         # =====================================================================
         # PHASE 2: Capacity Check (WITH LOCK)
