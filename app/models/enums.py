@@ -91,34 +91,34 @@ class StampIssueType(str, Enum):
     MANUAL = "MANUAL"  # Manually by president
 
 
-class StudentRegistrationStatusForActivity(str, Enum):
+class UserRegistrationState(str, Enum):
     """
-    Calculated registration status for a student viewing an activity.
+    The student's personal registration state for an activity.
     
     📚 LEARNING NOTE:
-    This enum is NOT stored in the database - it's computed on-the-fly
-    based on multiple factors (activity state, registration records, 
-    waitlist entries, capacity, etc.).
+    This represents the USER's state, independent of activity timing.
+    The frontend uses this to determine the primary UI element.
     
-    Used to determine what UI action to show the student:
-    - PENDING → Registration being processed (show spinner)
-    - NOT_REGISTERED → "Register" button
-    - REGISTERED → "Withdraw" button
-    - WAITLISTED → "Leave Waitlist" button
-    - CAPACITY_FULL → "Join Waitlist" button
-    - WAITLIST_FULL → Disabled button ("No slots available")
-    - REGISTRATION_CLOSED → No action (deadline passed)
-    - ACTIVITY_ENDED → No action (activity is over)
-    - NOT_AVAILABLE → No action (activity not published)
-    - PREVIOUSLY_WITHDRAWN → No action (cannot re-register)
+    Note: There is no COMPLETED state. "Completed" is derived by frontend
+    when user_state == REGISTERED && activity_state == ACTIVITY_ENDED.
     """
-    PENDING = "PENDING"                         # Registration queued in Redis, being processed
-    NOT_REGISTERED = "NOT_REGISTERED"           # Seats available, can register
-    REGISTERED = "REGISTERED"                   # Student has active registration
-    WAITLISTED = "WAITLISTED"                   # Student is on waitlist (WAITING status)
-    CAPACITY_FULL = "CAPACITY_FULL"             # Seats full, but waitlist has space
-    WAITLIST_FULL = "WAITLIST_FULL"             # Seats full AND waitlist full
-    REGISTRATION_CLOSED = "REGISTRATION_CLOSED" # Registration deadline passed
+    NOT_REGISTERED = "NOT_REGISTERED"           # No registration or waitlist entry
+    REGISTERED = "REGISTERED"                   # Active registration exists
+    WAITLISTED = "WAITLISTED"                   # On waitlist (WAITING status)
+    PREVIOUSLY_WITHDRAWN = "PREVIOUSLY_WITHDRAWN"  # Withdrew, cannot re-register
+
+
+class ActivityRegistrationState(str, Enum):
+    """
+    The activity's registration period state.
+    
+    📚 LEARNING NOTE:
+    This represents the ACTIVITY's state for registration purposes.
+    Used for informational display (badges, secondary UI).
+    """
+    REGISTRATION_OPEN = "REGISTRATION_OPEN"     # Registration period is open
+    REGISTRATION_CLOSED = "REGISTRATION_CLOSED" # Registration period has ended
+    CAPACITY_FULL = "CAPACITY_FULL"             # No seats, but waitlist available
+    WAITLIST_FULL = "WAITLIST_FULL"             # No seats AND waitlist is full
     ACTIVITY_ENDED = "ACTIVITY_ENDED"           # Activity end_date has passed
-    NOT_AVAILABLE = "NOT_AVAILABLE"             # Activity not PUBLISHED/ACTIVE
-    PREVIOUSLY_WITHDRAWN = "PREVIOUSLY_WITHDRAWN"  # Student withdrew, cannot re-register
+    NOT_AVAILABLE = "NOT_AVAILABLE"             # Activity not published/active
