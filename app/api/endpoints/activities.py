@@ -36,6 +36,7 @@ from app.schemas.registration import (
     RegistrationResultResponse,
     RegistrationQueuedResponse,
     WithdrawResponse,
+    LeaveWaitlistResponse,
     MyRegistrationsResponse,
     ActivityRegistrationsResponse,
     CancelRegistrationRequest,
@@ -389,6 +390,34 @@ async def withdraw_from_activity(
     assert student.id is not None, "Student must have an ID"
     
     return await RegistrationService.withdraw_registration(
+        session=session,
+        activity_id=activity_id,
+        student_id=student.id
+    )
+
+
+@router.post(
+    "/{activity_id}/waitlist/leave",
+    response_model=LeaveWaitlistResponse,
+    summary="Leave the waitlist"
+)
+async def leave_waitlist(
+    activity_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Remove the current student from the waitlist.
+    
+    **Permission**: Student only
+    
+    **Business Rules**:
+    - Must be currently on the waitlist (WAITING status)
+    - Must be before the "Lockdown Time" (when waitlist expires)
+    """
+    assert student.id is not None, "Student must have an ID"
+    
+    return await RegistrationService.leave_waitlist(
         session=session,
         activity_id=activity_id,
         student_id=student.id
