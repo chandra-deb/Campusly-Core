@@ -485,8 +485,7 @@ class RegistrationService:
         Promote the next person from waitlist to registered.
         
         Uses FIFO ordering (joined_at ASC).
-        Includes lazy expiry check - if registration window closed,
-        expires all waiting entries instead of promoting.
+     
         
         Args:
             session: Database session
@@ -505,21 +504,6 @@ class RegistrationService:
         if not activity:
             return None
         
-        # Lazy expiry: if registration closed, expire all waiting entries
-        now = datetime.now(timezone.utc)
-        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
-            stmt = (
-                update(RegistrationWaitlist)
-                .where(
-                    RegistrationWaitlist.activity_id == activity_id,  # type: ignore[arg-type]
-                    RegistrationWaitlist.status == WaitlistStatus.WAITING  # type: ignore[arg-type]
-                )
-                .values(status=WaitlistStatus.EXPIRED)
-            )
-            await session.exec(stmt)  # type: ignore
-            if auto_commit:
-                await session.commit()
-            return None
         
         # Get first waiting entry (FIFO by joined_at)
         stmt = (
