@@ -3,7 +3,7 @@ Scheduler service - Background job scheduling and execution logic.
 
 Handles:
 - Scheduling waitlist expiration when activity is published
-- Executing waitlist expiration at registration_close time
+- Executing waitlist expiration 1 hour before activity starts
 - Re-scheduling pending expirations on server restart
 
 Design Decisions:
@@ -13,7 +13,7 @@ Design Decisions:
 - Idempotent expiration (safe to run multiple times)
 """
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from sqlmodel import select, update
@@ -43,36 +43,39 @@ def get_waitlist_expiration_job_id(activity_id: int) -> str:
 
 def schedule_waitlist_expiration(
     activity_id: int,
-    registration_close: datetime
+    activity_start: datetime
 ) -> Optional[str]:
     """
-    Schedule a job to expire waitlist entries when registration closes.
+    Schedule a job to expire waitlist entries 1 hour before activity starts.
     
     This is called when an activity is published. The job will run at
-    exactly registration_close time and mark all WAITING entries as EXPIRED.
+    (activity_start - 1 hour) and mark all WAITING entries as EXPIRED.
     
     Args:
         activity_id: The activity to schedule expiration for
-        registration_close: When the registration period ends (UTC)
+        activity_start: When the activity starts (UTC)
         
     Returns:
-        Job ID if scheduled, None if registration_close is in the past
+        Job ID if scheduled, None if trigger time is in the past
         
     Example:
         # In publish_activity():
-        schedule_waitlist_expiration(activity.id, activity.registration_close)
+        schedule_waitlist_expiration(activity.id, activity.start_date)
     """
     job_id = get_waitlist_expiration_job_id(activity_id)
     
-    # Ensure registration_close is timezone-aware (UTC)
-    registration_close = ensure_timezone_aware(registration_close)
-    if registration_close is None:
+    # Ensure activity_start is timezone-aware (UTC)
+    activity_start = ensure_timezone_aware(activity_start)
+    if activity_start is None:
         return None
+    
+    # Calculate trigger time: 1 hour before start
+    run_date = activity_start - timedelta(hours=1)
     
     # Don't schedule if already in the past
     now = datetime.now(timezone.utc)
-    if registration_close <= now:
-        print(f"⚠️ Skipping job {job_id}: registration_close {registration_close} is in the past")
+    if run_date <= now:
+        print(f"⚠️ Skipping job {job_id}: run_date {run_date} is in the past")
         return None
     
     # Remove existing job if any (shouldn't happen, but defensive)
@@ -84,14 +87,14 @@ def schedule_waitlist_expiration(
     # Schedule the job
     scheduler.add_job(
         func=expire_waitlist_for_activity,
-        trigger=DateTrigger(run_date=registration_close, timezone=timezone.utc),
+        trigger=DateTrigger(run_date=run_date, timezone=timezone.utc),
         id=job_id,
         args=[activity_id],
         name=f"Expire waitlist for activity {activity_id}",
         replace_existing=True,
     )
     
-    print(f"📅 Scheduled {job_id} to run at {registration_close}")
+    print(f"📅 Scheduled {job_id} to run at {run_date} (1 hour before start)")
     return job_id
 
 
@@ -99,7 +102,7 @@ def cancel_waitlist_expiration(activity_id: int) -> bool:
     """
     Cancel a scheduled waitlist expiration job.
     
-    Use this if an activity is cancelled before registration_close.
+    Use this if an activity is cancelled before it starts.
     
     Args:
         activity_id: The activity whose job to cancel
@@ -122,7 +125,7 @@ async def expire_waitlist_for_activity(activity_id: int) -> int:
     """
     Expire all WAITING waitlist entries for an activity.
     
-    This is the actual job that runs at registration_close time.
+    This is the actual job that runs 1 hour before activity start.
     It updates all WAITING entries to EXPIRED status.
     
     Args:
@@ -163,7 +166,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> int:
     
     Since APScheduler uses in-memory jobstore, all jobs are lost on restart.
     This function queries the database for all PUBLISHED activities where
-    registration_close is still in the future, and re-schedules their
+    start_date is more than 1 hour in the future, and re-schedules their
     expiration jobs.
     
     Args:
@@ -176,14 +179,13 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> int:
         app/main.py on application startup
     """
     now = datetime.now(timezone.utc)
+    future_threshold = now + timedelta(hours=1)
     
-    # Find all PUBLISHED activities with registration_close in the future
-    # Only select activities that have a registration_close set
+    # Find all PUBLISHED activities with start_date > now + 1 hour
     stmt = (
         select(Activity)
         .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
-        .where(Activity.registration_close.isnot(None))  # type: ignore[union-attr]
-        .where(Activity.registration_close > now)  # type: ignore[arg-type]
+        .where(Activity.start_date > future_threshold)  # type: ignore[arg-type]
     )
     
     result = await session.exec(stmt)
@@ -192,11 +194,10 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> int:
     scheduled_count = 0
     for activity in activities:
         assert activity.id is not None, "Activity must have an ID"
-        assert activity.registration_close is not None, "Published activity must have registration_close"
         
         job_id = schedule_waitlist_expiration(
             activity_id=activity.id,
-            registration_close=activity.registration_close
+            activity_start=activity.start_date
         )
         
         if job_id:
