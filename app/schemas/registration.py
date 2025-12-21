@@ -169,6 +169,13 @@ class WithdrawResponse(BaseModel):
     registration_id: int
 
 
+class LeaveWaitlistResponse(BaseModel):
+    """Response after successfully leaving the waitlist."""
+    success: bool = True
+    message: str = "Successfully left the waitlist"
+    waitlist_entry_id: int
+
+
 class CancelRegistrationRequest(BaseModel):
     """Request body for president/admin to cancel a registration."""
     reason: str = Field(
