@@ -688,11 +688,16 @@ class ActivityService:
             student_id=student_id
         )
         
-        waitlist_entry = await ActivityService._get_student_waitlist_entry(
-            session=session,
-            activity_id=activity_id,
-            student_id=student_id
-        )
+        # Only query waitlist if waitlist is enabled
+        # Since has_waitlist is set at creation and never changes, we can skip
+        # the query entirely if waitlist is disabled (no entries can exist).
+        waitlist_entry = None
+        if activity.has_waitlist:
+            waitlist_entry = await ActivityService._get_student_waitlist_entry(
+                session=session,
+                activity_id=activity_id,
+                student_id=student_id
+            )
         
         # =====================================================================
         # Step 3: Determine user_state (USER-SPECIFIC - CHECK FIRST!)
@@ -708,9 +713,16 @@ class ActivityService:
             else:
                 # CANCELLED registrations: treated as if never registered
                 user_state = UserRegistrationState.NOT_REGISTERED
-        elif waitlist_entry and waitlist_entry.status == WaitlistStatus.WAITING:
-            user_state = UserRegistrationState.WAITLISTED
-            waitlist_position = waitlist_entry.position
+        elif waitlist_entry:
+            # Only reached if has_waitlist = True (we skip query if disabled)
+            if waitlist_entry.status == WaitlistStatus.WAITING:
+                user_state = UserRegistrationState.WAITLISTED
+                waitlist_position = waitlist_entry.position
+            elif waitlist_entry.status == WaitlistStatus.CANCELLED:
+                user_state = UserRegistrationState.PREVIOUSLY_LEFT_WAITLIST
+            else:
+                # PROMOTED or EXPIRED: treated as if never waitlisted
+                user_state = UserRegistrationState.NOT_REGISTERED
         else:
             user_state = UserRegistrationState.NOT_REGISTERED
         
@@ -784,6 +796,9 @@ class ActivityService:
         - can_join_waitlist: NOT_REGISTERED + CAPACITY_FULL (waitlist has space)
         - can_withdraw: REGISTERED + before withdrawal deadline
         - can_leave_waitlist: WAITLISTED + before withdrawal deadline
+        
+        Note: PREVIOUSLY_WITHDRAWN and PREVIOUSLY_LEFT_WAITLIST states automatically
+        disable can_register and can_join_waitlist (they are not NOT_REGISTERED).
         """
         # Calculate withdrawal deadline
         withdrawal_deadline = ActivityService._calculate_withdrawal_deadline(activity)
