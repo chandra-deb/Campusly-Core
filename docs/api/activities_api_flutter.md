@@ -639,7 +639,9 @@ Change activity status from `DRAFT` to `PUBLISHED`. Requires at least one sessio
 **Endpoint:** `POST /activities/{activity_id}/register`
 
 **Description:**
-Register the current user for an activity.
+Register the current user for an activity. If the activity is full, the student will be added to the waitlist (if enabled).
+
+**See also:** [Waitlist & Registration Logic](./waitlist_and_registration.md) for detailed rules on queueing, promotion, and expiration.
 
 **Response:** `RegistrationResultResponse`
 

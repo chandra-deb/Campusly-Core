@@ -25,17 +25,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - Updated API documentation to match actual QR scan response format
 - Fixed timezone inconsistencies across attendance and activity services
-
-### Performance
-- Optimized `get_student_attendance_progress()` method
-  - Before: N+1 queries (1 query per session)
-  - After: 2 queries total (batch loading)
-  - Improvement: ~82% reduction in database queries
+- **Critical:** Fixed `RuntimeError` in background jobs by switching to `AsyncIOScheduler` (was `BackgroundScheduler`)
+  - Resolved "Future attached to a different loop" error with `asyncpg`
 
 ### Documentation
 - Created docs folder structure
 - Added background jobs documentation
 - Added registration & waitlist documentation
 - Added ADR-0002: APScheduler for Background Jobs
+- Added ADR-0006: AsyncIOScheduler for Database Operations
 - Added ATTENDANCE_SYSTEM_UPDATES.md with detailed change documentation
-- Added attendance_api_flutter.md for Flutter team integration guide

@@ -25,9 +25,9 @@ Use APScheduler with **exact-time scheduling**:
 │                                                                  │
 │  ┌──────────────┐      ┌─────────────────────────────────────┐  │
 │  │   Startup    │      │         APScheduler                 │  │
-│  │   Event      │─────▶│  - BackgroundScheduler              │  │
-│  │              │      │  - In-memory jobstore               │  │
-│  └──────────────┘      │  - Async executor                   │  │
+│  │   Event      │─────▶│  - AsyncIOScheduler                 │  │
+│  │              │      │  - Main Event Loop                  │  │
+│  └──────────────┘      │  - Shared DB Connection Pool        │  │
 │         │              └─────────────────────────────────────┘  │
 │         │                            │                          │
 │         ▼                            ▼                          │
@@ -43,7 +43,7 @@ Use APScheduler with **exact-time scheduling**:
 │                        ┌─────────────────────────────────────┐  │
 │                        │  expire_waitlist_for_activity()     │  │
 │                        │  - Update waitlist status           │  │
-│                        │  - (Future) Send notifications      │  │
+│                        │  - Uses main app's DB session       │  │
 │                        └─────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -97,8 +97,7 @@ app/
 ### `app/core/scheduler.py`
 
 Initializes the APScheduler instance with:
-- `BackgroundScheduler` - Runs jobs in background threads
-- `AsyncIOExecutor` - Supports async job functions
+- `AsyncIOScheduler` - Runs jobs on the main asyncio event loop
 - UTC timezone
 
 ### `app/services/scheduler_service.py`
