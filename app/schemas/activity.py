@@ -9,7 +9,8 @@ from app.models.enums import (
     ActivityStatus,
     ActivityType,
     StampRuleType,
-    StudentRegistrationStatusForActivity
+    UserRegistrationState,
+    ActivityRegistrationState,
 )
 
 
@@ -243,43 +244,100 @@ class ActivityDetailResponse(ActivityResponse):
 
 # ==================== Student Registration Status ====================
 
+class RegistrationStatusActions(BaseModel):
+    """
+    All possible actions a user can take.
+    Frontend uses these directly for button states - no business logic needed.
+    """
+    can_register: bool = Field(
+        ..., description="Can click 'Register' (not registered, registration open, seats available)"
+    )
+    can_join_waitlist: bool = Field(
+        ..., description="Can click 'Join Waitlist' (not registered, activity full, waitlist has space)"
+    )
+    can_withdraw: bool = Field(
+        ..., description="Can click 'Withdraw' (registered, before withdrawal deadline)"
+    )
+    can_leave_waitlist: bool = Field(
+        ..., description="Can click 'Leave Waitlist' (waitlisted, before deadline)"
+    )
+
+
+class RegistrationStatusDeadlines(BaseModel):
+    """Deadline information for registered/waitlisted users."""
+    withdrawal_deadline: Optional[datetime] = Field(
+        None, description="Last moment to withdraw (ISO 8601). Only set for registered/waitlisted users."
+    )
+
+
 class StudentRegistrationStatusResponse(BaseModel):
     """
-    Response schema for a student's registration status on an activity.
+    Enhanced response schema for a student's registration status on an activity.
     
-    📚 LEARNING NOTE:
-    This is a "calculated" response - the status is not stored directly,
-    but computed from multiple factors:
-    - Activity state (PUBLISHED/ACTIVE, end_date)
-    - Registration window (registration_close)
-    - Existing registrations (REGISTERED, WITHDRAWN)
-    - Waitlist entries (WAITING)
-    - Capacity (max_participants, waitlist_max)
+    📚 DESIGN NOTE:
+    This response separates concerns into distinct fields:
+    - user_state: The student's personal registration state (primary UI)
+    - activity_state: The activity's registration period state (informational)
+    - actions: Explicit booleans for what the user can do (no frontend logic needed)
+    - deadlines: Withdrawal deadline for countdown timers
     
-    The frontend uses the status enum to determine what action button to show.
+    "Completed" is NOT a backend state - the frontend derives it from:
+    user_state == REGISTERED && activity_state == ACTIVITY_ENDED
     """
     
-    status: StudentRegistrationStatusForActivity = Field(
-        ...,
-        description="Calculated registration status for the student"
+    user_state: UserRegistrationState = Field(
+        ..., description="The student's personal registration state"
+    )
+    activity_state: ActivityRegistrationState = Field(
+        ..., description="The activity's registration period state"
+    )
+    waitlist_position: Optional[int] = Field(
+        None, description="Position in waitlist (1 = next to be promoted). Only set when user_state is WAITLISTED."
+    )
+    actions: RegistrationStatusActions = Field(
+        ..., description="What actions the user can take right now"
+    )
+    deadlines: RegistrationStatusDeadlines = Field(
+        ..., description="Relevant deadlines for the user"
     )
     
-    # Only populated if student is waitlisted - this data isn't derivable from status alone
-    waitlist_position: Optional[int] = Field(
-        None,
-        description="Student's position in waitlist (1 = next to be promoted). Only set when status is WAITLISTED."
+    # For Redis pending status check - set to True when registration is being processed
+    is_pending: bool = Field(
+        default=False, description="True if registration is queued in Redis and being processed"
     )
     
     model_config = {
         "json_schema_extra": {
             "examples": [
                 {
-                    "status": "NOT_REGISTERED",
-                    "waitlist_position": None
+                    "user_state": "REGISTERED",
+                    "activity_state": "REGISTRATION_CLOSED",
+                    "waitlist_position": None,
+                    "actions": {
+                        "can_register": False,
+                        "can_join_waitlist": False,
+                        "can_withdraw": True,
+                        "can_leave_waitlist": False
+                    },
+                    "deadlines": {
+                        "withdrawal_deadline": "2025-01-20T08:00:00Z"
+                    },
+                    "is_pending": False
                 },
                 {
-                    "status": "WAITLISTED",
-                    "waitlist_position": 3
+                    "user_state": "WAITLISTED",
+                    "activity_state": "CAPACITY_FULL",
+                    "waitlist_position": 3,
+                    "actions": {
+                        "can_register": False,
+                        "can_join_waitlist": False,
+                        "can_withdraw": False,
+                        "can_leave_waitlist": True
+                    },
+                    "deadlines": {
+                        "withdrawal_deadline": "2025-01-20T08:00:00Z"
+                    },
+                    "is_pending": False
                 }
             ]
         }
