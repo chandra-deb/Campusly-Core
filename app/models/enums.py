@@ -106,6 +106,7 @@ class UserRegistrationState(str, Enum):
     REGISTERED = "REGISTERED"                   # Active registration exists
     WAITLISTED = "WAITLISTED"                   # On waitlist (WAITING status)
     PREVIOUSLY_WITHDRAWN = "PREVIOUSLY_WITHDRAWN"  # Withdrew, cannot re-register
+    PREVIOUSLY_LEFT_WAITLIST = "PREVIOUSLY_LEFT_WAITLIST"  # Left waitlist, cannot re-register
 
 
 class ActivityRegistrationState(str, Enum):
