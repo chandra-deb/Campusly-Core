@@ -16,7 +16,7 @@ from app.api.dependencies.activities import get_activity_verifier, ActivityPermi
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
-from app.models.enums import ActivityStatus, RegistrationStatus, StudentRegistrationStatusForActivity
+from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
@@ -229,18 +229,30 @@ async def get_activity_for_student(
     **Permission**: Student only
     
     Returns complete activity information (sessions, stamp rules) plus
-    the student's registration status which determines what action they can take:
+    an enhanced registration status containing:
     
-    - `PENDING` → Registration being processed (check Redis)
-    - `NOT_REGISTERED` → Can register
-    - `REGISTERED` → Can withdraw
+    **user_state** (student's personal state):
+    - `NOT_REGISTERED` → Can register (if activity allows)
+    - `REGISTERED` → Active registration (frontend shows "Completed" if activity_state=ACTIVITY_ENDED)
     - `WAITLISTED` → On waitlist (includes position)
-    - `CAPACITY_FULL` → Can join waitlist
-    - `WAITLIST_FULL` → No action available
-    - `REGISTRATION_CLOSED` → Registration deadline passed
-    - `ACTIVITY_ENDED` → Activity is over
-    - `NOT_AVAILABLE` → Activity not published
     - `PREVIOUSLY_WITHDRAWN` → Cannot re-register
+    
+    **activity_state** (activity's registration period state):
+    - `REGISTRATION_OPEN` → Registration is open
+    - `REGISTRATION_CLOSED` → Registration deadline passed
+    - `CAPACITY_FULL` → Full but waitlist available
+    - `WAITLIST_FULL` → Both activity and waitlist full
+    - `ACTIVITY_ENDED` → Activity end_date passed
+    - `NOT_AVAILABLE` → Activity not published
+    
+    **actions** (explicit booleans for UI):
+    - `can_register`, `can_join_waitlist`, `can_withdraw`, `can_leave_waitlist`
+    
+    **deadlines**:
+    - `withdrawal_deadline` → ISO 8601 datetime for countdown
+    
+    **is_pending**:
+    - `true` if registration is queued in Redis and being processed
     """
     # Fetch activity with details
     activity = await ActivityService.get_activity_with_details(
@@ -261,22 +273,23 @@ async def get_activity_for_student(
     )
     
     # Check for pending registration in Redis
-    # If DB says NOT_REGISTERED/CAPACITY_FULL/WAITLIST_FULL but Redis has a pending key, override to PENDING
-    statuses_that_can_be_pending = [
-        StudentRegistrationStatusForActivity.NOT_REGISTERED,
-        StudentRegistrationStatusForActivity.CAPACITY_FULL,
-        StudentRegistrationStatusForActivity.WAITLIST_FULL,
+    # If DB says NOT_REGISTERED and user could be in the registration queue, check Redis
+    user_states_that_can_be_pending = [
+        UserRegistrationState.NOT_REGISTERED,
+    ]
+    activity_states_that_can_be_pending = [
+        ActivityRegistrationState.REGISTRATION_OPEN,
+        ActivityRegistrationState.CAPACITY_FULL,
+        ActivityRegistrationState.WAITLIST_FULL,
     ]
     
-    if registration_status_response.status in statuses_that_can_be_pending:
+    if (registration_status_response.user_state in user_states_that_can_be_pending and
+        registration_status_response.activity_state in activity_states_that_can_be_pending):
         pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
         is_pending = await redis_client.exists(pending_key)
         if is_pending:
-            # Override to PENDING status
-            registration_status_response = StudentRegistrationStatusResponse(
-                status=StudentRegistrationStatusForActivity.PENDING,
-                waitlist_position=None
-            )
+            # Set is_pending flag to True (keep the rest of the response intact)
+            registration_status_response.is_pending = True
     
     # Build response: convert activity to dict, add registration_status
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
