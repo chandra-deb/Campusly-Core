@@ -22,6 +22,7 @@ from apscheduler.triggers.date import DateTrigger
 
 from app.core.scheduler import scheduler
 from app.core.database import async_session_maker
+from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.enums import ActivityStatus, WaitlistStatus
@@ -46,10 +47,10 @@ def schedule_waitlist_expiration(
     activity_start: datetime
 ) -> Optional[str]:
     """
-    Schedule a job to expire waitlist entries 1 hour before activity starts.
+    Schedule a job to expire waitlist entries before activity starts.
     
     This is called when an activity is published. The job will run at
-    (activity_start - 1 hour) and mark all WAITING entries as EXPIRED.
+    (activity_start - WITHDRAWAL_LOCKDOWN_HOURS) and mark all WAITING entries as EXPIRED.
     
     Args:
         activity_id: The activity to schedule expiration for
@@ -69,8 +70,8 @@ def schedule_waitlist_expiration(
     if activity_start is None:
         return None
     
-    # Calculate trigger time: 1 hour before start
-    run_date = activity_start - timedelta(hours=1)
+    # Calculate trigger time
+    run_date = activity_start - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
     
     # Don't schedule if already in the past
     now = datetime.now(timezone.utc)
@@ -94,7 +95,7 @@ def schedule_waitlist_expiration(
         replace_existing=True,
     )
     
-    print(f"📅 Scheduled {job_id} to run at {run_date} (1 hour before start)")
+    print(f"📅 Scheduled {job_id} to run at {run_date} ({WITHDRAWAL_LOCKDOWN_HOURS}h before start)")
     return job_id
 
 
@@ -166,7 +167,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> int:
     
     Since APScheduler uses in-memory jobstore, all jobs are lost on restart.
     This function queries the database for all PUBLISHED activities where
-    start_date is more than 1 hour in the future, and re-schedules their
+    start_date is more than WITHDRAWAL_LOCKDOWN_HOURS in the future, and re-schedules their
     expiration jobs.
     
     Args:
@@ -179,9 +180,9 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> int:
         app/main.py on application startup
     """
     now = datetime.now(timezone.utc)
-    future_threshold = now + timedelta(hours=1)
+    future_threshold = now + timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
     
-    # Find all PUBLISHED activities with start_date > now + 1 hour
+    # Find all PUBLISHED activities with start_date > now + lock hours
     stmt = (
         select(Activity)
         .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
