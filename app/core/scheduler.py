@@ -5,20 +5,13 @@ This module initializes the scheduler used for time-based background tasks
 like waitlist expiration when registration periods close.
 
 Key concepts:
-- BackgroundScheduler: Runs jobs in background threads
-- ThreadPoolExecutor: Executes job functions in thread pool
+- AsyncIOScheduler: Runs jobs on the main asyncio event loop
+- Shared Context: Allows jobs to reuse the main app's DB connection pool
 - In-memory jobstore: Jobs are lost on restart (re-scheduled on startup)
 - UTC timezone: All scheduled times use UTC for consistency
 """
 from datetime import timezone
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.executors.pool import ThreadPoolExecutor
-
-# Configure executors
-# Thread pool for running jobs (async is handled within job via asyncio.run)
-executors = {
-    "default": ThreadPoolExecutor(max_workers=5),
-}
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 # Job defaults
 job_defaults = {
@@ -28,9 +21,8 @@ job_defaults = {
 }
 
 # Create the scheduler instance
-# Uses in-memory jobstore (default) - jobs are re-scheduled on startup
-scheduler = BackgroundScheduler(
-    executors=executors,
+# Uses AsyncIOScheduler to run on the main event loop
+scheduler = AsyncIOScheduler(
     job_defaults=job_defaults,
     timezone=timezone.utc,
 )

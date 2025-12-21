@@ -83,7 +83,7 @@ def schedule_waitlist_expiration(
     
     # Schedule the job
     scheduler.add_job(
-        func=_run_expire_waitlist,
+        func=expire_waitlist_for_activity,
         trigger=DateTrigger(run_date=registration_close, timezone=timezone.utc),
         id=job_id,
         args=[activity_id],
@@ -118,28 +118,6 @@ def cancel_waitlist_expiration(activity_id: int) -> bool:
     return False
 
 
-def _run_expire_waitlist(activity_id: int) -> None:
-    """
-    Wrapper to run the async expiration function from sync APScheduler context.
-    
-    APScheduler's ThreadPoolExecutor runs sync functions. This wrapper
-    creates an event loop to run our async database operations.
-    
-    Args:
-        activity_id: The activity whose waitlist entries to expire
-    """
-    print(f"⏰ Job triggered: expire_waitlist_for_activity({activity_id})")
-    
-    # Run async function in a new event loop
-    # This is necessary because APScheduler's ThreadPoolExecutor is sync
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(expire_waitlist_for_activity(activity_id))
-    finally:
-        loop.close()
-
-
 async def expire_waitlist_for_activity(activity_id: int) -> int:
     """
     Expire all WAITING waitlist entries for an activity.
@@ -157,6 +135,7 @@ async def expire_waitlist_for_activity(activity_id: int) -> int:
         This operation is idempotent - running it multiple times is safe.
         Only entries with status=WAITING are affected.
     """
+    print(f"⏰ Job triggered: expire_waitlist_for_activity({activity_id})")
     async with async_session_maker() as session:
         # Use bulk update for efficiency
         stmt = (
