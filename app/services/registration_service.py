@@ -13,12 +13,13 @@ Design Decisions:
 - Lazy waitlist expiry (checked during promotion)
 - Leave position gaps after promotion (simplicity)
 """
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 from sqlmodel import select, func, col, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
@@ -38,6 +39,7 @@ from app.schemas.registration import (
     ActivityRegistrationInfo,
     ActivityWaitlistInfo,
     WithdrawResponse,
+    LeaveWaitlistResponse,
     CancelRegistrationResponse,
     # Public participant schemas
     ActivityParticipantsResponse,
@@ -251,7 +253,7 @@ class RegistrationService:
         
         Rules:
         - Activity must be in PUBLISHED status
-        - Withdrawal must be at least 1 day before activity start date
+        - Withdrawal must be before the lockdown time (WITHDRAWAL_LOCKDOWN_HOURS before start)
         
         After withdrawal:
         - Status changes to WITHDRAWN
@@ -282,16 +284,15 @@ class RegistrationService:
                 "Withdrawal is only allowed for PUBLISHED activities."
             )
         
-        # 3. Validate withdrawal is at least 1 hour before start date
+        # 3. Validate withdrawal is before lockdown time
         if activity.start_date:
-            from datetime import timedelta
             now = datetime.now(timezone.utc)
-            withdrawal_deadline = activity.start_date - timedelta(hours=1)
+            withdrawal_deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
             
             if now >= ensure_timezone_aware(withdrawal_deadline):
                 raise ValidationError(
                     f"Withdrawal deadline has passed. "
-                    f"Withdrawals must be made at least 1 hour before the activity starts "
+                    f"Withdrawals must be made at least {WITHDRAWAL_LOCKDOWN_HOURS} hour(s) before the activity starts "
                     f"(deadline was {ensure_timezone_aware(withdrawal_deadline).strftime('%Y-%m-%d %H:%M')})."
                 )
         
@@ -326,6 +327,82 @@ class RegistrationService:
             success=True,
             message="Successfully withdrawn from the activity.",
             registration_id=registration.id
+        )
+
+    @staticmethod
+    async def leave_waitlist(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int
+    ) -> LeaveWaitlistResponse:
+        """
+        Remove a student from the waitlist.
+        
+        Rules:
+        - Activity must be in PUBLISHED status
+        - Must be done before the lockdown time (waitlist expiration)
+        
+        After leaving:
+        - Status changes to CANCELLED
+        - No promotion needed (leaving gaps is acceptable design decision)
+        
+        Args:
+            session: Database session
+            activity_id: Activity to leave waitlist
+            student_id: Student leaving
+            
+        Returns:
+            LeaveWaitlistResponse
+            
+        Raises:
+            NotFoundError: Activity or waitlist entry not found
+            ValidationError: Activity not published or deadline passed
+        """
+        # 1. Fetch activity and validate status
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+            
+        if activity.status != ActivityStatus.PUBLISHED:
+            raise ValidationError(
+                f"Cannot leave waitlist for activity with status '{activity.status.value}'."
+            )
+            
+        # 2. Validate deadline (same as withdrawal)
+        if activity.start_date:
+            now = datetime.now(timezone.utc)
+            deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
+            
+            if now >= ensure_timezone_aware(deadline):
+                raise ValidationError(
+                    f"Deadline has passed. "
+                    f"You cannot leave the waitlist less than {WITHDRAWAL_LOCKDOWN_HOURS} hour(s) before the activity starts."
+                )
+        
+        # 3. Find waitlist entry
+        stmt = select(RegistrationWaitlist).where(
+            RegistrationWaitlist.activity_id == activity_id,
+            RegistrationWaitlist.student_id == student_id,
+            RegistrationWaitlist.status == WaitlistStatus.WAITING
+        )
+        result = await session.exec(stmt)
+        waitlist_entry = result.first()
+        
+        if not waitlist_entry:
+            raise NotFoundError(
+                "You are not currently on the waitlist for this activity."
+            )
+            
+        # 4. Update status
+        waitlist_entry.status = WaitlistStatus.CANCELLED
+        session.add(waitlist_entry)
+        await session.commit()
+        
+        assert waitlist_entry.id is not None
+        return LeaveWaitlistResponse(
+            success=True,
+            message="Successfully removed from the waitlist.",
+            waitlist_entry_id=waitlist_entry.id
         )
     
     # =========================================================================
