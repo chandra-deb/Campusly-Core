@@ -142,8 +142,12 @@ class RegistrationService:
             )
             if existing_waitlist:
                 if existing_waitlist.status == WaitlistStatus.WAITING:
+                    # Calculate position dynamically
+                    position = await RegistrationService._calculate_waitlist_position(
+                        session, activity_id, student_id
+                    )
                     raise ConflictError(
-                        f"You are already on the waitlist at position {existing_waitlist.position}."
+                        f"You are already on the waitlist at position {position}."
                     )
                 if existing_waitlist.status == WaitlistStatus.CANCELLED:
                     raise ValidationError(
@@ -231,15 +235,20 @@ class RegistrationService:
                 session, activity_id, student_id
             )
             
+            # Calculate position dynamically based on joined_at ordering
+            position = await RegistrationService._calculate_waitlist_position(
+                session, activity_id, student_id
+            )
+            
             return RegistrationResultResponse(
                 success=True,
-                message=f"Activity is full. You have been added to the waitlist at position {waitlist_entry.position}.",
+                message=f"Activity is full. You have been added to the waitlist at position {position}.",
                 is_registered=False,
                 waitlist_entry=WaitlistPositionResponse(
                     id=waitlist_entry.id,  # type: ignore
                     activity_id=waitlist_entry.activity_id,
                     student_id=waitlist_entry.student_id,
-                    position=waitlist_entry.position,
+                    position=position or 1,  # Should never be None after adding, but provide fallback
                     status=waitlist_entry.status,
                     joined_at=waitlist_entry.joined_at,
                     activity_title=locked_activity.title,
@@ -624,20 +633,25 @@ class RegistrationService:
             for reg in registrations
         ]
         
-        waitlist_responses = [
-            WaitlistPositionResponse(
-                id=entry.id,  # type: ignore
-                activity_id=entry.activity_id,
-                student_id=entry.student_id,
-                position=entry.position,
-                status=entry.status,
-                joined_at=entry.joined_at,
-                promoted_at=entry.promoted_at,
-                activity_title=entry.activity.title if entry.activity else None,
-                activity_status=entry.activity.status if entry.activity else None
+        # Calculate positions for each waitlist entry
+        waitlist_responses = []
+        for entry in waitlist_entries:
+            position = await RegistrationService._calculate_waitlist_position(
+                session, entry.activity_id, entry.student_id
             )
-            for entry in waitlist_entries
-        ]
+            waitlist_responses.append(
+                WaitlistPositionResponse(
+                    id=entry.id,  # type: ignore
+                    activity_id=entry.activity_id,
+                    student_id=entry.student_id,
+                    position=position or 1,  # Should never be None for WAITING entries, but provide fallback
+                    status=entry.status,
+                    joined_at=entry.joined_at,
+                    promoted_at=entry.promoted_at,
+                    activity_title=entry.activity.title if entry.activity else None,
+                    activity_status=entry.activity.status if entry.activity else None
+                )
+            )
         
         return MyRegistrationsResponse(
             registrations=registration_responses,
@@ -721,19 +735,24 @@ class RegistrationService:
             for reg in registrations
         ]
         
-        waitlist_infos = [
-            ActivityWaitlistInfo(
-                id=entry.id,  # type: ignore
-                student_id=entry.student_id,
-                student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
-                student_university_id=entry.student.student_id if entry.student else "Unknown",
-                student_department=entry.student.department if entry.student else "Unknown",
-                position=entry.position,
-                status=entry.status,
-                joined_at=entry.joined_at
+        # Calculate positions for each waitlist entry
+        waitlist_infos = []
+        for entry in waitlist_entries:
+            position = await RegistrationService._calculate_waitlist_position(
+                session, activity_id, entry.student_id
             )
-            for entry in waitlist_entries
-        ]
+            waitlist_infos.append(
+                ActivityWaitlistInfo(
+                    id=entry.id,  # type: ignore
+                    student_id=entry.student_id,
+                    student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
+                    student_university_id=entry.student.student_id if entry.student else "Unknown",
+                    student_department=entry.student.department if entry.student else "Unknown",
+                    position=position or 1,  # Should never be None for WAITING entries, but provide fallback
+                    status=entry.status,
+                    joined_at=entry.joined_at
+                )
+            )
         
         # Calculate counts
         registered_count = len([r for r in registrations 
@@ -936,6 +955,50 @@ class RegistrationService:
         return count or 0
     
     @staticmethod
+    async def _calculate_waitlist_position(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int
+    ) -> Optional[int]:
+        """
+        Calculate a student's position in the waitlist based on FIFO ordering.
+        
+        Position = count of WAITING entries with earlier joined_at + 1
+        Returns None if student is not on waitlist or not WAITING.
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            student_id: Student ID
+            
+        Returns:
+            Position in queue (1-based), or None if not on waitlist
+        """
+        # Get the student's waitlist entry
+        stmt = select(RegistrationWaitlist).where(
+            RegistrationWaitlist.activity_id == activity_id,
+            RegistrationWaitlist.student_id == student_id,
+            RegistrationWaitlist.status == WaitlistStatus.WAITING
+        )
+        result = await session.exec(stmt)
+        entry = result.first()
+        
+        if not entry:
+            return None
+        
+        # Count how many WAITING entries have an earlier joined_at timestamp
+        count_stmt = select(func.count(RegistrationWaitlist.id)).where(  # type: ignore[arg-type]
+            RegistrationWaitlist.activity_id == activity_id,
+            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+            RegistrationWaitlist.joined_at < entry.joined_at
+        )
+        count_result = await session.exec(count_stmt)
+        earlier_count = count_result.one() or 0
+        
+        # Position is 1-based (count of earlier entries + 1)
+        return earlier_count + 1
+    
+    @staticmethod
     async def _add_to_waitlist(
         session: AsyncSession,
         activity_id: int,
@@ -943,22 +1006,13 @@ class RegistrationService:
     ) -> RegistrationWaitlist:
         """
         Add a student to the waitlist.
-        Position is calculated based on current max position + 1.
+        
+        Position is calculated dynamically based on joined_at ordering (FIFO).
+        No position field is stored - it's computed on-demand when needed.
         """
-        # Get current max position
-        stmt = (
-            select(func.max(RegistrationWaitlist.position))
-            .where(RegistrationWaitlist.activity_id == activity_id)
-        )
-        result = await session.exec(stmt)
-        max_position = result.one()
-        
-        next_position = 1 if max_position is None else max_position + 1
-        
         waitlist_entry = RegistrationWaitlist(
             activity_id=activity_id,
             student_id=student_id,
-            position=next_position,
             status=WaitlistStatus.WAITING,
             joined_at=datetime.now(timezone.utc)
         )

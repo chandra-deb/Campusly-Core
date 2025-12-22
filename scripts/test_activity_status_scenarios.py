@@ -30,7 +30,7 @@ from scripts.jwt_helper import JWTAuth
 # =============================================================================
 
 DEFAULT_API_URL = "http://localhost:8000/api"
-DEFAULT_PRESIDENT_EMAIL = "bhj@g.com"
+DEFAULT_PRESIDENT_EMAIL = "tusar@g.com"
 DEFAULT_PRESIDENT_PASS = "tusar123"
 DEFAULT_ORG_ID = 1
 
