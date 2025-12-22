@@ -717,7 +717,11 @@ class ActivityService:
             # Only reached if has_waitlist = True (we skip query if disabled)
             if waitlist_entry.status == WaitlistStatus.WAITING:
                 user_state = UserRegistrationState.WAITLISTED
-                waitlist_position = waitlist_entry.position
+                # Calculate position dynamically based on joined_at ordering
+                from app.services.registration_service import RegistrationService
+                waitlist_position = await RegistrationService._calculate_waitlist_position(
+                    session, activity_id, student_id
+                )
             elif waitlist_entry.status == WaitlistStatus.CANCELLED:
                 user_state = UserRegistrationState.PREVIOUSLY_LEFT_WAITLIST
             else:

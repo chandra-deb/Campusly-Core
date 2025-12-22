@@ -27,17 +27,19 @@ class RegistrationWaitlist(SQLModel, table=True):
     Example:
     Activity "AI Workshop" has max 30 participants.
     Student 123 tries to register when 30/30 full:
-    - Joins waitlist at position 1
+    - Joins waitlist (joined_at timestamp recorded)
     - Student 456 cancels their registration
-    - System auto-promotes Student 123 → creates ActivityRegistration
+    - System auto-promotes Student 123 (earliest joined_at) → creates ActivityRegistration
     - Student 123 removed from waitlist (promoted)
+    
+    Position is calculated dynamically based on joined_at ordering (FIFO).
     """
     __tablename__ = "registration_waitlist"  # type: ignore
     __table_args__ = (
         # Composite unique constraint: One waitlist entry per student per activity
         Index("idx_waitlist_activity_student", "activity_id", "student_id", unique=True),
-        # Query performance indexes
-        Index("idx_waitlist_activity_position", "activity_id", "position"),
+        # Query performance index for FIFO ordering
+        Index("idx_waitlist_activity_joined", "activity_id", "joined_at"),
     )
     
     # Primary Key
@@ -58,12 +60,6 @@ class RegistrationWaitlist(SQLModel, table=True):
             nullable=False
         ),
         description="Student on the waitlist"
-    )
-    
-    # Waitlist Info
-    position: int = Field(
-        ge=1,
-        description="Position in queue (1 = next to be promoted)"
     )
     
     # Timestamps
@@ -89,4 +85,4 @@ class RegistrationWaitlist(SQLModel, table=True):
     student: "Student" = Relationship(back_populates="waitlist_entries")
     
     def __repr__(self) -> str:
-        return f"<RegistrationWaitlist(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, position={self.position}, status={self.status.value})>"
+        return f"<RegistrationWaitlist(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, joined_at={self.joined_at}, status={self.status.value})>"

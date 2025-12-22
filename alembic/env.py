@@ -16,7 +16,7 @@ config = context.config
 
 # Override sqlalchemy.url from .env file
 # Convert async URL to sync for Alembic
-sync_url = settings.DATABASE_URL.replace("+aiosqlite", "")
+sync_url = settings.DATABASE_URL.replace("+aiosqlite", "").replace("+asyncpg", "")
 config.set_main_option("sqlalchemy.url", sync_url)
 
 # Interpret the config file for Python logging.

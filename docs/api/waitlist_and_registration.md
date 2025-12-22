@@ -18,7 +18,7 @@ The system implements a **FIFO (First-In, First-Out)** waitlist.
 - **Waitlist Priority:** If there are people waiting in the waitlist, new registrations must join the waitlist (FIFO fairness) even if capacity allows. Spots are reserved for waitlisted users first.
 - **Waitlist:** Added if `current_participants >= max_participants` OR if waitlist has entries (even if capacity allows).
 - **Queue Order:** Determined by `joined_at` timestamp (earliest first) for FIFO ordering.
-- **Position:** 1-based index calculated as `max(position) + 1`. Position gaps (e.g., 1, 3, 4) are expected after promotions and are handled correctly by FIFO ordering based on `joined_at`. Position 1 is next in line.
+- **Position:** Calculated dynamically based on `joined_at` ordering. Position = count of WAITING entries with earlier `joined_at` + 1. Position is always accurate and sequential (1, 2, 3, ...) with no gaps. Position 1 is next in line.
 
 ### 2.2 Auto-Promotion
 - Triggered immediately when a confirmed participant **withdraws** or is **cancelled**.

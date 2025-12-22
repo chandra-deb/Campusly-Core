@@ -478,20 +478,24 @@ class ActivityParticipantsResponse:
 
 ### Waitlist Position Calculation
 
-**Important:** Waitlist positions are calculated on-the-fly using FIFO ordering, not stored `position` values.
+**Important:** Waitlist positions are calculated dynamically using FIFO ordering based on `joined_at` timestamp. Positions are not stored in the database.
 
 ```python
-# Order by joined_at (first come, first served)
-waitlist_entries = SELECT * FROM waitlist 
-                   WHERE status = 'WAITING' 
-                   ORDER BY joined_at ASC
-
-# Generate clean sequential positions
-for i, entry in enumerate(waitlist_entries, start=1):
-    entry.position = i  # 1, 2, 3, ...
+# Position calculation logic:
+# For a student on the waitlist:
+position = (
+    COUNT(*) FROM registration_waitlist 
+    WHERE activity_id = ? 
+      AND status = 'WAITING'
+      AND joined_at < (student's joined_at)
+) + 1
 ```
 
-**Why?** Stored positions can have gaps (e.g., 1, 3, 5) when students leave the waitlist. FIFO ordering ensures fair, predictable queue order.
+**Why?** 
+- Positions are always accurate and sequential (1, 2, 3, ...) with no gaps
+- No need to update positions when students are promoted or leave
+- True FIFO ordering ensures fair queue management
+- Eliminates stale position data issues
 
 ---
 
