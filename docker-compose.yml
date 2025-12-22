@@ -1,0 +1,36 @@
+services:
+  # 1. Your FastAPI Backend
+  web:
+    build: .  # Builds from the Dockerfile in current directory
+    ports:
+      - "8000:8000"
+    environment:
+      # CRITICAL: We use the service name 'db' as the hostname, not localhost!
+      - DATABASE_URL=postgresql+asyncpg://chandra:unknown@db:5432/camps_db
+    depends_on:
+      - db
+
+  # 2. The Postgres Database
+  db:
+    image: postgres:15-alpine
+    restart: always
+    environment:
+      - POSTGRES_USER=chandra
+      - POSTGRES_PASSWORD=unknown
+      - POSTGRES_DB=camps_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    ports:
+      # Optional: Expose port 5432 to your host machine if you want to inspect via DBeaver/pgAdmin
+      - "5432:5432"
+
+  redis:
+    image: redis:alpine
+    restart: always
+    volumes:
+      - redis_data:/data
+
+volumes:
+  postgres_data:
+  redis_data:
