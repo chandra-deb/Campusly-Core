@@ -22,14 +22,18 @@ from app.models.enums import (
     SessionStatus,
     RegistrationStatus,
     WaitlistStatus,
-    StudentRegistrationStatusForActivity
+    UserRegistrationState,
+    ActivityRegistrationState,
 )
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
     StampRuleCreateRequest,
-    StudentRegistrationStatusResponse
+    StudentRegistrationStatusResponse,
+    RegistrationStatusActions,
+    RegistrationStatusDeadlines,
 )
+from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError
 from app.services.scheduler_service import schedule_waitlist_expiration
 
@@ -630,19 +634,18 @@ class ActivityService:
         """
         Calculate a student's registration status for an activity.
         
-        📚 LEARNING NOTE - Decision Tree:
-        This method implements a clear decision tree to determine what
-        registration state a student is in. The order matters!
+        📚 KEY FIX - New Decision Tree:
+        The old implementation checked activity dates BEFORE user state,
+        causing registered users to see "REGISTRATION_CLOSED" instead of
+        their actual registration status.
         
-        1. Activity not PUBLISHED/ACTIVE → NOT_AVAILABLE
-        2. Activity end_date passed → ACTIVITY_ENDED
-        3. Registration closed → REGISTRATION_CLOSED
-        4. Student previously withdrew → PREVIOUSLY_WITHDRAWN
-        5. Student is registered → REGISTERED
-        6. Student is on waitlist → WAITLISTED
-        7. Seats available → NOT_REGISTERED
-        8. Seats full + waitlist has space → CAPACITY_FULL
-        9. Seats full + waitlist full → WAITLIST_FULL
+        NEW PRIORITY ORDER:
+        1. Check if activity is available (PUBLISHED/ACTIVE)
+        2. Fetch user's registration/waitlist records (do this ONCE)
+        3. Determine user_state (user-specific) ← CHECK FIRST!
+        4. Determine activity_state (activity-level)
+        5. Calculate actions (can_withdraw, can_leave_waitlist, etc.)
+        6. Build response
         
         Args:
             session: Database session
@@ -651,7 +654,8 @@ class ActivityService:
             activity: Optional pre-fetched activity object (optimization)
             
         Returns:
-            StudentRegistrationStatusResponse with status and UI metadata
+            StudentRegistrationStatusResponse with user_state, activity_state,
+            actions, and deadlines
             
         Raises:
             NotFoundError: If activity doesn't exist
@@ -669,27 +673,14 @@ class ActivityService:
         # =====================================================================
         if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
             return ActivityService._build_status_response(
-                status=StudentRegistrationStatusForActivity.NOT_AVAILABLE
+                user_state=UserRegistrationState.NOT_REGISTERED,
+                activity_state=ActivityRegistrationState.NOT_AVAILABLE,
+                activity=activity,
+                now=now
             )
         
         # =====================================================================
-        # Step 2: Check if activity has ended
-        # =====================================================================
-        if ensure_timezone_aware(activity.end_date) < now:
-            return ActivityService._build_status_response(
-                status=StudentRegistrationStatusForActivity.ACTIVITY_ENDED
-            )
-        
-        # =====================================================================
-        # Step 3: Check if registration is closed
-        # =====================================================================
-        if activity.registration_close and ensure_timezone_aware(activity.registration_close) < now:
-            return ActivityService._build_status_response(
-                status=StudentRegistrationStatusForActivity.REGISTRATION_CLOSED
-            )
-        
-        # =====================================================================
-        # Step 4: Check student's existing registration (including WITHDRAWN)
+        # Step 2: Fetch user's records (single queries)
         # =====================================================================
         existing_registration = await ActivityService._get_student_registration(
             session=session,
@@ -697,76 +688,91 @@ class ActivityService:
             student_id=student_id
         )
         
+        # Only query waitlist if waitlist is enabled
+        # Since has_waitlist is set at creation and never changes, we can skip
+        # the query entirely if waitlist is disabled (no entries can exist).
+        waitlist_entry = None
+        if activity.has_waitlist:
+            waitlist_entry = await ActivityService._get_student_waitlist_entry(
+                session=session,
+                activity_id=activity_id,
+                student_id=student_id
+            )
+        
+        # =====================================================================
+        # Step 3: Determine user_state (USER-SPECIFIC - CHECK FIRST!)
+        # =====================================================================
+        user_state: UserRegistrationState
+        waitlist_position: Optional[int] = None
+        
         if existing_registration:
             if existing_registration.status == RegistrationStatus.WITHDRAWN:
-                # Student previously withdrew - cannot re-register (per business rule)
-                return ActivityService._build_status_response(
-                    status=StudentRegistrationStatusForActivity.PREVIOUSLY_WITHDRAWN
-                )
+                user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+            elif existing_registration.status == RegistrationStatus.REGISTERED:
+                user_state = UserRegistrationState.REGISTERED
+            else:
+                # CANCELLED registrations: treated as if never registered
+                user_state = UserRegistrationState.NOT_REGISTERED
+        elif waitlist_entry:
+            # Only reached if has_waitlist = True (we skip query if disabled)
+            if waitlist_entry.status == WaitlistStatus.WAITING:
+                user_state = UserRegistrationState.WAITLISTED
+                waitlist_position = waitlist_entry.position
+            elif waitlist_entry.status == WaitlistStatus.CANCELLED:
+                user_state = UserRegistrationState.PREVIOUSLY_LEFT_WAITLIST
+            else:
+                # PROMOTED or EXPIRED: treated as if never waitlisted
+                user_state = UserRegistrationState.NOT_REGISTERED
+        else:
+            user_state = UserRegistrationState.NOT_REGISTERED
+        
+        # =====================================================================
+        # Step 4: Determine activity_state (ACTIVITY-LEVEL)
+        # =====================================================================
+        activity_ended = ensure_timezone_aware(activity.end_date) < now
+        registration_closed = (
+            activity.registration_close and 
+            ensure_timezone_aware(activity.registration_close) < now
+        )
+        
+        if activity_ended:
+            activity_state = ActivityRegistrationState.ACTIVITY_ENDED
+        elif registration_closed:
+            activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
+        else:
+            # Check capacity
+            registered_count = await ActivityService._count_registrations(
+                session=session,
+                activity_id=activity_id
+            )
             
-            if existing_registration.status == RegistrationStatus.REGISTERED:
-                return ActivityService._build_status_response(
-                    status=StudentRegistrationStatusForActivity.REGISTERED
-                )
+            is_full = (
+                activity.max_participants is not None and 
+                registered_count >= activity.max_participants
+            )
             
-            # CANCELLED registrations: treated as if never registered, continue checking
+            if not is_full:
+                activity_state = ActivityRegistrationState.REGISTRATION_OPEN
+            else:
+                # Check waitlist availability
+                has_waitlist_space = await ActivityService._has_waitlist_space(
+                    session=session,
+                    activity=activity
+                )
+                if has_waitlist_space:
+                    activity_state = ActivityRegistrationState.CAPACITY_FULL
+                else:
+                    activity_state = ActivityRegistrationState.WAITLIST_FULL
         
         # =====================================================================
-        # Step 5: Check student's waitlist entry
-        # =====================================================================
-        waitlist_entry = await ActivityService._get_student_waitlist_entry(
-            session=session,
-            activity_id=activity_id,
-            student_id=student_id
-        )
-        
-        if waitlist_entry and waitlist_entry.status == WaitlistStatus.WAITING:
-            return ActivityService._build_status_response(
-                status=StudentRegistrationStatusForActivity.WAITLISTED,
-                waitlist_position=waitlist_entry.position
-            )
-        
-        # =====================================================================
-        # Step 6: Check capacity - are seats available?
-        # =====================================================================
-        registered_count = await ActivityService._count_registrations(
-            session=session,
-            activity_id=activity_id
-        )
-        
-        # Unlimited capacity or seats available
-        if activity.max_participants is None or registered_count < activity.max_participants:
-            return ActivityService._build_status_response(
-                status=StudentRegistrationStatusForActivity.NOT_REGISTERED
-            )
-        
-        # =====================================================================
-        # Step 7: Seats full - check waitlist availability
-        # =====================================================================
-        # Activity is at capacity, check if waitlist is enabled and has space
-        if not activity.has_waitlist:
-            # No waitlist feature
-            return ActivityService._build_status_response(
-                status=StudentRegistrationStatusForActivity.WAITLIST_FULL
-            )
-        
-        # Waitlist enabled - check if it has space
-        waitlist_count = await ActivityService._count_waitlist(
-            session=session,
-            activity_id=activity_id
-        )
-        
-        # Unlimited waitlist or has space
-        if activity.waitlist_max is None or waitlist_count < activity.waitlist_max:
-            return ActivityService._build_status_response(
-                status=StudentRegistrationStatusForActivity.CAPACITY_FULL
-            )
-        
-        # =====================================================================
-        # Step 8: Both activity and waitlist are full
+        # Step 5 & 6: Build response with calculated actions and deadlines
         # =====================================================================
         return ActivityService._build_status_response(
-            status=StudentRegistrationStatusForActivity.WAITLIST_FULL
+            user_state=user_state,
+            activity_state=activity_state,
+            activity=activity,
+            now=now,
+            waitlist_position=waitlist_position
         )
     
     # =========================================================================
@@ -775,20 +781,113 @@ class ActivityService:
     
     @staticmethod
     def _build_status_response(
-        status: StudentRegistrationStatusForActivity,
+        user_state: UserRegistrationState,
+        activity_state: ActivityRegistrationState,
+        activity: Activity,
+        now: datetime,
         waitlist_position: Optional[int] = None
     ) -> StudentRegistrationStatusResponse:
         """
-        Build a StudentRegistrationStatusResponse.
+        Build a StudentRegistrationStatusResponse with calculated actions and deadlines.
         
-        📚 LEARNING NOTE:
-        We keep this helper even though it's simple now - it centralizes
-        response creation and makes it easy to add fields later if needed.
+        📚 DESIGN NOTE:
+        This centralizes all action/deadline calculations:
+        - can_register: NOT_REGISTERED + REGISTRATION_OPEN
+        - can_join_waitlist: NOT_REGISTERED + CAPACITY_FULL (waitlist has space)
+        - can_withdraw: REGISTERED + before withdrawal deadline
+        - can_leave_waitlist: WAITLISTED + before withdrawal deadline
+        
+        Note: PREVIOUSLY_WITHDRAWN and PREVIOUSLY_LEFT_WAITLIST states automatically
+        disable can_register and can_join_waitlist (they are not NOT_REGISTERED).
         """
-        return StudentRegistrationStatusResponse(
-            status=status,
-            waitlist_position=waitlist_position
+        # Calculate withdrawal deadline
+        withdrawal_deadline = ActivityService._calculate_withdrawal_deadline(activity)
+        within_deadline = withdrawal_deadline is not None and now < withdrawal_deadline
+        
+        # Calculate all four action booleans
+        can_register = (
+            user_state == UserRegistrationState.NOT_REGISTERED and
+            activity_state == ActivityRegistrationState.REGISTRATION_OPEN
         )
+        
+        can_join_waitlist = (
+            user_state == UserRegistrationState.NOT_REGISTERED and
+            activity_state == ActivityRegistrationState.CAPACITY_FULL
+        )
+        
+        can_withdraw = (
+            user_state == UserRegistrationState.REGISTERED and
+            within_deadline
+        )
+        
+        can_leave_waitlist = (
+            user_state == UserRegistrationState.WAITLISTED and
+            within_deadline
+        )
+        
+        # Build actions object
+        actions = RegistrationStatusActions(
+            can_register=can_register,
+            can_join_waitlist=can_join_waitlist,
+            can_withdraw=can_withdraw,
+            can_leave_waitlist=can_leave_waitlist
+        )
+        
+        # Build deadlines object (only include deadline for registered/waitlisted users)
+        show_deadline = user_state in (
+            UserRegistrationState.REGISTERED,
+            UserRegistrationState.WAITLISTED
+        )
+        deadlines = RegistrationStatusDeadlines(
+            withdrawal_deadline=withdrawal_deadline if show_deadline else None
+        )
+        
+        return StudentRegistrationStatusResponse(
+            user_state=user_state,
+            activity_state=activity_state,
+            waitlist_position=waitlist_position,
+            actions=actions,
+            deadlines=deadlines,
+            is_pending=False
+        )
+    
+    @staticmethod
+    def _calculate_withdrawal_deadline(activity: Activity) -> Optional[datetime]:
+        """
+        Calculate the withdrawal deadline for an activity.
+        
+        Returns:
+            The deadline datetime (start_date - WITHDRAWAL_LOCKDOWN_HOURS),
+            or None if the activity doesn't have a start_date.
+        """
+        if activity.start_date is None:
+            return None
+        
+        start_date = ensure_timezone_aware(activity.start_date)
+        return start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
+    
+    @staticmethod
+    async def _has_waitlist_space(
+        session: AsyncSession,
+        activity: Activity
+    ) -> bool:
+        """
+        Check if the activity's waitlist has space.
+        
+        Returns:
+            True if waitlist is enabled and has space (or is unlimited),
+            False otherwise.
+        """
+        if not activity.has_waitlist:
+            return False
+        
+        waitlist_count = await ActivityService._count_waitlist(
+            session=session,
+            activity_id=activity.id  # type: ignore
+        )
+        
+        # Unlimited waitlist or has space
+        return activity.waitlist_max is None or waitlist_count < activity.waitlist_max
     
     @staticmethod
     async def _get_student_registration(

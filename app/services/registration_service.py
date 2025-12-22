@@ -133,14 +133,23 @@ class RegistrationService:
                     "Please contact the organizers for more information."
                 )
         
-        # 5. Check if already on waitlist
-        existing_waitlist = await RegistrationService._get_existing_waitlist_entry(
-            session, activity_id, student_id
-        )
-        if existing_waitlist and existing_waitlist.status == WaitlistStatus.WAITING:
-            raise ConflictError(
-                f"You are already on the waitlist at position {existing_waitlist.position}."
+        # 5. Check if already on waitlist (only if waitlist is enabled)
+        # Since has_waitlist is set at creation and never changes, we can skip
+        # the query entirely if waitlist is disabled (no entries can exist).
+        if activity.has_waitlist:
+            existing_waitlist = await RegistrationService._get_existing_waitlist_entry(
+                session, activity_id, student_id
             )
+            if existing_waitlist:
+                if existing_waitlist.status == WaitlistStatus.WAITING:
+                    raise ConflictError(
+                        f"You are already on the waitlist at position {existing_waitlist.position}."
+                    )
+                if existing_waitlist.status == WaitlistStatus.CANCELLED:
+                    raise ValidationError(
+                        "You previously left the waitlist for this activity. "
+                        "Re-registration is not allowed."
+                    )
         
         # =====================================================================
         # PHASE 2: Capacity Check (WITH LOCK)
@@ -485,8 +494,7 @@ class RegistrationService:
         Promote the next person from waitlist to registered.
         
         Uses FIFO ordering (joined_at ASC).
-        Includes lazy expiry check - if registration window closed,
-        expires all waiting entries instead of promoting.
+     
         
         Args:
             session: Database session
@@ -505,21 +513,6 @@ class RegistrationService:
         if not activity:
             return None
         
-        # Lazy expiry: if registration closed, expire all waiting entries
-        now = datetime.now(timezone.utc)
-        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
-            stmt = (
-                update(RegistrationWaitlist)
-                .where(
-                    RegistrationWaitlist.activity_id == activity_id,  # type: ignore[arg-type]
-                    RegistrationWaitlist.status == WaitlistStatus.WAITING  # type: ignore[arg-type]
-                )
-                .values(status=WaitlistStatus.EXPIRED)
-            )
-            await session.exec(stmt)  # type: ignore
-            if auto_commit:
-                await session.commit()
-            return None
         
         # Get first waiting entry (FIFO by joined_at)
         stmt = (

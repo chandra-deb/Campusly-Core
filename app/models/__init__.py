@@ -14,6 +14,8 @@ from app.models.enums import (
     ActivityType,
     CertificateType,
     StampIssueType,
+    UserRegistrationState,
+    ActivityRegistrationState,
 )
 
 # Base models (minimal dependencies)
@@ -54,6 +56,8 @@ __all__ = [
     "ActivityType",
     "CertificateType",
     "StampIssueType",
+    "UserRegistrationState",
+    "ActivityRegistrationState",
     # Base models
     "User",
     "Organization",

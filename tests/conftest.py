@@ -95,6 +95,7 @@ async def async_engine():
     from app.models.attendance_window import AttendanceWindow
     from app.models.attendance_check import AttendanceCheck
     from app.models.activity_registration import ActivityRegistration
+    from app.models.registration_waitlist import RegistrationWaitlist
     
     # Create all tables
     async with engine.begin() as conn:
