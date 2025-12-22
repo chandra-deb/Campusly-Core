@@ -22,4 +22,5 @@ dependencies = [
     "asyncpg>=0.31.0",
     "psycopg2-binary>=2.9.11",
     "aiohttp>=3.13.2",
+    "gunicorn>=23.0.0",
 ]
