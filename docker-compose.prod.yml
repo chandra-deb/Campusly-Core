@@ -10,7 +10,7 @@ services:
       # No "reload" flag in start command
       # Gunicorn is used via the Dockerfile CMD, so we don't need to override 'command' here
     ports:
-      - "8000:8000"
+      - "80:8000"
     logging:
       driver: "json-file"
       options:

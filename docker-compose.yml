@@ -3,6 +3,7 @@ services:
   web:
     # We define the build context here as a default, can be overridden by image in prod
     build: .
+    env_file: .env
     environment:
       # We use service names 'db' and 'redis' explicitly for container-to-container communication
       # This allows POSTGRES_HOST=localhost in .env for local tools/scripts
@@ -46,6 +47,7 @@ services:
   # 4. The Registration Worker
   worker:
     build: .
+    env_file: .env
     command: python -m app.workers.registration_worker
     restart: always
     environment:
