@@ -34,8 +34,8 @@ Refactor the Pydantic settings model to be more robust.
 Fix networking and credential injection.
 
 ### 1. Fix Redis Networking
-- **Hostname Resolution:** Change the `REDIS_URL` for the `web` service to `redis://redis:6379`. Inside Docker, `localhost` refers to the container itself, while `redis` refers to the service name.
-- **Service Dependencies:** Add `redis` to the `depends_on` list for the `web` service.
+- **Hostname Resolution:** Change the `REDIS_URL` for the `backend` service to `redis://redis:6379`. Inside Docker, `localhost` refers to the container itself, while `redis` refers to the service name.
+- **Service Dependencies:** Add `redis` to the `depends_on` list for the `backend` service.
 
 ### 2. Variable Substitution
 - Replace hardcoded database credentials in `docker-compose.yml` with `${VARIABLE}` syntax.
@@ -52,5 +52,5 @@ Fix networking and credential injection.
 
 ### 2. Verification
 - **Docker Config:** Run `docker-compose config` to verify that environment variables are being injected correctly.
-- **Startup Test:** Run `docker-compose up` and verify that the `web` service can successfully connect to both `db` and `redis`.
+- **Startup Test:** Run `docker-compose up` and verify that the `backend` service can successfully connect to both `db` and `redis`.
 - **Local Test:** Verify the app still runs natively (outside Docker) using a local `.env` file.
