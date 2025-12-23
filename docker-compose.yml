@@ -1,36 +1,68 @@
 services:
   # 1. Your FastAPI Backend
   web:
-    build: .  # Builds from the Dockerfile in current directory
-    ports:
-      - "8000:8000"
+    # We define the build context here as a default, can be overridden by image in prod
+    build: .
     environment:
-      # CRITICAL: We use the service name 'db' as the hostname, not localhost!
-      - DATABASE_URL=postgresql+asyncpg://chandra:unknown@db:5432/camps_db
+      # We use service names 'db' and 'redis' explicitly for container-to-container communication
+      # This allows POSTGRES_HOST=localhost in .env for local tools/scripts
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:${POSTGRES_PORT}/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:${REDIS_PORT}/0
     depends_on:
-      - db
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - cams_network
 
   # 2. The Postgres Database
   db:
     image: postgres:15-alpine
     restart: always
     environment:
-      - POSTGRES_USER=chandra
-      - POSTGRES_PASSWORD=unknown
-      - POSTGRES_DB=camps_db
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cams_network
 
-    ports:
-      # Optional: Expose port 5432 to your host machine if you want to inspect via DBeaver/pgAdmin
-      - "5432:5432"
-
+  # 3. The Redis Cache
   redis:
     image: redis:alpine
     restart: always
     volumes:
       - redis_data:/data
+    networks:
+      - cams_network
+
+  # 4. The Registration Worker
+  worker:
+    build: .
+    command: python -m app.workers.registration_worker
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:${POSTGRES_PORT}/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:${REDIS_PORT}/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - cams_network
 
 volumes:
   postgres_data:
   redis_data:
+
+networks:
+  cams_network:
+    driver: bridge

@@ -2,8 +2,9 @@
 Application configuration management.
 Loads settings from environment variables.
 """
-from typing import List
+from typing import List, Literal, Optional
 from pathlib import Path
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Get the project root directory (where .env file is located)
@@ -14,18 +15,30 @@ ENV_FILE_PATH = PROJECT_ROOT / ".env"
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
     
+    # Environment
+    ENVIRONMENT: Literal["local", "staging", "production"] = "local"
+
     # Application
     APP_NAME: str = "Campus Activity Management System"
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = True
-    # ALLOWED_ORIGINS: str = "http://localhost:3000,http://localhost:8000"  # Comma-separated string
     ALLOWED_ORIGINS: str = "*"  # Allow all origins in development. In production, set to specific domains.
     
-    # Database
-    DATABASE_URL: str = "postgresql+asyncpg://chandra:unknown@localhost/chandra"
+    # Database (Atomic Variables)
+    POSTGRES_USER: Optional[str] = "cams_user"
+    POSTGRES_PASSWORD: Optional[str] = "secret"
+    POSTGRES_HOST: Optional[str] = "localhost"
+    POSTGRES_PORT: int = 5432
+    POSTGRES_DB: Optional[str] = "cams_db"
+    
+    # Database (Computed or Explicit)
+    DATABASE_URL: Optional[str] = None
     
     # Redis Configuration
-    REDIS_URL: str = "redis://localhost:6379"
+    REDIS_HOST: Optional[str] = "localhost"
+    REDIS_PORT: int = 6379
+    REDIS_URL: Optional[str] = None
+    
     REDIS_REGISTRATION_STREAM: str = "cams:registration:events"
     REDIS_PENDING_KEY_PREFIX: str = "cams:pending_reg"
     REDIS_PENDING_KEY_TTL: int = 120  # 2 minutes
@@ -48,10 +61,37 @@ class Settings(BaseSettings):
             return ["*"]
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
     
+    @model_validator(mode='after')
+    def assemble_db_connection(self) -> 'Settings':
+        """Construct DATABASE_URL if not explicitly set."""
+        if not self.DATABASE_URL:
+            self.DATABASE_URL = (
+                f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+                f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+            )
+        return self
+
+    @model_validator(mode='after')
+    def assemble_redis_url(self) -> 'Settings':
+        """Construct REDIS_URL if not explicitly set."""
+        if not self.REDIS_URL:
+            self.REDIS_URL = f"redis://{self.REDIS_HOST}:{self.REDIS_PORT}/0"
+        return self
+
+    @model_validator(mode='after')
+    def validate_production_security(self) -> 'Settings':
+        """Enforce security constraints in production."""
+        if self.ENVIRONMENT == "production":
+            assert self.DEBUG is False, "DEBUG must be False in production."
+            assert self.SECRET_KEY != "your-secret-key-change-in-production", "Default SECRET_KEY usage in production."
+            assert self.ALLOWED_ORIGINS != "*", "Wildcard ALLOWED_ORIGINS not allowed in production."
+        return self
+
     model_config = SettingsConfigDict(
         env_file=str(ENV_FILE_PATH),
         env_file_encoding="utf-8",
-        case_sensitive=True
+        case_sensitive=True,
+        extra="ignore" # Allow extra fields in .env
     )
 
 
