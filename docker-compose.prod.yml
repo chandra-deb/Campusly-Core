@@ -1,5 +1,5 @@
 services:
-  web:
+  backend:
     # In prod, we don't build from source; we pull a tagged image
     # image: ghcr.io/yourusername/cams-web:${TAG:-latest}
     # For now (single server deployment), we can still build, but NO volume mounts for code
@@ -46,6 +46,16 @@ services:
 
   redis:
     restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  frontend:
+    restart: always
+    # In production, we assume the folder is named 'CAMS-Frontend' in the same parent dir
+    build: ../CAMS-Frontend
     logging:
       driver: "json-file"
       options:

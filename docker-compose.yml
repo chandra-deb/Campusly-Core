@@ -1,6 +1,7 @@
 services:
   # 1. Your FastAPI Backend
-  web:
+  backend:
+    container_name: backend
     # We define the build context here as a default, can be overridden by image in prod
     build: .
     env_file: .env
@@ -58,6 +59,18 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+    networks:
+      - cams_network
+
+  # 5. The Flutter Frontend
+  frontend:
+    container_name: frontend
+    # We assume the frontend repo is cloned next to this repo: ../CAMS-Frontend
+    build: ../CAMS-Frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
     networks:
       - cams_network
 
