@@ -1,0 +1,23 @@
+services:
+  backend:
+    build: .
+    volumes:
+      - .:/app
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=local
+    # Override the production Gunicorn command with Uvicorn for hot-reloading
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  worker:
+    deploy:
+      replicas: 1
+    volumes:
+      - .:/app
+    environment:
+      - ENVIRONMENT=local
+
+  db:
+    ports:
+      - "5432:5432"
