@@ -9,9 +9,9 @@ POST /api/activities/{activity_id}/register endpoint.
 
 **What it does:**
 1. Reads messages from Redis Stream (cams:registration:events)
-2. Calls RegistrationService.register_for_activity for each request
-3. Deletes the "pending" key in Redis after processing
-4. Handles errors gracefully (logs failures, pending key auto-expires)
+2. Calls RegistrationService.save_atomic_registration for each request
+3. Handles duplicate messages gracefully (idempotency)
+4. Handles errors gracefully (logs failures)
 
 **Concurrency:**
 - Runs as a consumer group for horizontal scaling
@@ -29,7 +29,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.config import settings
 from app.core.database import async_session_maker, init_db, close_db
 from app.services.registration_service import RegistrationService
-from app.exceptions import ValidationError, NotFoundError, ConflictError
 
 
 # Worker configuration
@@ -49,63 +48,6 @@ def signal_handler(signum, frame):
     global shutdown_requested
     print(f"\n⚠️  Received signal {signum}. Shutting down gracefully...")
     shutdown_requested = True
-
-
-async def process_registration(
-    redis_client: redis.Redis,
-    session: AsyncSession,
-    message_id: str,
-    activity_id: int,
-    student_id: int
-):
-    """
-    Process a single registration request.
-    
-    Args:
-        redis_client: Redis connection
-        session: Database session
-        message_id: Redis stream message ID
-        activity_id: Activity to register for
-        student_id: Student requesting registration
-    """
-    pending_key = f"{PENDING_KEY_PREFIX}:{activity_id}:{student_id}"
-    
-    try:
-        # Call the service layer (which handles all business logic)
-        result = await RegistrationService.register_for_activity(
-            session=session,
-            activity_id=activity_id,
-            student_id=student_id
-        )
-        
-        # Success - log the result
-        if result.is_registered:
-            print(f"✅ Student {student_id} registered for activity {activity_id}")
-        else:
-            print(f"📋 Student {student_id} added to waitlist for activity {activity_id} (position {result.waitlist_entry.position if result.waitlist_entry else 'unknown'})")
-        
-    except ConflictError as e:
-        # Already registered - log and continue
-        print(f"⚠️  Conflict: {e.message} (activity={activity_id}, student={student_id})")
-    
-    except ValidationError as e:
-        # Validation failed (closed, withdrawn, etc) - log and continue
-        print(f"⚠️  Validation: {e.message} (activity={activity_id}, student={student_id})")
-    
-    except NotFoundError as e:
-        # Activity not found - log error
-        print(f"❌ Not Found: {e.message} (activity={activity_id}, student={student_id})")
-    
-    except Exception as e:
-        # Unexpected error - log and continue
-        print(f"❌ Error processing registration: {e} (activity={activity_id}, student={student_id})")
-    
-    finally:
-        # Always delete the pending key so frontend knows we're done
-        await redis_client.delete(pending_key)
-        
-        # Acknowledge the message
-        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
 
 
 async def create_consumer_group(redis_client: redis.Redis):
