@@ -285,11 +285,14 @@ async def get_activity_for_student(
     
     if receipt:
         # Override the status from DB with the atomic truth from Redis
-        if receipt["status"] == "REGISTERED":
+        status = receipt["status"]
+        if status == "REGISTERED":
             registration_status_response.user_state = UserRegistrationState.REGISTERED
-        elif receipt["status"] == "WAITLIST":
+        elif status == "WAITLIST":
             registration_status_response.user_state = UserRegistrationState.WAITLISTED
             registration_status_response.waitlist_position = receipt["ticket_number"] - (activity.max_participants or 0)
+        elif status == "WITHDRAWN" or status == "CANCELLED":
+            registration_status_response.user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
         
         # SAFETY LOCK: Disable actions that depend on the Database record.
         # Since the background worker might not have finished, POST /withdraw would 404.
