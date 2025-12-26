@@ -289,9 +289,16 @@ async def get_activity_for_student(
             registration_status_response.user_state = UserRegistrationState.WAITLISTED
             registration_status_response.waitlist_position = receipt["ticket_number"] - (activity.max_participants or 0)
         
-        # If we have a receipt, it's definitely not "pending" anymore from the UI's perspective
-        # though technically the worker might still be writing it.
-        registration_status_response.is_pending = False
+        # SAFETY LOCK: Disable actions that depend on the Database record.
+        # Since the background worker might not have finished, POST /withdraw would 404.
+        # We tell the frontend "You are in, but wait for sync."
+        registration_status_response.actions.can_withdraw = False
+        registration_status_response.actions.can_leave_waitlist = False
+        registration_status_response.actions.can_register = False
+        registration_status_response.actions.can_join_waitlist = False
+        
+        # UI Indicator: Set is_pending to True so frontend can show "Syncing..." or similar.
+        registration_status_response.is_pending = True
     
     # Build response: convert activity to dict, add registration_status
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
