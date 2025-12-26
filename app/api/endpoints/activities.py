@@ -45,7 +45,7 @@ from app.schemas.registration import (
     # Public participant view
     ActivityParticipantsResponse,
 )
-from app.exceptions import ValidationError, NotFoundError
+from app.exceptions import ConflictError, ValidationError, NotFoundError
 
 
 router = APIRouter()

@@ -19,6 +19,7 @@ POST /api/activities/{activity_id}/register endpoint.
 - Each message is processed exactly once
 """
 import asyncio
+import json
 import sys
 import signal
 from datetime import datetime, timezone
