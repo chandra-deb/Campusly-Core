@@ -175,22 +175,34 @@ async def run_worker():
                     print(f"   Fields: {fields}")
 
                     # Extract data from message
-                    activity_id = int(fields["activity_id"])
-                    student_id = int(fields["student_id"])
-                    timestamp = float(fields["timestamp"])
+                    # The new format sends a single 'payload' field which is a JSON string
+                    payload_json = fields.get("payload")
+                    if not payload_json:
+                        print(f"⚠️  Skipping message {message_id}: No payload field found")
+                        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+                        continue
                     
+                    payload = json.loads(payload_json)
+                    activity_id = int(payload["activity_id"])
+                    student_id = int(payload["student_id"])
+                    
+                    # Calculate age from the captured microsecond time
+                    timestamp = float(payload["registered_at_sec"]) + (float(payload["registered_at_micro"]) / 1_000_000)
                     age_seconds = datetime.now(timezone.utc).timestamp() - timestamp
-                    print(f"🔄 Processing registration (age: {age_seconds:.1f}s, message_id: {message_id})")
+                    
+                    print(f"🔄 Processing atomic registration (age: {age_seconds:.1f}s, ticket: {payload.get('ticket_number')}, status: {payload.get('status')})")
                     
                     # Process in a database transaction
                     async with async_session_maker() as session:
-                        await process_registration(
-                            redis_client=redis_client,
+                        success = await RegistrationService.save_atomic_registration(
                             session=session,
-                            message_id=message_id,
-                            activity_id=activity_id,
-                            student_id=student_id
+                            payload=payload
                         )
+                        if success:
+                            # Acknowledge the message only after DB commit
+                            await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+                            # Also delete the receipt? No, keep it for the TTL (10 mins) 
+                            # so GET /status remains fast.
         
         except asyncio.CancelledError:
             print("⚠️  Worker task cancelled")

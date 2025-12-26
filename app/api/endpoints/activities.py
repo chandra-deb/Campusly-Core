@@ -35,6 +35,7 @@ from app.schemas.activity import (
 from app.schemas.registration import (
     RegistrationResultResponse,
     RegistrationQueuedResponse,
+    RegistrationAtomicResponse,
     WithdrawResponse,
     LeaveWaitlistResponse,
     MyRegistrationsResponse,
@@ -272,24 +273,25 @@ async def get_activity_for_student(
         activity=activity  # Pass pre-fetched activity to avoid duplicate query
     )
     
-    # Check for pending registration in Redis
-    # If DB says NOT_REGISTERED and user could be in the registration queue, check Redis
-    user_states_that_can_be_pending = [
-        UserRegistrationState.NOT_REGISTERED,
-    ]
-    activity_states_that_can_be_pending = [
-        ActivityRegistrationState.REGISTRATION_OPEN,
-        ActivityRegistrationState.CAPACITY_FULL,
-        ActivityRegistrationState.WAITLIST_FULL,
-    ]
+    # PHASE 2: Check for Redis Receipt (Override DB if Redis is more recent)
+    # This covers the "Data Gap" before the background worker saves to Postgres.
+    receipt = await RegistrationService.get_registration_receipt(
+        redis_client=redis_client,
+        activity_id=activity_id,
+        student_id=student.id
+    )
     
-    if (registration_status_response.user_state in user_states_that_can_be_pending and
-        registration_status_response.activity_state in activity_states_that_can_be_pending):
-        pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
-        is_pending = await redis_client.exists(pending_key)
-        if is_pending:
-            # Set is_pending flag to True (keep the rest of the response intact)
-            registration_status_response.is_pending = True
+    if receipt:
+        # Override the status from DB with the atomic truth from Redis
+        if receipt["status"] == "REGISTERED":
+            registration_status_response.user_state = UserRegistrationState.REGISTERED
+        elif receipt["status"] == "WAITLIST":
+            registration_status_response.user_state = UserRegistrationState.WAITLISTED
+            registration_status_response.waitlist_position = receipt["ticket_number"] - (activity.max_participants or 0)
+        
+        # If we have a receipt, it's definitely not "pending" anymore from the UI's perspective
+        # though technically the worker might still be writing it.
+        registration_status_response.is_pending = False
     
     # Build response: convert activity to dict, add registration_status
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
@@ -305,9 +307,9 @@ async def get_activity_for_student(
 
 @router.post(
     "/{activity_id}/register",
-    response_model=RegistrationQueuedResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-    summary="Register for an activity"
+    response_model=RegistrationAtomicResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register for an activity (Atomic)"
 )
 async def register_for_activity(
     activity_id: int,
@@ -316,29 +318,19 @@ async def register_for_activity(
     redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
-    Queue a registration request for an activity.
+    Register for an activity using high-concurrency atomic logic.
     
     **Permission**: Student only
     
     **Mechanism**:
-    1. Performs fast validation (activity status, registration window) synchronously
-    2. Pushes valid requests to Redis Stream for processing
-    3. Returns 202 Accepted immediately
-    4. Background worker processes the request
-    
-    **Business Rules**:
-    - Activity must be PUBLISHED
-    - Registration window must be open
-    - Student cannot re-register after withdrawal
-    
-    **Returns**:
-    - 202 Accepted with request_id
-    - Frontend should poll GET /{activity_id}/for-student to check final status
+    1. Performs fast validation (activity status, registration window)
+    2. Checks DB for withdrawal/cancellation history (cannot re-register)
+    3. Executes Lua script in Redis for atomic spot allocation
+    4. Returns final status (REGISTERED/WAITLIST) instantly
     """
     assert student.id is not None, "Student must have an ID"
     
-    # PHASE 1: Fast Validation (Synchronous) - Fail Fast
-    # Check activity exists and is available for registration
+    # PHASE 1: Fast Validation (Synchronous)
     activity = await session.get(Activity, activity_id)
     if not activity:
         raise NotFoundError(f"Activity with id {activity_id} not found")
@@ -360,23 +352,26 @@ async def register_for_activity(
         raise ValidationError(
             f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
         )
-    
-    # PHASE 2: Set Pending Key and Push to Redis Stream
-    # Set pending key with TTL to prevent stuck keys
-    pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
-    await redis_client.set(pending_key, "queued", ex=settings.REDIS_PENDING_KEY_TTL)
-    
-    # Push to stream for worker to process
-    payload: dict[str, str] = {
-        "activity_id": str(activity_id),
-        "student_id": str(student.id),
-        "timestamp": str(datetime.now(timezone.utc).timestamp())
-    }
-    message_id = await redis_client.xadd(settings.REDIS_REGISTRATION_STREAM, payload)  # type: ignore
-    
-    return RegistrationQueuedResponse(
-        request_id=message_id,
-        message="Registration request received. Processing your spot..."
+
+    # PHASE 2: Check DB for restricted states (Withdrawal/Cancellation)
+    # This ensures business rules are respected even if Redis doesn't know the history.
+    existing_reg = await RegistrationService._get_existing_registration(
+        session, activity_id, student.id
+    )
+    if existing_reg:
+        if existing_reg.status == RegistrationStatus.WITHDRAWN:
+            raise ValidationError("You previously withdrew. Re-registration is not allowed.")
+        if existing_reg.status == RegistrationStatus.REGISTERED:
+            # Redis Lua also handles this, but DB check is a good first line of defense
+            raise ConflictError("You are already registered.")
+        if existing_reg.status == RegistrationStatus.CANCELLED:
+            raise ValidationError("Your registration was cancelled.")
+
+    # PHASE 3: Atomic Registration in Redis
+    return await RegistrationService.register_atomic(
+        redis_client=redis_client,
+        activity=activity,
+        student_id=student.id
     )
 
 

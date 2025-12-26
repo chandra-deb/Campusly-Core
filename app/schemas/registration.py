@@ -74,6 +74,19 @@ class RegistrationResultResponse(BaseModel):
     )
 
 
+class RegistrationAtomicResponse(BaseModel):
+    """
+    Response schema for atomic registration results.
+    Returned immediately after the Lua script executes.
+    """
+    status: str = Field(description="REGISTERED or WAITLIST")
+    ticket_number: int
+    registered_at: datetime
+    activity_id: int
+    student_id: int
+    message: str
+
+
 class RegistrationQueuedResponse(BaseModel):
     """
     Response when registration is queued via Redis Stream.

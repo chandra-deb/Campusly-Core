@@ -13,12 +13,16 @@ Design Decisions:
 - Lazy waitlist expiry (checked during promotion)
 - Leave position gaps after promotion (simplicity)
 """
+import json
+import redis.asyncio as redis
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from sqlmodel import select, func, col, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
+from app.core.lua_scripts import ATOMIC_REGISTRATION_SCRIPT
 from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
@@ -34,6 +38,7 @@ from app.schemas.registration import (
     RegistrationResponse,
     WaitlistPositionResponse,
     RegistrationResultResponse,
+    RegistrationAtomicResponse,
     MyRegistrationsResponse,
     ActivityRegistrationsResponse,
     ActivityRegistrationInfo,
@@ -57,7 +62,151 @@ class RegistrationService:
     """Service for managing activity registrations."""
     
     # =========================================================================
-    # MAIN REGISTRATION FLOW
+    # ATOMIC REGISTRATION (REDIS-FIRST)
+    # =========================================================================
+
+    @staticmethod
+    async def register_atomic(
+        redis_client: redis.Redis,
+        activity: Activity,
+        student_id: int
+    ) -> RegistrationAtomicResponse:
+        """
+        Performs high-concurrency atomic registration using Redis Lua.
+        Decides REGISTERED vs WAITLIST status instantly.
+        """
+        # 1. Prepare keys and arguments
+        # We use a unique counter per activity
+        count_key = f"activity:{activity.id}:count"
+        # Receipt for idempotency and fast GET /status
+        receipt_key = f"activity:{activity.id}:receipt:{student_id}"
+        stream_key = settings.REDIS_REGISTRATION_STREAM
+
+        # Limits
+        max_p = activity.max_participants if activity.max_participants is not None else 999999
+        waitlist_max = activity.waitlist_max if activity.waitlist_max is not None else 999999
+        
+        # If activity has no waitlist, waitlist_limit is same as max_p
+        if not activity.has_waitlist:
+            wl_limit = max_p
+        else:
+            wl_limit = max_p + waitlist_max
+
+        # 2. Execute Lua Script
+        # We need to register the script first (or use evalsha)
+        # For simplicity, we can use a script object if we keep it in memory
+        script = redis_client.register_script(ATOMIC_REGISTRATION_SCRIPT)
+        
+        result_json = await script(
+            keys=[count_key, receipt_key, stream_key],
+            args=[
+                max_p,
+                wl_limit,
+                student_id,
+                activity.id,
+                600 # 10 minute receipt TTL
+            ]
+        )
+
+        result_data = json.loads(result_json)
+
+        # 3. Handle Errors (e.g., FULL)
+        if "error" in result_data:
+            raise ValidationError(result_data["message"])
+
+        # 4. Format for Response
+        # Convert Unix seconds + microseconds to datetime object
+        dt = datetime.fromtimestamp(
+            result_data["registered_at_sec"], 
+            tz=timezone.utc
+        )
+        # Note: we don't strictly need microseconds in the datetime object for UI 
+        # but the string format in response can show them if needed.
+        
+        status = result_data["status"]
+        message = "Successfully registered!" if status == "REGISTERED" else f"Activity is full. You are #{result_data['ticket_number'] - max_p} on the waitlist."
+
+        return RegistrationAtomicResponse(
+            status=status,
+            ticket_number=result_data["ticket_number"],
+            registered_at=dt,
+            activity_id=result_data["activity_id"],
+            student_id=result_data["student_id"],
+            message=message
+        )
+
+    @staticmethod
+    async def get_registration_receipt(
+        redis_client: redis.Redis,
+        activity_id: int,
+        student_id: int
+    ) -> Optional[dict]:
+        """
+        Retrieves the registration receipt from Redis.
+        Used to provide instant feedback while the DB worker is still processing.
+        """
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        receipt_json = await redis_client.get(receipt_key)
+        
+        if receipt_json:
+            return json.loads(receipt_json)
+        return None
+
+    @staticmethod
+    async def save_atomic_registration(
+        session: AsyncSession,
+        payload: dict
+    ) -> bool:
+        """
+        Saves the atomic registration result from Redis to PostgreSQL.
+        This is called by the background worker.
+        """
+        status = payload["status"]
+        activity_id = payload["activity_id"]
+        student_id = payload["student_id"]
+        ticket_number = payload["ticket_number"]
+        
+        # Convert raw microsecond time to timezone-aware datetime
+        dt = datetime.fromtimestamp(
+            payload["registered_at_sec"], 
+            tz=timezone.utc
+        )
+        # Adding microseconds accurately
+        dt = dt.replace(microsecond=payload["registered_at_micro"])
+
+        try:
+            if status == "REGISTERED":
+                # Save to confirmed registrations
+                registration = ActivityRegistration(
+                    activity_id=activity_id,
+                    student_id=student_id,
+                    status=RegistrationStatus.REGISTERED,
+                    registered_at=dt
+                )
+                session.add(registration)
+            else:
+                # Save to waitlist
+                waitlist_entry = RegistrationWaitlist(
+                    activity_id=activity_id,
+                    student_id=student_id,
+                    status=WaitlistStatus.WAITING,
+                    joined_at=dt
+                )
+                session.add(waitlist_entry)
+            
+            await session.commit()
+            return True
+            
+        except Exception as e:
+            # Check for duplicate (idempotency) - SQLModel might raise IntegrityError
+            await session.rollback()
+            # If it already exists, we consider it a success (idempotency)
+            if "unique constraint" in str(e).lower() or "duplicate key" in str(e).lower():
+                return True
+            raise e
+
+    # =========================================================================
+    # MAIN REGISTRATION FLOW (LEGACY/FALLBACK)
     # =========================================================================
     
     @staticmethod
