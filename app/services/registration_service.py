@@ -68,63 +68,117 @@ class RegistrationService:
     @staticmethod
     async def register_atomic(
         redis_client: redis.Redis,
-        activity: Activity,
+        activity_id: int,
         student_id: int
     ) -> RegistrationAtomicResponse:
         """
         Performs high-concurrency atomic registration using Redis Lua.
-        Decides REGISTERED vs WAITLIST status instantly.
+        Decides REGISTERED vs WAITLIST status instantly using cached config.
+        
+        **Zero-DB Design**: This method does NOT query the database.
+        It relies on:
+        1. Config cached in Redis (activity:{id}:config)
+        2. Student ID from JWT (passed in)
+        3. Receipt check for idempotency/status (handled by Lua)
         """
-        # 1. Prepare keys and arguments
-        # We use a unique counter per activity
-        count_key = f"activity:{activity.id}:count"
-        # Receipt for idempotency and fast GET /status
-        receipt_key = f"activity:{activity.id}:receipt:{student_id}"
+        # 1. Fetch Activity Config from Redis
+        # This replaces the DB query for Activity + Checks
+        config_key = f"activity:{activity_id}:config"
+        config = await redis_client.hgetall(config_key)
+        
+        if not config:
+            # If config is missing, the activity is either not published or cache expired.
+            # For the "1-Hour Burst", we assume cache is hot.
+            # If strictly needed, we could fall back to DB here, but that defeats the purpose.
+            raise ValidationError(
+                "Registration not available. Activity might not be published or configured."
+            )
+            
+        # Parse Config (Stored as strings)
+        max_p = int(config["max_participants"])
+        wl_max = int(config["waitlist_max"])
+        
+        # Check registration close time (if set)
+        if config.get("registration_close"):
+            # Format from ISO string back to datetime
+            # Note: stored as ISO string in publish_activity
+            try:
+                reg_close = datetime.fromisoformat(config["registration_close"])
+                if datetime.now(timezone.utc) > reg_close:
+                    raise ValidationError("Registration has closed.")
+            except (ValueError, TypeError):
+                # If parsing fails, ignore/log (safety fallback)
+                pass
+
+        # 2. Prepare keys and arguments
+        count_key = f"activity:{activity_id}:count"
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
         stream_key = settings.REDIS_REGISTRATION_STREAM
 
-        # Limits
-        max_p = activity.max_participants if activity.max_participants is not None else 999999
-        waitlist_max = activity.waitlist_max if activity.waitlist_max is not None else 999999
+        # Limits for Lua (Lua handles -1 as unlimited if we wrote the script that way,
+        # but our current script might need update.
+        # Let's ensure we pass the right values.
+        # The Lua script logic we planned:
+        # ARGV[1] = max_p
+        # ARGV[2] = waitlist_limit
         
-        # If activity has no waitlist, waitlist_limit is same as max_p
-        if not activity.has_waitlist:
-            wl_limit = max_p
+        # Calculate Waitlist Limit for the script
+        # If max_p is -1 (unlimited), wl_limit is also effectively unlimited (-1)
+        # If wl_max is -1 (unlimited), wl_limit is -1
+        # Else wl_limit = max_p + wl_max
+        
+        script_max_p = max_p
+        script_wl_limit = -1 # Default unlimited
+        
+        if max_p != -1:
+            if wl_max != -1:
+                script_wl_limit = max_p + wl_max
+            else:
+                script_wl_limit = -1
         else:
-            wl_limit = max_p + waitlist_max
+            script_wl_limit = -1
 
-        # 2. Execute Lua Script
-        # We need to register the script first (or use evalsha)
-        # For simplicity, we can use a script object if we keep it in memory
+        # 3. Execute Lua Script
         script = redis_client.register_script(ATOMIC_REGISTRATION_SCRIPT)
+        
+        # TTL for receipt: 24 hours (covers the whole event usually)
+        receipt_ttl = 60 * 60 * 24
         
         result_json = await script(
             keys=[count_key, receipt_key, stream_key],
             args=[
-                max_p,
-                wl_limit,
+                script_max_p,
+                script_wl_limit,
                 student_id,
-                activity.id,
-                600 # 10 minute receipt TTL
+                activity_id,
+                receipt_ttl
             ]
         )
 
         result_data = json.loads(result_json)
 
-        # 3. Handle Errors (e.g., FULL)
+        # 4. Handle Errors (e.g., FULL)
         if "error" in result_data:
             raise ValidationError(result_data["message"])
 
-        # 4. Format for Response
-        # Convert Unix seconds + microseconds to datetime object
+        # 5. Format for Response
         dt = datetime.fromtimestamp(
             result_data["registered_at_sec"], 
             tz=timezone.utc
         )
-        # Note: we don't strictly need microseconds in the datetime object for UI 
-        # but the string format in response can show them if needed.
         
         status = result_data["status"]
-        message = "Successfully registered!" if status == "REGISTERED" else f"Activity is full. You are #{result_data['ticket_number'] - max_p} on the waitlist."
+        
+        # Message logic
+        if status == "REGISTERED":
+            message = "Successfully registered!"
+        else:
+            # Waitlist message
+            if script_max_p != -1:
+                pos = result_data['ticket_number'] - script_max_p
+                message = f"Activity is full. You are #{pos} on the waitlist."
+            else:
+                message = "Added to waitlist."
 
         return RegistrationAtomicResponse(
             status=status,

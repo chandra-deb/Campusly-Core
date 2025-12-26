@@ -31,15 +31,22 @@ local max_p = tonumber(ARGV[1])
 local wl_limit = tonumber(ARGV[2])
 local status = ""
 
-if ticket <= max_p then
+-- Logic for Unlimited (-1)
+if max_p == -1 then
     status = "REGISTERED"
-elseif ticket <= wl_limit then
-    status = "WAITLIST"
+elseif ticket <= max_p then
+    status = "REGISTERED"
 else
-    -- Activity and Waitlist are both full
-    -- We decrement back because we didn't actually grant a spot
-    redis.call("DECR", KEYS[1])
-    return cjson.encode({error = "FULL", message = "Activity and waitlist are full"})
+    -- Check Waitlist
+    if wl_limit == -1 then
+        status = "WAITLIST"
+    elseif ticket <= wl_limit then
+        status = "WAITLIST"
+    else
+        -- Activity and Waitlist are both full
+        redis.call("DECR", KEYS[1])
+        return cjson.encode({error = "FULL", message = "Activity and waitlist are full"})
+    end
 end
 
 -- 4. Prepare Payload

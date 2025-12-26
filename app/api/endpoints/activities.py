@@ -11,7 +11,7 @@ import redis.asyncio as redis
 
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
-from app.api.dependencies.auth import get_current_user, get_student_profile
+from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
 from app.models.student import Student
@@ -322,65 +322,26 @@ async def get_activity_for_student(
 )
 async def register_for_activity(
     activity_id: int,
-    student: Annotated[Student, Depends(get_student_profile)],
-    session: Annotated[AsyncSession, Depends(get_session)],
+    student_id: Annotated[int, Depends(get_current_student_id_from_token)],
     redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Register for an activity using high-concurrency atomic logic.
     
-    **Permission**: Student only
+    **Permission**: Student only (Valid JWT with student_id required)
     
     **Mechanism**:
-    1. Performs fast validation (activity status, registration window)
-    2. Checks DB for withdrawal/cancellation history (cannot re-register)
-    3. Executes Lua script in Redis for atomic spot allocation
-    4. Returns final status (REGISTERED/WAITLIST) instantly
+    1. **Identity (0ms):** Extracts student_id from JWT (CPU only).
+    2. **Config (1ms):** Fetches activity limits from Redis.
+    3. **Atomic Logic (2ms):** Lua script handles capacity, idempotency, and status.
+    4. **Persistence:** Pushed to Redis Stream for background worker.
+    
+    **Zero-DB Guarantee:** This endpoint does NOT query the database.
     """
-    assert student.id is not None, "Student must have an ID"
-    
-    # PHASE 1: Fast Validation (Synchronous)
-    activity = await session.get(Activity, activity_id)
-    if not activity:
-        raise NotFoundError(f"Activity with id {activity_id} not found")
-    
-    if activity.status != ActivityStatus.PUBLISHED:
-        raise ValidationError(
-            f"Cannot register for activity with status '{activity.status.value}'. "
-            "Only PUBLISHED activities accept registrations."
-        )
-    
-    # Check registration window
-    now = datetime.now(timezone.utc)
-    if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
-        raise ValidationError(
-            f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
-            "Please try again later."
-        )
-    if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
-        raise ValidationError(
-            f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
-        )
-
-    # PHASE 2: Check DB for restricted states (Withdrawal/Cancellation)
-    # This ensures business rules are respected even if Redis doesn't know the history.
-    existing_reg = await RegistrationService._get_existing_registration(
-        session, activity_id, student.id
-    )
-    if existing_reg:
-        if existing_reg.status == RegistrationStatus.WITHDRAWN:
-            raise ValidationError("You previously withdrew. Re-registration is not allowed.")
-        if existing_reg.status == RegistrationStatus.REGISTERED:
-            # Redis Lua also handles this, but DB check is a good first line of defense
-            raise ConflictError("You are already registered.")
-        if existing_reg.status == RegistrationStatus.CANCELLED:
-            raise ValidationError("Your registration was cancelled.")
-
-    # PHASE 3: Atomic Registration in Redis
     return await RegistrationService.register_atomic(
         redis_client=redis_client,
-        activity=activity,
-        student_id=student.id
+        activity_id=activity_id,
+        student_id=student_id
     )
 
 
