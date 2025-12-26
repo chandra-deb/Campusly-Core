@@ -187,6 +187,40 @@ async def get_org_for_admin(
     return org
 
 
+async def get_current_student_id_from_token(
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)]
+) -> int:
+    """
+    Get the student_id directly from the JWT token (Fast Lane).
+    
+    This dependency avoids database queries entirely by trusting the
+    'student_id' claim baked into the Access Token.
+    
+    Args:
+        credentials: HTTP Bearer credentials
+    
+    Returns:
+        student_id (int)
+    
+    Raises:
+        AuthenticationError: If token is invalid or student_id is missing (forcing re-login)
+    """
+    # Verify token
+    payload = verify_token(credentials.credentials, expected_type="access")
+    
+    # Extract student_id
+    student_id = payload.get("student_id")
+    
+    if student_id is None:
+        # Token is valid but missing student_id (e.g., old token or not a student)
+        # We raise 401 to force the client to refresh/re-login and get a new token
+        raise AuthenticationError(
+            "Student ID missing from token. Please log in again."
+        )
+        
+    return int(student_id)
+
+
 async def get_student_profile(
     current_user: Annotated[User, Depends(require_student)],
     session: Annotated[AsyncSession, Depends(get_session)]
