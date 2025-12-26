@@ -53,9 +53,11 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 | **Web Framework** | FastAPI | Async REST API with auto-generated docs |
 | **ORM** | SQLModel (async) | Type-safe database models with Pydantic |
 | **Database** | SQLite (dev) / PostgreSQL (prod) | Relational data storage |
+| **Messaging** | Redis Streams | High-concurrency registration queue |
+| **Logic Engine** | Redis Lua | Atomic spot allocation |
 | **Migrations** | Alembic | Database schema versioning |
 | **Background Jobs** | APScheduler | Waitlist expiration scheduling |
-| **Auth** | HTTP Basic Auth | Simple credential-based authentication |
+| **Auth** | JWT | Token-based authentication |
 | **API Docs** | OpenAPI/Swagger | Auto-generated at `/docs` |
 
 ---

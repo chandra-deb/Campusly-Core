@@ -9,7 +9,8 @@
 | [openapi.yaml](./openapi.yaml) | Full OpenAPI 3.1 specification | All developers |
 | [API_QUICK_REFERENCE.md](./API_QUICK_REFERENCE.md) | Quick endpoint reference with auth | All developers |
 | [FLUTTER_INTEGRATION.md](./FLUTTER_INTEGRATION.md) | Flutter/Dart integration guide | Mobile developers |
-| [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic | Mobile/Backend developers |
+| [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic (Legacy) | Mobile/Backend developers |
+| [registration.md](./registration.md) | Registration API (High Concurrency) | Mobile/Backend developers |
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
 
 ## 🔗 Base URL
