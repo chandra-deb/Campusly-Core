@@ -412,6 +412,7 @@ class RegistrationService:
     @staticmethod
     async def withdraw_registration(
         session: AsyncSession,
+        redis_client: redis.Redis,
         activity_id: int,
         student_id: int
     ) -> WithdrawResponse:
@@ -426,9 +427,11 @@ class RegistrationService:
         - Status changes to WITHDRAWN
         - withdrawn_at is set
         - If waitlist exists, promotes next person
+        - **Redis state is updated to block re-registration**
         
         Args:
             session: Database session
+            redis_client: Redis client for state sync
             activity_id: Activity to withdraw from
             student_id: Student withdrawing
             
@@ -488,6 +491,22 @@ class RegistrationService:
         
         # Single commit for both withdrawal and promotion
         await session.commit()
+        
+        # =========================================================
+        # REDIS SYNC (Phase 2): Update State Cache
+        # =========================================================
+        # Mark as withdrawn in Redis so the Atomic Lua script rejects re-registration
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        receipt_data = {
+            "status": "WITHDRAWN",
+            "ticket_number": 0, # Not relevant
+            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
+            "registered_at_micro": 0,
+            "activity_id": activity_id,
+            "student_id": student_id
+        }
+        # Set with 7 day TTL (safe default)
+        await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
         
         assert registration.id is not None
         return WithdrawResponse(
@@ -579,6 +598,7 @@ class RegistrationService:
     @staticmethod
     async def cancel_registration(
         session: AsyncSession,
+        redis_client: redis.Redis,
         activity_id: int,
         student_id: int,
         cancelled_by_user_id: str,
@@ -589,6 +609,7 @@ class RegistrationService:
         
         Args:
             session: Database session
+            redis_client: Redis client for state sync
             activity_id: Activity ID
             student_id: Student whose registration to cancel
             cancelled_by_user_id: User ID of the person cancelling
@@ -627,6 +648,20 @@ class RegistrationService:
         
         # Single commit for both cancellation and promotion
         await session.commit()
+        
+        # =========================================================
+        # REDIS SYNC (Phase 2): Update State Cache
+        # =========================================================
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        receipt_data = {
+            "status": "CANCELLED",
+            "ticket_number": 0,
+            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
+            "registered_at_micro": 0,
+            "activity_id": activity_id,
+            "student_id": student_id
+        }
+        await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
         
         assert registration.id is not None
         return CancelRegistrationResponse(

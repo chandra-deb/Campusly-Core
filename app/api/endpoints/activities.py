@@ -166,7 +166,8 @@ async def publish_activity(
     activity_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Publish an activity, making it visible to students.
@@ -183,6 +184,7 @@ async def publish_activity(
 
     activity = await ActivityService.publish_activity(
         session=session,
+        redis_client=redis_client,
         activity_id=activity_id,
         activity=activity
     )
@@ -390,7 +392,8 @@ async def register_for_activity(
 async def withdraw_from_activity(
     activity_id: int,
     student: Annotated[Student, Depends(get_student_profile)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Withdraw the current student's registration from an activity.
@@ -406,6 +409,7 @@ async def withdraw_from_activity(
     
     return await RegistrationService.withdraw_registration(
         session=session,
+        redis_client=redis_client,
         activity_id=activity_id,
         student_id=student.id
     )
@@ -529,7 +533,8 @@ async def cancel_student_registration(
     request: CancelRegistrationRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Cancel a student's registration (by president/admin).
@@ -546,6 +551,7 @@ async def cancel_student_registration(
     
     return await RegistrationService.cancel_registration(
         session=session,
+        redis_client=redis_client,
         activity_id=activity_id,
         student_id=student_id,
         cancelled_by_user_id=current_user.id,
