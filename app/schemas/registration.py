@@ -221,10 +221,10 @@ class PublicParticipantInfo(BaseModel):
     Does NOT include:
     - student_university_id (sensitive)
     - phone/email (sensitive)
-    - registration timestamps (not needed for public view)
     """
     student_name: str = Field(..., description="Participant's name")
     student_department: Optional[str] = Field(None, description="Department (optional)")
+    registered_at: datetime = Field(..., description="High-precision registration time (for transparency)")
 
     class Config:
         from_attributes = True
@@ -239,6 +239,7 @@ class PublicWaitlistEntry(BaseModel):
     position: int = Field(..., description="Position in waitlist (1 = first)")
     student_name: str = Field(..., description="Student's name")
     student_department: Optional[str] = Field(None, description="Department (optional)")
+    joined_at: datetime = Field(..., description="High-precision join time (for transparency)")
 
     class Config:
         from_attributes = True

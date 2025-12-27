@@ -102,6 +102,21 @@ Even while the user is in the **Pending** state (`is_pending: true`), the API pr
 
 ---
 
+## 🕵️ Transparency: Microsecond Precision
+
+To prevent disputes about registration order, the public participant list now includes high-precision timestamps (including **microseconds**).
+
+### `GET /activities/{id}/participants`
+
+*   **Participants:** Now include `registered_at` (ISO 8601 with 6 decimal places).
+*   **Waitlist:** Now include `joined_at` (ISO 8601 with 6 decimal places).
+
+**Frontend Recommendation:**
+Display the time in a format like `HH:mm:ss.SSSSSS` next to the student's name on the participants page. This allows students to see exactly why someone is ahead of them in line.
+
+
+---
+
 ## 🔄 User Flow Examples
 
 ### Scenario 1: Successful Registration

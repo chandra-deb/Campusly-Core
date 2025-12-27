@@ -311,12 +311,12 @@ class RegistrationService:
         
         # 3. Check registration window
         now = datetime.now(timezone.utc)
-        if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
+        if activity.registration_open and now < ensure_timezone_aware(activity.registration_open): # type: ignore
             raise ValidationError(
                 f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
                 "Please try again later."
             )
-        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
+        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close): # type: ignore
             raise ValidationError(
                 f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
             )
@@ -516,7 +516,7 @@ class RegistrationService:
             now = datetime.now(timezone.utc)
             withdrawal_deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
             
-            if now >= ensure_timezone_aware(withdrawal_deadline):
+            if now >= ensure_timezone_aware(withdrawal_deadline): # type: ignore
                 raise ValidationError(
                     f"Withdrawal deadline has passed. "
                     f"Withdrawals must be made at least {WITHDRAWAL_LOCKDOWN_HOURS} hour(s) before the activity starts "
@@ -1105,7 +1105,8 @@ class RegistrationService:
         participants = [
             PublicParticipantInfo(
                 student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
-                student_department=reg.student.department if reg.student else None
+                student_department=reg.student.department if reg.student else None,
+                registered_at=reg.registered_at
             )
             for reg in registrations
         ]
@@ -1134,7 +1135,8 @@ class RegistrationService:
                 PublicWaitlistEntry(
                     position=idx + 1,  # 1-based position from FIFO order
                     student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
-                    student_department=entry.student.department if entry.student else None
+                    student_department=entry.student.department if entry.student else None,
+                    joined_at=entry.joined_at
                 )
                 for idx, entry in enumerate(waitlist_data)
             ]
