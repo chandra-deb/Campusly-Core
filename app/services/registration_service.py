@@ -168,6 +168,7 @@ class RegistrationService:
         )
         
         status = result_data["status"]
+        waitlist_position = None
         
         # Message logic
         if status == "REGISTERED":
@@ -176,6 +177,7 @@ class RegistrationService:
             # Waitlist message
             if script_max_p != -1:
                 pos = result_data['ticket_number'] - script_max_p
+                waitlist_position = pos
                 message = f"Activity is full. You are #{pos} on the waitlist."
             else:
                 message = "Added to waitlist."
@@ -183,6 +185,7 @@ class RegistrationService:
         return RegistrationAtomicResponse(
             status=status,
             ticket_number=result_data["ticket_number"],
+            waitlist_position=waitlist_position,
             registered_at=dt,
             activity_id=result_data["activity_id"],
             student_id=result_data["student_id"],

@@ -81,6 +81,7 @@ class RegistrationAtomicResponse(BaseModel):
     """
     status: str = Field(description="REGISTERED or WAITLIST")
     ticket_number: int
+    waitlist_position: Optional[int] = Field(None, description="Initial waitlist position (only if status is WAITLIST)")
     registered_at: datetime
     activity_id: int
     student_id: int
