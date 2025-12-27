@@ -294,16 +294,21 @@ async def get_activity_for_student(
         elif status == "WITHDRAWN" or status == "CANCELLED":
             registration_status_response.user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
         
-        # SAFETY LOCK: Disable actions that depend on the Database record.
-        # Since the background worker might not have finished, POST /withdraw would 404.
-        # We tell the frontend "You are in, but wait for sync."
+        # SIMPLIFICATION: Enforce 10-minute Lockout during burst processing
+        # We disable ALL actions while the registration is pending in Redis.
+        # The user must wait for the worker to sync to DB (approx < 10 mins).
         registration_status_response.actions.can_withdraw = False
         registration_status_response.actions.can_leave_waitlist = False
         registration_status_response.actions.can_register = False
         registration_status_response.actions.can_join_waitlist = False
         
-        # UI Indicator: Set is_pending to True so frontend can show "Syncing..." or similar.
-        registration_status_response.is_pending = True
+        # UI Indicator: Set is_pending based on status
+        # REGISTERED/WAITLIST: True (Waiting for worker to sync to DB)
+        # WITHDRAWN/CANCELLED: False (Final state, no sync needed)
+        if status in ["REGISTERED", "WAITLIST"]:
+            registration_status_response.is_pending = True
+        else:
+            registration_status_response.is_pending = False
     
     # Build response: convert activity to dict, add registration_status
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()

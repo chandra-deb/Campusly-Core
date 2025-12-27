@@ -562,6 +562,32 @@ class RegistrationService:
         # Set with 7 day TTL (safe default)
         await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
         
+        # CRITICAL FIX: Safe Decrement of Redis Counter
+        # We only decrement if we are NOT disrupting the waitlist sequence.
+        # Logic: 
+        # 1. If Count > Max: Someone is on the waitlist (e.g. Ticket #11). 
+        #    The DB withdrawal already promoted someone. We leave Redis alone
+        #    so the next ticket issued is #12 (No collision).
+        # 2. If Count <= Max: No waitlist. We DECR so the next person can 
+        #    take the open spot immediately.
+        
+        count_key = f"activity:{activity_id}:count"
+        
+        if activity.max_participants is None:
+            # Unlimited capacity: Always safe to decrement
+            await redis_client.decr(count_key)
+        else:
+            # Conditional decrement using Lua for atomicity
+            # KEYS[1] = count_key, ARGV[1] = max_participants
+            safe_decr_script = """
+            local current = tonumber(redis.call("GET", KEYS[1]))
+            if current and current <= tonumber(ARGV[1]) then
+                return redis.call("DECR", KEYS[1])
+            end
+            return current
+            """
+            await redis_client.eval(safe_decr_script, 1, count_key, activity.max_participants)
+        
         assert registration.id is not None
         return WithdrawResponse(
             success=True,

@@ -144,8 +144,12 @@ async def run_worker():
                         if success:
                             # Acknowledge the message only after DB commit
                             await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-                            # Also delete the receipt? No, keep it for the TTL (10 mins) 
-                            # so GET /status remains fast.
+                            
+                            # CRITICAL: Delete the receipt so the API knows the sync is complete.
+                            # Once deleted, get_activity_for_student will see the DB record 
+                            # and allow actions (like withdraw) to proceed.
+                            receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+                            await redis_client.delete(receipt_key)
         
         except asyncio.CancelledError:
             print("⚠️  Worker task cancelled")
