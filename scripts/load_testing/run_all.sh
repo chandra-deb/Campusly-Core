@@ -6,17 +6,27 @@ set -e
 
 echo "--- 🔋 CAMS LOAD TESTING PIPELINE ---"
 
+# 0. Configuration
+echo ""
+read -p "Enter number of concurrent requests (users) [200]: " NUM_USERS
+NUM_USERS=${NUM_USERS:-200}
+
+read -p "Enter activity capacity [50]: " CAPACITY
+CAPACITY=${CAPACITY:-50}
+
 # 1. Prepare Data
-echo "Step 1: Preparing test users and tokens..."
-uv run python scripts/load_testing/prepare_data.py
+echo ""
+echo "Step 1: Preparing $NUM_USERS test users and tokens..."
+uv run python scripts/load_testing/prepare_data.py --count $NUM_USERS
 
 # 2. Run Burst Test
 echo ""
-echo "Step 2: Running high-concurrency burst test..."
+echo "Step 2: Running high-concurrency burst test ($NUM_USERS reqs -> $CAPACITY spots)..."
 
 # We use 'tee' to show output to user while capturing it to a file
 # This allows interaction while still letting us grep for the Activity ID later
-uv run python scripts/load_testing/run_burst.py | tee burst_output.log
+# Note: We use python -u (unbuffered) to ensure smooth piping
+uv run python -u scripts/load_testing/run_burst.py --requests $NUM_USERS --capacity $CAPACITY | tee burst_output.log
 
 # Capture activity ID from output
 ACT_ID=$(grep "✅ Activity created and published: ID" burst_output.log | awk '{print $NF}')
