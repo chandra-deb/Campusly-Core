@@ -620,11 +620,13 @@ class ActivityService:
         for s in activity.sessions:
             sessions_data.append({
                 "id": s.id,
+                "activity_id": s.activity_id,
                 "session_number": s.session_number,
                 "session_date": s.session_date.isoformat(),
                 "start_time": s.start_time.isoformat(),
                 "end_time": s.end_time.isoformat(),
-                "status": s.status.value
+                "status": s.status.value,
+                "created_at": s.created_at.isoformat()
             })
             
         # Serialize stamp rules
@@ -632,6 +634,7 @@ class ActivityService:
         for r in activity.stamp_rules:
             rules_data.append({
                 "id": r.id,
+                "activity_id": r.activity_id,
                 "rule_type": r.rule_type.value,
                 "name": r.name,
                 "description": r.description,
@@ -639,14 +642,19 @@ class ActivityService:
                 "from_session_number": r.from_session_number,
                 "to_session_number": r.to_session_number,
                 "dependent_on_rule_id": r.dependent_on_rule_id,
-                "display_order": r.display_order
+                "display_order": r.display_order,
+                "created_at": r.created_at.isoformat()
             })
 
         details = {
             "id": activity.id,
+            "org_id": activity.org_id,
+            "created_by": activity.created_by,
             "title": activity.title,
             "description": activity.description,
             "location": activity.location,
+            "category": activity.category,
+            "type": activity.type.value,
             "max_participants": activity.max_participants,
             "has_waitlist": activity.has_waitlist,
             "waitlist_max": activity.waitlist_max,
@@ -655,6 +663,9 @@ class ActivityService:
             "start_date": activity.start_date.isoformat(),
             "end_date": activity.end_date.isoformat(),
             "status": activity.status.value,
+            "created_at": activity.created_at.isoformat(),
+            "updated_at": activity.updated_at.isoformat(),
+            "published_at": activity.published_at.isoformat() if activity.published_at else None,
             "sessions": sessions_data,
             "stamp_rules": rules_data
         }
