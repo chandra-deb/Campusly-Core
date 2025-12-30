@@ -550,29 +550,169 @@ class ActivityService:
         )
         
         # =========================================================
-        # REDIS SYNC: Warm up the Config Cache (Phase 2)
+        # REDIS SYNC: Warm up the cache for high-concurrency (Phase 2)
         # =========================================================
-        # We store limits as strings. "-1" means unlimited.
-        config_key = f"activity:{activity.id}:config"
+        await ActivityService.warm_activity_cache(
+            session=session,
+            redis_client=redis_client,
+            activity_id=activity.id
+        )
         
+        return activity
+    
+    @staticmethod
+    async def warm_activity_cache(
+        session: AsyncSession,
+        redis_client: redis.Redis,
+        activity_id: int
+    ) -> None:
+        """
+        Warms up the Redis cache for an activity to handle high-concurrency registration.
+        Populates config, details, count, ticket_seq, and participants hash.
+        """
+        # 1. Fetch Activity with counts
+        stmt = (
+            select(Activity)
+            .where(Activity.id == activity_id)
+            .options(
+                selectinload(Activity.sessions),
+                selectinload(Activity.stamp_rules)
+            )
+        )
+        result = await session.exec(stmt)
+        activity = result.first()
+        
+        if not activity:
+            return
+
+        # Fetch current registrations and waitlist entries
+        reg_stmt = select(ActivityRegistration.student_id).where(
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED
+        )
+        reg_result = await session.exec(reg_stmt)
+        registered_ids = reg_result.all()
+
+        wait_stmt = select(RegistrationWaitlist.student_id).where(
+            RegistrationWaitlist.activity_id == activity_id,
+            RegistrationWaitlist.status == WaitlistStatus.WAITING
+        )
+        wait_result = await session.exec(wait_stmt)
+        waiting_ids = wait_result.all()
+
+        # 2. Populate Activity Config (for Lua scripts)
+        config_key = f"activity:{activity_id}:config"
         max_p = activity.max_participants if activity.max_participants is not None else -1
         wl_max = activity.waitlist_max if activity.waitlist_max is not None else -1
-        
-        # Format registration_close as ISO string or empty if None
-        reg_close = ""
-        if activity.registration_close:
-             reg_close = ensure_timezone_aware(activity.registration_close).isoformat()
-             
+        reg_close = ensure_timezone_aware(activity.registration_close).isoformat() if activity.registration_close else ""
+
         await redis_client.hset(config_key, mapping={
             "max_participants": max_p,
             "waitlist_max": wl_max,
             "registration_close": reg_close
         })
-        # Set expiration for 30 days (cleanup)
-        await redis_client.expire(config_key, 60 * 60 * 24 * 30)
+
+        # 3. Populate Activity Details (JSON for get_activity_for_student)
+        details_key = f"activity:{activity_id}:details"
         
-        return activity
-    
+        # Serialize sessions
+        sessions_data = []
+        for s in activity.sessions:
+            sessions_data.append({
+                "id": s.id,
+                "session_number": s.session_number,
+                "session_date": s.session_date.isoformat(),
+                "start_time": s.start_time.isoformat(),
+                "end_time": s.end_time.isoformat(),
+                "status": s.status.value
+            })
+            
+        # Serialize stamp rules
+        rules_data = []
+        for r in activity.stamp_rules:
+            rules_data.append({
+                "id": r.id,
+                "rule_type": r.rule_type.value,
+                "name": r.name,
+                "description": r.description,
+                "required_sessions": r.required_sessions,
+                "from_session_number": r.from_session_number,
+                "to_session_number": r.to_session_number,
+                "dependent_on_rule_id": r.dependent_on_rule_id,
+                "display_order": r.display_order
+            })
+
+        details = {
+            "id": activity.id,
+            "title": activity.title,
+            "description": activity.description,
+            "location": activity.location,
+            "max_participants": activity.max_participants,
+            "has_waitlist": activity.has_waitlist,
+            "waitlist_max": activity.waitlist_max,
+            "registration_open": activity.registration_open.isoformat() if activity.registration_open else None,
+            "registration_close": activity.registration_close.isoformat() if activity.registration_close else None,
+            "start_date": activity.start_date.isoformat(),
+            "end_date": activity.end_date.isoformat(),
+            "status": activity.status.value,
+            "sessions": sessions_data,
+            "stamp_rules": rules_data
+        }
+        await redis_client.set(details_key, json.dumps(details))
+
+        # 4. Populate Participants Hash, Count & Ticket Seq
+        participants_key = f"activity:{activity_id}:participants"
+        count_key = f"activity:{activity_id}:count"
+        ticket_seq_key = f"activity:{activity_id}:ticket_seq"
+
+        # Count of people currently in the system (Registered + Waiting)
+        # This MUST include both to correctly enforce total capacity (Max + Waitlist)
+        total_in_system = len(registered_ids) + len(waiting_ids)
+        await redis_client.set(count_key, total_in_system)
+        
+        # Ticket sequence is the total number of registration attempts
+        # We use this to ensure unique, increasing ticket numbers
+        await redis_client.set(ticket_seq_key, total_in_system)
+
+        # Clear existing participants hash if any
+        await redis_client.delete(participants_key)
+        
+        # Populate participants hash with existing data
+        # Note: We assign ticket 0 for pre-warmed users as they are already in DB
+        p_mapping = {}
+        for sid in registered_ids:
+            p_mapping[str(sid)] = json.dumps({
+                "status": "REGISTERED", 
+                "ticket": 0, 
+                "ts": int(datetime.now(timezone.utc).timestamp())
+            })
+        
+        for sid in waiting_ids:
+            p_mapping[str(sid)] = json.dumps({
+                "status": "WAITLIST", 
+                "ticket": 0, 
+                "ts": int(datetime.now(timezone.utc).timestamp())
+            })
+            
+        if p_mapping:
+            await redis_client.hset(participants_key, mapping=p_mapping)
+
+        # 5. Set Warmed Flag
+        warmed_key = f"activity:{activity_id}:warmed"
+        await redis_client.set(warmed_key, "1")
+
+        # 6. TTLs (Expiration)
+        # TTL until reg_close + 24h buffer, or default 30 days if reg_close not set
+        if activity.registration_close:
+            ttl = int((ensure_timezone_aware(activity.registration_close) - datetime.now(timezone.utc)).total_seconds()) + (24 * 60 * 60)
+            if ttl < 3600: ttl = 3600 * 24 # Minimum 24h
+        else:
+            ttl = 60 * 60 * 24 * 30 # 30 days
+        
+        keys = [config_key, details_key, participants_key, count_key, ticket_seq_key, warmed_key]
+        for k in keys:
+            await redis_client.expire(k, ttl)
+
     @staticmethod
     async def get_activity_with_details(
         session: AsyncSession,
