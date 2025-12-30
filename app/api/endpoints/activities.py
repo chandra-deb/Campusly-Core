@@ -231,33 +231,39 @@ async def get_activity_for_student(
 ):
     """
     Get activity details along with the current student's registration status.
-    
-    **Optimized Hybrid Path**:
-    1. If Activity is cached in Redis (Burst Mode):
-       - If student NOT in participants hash -> Definitely NOT_REGISTERED. (0 DB Hits)
-       - If student IN participants hash -> Check DB for Synced/Pending status.
-    2. Fallback to standard DB logic if cache is cold.
     """
+    import time
+    t0 = time.time()
+    print(f"⏱️  [START] get_activity_for_student {activity_id} user={student_id}")
+    
     now = datetime.now(timezone.utc)
     
     # ---------------------------------------------------------
     # PHASE 1: Try Optimized Redis-First Path
     # ---------------------------------------------------------
     warmed = await redis_client.get(f"activity:{activity_id}:warmed")
+    t1 = time.time()
+    print(f"⏱️  [REDIS] Check warmed: {warmed} (Took {t1-t0:.4f}s)")
+    
     if warmed == "1":
         details_json = await redis_client.get(f"activity:{activity_id}:details")
+        t2 = time.time()
+        
         if details_json:
             activity_data = json.loads(details_json)
             participants_key = f"activity:{activity_id}:participants"
             
             # Check if student is in the participants hash
             receipt_json = await redis_client.hget(participants_key, str(student_id))
+            t3 = time.time()
+            print(f"⏱️  [REDIS] HGET receipt: {'FOUND' if receipt_json else 'MISSING'} (Took {t3-t2:.4f}s)")
             
             if not receipt_json:
                 # FAST PATH: Student is definitely NOT registered.
-                # We can calculate the status using cached details and count.
                 count_val = await redis_client.get(f"activity:{activity_id}:count")
                 current_count = int(count_val) if count_val else 0
+                t4 = time.time()
+                print(f"⏱️  [EXIT] Fast Path Return (Total: {t4-t0:.4f}s)")
                 
                 # Mock activity-like object for status calculation
                 max_p = activity_data["max_participants"]
