@@ -2,6 +2,8 @@
 Activity service - Business logic for activity creation and management.
 Handles draft creation, sessions, stamp rules, and publishing.
 """
+import json
+import redis.asyncio as redis
 from datetime import datetime, date, timezone, timedelta
 from typing import Optional
 from uuid import uuid4
@@ -485,6 +487,7 @@ class ActivityService:
     @staticmethod
     async def publish_activity(
         session: AsyncSession,
+        redis_client: redis.Redis,
         activity_id: int,
         activity: Activity | None = None
     ) -> Activity:
@@ -494,6 +497,7 @@ class ActivityService:
         
         Args:
             session: Database session
+            redis_client: Redis client for cache warming
             activity_id: Activity ID
             activity: Optional pre-fetched activity object
             
@@ -544,6 +548,28 @@ class ActivityService:
             activity_id=activity.id,
             activity_start=activity.start_date
         )
+        
+        # =========================================================
+        # REDIS SYNC: Warm up the Config Cache (Phase 2)
+        # =========================================================
+        # We store limits as strings. "-1" means unlimited.
+        config_key = f"activity:{activity.id}:config"
+        
+        max_p = activity.max_participants if activity.max_participants is not None else -1
+        wl_max = activity.waitlist_max if activity.waitlist_max is not None else -1
+        
+        # Format registration_close as ISO string or empty if None
+        reg_close = ""
+        if activity.registration_close:
+             reg_close = ensure_timezone_aware(activity.registration_close).isoformat()
+             
+        await redis_client.hset(config_key, mapping={
+            "max_participants": max_p,
+            "waitlist_max": wl_max,
+            "registration_close": reg_close
+        })
+        # Set expiration for 30 days (cleanup)
+        await redis_client.expire(config_key, 60 * 60 * 24 * 30)
         
         return activity
     

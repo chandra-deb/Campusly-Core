@@ -204,8 +204,16 @@ async def authenticate_and_create_tokens(
     # Authenticate user
     user = await authenticate_user(login_data, session)
     
+    # Fetch student_id if user is a student
+    student_id = None
+    if user.user_type == UserType.STUDENT:
+        result = await session.exec(
+            select(Student.id).where(Student.user_id == user.id)
+        )
+        student_id = result.first()
+    
     # Create tokens
-    access_token, refresh_token = create_tokens_for_user(user.id)
+    access_token, refresh_token = create_tokens_for_user(user.id, student_id)
     
     return access_token, refresh_token
 
@@ -244,8 +252,16 @@ async def refresh_user_tokens(
     if not user.is_active:
         raise AuthenticationError("User account is inactive")
     
+    # Fetch student_id if user is a student
+    student_id = None
+    if user.user_type == UserType.STUDENT:
+        result = await session.exec(
+            select(Student.id).where(Student.user_id == user.id)
+        )
+        student_id = result.first()
+    
     # Create new access token (keep same refresh token)
-    access_token, _ = create_tokens_for_user(user.id)
+    access_token, _ = create_tokens_for_user(user.id, student_id)
     
     return access_token, refresh_token
 

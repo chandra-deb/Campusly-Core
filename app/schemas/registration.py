@@ -74,6 +74,20 @@ class RegistrationResultResponse(BaseModel):
     )
 
 
+class RegistrationAtomicResponse(BaseModel):
+    """
+    Response schema for atomic registration results.
+    Returned immediately after the Lua script executes.
+    """
+    status: str = Field(description="REGISTERED or WAITLIST")
+    ticket_number: int
+    waitlist_position: Optional[int] = Field(None, description="Initial waitlist position (only if status is WAITLIST)")
+    registered_at: datetime
+    activity_id: int
+    student_id: int
+    message: str
+
+
 class RegistrationQueuedResponse(BaseModel):
     """
     Response when registration is queued via Redis Stream.
@@ -207,10 +221,10 @@ class PublicParticipantInfo(BaseModel):
     Does NOT include:
     - student_university_id (sensitive)
     - phone/email (sensitive)
-    - registration timestamps (not needed for public view)
     """
     student_name: str = Field(..., description="Participant's name")
     student_department: Optional[str] = Field(None, description="Department (optional)")
+    registered_at: datetime = Field(..., description="High-precision registration time (for transparency)")
 
     class Config:
         from_attributes = True
@@ -225,6 +239,7 @@ class PublicWaitlistEntry(BaseModel):
     position: int = Field(..., description="Position in waitlist (1 = first)")
     student_name: str = Field(..., description="Student's name")
     student_department: Optional[str] = Field(None, description="Department (optional)")
+    joined_at: datetime = Field(..., description="High-precision join time (for transparency)")
 
     class Config:
         from_attributes = True

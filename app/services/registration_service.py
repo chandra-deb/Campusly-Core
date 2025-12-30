@@ -13,12 +13,16 @@ Design Decisions:
 - Lazy waitlist expiry (checked during promotion)
 - Leave position gaps after promotion (simplicity)
 """
+import json
+import redis.asyncio as redis
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from sqlmodel import select, func, col, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
+from app.core.lua_scripts import ATOMIC_REGISTRATION_SCRIPT
 from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
@@ -34,6 +38,7 @@ from app.schemas.registration import (
     RegistrationResponse,
     WaitlistPositionResponse,
     RegistrationResultResponse,
+    RegistrationAtomicResponse,
     MyRegistrationsResponse,
     ActivityRegistrationsResponse,
     ActivityRegistrationInfo,
@@ -57,7 +62,208 @@ class RegistrationService:
     """Service for managing activity registrations."""
     
     # =========================================================================
-    # MAIN REGISTRATION FLOW
+    # ATOMIC REGISTRATION (REDIS-FIRST)
+    # =========================================================================
+
+    @staticmethod
+    async def register_atomic(
+        redis_client: redis.Redis,
+        activity_id: int,
+        student_id: int
+    ) -> RegistrationAtomicResponse:
+        """
+        Performs high-concurrency atomic registration using Redis Lua.
+        Decides REGISTERED vs WAITLIST status instantly using cached config.
+        
+        **Zero-DB Design**: This method does NOT query the database.
+        It relies on:
+        1. Config cached in Redis (activity:{id}:config)
+        2. Student ID from JWT (passed in)
+        3. Receipt check for idempotency/status (handled by Lua)
+        """
+        # 1. Fetch Activity Config from Redis
+        # This replaces the DB query for Activity + Checks
+        config_key = f"activity:{activity_id}:config"
+        config = await redis_client.hgetall(config_key)
+        
+        if not config:
+            # If config is missing, the activity is either not published or cache expired.
+            # For the "1-Hour Burst", we assume cache is hot.
+            # If strictly needed, we could fall back to DB here, but that defeats the purpose.
+            raise ValidationError(
+                "Registration not available. Activity might not be published or configured."
+            )
+            
+        # Parse Config (Stored as strings)
+        max_p = int(config["max_participants"])
+        wl_max = int(config["waitlist_max"])
+        
+        # Check registration close time (if set)
+        if config.get("registration_close"):
+            # Format from ISO string back to datetime
+            # Note: stored as ISO string in publish_activity
+            try:
+                reg_close = datetime.fromisoformat(config["registration_close"])
+                if datetime.now(timezone.utc) > reg_close:
+                    raise ValidationError("Registration has closed.")
+            except (ValueError, TypeError):
+                # If parsing fails, ignore/log (safety fallback)
+                pass
+
+        # 2. Prepare keys and arguments
+        count_key = f"activity:{activity_id}:count"
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        stream_key = settings.REDIS_REGISTRATION_STREAM
+
+        # Limits for Lua (Lua handles -1 as unlimited if we wrote the script that way,
+        # but our current script might need update.
+        # Let's ensure we pass the right values.
+        # The Lua script logic we planned:
+        # ARGV[1] = max_p
+        # ARGV[2] = waitlist_limit
+        
+        # Calculate Waitlist Limit for the script
+        # If max_p is -1 (unlimited), wl_limit is also effectively unlimited (-1)
+        # If wl_max is -1 (unlimited), wl_limit is -1
+        # Else wl_limit = max_p + wl_max
+        
+        script_max_p = max_p
+        script_wl_limit = -1 # Default unlimited
+        
+        if max_p != -1:
+            if wl_max != -1:
+                script_wl_limit = max_p + wl_max
+            else:
+                script_wl_limit = -1
+        else:
+            script_wl_limit = -1
+
+        # 3. Execute Lua Script
+        script = redis_client.register_script(ATOMIC_REGISTRATION_SCRIPT)
+        
+        # TTL for receipt: 24 hours (covers the whole event usually)
+        receipt_ttl = 60 * 60 * 24
+        
+        result_json = await script(
+            keys=[count_key, receipt_key, stream_key],
+            args=[
+                script_max_p,
+                script_wl_limit,
+                student_id,
+                activity_id,
+                receipt_ttl
+            ]
+        )
+
+        result_data = json.loads(result_json)
+
+        # 4. Handle Errors (e.g., FULL)
+        if "error" in result_data:
+            raise ValidationError(result_data["message"])
+
+        # 5. Format for Response
+        dt = datetime.fromtimestamp(
+            result_data["registered_at_sec"], 
+            tz=timezone.utc
+        )
+        
+        status = result_data["status"]
+        waitlist_position = None
+        
+        # Message logic
+        if status == "REGISTERED":
+            message = "Successfully registered!"
+        else:
+            # Waitlist message
+            if script_max_p != -1:
+                pos = result_data['ticket_number'] - script_max_p
+                waitlist_position = pos
+                message = f"Activity is full. You are #{pos} on the waitlist."
+            else:
+                message = "Added to waitlist."
+
+        return RegistrationAtomicResponse(
+            status=status,
+            ticket_number=result_data["ticket_number"],
+            waitlist_position=waitlist_position,
+            registered_at=dt,
+            activity_id=result_data["activity_id"],
+            student_id=result_data["student_id"],
+            message=message
+        )
+
+    @staticmethod
+    async def get_registration_receipt(
+        redis_client: redis.Redis,
+        activity_id: int,
+        student_id: int
+    ) -> Optional[dict]:
+        """
+        Retrieves the registration receipt from Redis.
+        Used to provide instant feedback while the DB worker is still processing.
+        """
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        receipt_json = await redis_client.get(receipt_key)
+        
+        if receipt_json:
+            return json.loads(receipt_json)
+        return None
+
+    @staticmethod
+    async def save_atomic_registration(
+        session: AsyncSession,
+        payload: dict
+    ) -> bool:
+        """
+        Saves the atomic registration result from Redis to PostgreSQL.
+        This is called by the background worker.
+        """
+        status = payload["status"]
+        activity_id = payload["activity_id"]
+        student_id = payload["student_id"]
+        ticket_number = payload["ticket_number"]
+        
+        # Convert raw microsecond time to timezone-aware datetime
+        dt = datetime.fromtimestamp(
+            payload["registered_at_sec"], 
+            tz=timezone.utc
+        )
+        # Adding microseconds accurately
+        dt = dt.replace(microsecond=payload["registered_at_micro"])
+
+        try:
+            if status == "REGISTERED":
+                # Save to confirmed registrations
+                registration = ActivityRegistration(
+                    activity_id=activity_id,
+                    student_id=student_id,
+                    status=RegistrationStatus.REGISTERED,
+                    registered_at=dt
+                )
+                session.add(registration)
+            else:
+                # Save to waitlist
+                waitlist_entry = RegistrationWaitlist(
+                    activity_id=activity_id,
+                    student_id=student_id,
+                    status=WaitlistStatus.WAITING,
+                    joined_at=dt
+                )
+                session.add(waitlist_entry)
+            
+            await session.commit()
+            return True
+            
+        except Exception as e:
+            # Check for duplicate (idempotency) - SQLModel might raise IntegrityError
+            await session.rollback()
+            # If it already exists, we consider it a success (idempotency)
+            if "unique constraint" in str(e).lower() or "duplicate key" in str(e).lower():
+                return True
+            raise e
+
+    # =========================================================================
+    # MAIN REGISTRATION FLOW (LEGACY/FALLBACK)
     # =========================================================================
     
     @staticmethod
@@ -105,12 +311,12 @@ class RegistrationService:
         
         # 3. Check registration window
         now = datetime.now(timezone.utc)
-        if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
+        if activity.registration_open and now < ensure_timezone_aware(activity.registration_open): # type: ignore
             raise ValidationError(
                 f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
                 "Please try again later."
             )
-        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
+        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close): # type: ignore
             raise ValidationError(
                 f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
             )
@@ -263,6 +469,7 @@ class RegistrationService:
     @staticmethod
     async def withdraw_registration(
         session: AsyncSession,
+        redis_client: redis.Redis,
         activity_id: int,
         student_id: int
     ) -> WithdrawResponse:
@@ -277,9 +484,11 @@ class RegistrationService:
         - Status changes to WITHDRAWN
         - withdrawn_at is set
         - If waitlist exists, promotes next person
+        - **Redis state is updated to block re-registration**
         
         Args:
             session: Database session
+            redis_client: Redis client for state sync
             activity_id: Activity to withdraw from
             student_id: Student withdrawing
             
@@ -307,7 +516,7 @@ class RegistrationService:
             now = datetime.now(timezone.utc)
             withdrawal_deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
             
-            if now >= ensure_timezone_aware(withdrawal_deadline):
+            if now >= ensure_timezone_aware(withdrawal_deadline): # type: ignore
                 raise ValidationError(
                     f"Withdrawal deadline has passed. "
                     f"Withdrawals must be made at least {WITHDRAWAL_LOCKDOWN_HOURS} hour(s) before the activity starts "
@@ -339,6 +548,48 @@ class RegistrationService:
         
         # Single commit for both withdrawal and promotion
         await session.commit()
+        
+        # =========================================================
+        # REDIS SYNC (Phase 2): Update State Cache
+        # =========================================================
+        # Mark as withdrawn in Redis so the Atomic Lua script rejects re-registration
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        receipt_data = {
+            "status": "WITHDRAWN",
+            "ticket_number": 0, # Not relevant
+            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
+            "registered_at_micro": 0,
+            "activity_id": activity_id,
+            "student_id": student_id
+        }
+        # Set with 7 day TTL (safe default)
+        await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
+        
+        # CRITICAL FIX: Safe Decrement of Redis Counter
+        # We only decrement if we are NOT disrupting the waitlist sequence.
+        # Logic: 
+        # 1. If Count > Max: Someone is on the waitlist (e.g. Ticket #11). 
+        #    The DB withdrawal already promoted someone. We leave Redis alone
+        #    so the next ticket issued is #12 (No collision).
+        # 2. If Count <= Max: No waitlist. We DECR so the next person can 
+        #    take the open spot immediately.
+        
+        count_key = f"activity:{activity_id}:count"
+        
+        if activity.max_participants is None:
+            # Unlimited capacity: Always safe to decrement
+            await redis_client.decr(count_key)
+        else:
+            # Conditional decrement using Lua for atomicity
+            # KEYS[1] = count_key, ARGV[1] = max_participants
+            safe_decr_script = """
+            local current = tonumber(redis.call("GET", KEYS[1]))
+            if current and current <= tonumber(ARGV[1]) then
+                return redis.call("DECR", KEYS[1])
+            end
+            return current
+            """
+            await redis_client.eval(safe_decr_script, 1, count_key, activity.max_participants)
         
         assert registration.id is not None
         return WithdrawResponse(
@@ -430,6 +681,7 @@ class RegistrationService:
     @staticmethod
     async def cancel_registration(
         session: AsyncSession,
+        redis_client: redis.Redis,
         activity_id: int,
         student_id: int,
         cancelled_by_user_id: str,
@@ -440,6 +692,7 @@ class RegistrationService:
         
         Args:
             session: Database session
+            redis_client: Redis client for state sync
             activity_id: Activity ID
             student_id: Student whose registration to cancel
             cancelled_by_user_id: User ID of the person cancelling
@@ -478,6 +731,20 @@ class RegistrationService:
         
         # Single commit for both cancellation and promotion
         await session.commit()
+        
+        # =========================================================
+        # REDIS SYNC (Phase 2): Update State Cache
+        # =========================================================
+        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        receipt_data = {
+            "status": "CANCELLED",
+            "ticket_number": 0,
+            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
+            "registered_at_micro": 0,
+            "activity_id": activity_id,
+            "student_id": student_id
+        }
+        await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
         
         assert registration.id is not None
         return CancelRegistrationResponse(
@@ -838,7 +1105,8 @@ class RegistrationService:
         participants = [
             PublicParticipantInfo(
                 student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
-                student_department=reg.student.department if reg.student else None
+                student_department=reg.student.department if reg.student else None,
+                registered_at=reg.registered_at
             )
             for reg in registrations
         ]
@@ -867,7 +1135,8 @@ class RegistrationService:
                 PublicWaitlistEntry(
                     position=idx + 1,  # 1-based position from FIFO order
                     student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
-                    student_department=entry.student.department if entry.student else None
+                    student_department=entry.student.department if entry.student else None,
+                    joined_at=entry.joined_at
                 )
                 for idx, entry in enumerate(waitlist_data)
             ]

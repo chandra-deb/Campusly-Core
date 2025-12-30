@@ -11,7 +11,7 @@ import redis.asyncio as redis
 
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
-from app.api.dependencies.auth import get_current_user, get_student_profile
+from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
 from app.models.student import Student
@@ -35,6 +35,7 @@ from app.schemas.activity import (
 from app.schemas.registration import (
     RegistrationResultResponse,
     RegistrationQueuedResponse,
+    RegistrationAtomicResponse,
     WithdrawResponse,
     LeaveWaitlistResponse,
     MyRegistrationsResponse,
@@ -44,7 +45,7 @@ from app.schemas.registration import (
     # Public participant view
     ActivityParticipantsResponse,
 )
-from app.exceptions import ValidationError, NotFoundError
+from app.exceptions import ConflictError, ValidationError, NotFoundError
 
 
 router = APIRouter()
@@ -165,7 +166,8 @@ async def publish_activity(
     activity_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Publish an activity, making it visible to students.
@@ -182,6 +184,7 @@ async def publish_activity(
 
     activity = await ActivityService.publish_activity(
         session=session,
+        redis_client=redis_client,
         activity_id=activity_id,
         activity=activity
     )
@@ -272,24 +275,40 @@ async def get_activity_for_student(
         activity=activity  # Pass pre-fetched activity to avoid duplicate query
     )
     
-    # Check for pending registration in Redis
-    # If DB says NOT_REGISTERED and user could be in the registration queue, check Redis
-    user_states_that_can_be_pending = [
-        UserRegistrationState.NOT_REGISTERED,
-    ]
-    activity_states_that_can_be_pending = [
-        ActivityRegistrationState.REGISTRATION_OPEN,
-        ActivityRegistrationState.CAPACITY_FULL,
-        ActivityRegistrationState.WAITLIST_FULL,
-    ]
+    # PHASE 2: Check for Redis Receipt (Override DB if Redis is more recent)
+    # This covers the "Data Gap" before the background worker saves to Postgres.
+    receipt = await RegistrationService.get_registration_receipt(
+        redis_client=redis_client,
+        activity_id=activity_id,
+        student_id=student.id
+    )
     
-    if (registration_status_response.user_state in user_states_that_can_be_pending and
-        registration_status_response.activity_state in activity_states_that_can_be_pending):
-        pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
-        is_pending = await redis_client.exists(pending_key)
-        if is_pending:
-            # Set is_pending flag to True (keep the rest of the response intact)
+    if receipt:
+        # Override the status from DB with the atomic truth from Redis
+        status = receipt["status"]
+        if status == "REGISTERED":
+            registration_status_response.user_state = UserRegistrationState.REGISTERED
+        elif status == "WAITLIST":
+            registration_status_response.user_state = UserRegistrationState.WAITLISTED
+            registration_status_response.waitlist_position = receipt["ticket_number"] - (activity.max_participants or 0)
+        elif status == "WITHDRAWN" or status == "CANCELLED":
+            registration_status_response.user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+        
+        # SIMPLIFICATION: Enforce 10-minute Lockout during burst processing
+        # We disable ALL actions while the registration is pending in Redis.
+        # The user must wait for the worker to sync to DB (approx < 10 mins).
+        registration_status_response.actions.can_withdraw = False
+        registration_status_response.actions.can_leave_waitlist = False
+        registration_status_response.actions.can_register = False
+        registration_status_response.actions.can_join_waitlist = False
+        
+        # UI Indicator: Set is_pending based on status
+        # REGISTERED/WAITLIST: True (Waiting for worker to sync to DB)
+        # WITHDRAWN/CANCELLED: False (Final state, no sync needed)
+        if status in ["REGISTERED", "WAITLIST"]:
             registration_status_response.is_pending = True
+        else:
+            registration_status_response.is_pending = False
     
     # Build response: convert activity to dict, add registration_status
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
@@ -305,78 +324,32 @@ async def get_activity_for_student(
 
 @router.post(
     "/{activity_id}/register",
-    response_model=RegistrationQueuedResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-    summary="Register for an activity"
+    response_model=RegistrationAtomicResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register for an activity (Atomic)"
 )
 async def register_for_activity(
     activity_id: int,
-    student: Annotated[Student, Depends(get_student_profile)],
-    session: Annotated[AsyncSession, Depends(get_session)],
+    student_id: Annotated[int, Depends(get_current_student_id_from_token)],
     redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
-    Queue a registration request for an activity.
+    Register for an activity using high-concurrency atomic logic.
     
-    **Permission**: Student only
+    **Permission**: Student only (Valid JWT with student_id required)
     
     **Mechanism**:
-    1. Performs fast validation (activity status, registration window) synchronously
-    2. Pushes valid requests to Redis Stream for processing
-    3. Returns 202 Accepted immediately
-    4. Background worker processes the request
+    1. **Identity (0ms):** Extracts student_id from JWT (CPU only).
+    2. **Config (1ms):** Fetches activity limits from Redis.
+    3. **Atomic Logic (2ms):** Lua script handles capacity, idempotency, and status.
+    4. **Persistence:** Pushed to Redis Stream for background worker.
     
-    **Business Rules**:
-    - Activity must be PUBLISHED
-    - Registration window must be open
-    - Student cannot re-register after withdrawal
-    
-    **Returns**:
-    - 202 Accepted with request_id
-    - Frontend should poll GET /{activity_id}/for-student to check final status
+    **Zero-DB Guarantee:** This endpoint does NOT query the database.
     """
-    assert student.id is not None, "Student must have an ID"
-    
-    # PHASE 1: Fast Validation (Synchronous) - Fail Fast
-    # Check activity exists and is available for registration
-    activity = await session.get(Activity, activity_id)
-    if not activity:
-        raise NotFoundError(f"Activity with id {activity_id} not found")
-    
-    if activity.status != ActivityStatus.PUBLISHED:
-        raise ValidationError(
-            f"Cannot register for activity with status '{activity.status.value}'. "
-            "Only PUBLISHED activities accept registrations."
-        )
-    
-    # Check registration window
-    now = datetime.now(timezone.utc)
-    if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
-        raise ValidationError(
-            f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
-            "Please try again later."
-        )
-    if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
-        raise ValidationError(
-            f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
-        )
-    
-    # PHASE 2: Set Pending Key and Push to Redis Stream
-    # Set pending key with TTL to prevent stuck keys
-    pending_key = f"{settings.REDIS_PENDING_KEY_PREFIX}:{activity_id}:{student.id}"
-    await redis_client.set(pending_key, "queued", ex=settings.REDIS_PENDING_KEY_TTL)
-    
-    # Push to stream for worker to process
-    payload: dict[str, str] = {
-        "activity_id": str(activity_id),
-        "student_id": str(student.id),
-        "timestamp": str(datetime.now(timezone.utc).timestamp())
-    }
-    message_id = await redis_client.xadd(settings.REDIS_REGISTRATION_STREAM, payload)  # type: ignore
-    
-    return RegistrationQueuedResponse(
-        request_id=message_id,
-        message="Registration request received. Processing your spot..."
+    return await RegistrationService.register_atomic(
+        redis_client=redis_client,
+        activity_id=activity_id,
+        student_id=student_id
     )
 
 
@@ -388,7 +361,8 @@ async def register_for_activity(
 async def withdraw_from_activity(
     activity_id: int,
     student: Annotated[Student, Depends(get_student_profile)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Withdraw the current student's registration from an activity.
@@ -404,6 +378,7 @@ async def withdraw_from_activity(
     
     return await RegistrationService.withdraw_registration(
         session=session,
+        redis_client=redis_client,
         activity_id=activity_id,
         student_id=student.id
     )
@@ -527,7 +502,8 @@ async def cancel_student_registration(
     request: CancelRegistrationRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Cancel a student's registration (by president/admin).
@@ -544,6 +520,7 @@ async def cancel_student_registration(
     
     return await RegistrationService.cancel_registration(
         session=session,
+        redis_client=redis_client,
         activity_id=activity_id,
         student_id=student_id,
         cancelled_by_user_id=current_user.id,
