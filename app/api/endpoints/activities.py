@@ -232,22 +232,23 @@ async def get_activity_for_student(
     """
     Get activity details along with the current student's registration status.
     """
-    import time
-    t0 = time.time()
-    print(f"⏱️  [START] get_activity_for_student {activity_id} user={student_id}")
-    
     now = datetime.now(timezone.utc)
     
     # ---------------------------------------------------------
     # PHASE 1: Try Optimized Redis-First Path
     # ---------------------------------------------------------
     warmed = await redis_client.get(f"activity:{activity_id}:warmed")
-    t1 = time.time()
-    print(f"⏱️  [REDIS] Check warmed: {warmed} (Took {t1-t0:.4f}s)")
+    
+    if not warmed:
+        # Cache Miss: Auto-warm the cache (Read-Through)
+        # This ensures high performance even if keys expired or were flushed
+        activity = await ActivityService.get_activity_with_details(session, activity_id)
+        if activity and activity.status == ActivityStatus.PUBLISHED:
+            await ActivityService.warm_activity_cache(session, redis_client, activity_id)
+            warmed = "1" # Flag as warmed for this request
     
     if warmed == "1":
         details_json = await redis_client.get(f"activity:{activity_id}:details")
-        t2 = time.time()
         
         if details_json:
             activity_data = json.loads(details_json)
@@ -255,15 +256,12 @@ async def get_activity_for_student(
             
             # Check if student is in the participants hash
             receipt_json = await redis_client.hget(participants_key, str(student_id))
-            t3 = time.time()
-            print(f"⏱️  [REDIS] HGET receipt: {'FOUND' if receipt_json else 'MISSING'} (Took {t3-t2:.4f}s)")
             
             if not receipt_json:
                 # FAST PATH: Student is definitely NOT registered.
+                # We can calculate the status using cached details and count.
                 count_val = await redis_client.get(f"activity:{activity_id}:count")
                 current_count = int(count_val) if count_val else 0
-                t4 = time.time()
-                print(f"⏱️  [EXIT] Fast Path Return (Total: {t4-t0:.4f}s)")
                 
                 # Mock activity-like object for status calculation
                 max_p = activity_data["max_participants"]
