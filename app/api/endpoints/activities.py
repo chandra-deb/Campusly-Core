@@ -265,10 +265,22 @@ async def get_activity_for_student(
                 wl_max = activity_data["waitlist_max"]
                 reg_close_str = activity_data["registration_close"]
                 reg_close = datetime.fromisoformat(reg_close_str) if reg_close_str else None
+                reg_open_str = activity_data["registration_open"]
+                reg_open = datetime.fromisoformat(reg_open_str) if reg_open_str else None
                 
                 # Determine activity state
-                activity_state = ActivityRegistrationState.REGISTRATION_OPEN
-                if reg_close and now > ensure_timezone_aware(reg_close): # type: ignore
+                if reg_open and now < ensure_timezone_aware(reg_open):
+                    # We don't have a specific enum for "NOT_OPEN" in the standard set 
+                    # usually it falls under NOT_AVAILABLE or we just disable actions.
+                    # Checking ActivityRegistrationState definition...
+                    # Assuming REGISTRATION_CLOSED or similar, but let's check strict logic.
+                    # Standard logic usually implies "REGISTRATION_OPEN" is only if within window.
+                    # Let's use REGISTRATION_CLOSED for simplicity or check if we have COMING_SOON.
+                    # Since we only have [REGISTRATION_OPEN, REGISTRATION_CLOSED, CAPACITY_FULL, WAITLIST_FULL, ACTIVITY_ENDED, NOT_AVAILABLE]
+                    # We will use NOT_AVAILABLE (or effectively closed) but with a specific deadline.
+                    # Actually, if it's not open yet, actions.can_register must be FALSE.
+                    activity_state = ActivityRegistrationState.REGISTRATION_CLOSED # Temporarily using CLOSED as "Not Open"
+                elif reg_close and now > ensure_timezone_aware(reg_close):
                     activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
                 elif max_p is not None and current_count >= max_p:
                     if wl_max is None: # Unlimited waitlist
@@ -278,8 +290,11 @@ async def get_activity_for_student(
                             activity_state = ActivityRegistrationState.CAPACITY_FULL
                         else:
                             activity_state = ActivityRegistrationState.WAITLIST_FULL
+                else:
+                    activity_state = ActivityRegistrationState.REGISTRATION_OPEN
                 
                 # Calculate actions (simplified for Not Registered)
+                # Only can_register if it is explicitly OPEN
                 can_register = activity_state == ActivityRegistrationState.REGISTRATION_OPEN
                 can_join_waitlist = activity_state == ActivityRegistrationState.CAPACITY_FULL
                 

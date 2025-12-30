@@ -120,14 +120,20 @@ class RegistrationService:
         
         # Check registration close time (if set)
         if config.get("registration_close"):
-            # Format from ISO string back to datetime
-            # Note: stored as ISO string in publish_activity
             try:
                 reg_close = datetime.fromisoformat(config["registration_close"])
                 if datetime.now(timezone.utc) > reg_close:
                     raise ValidationError("Registration has closed.")
             except (ValueError, TypeError):
-                # If parsing fails, ignore/log (safety fallback)
+                pass
+
+        # Check registration open time (if set)
+        if config.get("registration_open"):
+            try:
+                reg_open = datetime.fromisoformat(config["registration_open"])
+                if datetime.now(timezone.utc) < reg_open:
+                    raise ValidationError(f"Registration has not opened yet. Opens at {reg_open.strftime('%Y-%m-%d %H:%M %Z')}.")
+            except (ValueError, TypeError):
                 pass
 
         # 2. Prepare keys and arguments

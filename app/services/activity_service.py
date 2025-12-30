@@ -605,11 +605,13 @@ class ActivityService:
         max_p = activity.max_participants if activity.max_participants is not None else -1
         wl_max = activity.waitlist_max if activity.waitlist_max is not None else -1
         reg_close = ensure_timezone_aware(activity.registration_close).isoformat() if activity.registration_close else ""
+        reg_open = ensure_timezone_aware(activity.registration_open).isoformat() if activity.registration_open else ""
 
         await redis_client.hset(config_key, mapping={
             "max_participants": max_p,
             "waitlist_max": wl_max,
-            "registration_close": reg_close
+            "registration_close": reg_close,
+            "registration_open": reg_open
         })
 
         # 3. Populate Activity Details (JSON for get_activity_for_student)
