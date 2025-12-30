@@ -6,51 +6,45 @@ Lua scripts for Redis atomic operations.
 # This script handles the entire registration logic in one atomic step.
 # It returns a JSON string representing the result.
 ATOMIC_REGISTRATION_SCRIPT = """
--- KEYS[1] = count_key (e.g., cams:activity:101:count)
--- KEYS[2] = receipt_key (e.g., cams:receipt:101:55)
+-- KEYS[1] = count_key (e.g., activity:{id}:count)
+-- KEYS[2] = participants_key (e.g., activity:{id}:participants)
 -- KEYS[3] = stream_key (from settings.REDIS_REGISTRATION_STREAM)
+-- KEYS[4] = ticket_seq_key (e.g., activity:{id}:ticket_seq)
 
 -- ARGV[1] = max_participants (limit for REGISTERED status)
--- ARGV[2] = waitlist_limit (max_participants + waitlist_max, or 999999 if unlimited)
+-- ARGV[2] = waitlist_limit (max_participants + waitlist_max, or -1 if unlimited)
 -- ARGV[3] = student_id
 -- ARGV[4] = activity_id
--- ARGV[5] = receipt_ttl (in seconds)
+-- ARGV[5] = expiry_ttl (not used for HSET, but kept for compatibility)
 
--- 1. Idempotency Check: Does this user already have a receipt?
-local existing = redis.call("GET", KEYS[2])
+-- 1. Idempotency Check: Is this student already in the participants hash?
+local existing = redis.call("HGET", KEYS[2], ARGV[3])
 if existing then
     return existing
 end
 
--- 2. Increment the counter
-local ticket = redis.call("INCR", KEYS[1])
-local time_arr = redis.call("TIME") -- returns {seconds, microseconds}
-
--- 3. Determine Status
+-- 2. Check Capacity & Determine Status
+local current = redis.call("INCR", KEYS[1])
 local max_p = tonumber(ARGV[1])
 local wl_limit = tonumber(ARGV[2])
 local status = ""
 
--- Logic for Unlimited (-1)
-if max_p == -1 then
+-- Logic for Status
+if max_p == -1 or current <= max_p then
     status = "REGISTERED"
-elseif ticket <= max_p then
-    status = "REGISTERED"
+elseif wl_limit == -1 or current <= wl_limit then
+    status = "WAITLIST"
 else
-    -- Check Waitlist
-    if wl_limit == -1 then
-        status = "WAITLIST"
-    elseif ticket <= wl_limit then
-        status = "WAITLIST"
-    else
-        -- Activity and Waitlist are both full
-        redis.call("DECR", KEYS[1])
-        return cjson.encode({error = "FULL", message = "Activity and waitlist are full"})
-    end
+    -- Activity and Waitlist are both full
+    redis.call("DECR", KEYS[1])
+    return cjson.encode({error = "FULL", message = "Activity and waitlist are full"})
 end
 
+-- 3. Issue Monotonic Ticket Number
+local ticket = redis.call("INCR", KEYS[4])
+local time_arr = redis.call("TIME") -- {seconds, microseconds}
+
 -- 4. Prepare Payload
--- Note: status is converted to the enum string expected by the model
 local payload_table = {
     status = status,
     ticket_number = ticket,
@@ -61,10 +55,8 @@ local payload_table = {
 }
 local payload = cjson.encode(payload_table)
 
--- 5. Write the "Receipt" (for instant GET /status checks)
-redis.call("SETEX", KEYS[2], ARGV[5], payload)
-
--- 6. Push to Stream (for the Background Worker to save to Postgres)
+-- 5. Record Participant & Push to Stream
+redis.call("HSET", KEYS[2], ARGV[3], payload)
 redis.call("XADD", KEYS[3], "*", "payload", payload)
 
 return payload
