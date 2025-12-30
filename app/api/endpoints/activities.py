@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
+import json
 
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
@@ -24,6 +25,8 @@ from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
+    RegistrationStatusActions,
+    RegistrationStatusDeadlines,
     StampRuleCreateRequest,
     ActivityResponse,
     ActivitySessionResponse,
@@ -229,34 +232,78 @@ async def get_activity_for_student(
     """
     Get activity details along with the current student's registration status.
     
-    **Permission**: Student only
-    
-    Returns complete activity information (sessions, stamp rules) plus
-    an enhanced registration status containing:
-    
-    **user_state** (student's personal state):
-    - `NOT_REGISTERED` → Can register (if activity allows)
-    - `REGISTERED` → Active registration (frontend shows "Completed" if activity_state=ACTIVITY_ENDED)
-    - `WAITLISTED` → On waitlist (includes position)
-    - `PREVIOUSLY_WITHDRAWN` → Cannot re-register
-    
-    **activity_state** (activity's registration period state):
-    - `REGISTRATION_OPEN` → Registration is open
-    - `REGISTRATION_CLOSED` → Registration deadline passed
-    - `CAPACITY_FULL` → Full but waitlist available
-    - `WAITLIST_FULL` → Both activity and waitlist full
-    - `ACTIVITY_ENDED` → Activity end_date passed
-    - `NOT_AVAILABLE` → Activity not published
-    
-    **actions** (explicit booleans for UI):
-    - `can_register`, `can_join_waitlist`, `can_withdraw`, `can_leave_waitlist`
-    
-    **deadlines**:
-    - `withdrawal_deadline` → ISO 8601 datetime for countdown
-    
-    **is_pending**:
-    - `true` if registration is queued in Redis and being processed
+    **Optimized Hybrid Path**:
+    1. If Activity is cached in Redis (Burst Mode):
+       - If student NOT in participants hash -> Definitely NOT_REGISTERED. (0 DB Hits)
+       - If student IN participants hash -> Check DB for Synced/Pending status.
+    2. Fallback to standard DB logic if cache is cold.
     """
+    assert student.id is not None, "Student must have an ID"
+    now = datetime.now(timezone.utc)
+    
+    # ---------------------------------------------------------
+    # PHASE 1: Try Optimized Redis-First Path
+    # ---------------------------------------------------------
+    warmed = await redis_client.get(f"activity:{activity_id}:warmed")
+    if warmed == "1":
+        details_json = await redis_client.get(f"activity:{activity_id}:details")
+        if details_json:
+            activity_data = json.loads(details_json)
+            participants_key = f"activity:{activity_id}:participants"
+            
+            # Check if student is in the participants hash
+            receipt_json = await redis_client.hget(participants_key, str(student.id)) # type: ignore
+            
+            if not receipt_json:
+                # FAST PATH: Student is definitely NOT registered.
+                # We can calculate the status using cached details and count.
+                count_val = await redis_client.get(f"activity:{activity_id}:count")
+                current_count = int(count_val) if count_val else 0
+                
+                # Mock activity-like object for status calculation
+                max_p = activity_data["max_participants"]
+                wl_max = activity_data["waitlist_max"]
+                reg_close_str = activity_data["registration_close"]
+                reg_close = datetime.fromisoformat(reg_close_str) if reg_close_str else None
+                
+                # Determine activity state
+                activity_state = ActivityRegistrationState.REGISTRATION_OPEN
+                if reg_close and now > ensure_timezone_aware(reg_close): # type: ignore
+                    activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
+                elif max_p is not None and current_count >= max_p:
+                    if wl_max is None: # Unlimited waitlist
+                        activity_state = ActivityRegistrationState.CAPACITY_FULL
+                    else:
+                        if current_count < (max_p + wl_max):
+                            activity_state = ActivityRegistrationState.CAPACITY_FULL
+                        else:
+                            activity_state = ActivityRegistrationState.WAITLIST_FULL
+                
+                # Calculate actions (simplified for Not Registered)
+                can_register = activity_state == ActivityRegistrationState.REGISTRATION_OPEN
+                can_join_waitlist = activity_state == ActivityRegistrationState.CAPACITY_FULL
+                
+                status_response = StudentRegistrationStatusResponse(
+                    user_state=UserRegistrationState.NOT_REGISTERED,
+                    activity_state=activity_state,
+                    actions=RegistrationStatusActions(
+                        can_register=can_register,
+                        can_join_waitlist=can_join_waitlist,
+                        can_withdraw=False,
+                        can_leave_waitlist=False
+                    ),
+                    deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
+                    is_pending=False,
+                    waitlist_position=None
+                )
+                
+                # Build final response from cached data
+                activity_data["registration_status"] = status_response
+                return activity_data
+
+    # ---------------------------------------------------------
+    # PHASE 2: Authority DB Path (Synced/Pending/Cold Cache)
+    # ---------------------------------------------------------
     # Fetch activity with details
     activity = await ActivityService.get_activity_with_details(
         session=session,
@@ -267,55 +314,56 @@ async def get_activity_for_student(
         raise NotFoundError(f"Activity with id {activity_id} not found")
     
     # Get student's registration status from DB
-    assert student.id is not None, "Student must have an ID"
     registration_status_response = await ActivityService.get_student_registration_status(
         session=session,
         activity_id=activity_id,
         student_id=student.id,
-        activity=activity  # Pass pre-fetched activity to avoid duplicate query
+        activity=activity
     )
     
-    # PHASE 2: Check for Redis Receipt (Override DB if Redis is more recent)
-    # This covers the "Data Gap" before the background worker saves to Postgres.
-    receipt = await RegistrationService.get_registration_receipt(
-        redis_client=redis_client,
-        activity_id=activity_id,
-        student_id=student.id
-    )
+    # Check for Redis Receipt (Override DB if Redis is more recent)
+    receipt_json = await redis_client.hget(f"activity:{activity_id}:participants", str(student.id)) # pyright: ignore[reportGeneralTypeIssues]
     
-    if receipt:
-        # Override the status from DB with the atomic truth from Redis
+    if receipt_json:
+        receipt = json.loads(receipt_json)
         status = receipt["status"]
+        
+        # 1. Map Redis Status to User State
+        redis_user_state = UserRegistrationState.NOT_REGISTERED
         if status == "REGISTERED":
-            registration_status_response.user_state = UserRegistrationState.REGISTERED
+            redis_user_state = UserRegistrationState.REGISTERED
         elif status == "WAITLIST":
-            registration_status_response.user_state = UserRegistrationState.WAITLISTED
-            registration_status_response.waitlist_position = receipt["ticket_number"] - (activity.max_participants or 0)
+            redis_user_state = UserRegistrationState.WAITLISTED
         elif status == "WITHDRAWN" or status == "CANCELLED":
-            registration_status_response.user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+            redis_user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+            
+        # 2. Determine if truly PENDING (Redis truth != DB truth)
+        is_truly_pending = redis_user_state != registration_status_response.user_state
         
-        # SIMPLIFICATION: Enforce 10-minute Lockout during burst processing
-        # We disable ALL actions while the registration is pending in Redis.
-        # The user must wait for the worker to sync to DB (approx < 10 mins).
-        registration_status_response.actions.can_withdraw = False
-        registration_status_response.actions.can_leave_waitlist = False
-        registration_status_response.actions.can_register = False
-        registration_status_response.actions.can_join_waitlist = False
-        
-        # UI Indicator: Set is_pending based on status
-        # REGISTERED/WAITLIST: True (Waiting for worker to sync to DB)
-        # WITHDRAWN/CANCELLED: False (Final state, no sync needed)
-        if status in ["REGISTERED", "WAITLIST"]:
+        # 3. Apply Overrides
+        if is_truly_pending:
+            registration_status_response.user_state = redis_user_state
             registration_status_response.is_pending = True
-        else:
-            registration_status_response.is_pending = False
+            
+            # Map waitlist position from ticket number during burst
+            if status == "WAITLIST" and activity.max_participants is not None:
+                registration_status_response.waitlist_position = receipt["ticket_number"] - activity.max_participants
+        
+        # 4. Enable Fast Path Actions
+        # If the state (either from DB or Redis override) is REGISTERED/WAITLISTED,
+        # we ensure the user can actually use the withdrawal/leave actions.
+        if registration_status_response.user_state == UserRegistrationState.REGISTERED:
+            registration_status_response.actions.can_withdraw = True
+            registration_status_response.actions.can_register = False
+        elif registration_status_response.user_state == UserRegistrationState.WAITLISTED:
+            registration_status_response.actions.can_leave_waitlist = True
+            registration_status_response.actions.can_join_waitlist = False
     
-    # Build response: convert activity to dict, add registration_status
+    # Build response
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
     activity_dict["registration_status"] = registration_status_response
     
-    result = ActivityDetailWithStatusResponse(**activity_dict)
-    return result
+    return activity_dict
 
 
 # =============================================================================
@@ -392,7 +440,8 @@ async def withdraw_from_activity(
 async def leave_waitlist(
     activity_id: int,
     student: Annotated[Student, Depends(get_student_profile)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Remove the current student from the waitlist.
@@ -407,6 +456,7 @@ async def leave_waitlist(
     
     return await RegistrationService.leave_waitlist(
         session=session,
+        redis_client=redis_client,
         activity_id=activity_id,
         student_id=student.id
     )
