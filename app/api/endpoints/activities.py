@@ -225,7 +225,7 @@ async def get_activity(
 )
 async def get_activity_for_student(
     activity_id: int,
-    student: Annotated[Student, Depends(get_student_profile)],
+    student_id: Annotated[int, Depends(get_current_student_id_from_token)],
     session: Annotated[AsyncSession, Depends(get_session)],
     redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
@@ -238,7 +238,6 @@ async def get_activity_for_student(
        - If student IN participants hash -> Check DB for Synced/Pending status.
     2. Fallback to standard DB logic if cache is cold.
     """
-    assert student.id is not None, "Student must have an ID"
     now = datetime.now(timezone.utc)
     
     # ---------------------------------------------------------
@@ -252,7 +251,7 @@ async def get_activity_for_student(
             participants_key = f"activity:{activity_id}:participants"
             
             # Check if student is in the participants hash
-            receipt_json = await redis_client.hget(participants_key, str(student.id)) # type: ignore
+            receipt_json = await redis_client.hget(participants_key, str(student_id))
             
             if not receipt_json:
                 # FAST PATH: Student is definitely NOT registered.
@@ -270,15 +269,6 @@ async def get_activity_for_student(
                 
                 # Determine activity state
                 if reg_open and now < ensure_timezone_aware(reg_open):
-                    # We don't have a specific enum for "NOT_OPEN" in the standard set 
-                    # usually it falls under NOT_AVAILABLE or we just disable actions.
-                    # Checking ActivityRegistrationState definition...
-                    # Assuming REGISTRATION_CLOSED or similar, but let's check strict logic.
-                    # Standard logic usually implies "REGISTRATION_OPEN" is only if within window.
-                    # Let's use REGISTRATION_CLOSED for simplicity or check if we have COMING_SOON.
-                    # Since we only have [REGISTRATION_OPEN, REGISTRATION_CLOSED, CAPACITY_FULL, WAITLIST_FULL, ACTIVITY_ENDED, NOT_AVAILABLE]
-                    # We will use NOT_AVAILABLE (or effectively closed) but with a specific deadline.
-                    # Actually, if it's not open yet, actions.can_register must be FALSE.
                     activity_state = ActivityRegistrationState.REGISTRATION_CLOSED # Temporarily using CLOSED as "Not Open"
                 elif reg_close and now > ensure_timezone_aware(reg_close):
                     activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
@@ -313,6 +303,7 @@ async def get_activity_for_student(
                 )
                 
                 # Build final response from cached data
+                # We skip ActivityDetailResponse.model_validate to avoid complex Relationship parsing
                 activity_data["registration_status"] = status_response
                 return activity_data
 
@@ -332,12 +323,12 @@ async def get_activity_for_student(
     registration_status_response = await ActivityService.get_student_registration_status(
         session=session,
         activity_id=activity_id,
-        student_id=student.id,
+        student_id=student_id,
         activity=activity
     )
     
     # Check for Redis Receipt (Override DB if Redis is more recent)
-    receipt_json = await redis_client.hget(f"activity:{activity_id}:participants", str(student.id)) # pyright: ignore[reportGeneralTypeIssues]
+    receipt_json = await redis_client.hget(f"activity:{activity_id}:participants", str(student_id))
     
     if receipt_json:
         receipt = json.loads(receipt_json)
