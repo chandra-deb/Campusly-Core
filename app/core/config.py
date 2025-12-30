@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     @property
     def allowed_origins_list(self) -> List[str]:
         """Parse comma-separated origins into a list."""
-        if self.ALLOWED_ORIGINS == "*":
+        if self.ENVIRONMENT == "local" or self.ALLOWED_ORIGINS == "*":
             return ["*"]
         return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
     
