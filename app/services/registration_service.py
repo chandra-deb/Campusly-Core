@@ -625,8 +625,8 @@ class RegistrationService:
         registration.withdrawn_at = datetime.now(timezone.utc)
         session.add(registration)
         
-        # Promote from waitlist (DB handles promotion logic)
-        await RegistrationService._promote_from_waitlist(session, activity_id)
+        # Promote from waitlist (DB handles promotion logic + Redis sync)
+        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
         await session.commit()
         
         # =========================================================
@@ -904,17 +904,19 @@ class RegistrationService:
     async def _promote_from_waitlist(
         session: AsyncSession,
         activity_id: int,
+        redis_client: redis.Redis,
         auto_commit: bool = False
     ) -> Optional[ActivityRegistration]:
         """
         Promote the next person from waitlist to registered.
         
         Uses FIFO ordering (joined_at ASC).
-     
+        Also updates Redis participant hash to keep it in sync with DB.
         
         Args:
             session: Database session
             activity_id: Activity to promote for
+            redis_client: Redis client for syncing participant status
             auto_commit: If True, commits changes. If False, caller is responsible for commit.
                          Default False to support atomic transactions with caller.
         
@@ -963,6 +965,29 @@ class RegistrationService:
         if auto_commit:
             await session.commit()
             await session.refresh(registration)
+        
+        # =========================================================
+        # REDIS SYNC: Update promoted user's status in Redis
+        # =========================================================
+        # This is CRITICAL. Without this, the endpoint sees:
+        # - Redis: "WAITLIST" (stale)
+        # - DB: "REGISTERED" (correct)
+        # And incorrectly assumes Redis is more recent (pending sync).
+        participants_key = f"activity:{activity_id}:participants"
+        receipt_data = {
+            "status": "REGISTERED",
+            "ticket_number": 0,  # Promoted users don't have a ticket from burst
+            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
+            "registered_at_micro": 0,
+            "activity_id": activity_id,
+            "student_id": next_in_queue.student_id
+        }
+        await redis_client.hset(participants_key, str(next_in_queue.student_id), json.dumps(receipt_data))
+        
+        # NOTE: We do NOT decrement count here because:
+        # - The withdrawing user's DECR already happened in the caller
+        # - The promoted user was already counted as part of the system (as WAITLIST)
+        # - Total stays: (registered - 1 + promoted) + (waitlist - 1) = same total - 1
         
         # NOTE: Future enhancement - emit notification event here
         # await event_bus.publish(WaitlistPromotedEvent(...))
