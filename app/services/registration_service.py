@@ -117,6 +117,7 @@ class RegistrationService:
         # Parse Config (Stored as strings)
         max_p = int(config["max_participants"])
         wl_max = int(config["waitlist_max"])
+        has_waitlist = int(config.get("has_waitlist", 1))  # Default to enabled for backward compatibility
         
         # Check registration close time (if set)
         if config.get("registration_close"):
@@ -167,7 +168,8 @@ class RegistrationService:
                 script_wl_limit,
                 student_id,
                 activity_id,
-                expiry_ttl
+                expiry_ttl,
+                has_waitlist
             ]
         )
 
@@ -298,7 +300,8 @@ class RegistrationService:
                 )
                 session.add(registration)
 
-            elif status == "WAITLIST_CANCELLED":
+            elif status == "WAITLIST_CANCELLED" or status == "LEFT_WAITLIST":
+                # WAITLIST_CANCELLED is for backward compatibility
                 # AUDIT TRAIL: User was waitlisted but left via Fast Path
                 waitlist_entry = RegistrationWaitlist(
                     activity_id=activity_id,
@@ -689,8 +692,8 @@ class RegistrationService:
                 waitlist_entry = result.first()
                 
                 if not waitlist_entry:
-                    # IT'S PENDING! Mark as CANCELLED in Redis
-                    receipt["status"] = "CANCELLED"
+                    # IT'S PENDING! Mark as LEFT_WAITLIST in Redis
+                    receipt["status"] = "LEFT_WAITLIST"
                     await redis_client.hset(participants_key, str(student_id), json.dumps(receipt))
                     
                     # Decrement count (Leaving the system)
@@ -748,7 +751,7 @@ class RegistrationService:
         # REDIS SYNC
         # =========================================================
         receipt_data = {
-            "status": "CANCELLED",
+            "status": "LEFT_WAITLIST",
             "ticket_number": 0,
             "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
             "registered_at_micro": 0,
