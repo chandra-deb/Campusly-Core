@@ -145,13 +145,8 @@ async def run_worker():
                         if current_status and current_status != original_status:
                             print(f"ℹ️  Status changed for {student_id}: {original_status} -> {current_status}")
                             
-                            # CONTEXT-AWARE MAPPING:
-                            # If original intent was WAITLIST, and now CANCELLED, it means "Left Waitlist"
-                            if original_status == "WAITLIST" and current_status == "CANCELLED":
-                                payload["status"] = "WAITLIST_CANCELLED"
-                            else:
-                                # Standard mapping (e.g. REGISTERED -> WITHDRAWN)
-                                payload["status"] = current_status
+                            # Standard mapping (e.g. REGISTERED -> WITHDRAWN, WAITLIST -> LEFT_WAITLIST)
+                            payload["status"] = current_status
 
                     # Calculate age from the captured microsecond time
                     timestamp = float(payload["registered_at_sec"]) + (float(payload["registered_at_micro"]) / 1_000_000)
