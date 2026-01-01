@@ -610,6 +610,7 @@ class ActivityService:
         await redis_client.hset(config_key, mapping={
             "max_participants": max_p,
             "waitlist_max": wl_max,
+            "has_waitlist": 1 if activity.has_waitlist else 0,
             "registration_close": reg_close,
             "registration_open": reg_open
         })
