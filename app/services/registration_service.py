@@ -643,12 +643,12 @@ class RegistrationService:
         }
         await redis_client.hset(participants_key, str(student_id), json.dumps(receipt_data))
         
-        # SAFE DECR: Only decrement count if we are NOT using a waitlist spot
-        # If there are people on the waitlist, the DB promotion just filled the spot.
-        # So Redis count (which tracks total active) should NOT decrease?
-        # Wait, if count tracks (Registered + Waiting), then yes, it decreases 
-        # because one person (the one who withdrew) left the system.
-        
+        # DECR count: Redis `count` tracks TOTAL people in the system (Registered + Waitlisted).
+        # When someone withdraws, one person leaves the system entirely.
+        # Even if waitlist promotion happens (B fills A's spot), the total decreases by 1:
+        #   Before: 10 registered + 5 waitlist = 15
+        #   After:  10 registered (A out, B promoted) + 4 waitlist = 14
+        # So DECR is always correct on withdrawal.
         count_key = f"activity:{activity_id}:count"
         await redis_client.decr(count_key)
         
@@ -767,52 +767,6 @@ class RegistrationService:
             message="Successfully removed from the waitlist.",
             waitlist_entry_id=waitlist_entry.id
         )
-        # 1. Fetch activity and validate status
-        activity = await session.get(Activity, activity_id)
-        if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
-            
-        if activity.status != ActivityStatus.PUBLISHED:
-            raise ValidationError(
-                f"Cannot leave waitlist for activity with status '{activity.status.value}'."
-            )
-            
-        # 2. Validate deadline (same as withdrawal)
-        if activity.start_date:
-            now = datetime.now(timezone.utc)
-            deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
-            
-            if now >= ensure_timezone_aware(deadline):
-                raise ValidationError(
-                    f"Deadline has passed. "
-                    f"You cannot leave the waitlist less than {WITHDRAWAL_LOCKDOWN_HOURS} hour(s) before the activity starts."
-                )
-        
-        # 3. Find waitlist entry
-        stmt = select(RegistrationWaitlist).where(
-            RegistrationWaitlist.activity_id == activity_id,
-            RegistrationWaitlist.student_id == student_id,
-            RegistrationWaitlist.status == WaitlistStatus.WAITING
-        )
-        result = await session.exec(stmt)
-        waitlist_entry = result.first()
-        
-        if not waitlist_entry:
-            raise NotFoundError(
-                "You are not currently on the waitlist for this activity."
-            )
-            
-        # 4. Update status
-        waitlist_entry.status = WaitlistStatus.CANCELLED
-        session.add(waitlist_entry)
-        await session.commit()
-        
-        assert waitlist_entry.id is not None
-        return LeaveWaitlistResponse(
-            success=True,
-            message="Successfully removed from the waitlist.",
-            waitlist_entry_id=waitlist_entry.id
-        )
     
     # =========================================================================
     # CANCELLATION (President/Admin)
@@ -866,16 +820,17 @@ class RegistrationService:
         
         session.add(registration)
         
-        # Promote from waitlist (same transaction)
-        await RegistrationService._promote_from_waitlist(session, activity_id)
+        # Promote from waitlist (same transaction + Redis sync)
+        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
         
         # Single commit for both cancellation and promotion
         await session.commit()
         
         # =========================================================
-        # REDIS SYNC (Phase 2): Update State Cache
+        # REDIS SYNC: Update State Cache
         # =========================================================
-        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        # Use the participants hash (same pattern as withdraw/leave_waitlist)
+        participants_key = f"activity:{activity_id}:participants"
         receipt_data = {
             "status": "CANCELLED",
             "ticket_number": 0,
@@ -884,7 +839,11 @@ class RegistrationService:
             "activity_id": activity_id,
             "student_id": student_id
         }
-        await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
+        await redis_client.hset(participants_key, str(student_id), json.dumps(receipt_data))
+        
+        # DECR count: One person leaves the system (same logic as withdrawal)
+        count_key = f"activity:{activity_id}:count"
+        await redis_client.decr(count_key)
         
         assert registration.id is not None
         return CancelRegistrationResponse(
