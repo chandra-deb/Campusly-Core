@@ -310,6 +310,21 @@ class StudentRegistrationStatusResponse(BaseModel):
         "json_schema_extra": {
             "examples": [
                 {
+                    "user_state": "NOT_REGISTERED",
+                    "activity_state": "REGISTRATION_NOT_STARTED",
+                    "waitlist_position": None,
+                    "actions": {
+                        "can_register": False,
+                        "can_join_waitlist": False,
+                        "can_withdraw": False,
+                        "can_leave_waitlist": False
+                    },
+                    "deadlines": {
+                        "withdrawal_deadline": None
+                    },
+                    "is_pending": False
+                },
+                {
                     "user_state": "REGISTERED",
                     "activity_state": "REGISTRATION_CLOSED",
                     "waitlist_position": None,

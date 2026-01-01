@@ -277,7 +277,7 @@ async def get_activity_for_student(
                 
                 # Determine activity state
                 if reg_open and now < ensure_timezone_aware(reg_open):
-                    activity_state = ActivityRegistrationState.REGISTRATION_CLOSED # Temporarily using CLOSED as "Not Open"
+                    activity_state = ActivityRegistrationState.REGISTRATION_NOT_STARTED
                 elif reg_close and now > ensure_timezone_aware(reg_close):
                     activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
                 elif max_p is not None and current_count >= max_p:

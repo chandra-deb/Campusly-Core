@@ -914,6 +914,10 @@ class ActivityService:
         # Step 4: Determine activity_state (ACTIVITY-LEVEL)
         # =====================================================================
         activity_ended = ensure_timezone_aware(activity.end_date) < now
+        registration_not_started = (
+            activity.registration_open and 
+            now < ensure_timezone_aware(activity.registration_open)
+        )
         registration_closed = (
             activity.registration_close and 
             ensure_timezone_aware(activity.registration_close) < now
@@ -921,6 +925,8 @@ class ActivityService:
         
         if activity_ended:
             activity_state = ActivityRegistrationState.ACTIVITY_ENDED
+        elif registration_not_started:
+            activity_state = ActivityRegistrationState.REGISTRATION_NOT_STARTED
         elif registration_closed:
             activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
         else:
