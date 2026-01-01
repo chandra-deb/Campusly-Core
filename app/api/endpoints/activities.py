@@ -4,7 +4,7 @@ Allows presidents to create activities, add sessions, configure stamp rules, and
 Also includes student registration endpoints.
 """
 from typing import Annotated, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
@@ -12,6 +12,7 @@ import json
 
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
+from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
@@ -359,14 +360,22 @@ async def get_activity_for_student(
             if status == "WAITLIST" and activity.max_participants is not None:
                 registration_status_response.waitlist_position = receipt["ticket_number"] - activity.max_participants
         
-        # 4. Enable Fast Path Actions
+        # 4. Enable Fast Path Actions (with deadline check)
         # If the state (either from DB or Redis override) is REGISTERED/WAITLISTED,
         # we ensure the user can actually use the withdrawal/leave actions.
+        # CRITICAL: Must check deadline before allowing actions!
+        within_deadline = True
+        if activity.start_date:
+            start_date = ensure_timezone_aware(activity.start_date)
+            if start_date:  # Type guard for Optional return
+                deadline = start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
+                within_deadline = datetime.now(timezone.utc) < deadline
+        
         if registration_status_response.user_state == UserRegistrationState.REGISTERED:
-            registration_status_response.actions.can_withdraw = True
+            registration_status_response.actions.can_withdraw = within_deadline
             registration_status_response.actions.can_register = False
         elif registration_status_response.user_state == UserRegistrationState.WAITLISTED:
-            registration_status_response.actions.can_leave_waitlist = True
+            registration_status_response.actions.can_leave_waitlist = within_deadline
             registration_status_response.actions.can_join_waitlist = False
     
     # Build response
