@@ -272,13 +272,20 @@ async def get_activity_for_student(
                 reg_open_str = activity_data["registration_open"]
                 reg_open = datetime.fromisoformat(reg_open_str) if reg_open_str else None
                 
+                # Check if waitlist is enabled (from activity details)
+                has_waitlist = activity_data.get("has_waitlist", False)
+                
                 # Determine activity state
                 if reg_open and now < ensure_timezone_aware(reg_open):
                     activity_state = ActivityRegistrationState.REGISTRATION_CLOSED # Temporarily using CLOSED as "Not Open"
                 elif reg_close and now > ensure_timezone_aware(reg_close):
                     activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
                 elif max_p is not None and current_count >= max_p:
-                    if wl_max is None: # Unlimited waitlist
+                    # Capacity is full - check if waitlist is available
+                    if not has_waitlist:
+                        # Waitlist disabled - no action possible
+                        activity_state = ActivityRegistrationState.WAITLIST_FULL
+                    elif wl_max is None: # Unlimited waitlist
                         activity_state = ActivityRegistrationState.CAPACITY_FULL
                     else:
                         if current_count < (max_p + wl_max):
@@ -347,6 +354,8 @@ async def get_activity_for_student(
             redis_user_state = UserRegistrationState.WAITLISTED
         elif status == "WITHDRAWN" or status == "CANCELLED":
             redis_user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+        elif status == "LEFT_WAITLIST":
+            redis_user_state = UserRegistrationState.PREVIOUSLY_LEFT_WAITLIST
             
         # 2. Determine if truly PENDING (Redis truth != DB truth)
         is_truly_pending = redis_user_state != registration_status_response.user_state
