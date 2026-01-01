@@ -44,7 +44,7 @@ class User(SQLModel, table=True):
     # User Info
     name: str = Field(
         min_length=3,
-        max_length=32,
+        max_length=100,
         description="User's full name"
     )
     user_type: UserType = Field(
