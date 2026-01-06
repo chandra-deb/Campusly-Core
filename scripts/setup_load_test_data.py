@@ -1,0 +1,346 @@
+"""
+Setup data for QR attendance load testing.
+Creates organization, activity, session, 10-minute window, test students, and registrations.
+"""
+import asyncio
+import sys
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+
+# Add project root to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from sqlmodel import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.database import engine, async_session_maker
+from app.models.user import User
+from app.models.student import Student
+from app.models.organization import Organization
+from app.models.organization_role import OrganizationRole
+from app.models.activity import Activity
+from app.models.activity_session import ActivitySession
+from app.models.attendance_window import AttendanceWindow
+from app.models.activity_registration import ActivityRegistration
+from app.models.enums import UserType, RoleType, ActivityStatus, RegistrationStatus
+from app.services.attendance_service import AttendanceService
+
+
+class LoadTestDataSetup:
+    """Setup all data needed for QR attendance load testing."""
+    
+    def __init__(self, num_students: int = 200):
+        self.num_students = num_students
+        self.test_prefix = "loadtest"
+        self.default_password = "password123"
+        
+    async def cleanup_existing_data(self, session: AsyncSession):
+        """Remove any existing load test data."""
+        print("🧹 Cleaning up existing load test data...")
+        
+        # Delete users with loadtest prefix
+        stmt = select(User).where(User.email.like(f"{self.test_prefix}%"))
+        result = await session.exec(stmt)
+        users = result.all()
+        
+        for user in users:
+            await session.delete(user)
+        
+        # Delete load test organization (cascades to activities, sessions, etc.)
+        stmt = select(Organization).where(Organization.name.like("Load Test%"))
+        result = await session.exec(stmt)
+        orgs = result.all()
+        
+        for org in orgs:
+            await session.delete(org)
+        
+        await session.commit()
+        print(f"✅ Cleaned up {len(users)} users and {len(orgs)} organizations")
+    
+    async def create_admin(self, session: AsyncSession) -> User:
+        """Create or get load test admin."""
+        email = f"{self.test_prefix}_admin@university.edu"
+        
+        stmt = select(User).where(User.email == email)
+        result = await session.exec(stmt)
+        admin = result.first()
+        
+        if admin:
+            print(f"✅ Using existing admin: {email}")
+            return admin
+        
+        from app.core.security import get_password_hash
+        
+        admin = User(
+            email=email,
+            name="Load Test Admin",
+            hashed_password=get_password_hash(self.default_password),
+            user_type=UserType.ADMIN
+        )
+        session.add(admin)
+        await session.commit()
+        await session.refresh(admin)
+        
+        print(f"✅ Created admin: {email}")
+        return admin
+    
+    async def create_organization(self, session: AsyncSession, admin: User) -> Organization:
+        """Create load test organization with president."""
+        print("\n📋 Creating organization...")
+        
+        # Create organization
+        org = Organization(
+            name="Load Test Organization",
+            description="Organization for load testing QR attendance",
+            head_user_id=admin.id
+        )
+        session.add(org)
+        await session.commit()
+        await session.refresh(org)
+        
+        # Create president user
+        president_email = f"{self.test_prefix}_president@university.edu"
+        from app.core.security import get_password_hash
+        
+        president_user = User(
+            email=president_email,
+            name="Load Test President",
+            hashed_password=get_password_hash(self.default_password),
+            user_type=UserType.STUDENT
+        )
+        session.add(president_user)
+        await session.commit()
+        await session.refresh(president_user)
+        
+        # Create student profile for president
+        president_student = Student(
+            user_id=president_user.id,
+            student_id="LT-PRES",
+            department="Load Testing",
+            year_of_study=4
+        )
+        session.add(president_student)
+        await session.commit()
+        await session.refresh(president_student)
+        
+        # Assign president role
+        assert org.id is not None
+        assert president_student.id is not None
+        
+        role = OrganizationRole(
+            organization_id=org.id,
+            student_id=president_student.id,
+            role_type=RoleType.PRESIDENT
+        )
+        session.add(role)
+        await session.commit()
+        
+        print(f"✅ Created organization '{org.name}' with president {president_email}")
+        return org
+    
+    async def create_activity(self, session: AsyncSession, org: Organization) -> Activity:
+        """Create and publish load test activity."""
+        print("\n🎯 Creating activity...")
+        
+        assert org.id is not None
+        
+        activity = Activity(
+            organization_id=org.id,
+            title="Load Test QR Attendance",
+            description="Activity for testing QR code scanning under load",
+            activity_type="General",
+            status=ActivityStatus.PUBLISHED,
+            max_participants=500,
+            registration_opens_at=datetime.now(timezone.utc) - timedelta(days=1),
+            registration_closes_at=datetime.now(timezone.utc) + timedelta(days=7),
+            activity_starts_at=datetime.now(timezone.utc),
+            activity_ends_at=datetime.now(timezone.utc) + timedelta(hours=2)
+        )
+        session.add(activity)
+        await session.commit()
+        await session.refresh(activity)
+        
+        print(f"✅ Created activity '{activity.title}' (ID: {activity.id})")
+        return activity
+    
+    async def create_session_and_window(
+        self, 
+        session: AsyncSession, 
+        activity: Activity
+    ) -> tuple[ActivitySession, AttendanceWindow]:
+        """Create session with active 10-minute attendance window."""
+        print("\n📅 Creating session and attendance window...")
+        
+        assert activity.id is not None
+        
+        # Create session for today
+        activity_session = ActivitySession(
+            activity_id=activity.id,
+            session_number=1,
+            session_date=datetime.now(timezone.utc).date(),
+            location="Load Test Hall",
+            notes="Load testing session"
+        )
+        session.add(activity_session)
+        await session.commit()
+        await session.refresh(activity_session)
+        
+        # Create 10-minute window starting now
+        assert activity_session.id is not None
+        
+        now = datetime.now(timezone.utc)
+        window = AttendanceWindow(
+            session_id=activity_session.id,
+            window_number=1,
+            qr_token=AttendanceService.generate_qr_token(),
+            opens_at=now,
+            closes_at=now + timedelta(minutes=10),
+            is_active=True,
+            created_by_role_id=None  # System created
+        )
+        session.add(window)
+        await session.commit()
+        await session.refresh(window)
+        
+        print(f"✅ Created session {activity_session.session_number}")
+        print(f"✅ Created 10-minute window (token: {window.qr_token})")
+        print(f"   Opens: {window.opens_at}")
+        print(f"   Closes: {window.closes_at}")
+        
+        return activity_session, window
+    
+    async def create_students(self, session: AsyncSession) -> list[Student]:
+        """Create test student accounts."""
+        print(f"\n👥 Creating {self.num_students} test students...")
+        
+        from app.core.security import get_password_hash
+        students = []
+        
+        for i in range(self.num_students):
+            # Create user
+            user = User(
+                email=f"{self.test_prefix}_{i}@university.edu",
+                name=f"LoadTest Student {i}",
+                hashed_password=get_password_hash(self.default_password),
+                user_type=UserType.STUDENT
+            )
+            session.add(user)
+            await session.flush()  # Get user.id
+            
+            # Create student profile
+            student = Student(
+                user_id=user.id,
+                student_id=f"LT-{i:05d}",
+                department="Load Testing",
+                year_of_study=(i % 4) + 1  # Mix of years 1-4
+            )
+            session.add(student)
+            students.append(student)
+            
+            if (i + 1) % 50 == 0:
+                print(f"   Created {i + 1}/{self.num_students} students...")
+        
+        await session.commit()
+        
+        # Refresh all to get IDs
+        for student in students:
+            await session.refresh(student)
+        
+        print(f"✅ Created {len(students)} students")
+        return students
+    
+    async def register_students(
+        self, 
+        session: AsyncSession, 
+        students: list[Student], 
+        activity: Activity
+    ):
+        """Register all students for the activity."""
+        print(f"\n📝 Registering {len(students)} students for activity...")
+        
+        assert activity.id is not None
+        
+        for i, student in enumerate(students):
+            assert student.id is not None
+            
+            registration = ActivityRegistration(
+                student_id=student.id,
+                activity_id=activity.id,
+                status=RegistrationStatus.REGISTERED,
+                registered_at=datetime.now(timezone.utc)
+            )
+            session.add(registration)
+            
+            if (i + 1) % 50 == 0:
+                print(f"   Registered {i + 1}/{len(students)} students...")
+        
+        await session.commit()
+        print(f"✅ Registered all {len(students)} students")
+    
+    async def run_setup(self) -> dict:
+        """Execute full setup and return test data details."""
+        async with async_session_maker() as session:
+            # Clean up old data
+            await self.cleanup_existing_data(session)
+            
+            # Create infrastructure
+            admin = await self.create_admin(session)
+            org = await self.create_organization(session, admin)
+            activity = await self.create_activity(session, org)
+            activity_session, window = await self.create_session_and_window(session, activity)
+            
+            # Create and register students
+            students = await self.create_students(session)
+            await self.register_students(session, students, activity)
+            
+            print("\n" + "="*60)
+            print("✅ LOAD TEST DATA SETUP COMPLETE")
+            print("="*60)
+            
+            return {
+                "num_students": len(students),
+                "activity_id": activity.id,
+                "session_id": activity_session.id,
+                "window_id": window.id,
+                "qr_token": window.qr_token,
+                "window_opens": window.opens_at.isoformat(),
+                "window_closes": window.closes_at.isoformat(),
+                "test_email_pattern": f"{self.test_prefix}_N@university.edu",
+                "default_password": self.default_password
+            }
+
+
+async def main():
+    """Main entry point."""
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="Setup QR attendance load test data")
+    parser.add_argument(
+        "--students",
+        type=int,
+        default=200,
+        help="Number of test students to create (default: 200)"
+    )
+    args = parser.parse_args()
+    
+    print("="*60)
+    print("QR ATTENDANCE LOAD TEST - DATA SETUP")
+    print("="*60)
+    print(f"Creating {args.students} test students...")
+    print()
+    
+    setup = LoadTestDataSetup(num_students=args.students)
+    result = await setup.run_setup()
+    
+    print("\n📊 Test Data Summary:")
+    print(f"   Students: {result['num_students']}")
+    print(f"   Activity ID: {result['activity_id']}")
+    print(f"   Session ID: {result['session_id']}")
+    print(f"   QR Token: {result['qr_token']}")
+    print(f"   Window Duration: 10 minutes")
+    print(f"   Test Email Pattern: {result['test_email_pattern']}")
+    print(f"   Default Password: {result['default_password']}")
+    print("\n💡 Save the QR token for load testing!")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
