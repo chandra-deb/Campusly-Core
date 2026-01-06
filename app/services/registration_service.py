@@ -87,46 +87,63 @@ class RegistrationService:
         config = await redis_client.hgetall(config_key)
         
         if not config:
-            # If config is missing, the activity is either not published or cache expired.
-            # For the "1-Hour Burst", we assume cache is hot.
-            # If strictly needed, we could fall back to DB here, but that defeats the purpose.
-            raise ValidationError(
-                "Registration not available. Activity might not be published or configured."
-            )
+            # CACHE MISS / COLD START
+            # Attempt to auto-warm the cache. This handles cases where Redis was flushed
+            # or the cache expired but registration is still technically open.
+            
+            # Use local import to avoid circular dependency
+            from app.services.activity_service import ActivityService
+            from app.core.database import async_session_maker
+            
+            async with async_session_maker() as session:
+                activity = await session.get(Activity, activity_id)
+                if not activity or activity.status != ActivityStatus.PUBLISHED:
+                     raise ValidationError(
+                        "Registration not available. Activity might not be published."
+                    )
+                
+                # Warm up the cache
+                await ActivityService.warm_activity_cache(
+                    session=session,
+                    redis_client=redis_client,
+                    activity_id=activity_id
+                )
+            
+            # Retry fetching config
+            config = await redis_client.hgetall(config_key)
+            if not config:
+                raise ValidationError("Failed to initialize registration configuration.")
             
         # Parse Config (Stored as strings)
         max_p = int(config["max_participants"])
         wl_max = int(config["waitlist_max"])
+        has_waitlist = int(config.get("has_waitlist", 1))  # Default to enabled for backward compatibility
         
         # Check registration close time (if set)
         if config.get("registration_close"):
-            # Format from ISO string back to datetime
-            # Note: stored as ISO string in publish_activity
             try:
                 reg_close = datetime.fromisoformat(config["registration_close"])
                 if datetime.now(timezone.utc) > reg_close:
                     raise ValidationError("Registration has closed.")
             except (ValueError, TypeError):
-                # If parsing fails, ignore/log (safety fallback)
+                pass
+
+        # Check registration open time (if set)
+        if config.get("registration_open"):
+            try:
+                reg_open = datetime.fromisoformat(config["registration_open"])
+                if datetime.now(timezone.utc) < reg_open:
+                    raise ValidationError(f"Registration has not opened yet. Opens at {reg_open.strftime('%Y-%m-%d %H:%M %Z')}.")
+            except (ValueError, TypeError):
                 pass
 
         # 2. Prepare keys and arguments
         count_key = f"activity:{activity_id}:count"
-        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        participants_key = f"activity:{activity_id}:participants"
         stream_key = settings.REDIS_REGISTRATION_STREAM
+        ticket_seq_key = f"activity:{activity_id}:ticket_seq"
 
-        # Limits for Lua (Lua handles -1 as unlimited if we wrote the script that way,
-        # but our current script might need update.
-        # Let's ensure we pass the right values.
-        # The Lua script logic we planned:
-        # ARGV[1] = max_p
-        # ARGV[2] = waitlist_limit
-        
         # Calculate Waitlist Limit for the script
-        # If max_p is -1 (unlimited), wl_limit is also effectively unlimited (-1)
-        # If wl_max is -1 (unlimited), wl_limit is -1
-        # Else wl_limit = max_p + wl_max
-        
         script_max_p = max_p
         script_wl_limit = -1 # Default unlimited
         
@@ -141,17 +158,18 @@ class RegistrationService:
         # 3. Execute Lua Script
         script = redis_client.register_script(ATOMIC_REGISTRATION_SCRIPT)
         
-        # TTL for receipt: 24 hours (covers the whole event usually)
-        receipt_ttl = 60 * 60 * 24
+        # TTL for expiration (not used by Lua HSET but passed for compatibility)
+        expiry_ttl = 60 * 60 * 24
         
         result_json = await script(
-            keys=[count_key, receipt_key, stream_key],
+            keys=[count_key, participants_key, stream_key, ticket_seq_key],
             args=[
                 script_max_p,
                 script_wl_limit,
                 student_id,
                 activity_id,
-                receipt_ttl
+                expiry_ttl,
+                has_waitlist
             ]
         )
 
@@ -199,11 +217,11 @@ class RegistrationService:
         student_id: int
     ) -> Optional[dict]:
         """
-        Retrieves the registration receipt from Redis.
+        Retrieves the registration receipt from Redis participants hash.
         Used to provide instant feedback while the DB worker is still processing.
         """
-        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
-        receipt_json = await redis_client.get(receipt_key)
+        participants_key = f"activity:{activity_id}:participants"
+        receipt_json = await redis_client.hget(participants_key, str(student_id))
         
         if receipt_json:
             return json.loads(receipt_json)
@@ -217,22 +235,44 @@ class RegistrationService:
         """
         Saves the atomic registration result from Redis to PostgreSQL.
         This is called by the background worker.
+        
+        **Final Validator**: This method checks the DB state one last time.
+        If a conflict occurs (e.g. DB full despite Redis saying OK), it
+        returns False to signal the worker to stop or log.
         """
         status = payload["status"]
         activity_id = payload["activity_id"]
         student_id = payload["student_id"]
-        ticket_number = payload["ticket_number"]
         
         # Convert raw microsecond time to timezone-aware datetime
         dt = datetime.fromtimestamp(
             payload["registered_at_sec"], 
             tz=timezone.utc
-        )
-        # Adding microseconds accurately
-        dt = dt.replace(microsecond=payload["registered_at_micro"])
+        ).replace(microsecond=payload.get("registered_at_micro", 0))
 
         try:
+            # 1. Final Safety Check: Is there still space in DB?
+            # We fetch activity and count active registrations
+            stmt = select(Activity).where(Activity.id == activity_id).with_for_update()
+            result = await session.exec(stmt)
+            activity = result.first()
+            
+            if not activity:
+                return False # Activity gone?
+                
             if status == "REGISTERED":
+                count_stmt = select(func.count(ActivityRegistration.id)).where(
+                    ActivityRegistration.activity_id == activity_id,
+                    ActivityRegistration.status == RegistrationStatus.REGISTERED
+                )
+                count_result = await session.exec(count_stmt)
+                current_count = count_result.one() or 0
+                
+                if activity.max_participants is not None and current_count >= activity.max_participants:
+                    # DB is actually full! (Redis drift)
+                    # We "silently ignore" by returning False
+                    return False
+                
                 # Save to confirmed registrations
                 registration = ActivityRegistration(
                     activity_id=activity_id,
@@ -241,8 +281,49 @@ class RegistrationService:
                     registered_at=dt
                 )
                 session.add(registration)
+            
+            elif status in ["WITHDRAWN", "CANCELLED"]:
+                # AUDIT TRAIL: User registered but cancelled via Fast Path
+                # We save the record as Withdrawn/Cancelled immediately
+                
+                # Map string status to Enum
+                reg_status = RegistrationStatus.WITHDRAWN if status == "WITHDRAWN" else RegistrationStatus.CANCELLED
+                
+                registration = ActivityRegistration(
+                    activity_id=activity_id,
+                    student_id=student_id,
+                    status=reg_status,
+                    registered_at=dt,
+                    withdrawn_at=dt if reg_status == RegistrationStatus.WITHDRAWN else None,
+                    cancelled_at=dt if reg_status == RegistrationStatus.CANCELLED else None,
+                    cancellation_reason="Fast-path cancellation during burst"
+                )
+                session.add(registration)
+
+            elif status == "WAITLIST_CANCELLED" or status == "LEFT_WAITLIST":
+                # WAITLIST_CANCELLED is for backward compatibility
+                # AUDIT TRAIL: User was waitlisted but left via Fast Path
+                waitlist_entry = RegistrationWaitlist(
+                    activity_id=activity_id,
+                    student_id=student_id,
+                    status=WaitlistStatus.CANCELLED,
+                    joined_at=dt
+                )
+                session.add(waitlist_entry)
+
             else:
-                # Save to waitlist
+                # Save to waitlist (Normal "WAITLIST" status)
+                # We also check waitlist capacity as safety
+                wait_count_stmt = select(func.count(RegistrationWaitlist.id)).where(
+                    RegistrationWaitlist.activity_id == activity_id,
+                    RegistrationWaitlist.status == WaitlistStatus.WAITING
+                )
+                wait_count_result = await session.exec(wait_count_stmt)
+                wait_count = wait_count_result.one() or 0
+                
+                if activity.waitlist_max is not None and wait_count >= activity.waitlist_max:
+                    return False
+                    
                 waitlist_entry = RegistrationWaitlist(
                     activity_id=activity_id,
                     student_id=student_id,
@@ -255,12 +336,12 @@ class RegistrationService:
             return True
             
         except Exception as e:
-            # Check for duplicate (idempotency) - SQLModel might raise IntegrityError
             await session.rollback()
             # If it already exists, we consider it a success (idempotency)
             if "unique constraint" in str(e).lower() or "duplicate key" in str(e).lower():
                 return True
-            raise e
+            # For other errors, return False to retry/log
+            return False
 
     # =========================================================================
     # MAIN REGISTRATION FLOW (LEGACY/FALLBACK)
@@ -476,54 +557,61 @@ class RegistrationService:
         """
         Withdraw a student's registration from an activity.
         
-        Rules:
-        - Activity must be in PUBLISHED status
-        - Withdrawal must be before the lockdown time (WITHDRAWAL_LOCKDOWN_HOURS before start)
+        **Fast Path (Redis)**: If the registration is still pending in Redis, 
+        we cancel it there to provide instant feedback and avoid DB hits.
         
-        After withdrawal:
-        - Status changes to WITHDRAWN
-        - withdrawn_at is set
-        - If waitlist exists, promotes next person
-        - **Redis state is updated to block re-registration**
-        
-        Args:
-            session: Database session
-            redis_client: Redis client for state sync
-            activity_id: Activity to withdraw from
-            student_id: Student withdrawing
-            
-        Returns:
-            WithdrawResponse confirming withdrawal
-            
-        Raises:
-            NotFoundError: Activity or registration not found
-            ValidationError: Activity not published or too close to start date
+        **Standard Path (DB)**: If already synced to DB, we perform a standard 
+        withdrawal with waitlist promotion.
         """
-        # 1. Fetch activity and validate status
+        # 1. FAST PATH: Check Redis first
+        participants_key = f"activity:{activity_id}:participants"
+        receipt_json = await redis_client.hget(participants_key, str(student_id))
+        
+        if receipt_json:
+            receipt = json.loads(receipt_json)
+            # If status is REGISTERED or WAITLIST in Redis, we might be in the burst window
+            # Check if it exists in DB first to be sure
+            stmt = select(ActivityRegistration).where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.student_id == student_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED
+            )
+            result = await session.exec(stmt)
+            registration = result.first()
+            
+            if not registration:
+                # IT'S PENDING! (In Redis but not in DB)
+                # Mark as WITHDRAWN in Redis so the worker ignores it
+                receipt["status"] = "WITHDRAWN"
+                await redis_client.hset(participants_key, str(student_id), json.dumps(receipt))
+                
+                # Decrement Redis count to open up a spot immediately
+                count_key = f"activity:{activity_id}:count"
+                await redis_client.decr(count_key)
+                
+                return WithdrawResponse(
+                    success=True,
+                    message="Registration cancelled successfully (fast path).",
+                    registration_id=0
+                )
+
+        # 2. STANDARD PATH: Authority DB Withdrawal
+        # Fetch activity and validate status
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
-        # 2. Validate activity is in PUBLISHED status
-        if activity.status != ActivityStatus.PUBLISHED:
-            raise ValidationError(
-                f"Cannot withdraw from activity with status '{activity.status.value}'. "
-                "Withdrawal is only allowed for PUBLISHED activities."
-            )
+        # Validate activity status and deadline
+        if activity.status != ActivityStatus.PUBLISHED and activity.status != ActivityStatus.ACTIVE:
+            raise ValidationError(f"Cannot withdraw from activity with status '{activity.status.value}'.")
         
-        # 3. Validate withdrawal is before lockdown time
         if activity.start_date:
             now = datetime.now(timezone.utc)
-            withdrawal_deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
-            
-            if now >= ensure_timezone_aware(withdrawal_deadline): # type: ignore
-                raise ValidationError(
-                    f"Withdrawal deadline has passed. "
-                    f"Withdrawals must be made at least {WITHDRAWAL_LOCKDOWN_HOURS} hour(s) before the activity starts "
-                    f"(deadline was {ensure_timezone_aware(withdrawal_deadline).strftime('%Y-%m-%d %H:%M')})."
-                )
+            deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
+            if now >= ensure_timezone_aware(deadline):
+                raise ValidationError(f"Withdrawal deadline has passed.")
         
-        # 4. Find active registration
+        # Find active registration (if not already found in fast path check)
         stmt = select(ActivityRegistration).where(
             ActivityRegistration.activity_id == activity_id,
             ActivityRegistration.student_id == student_id,
@@ -533,101 +621,93 @@ class RegistrationService:
         registration = result.first()
         
         if not registration:
-            raise NotFoundError(
-                "No active registration found for this activity."
-            )
+            raise NotFoundError("No active registration found for this activity.")
         
         # Update registration
         registration.status = RegistrationStatus.WITHDRAWN
         registration.withdrawn_at = datetime.now(timezone.utc)
-        
         session.add(registration)
         
-        # Promote from waitlist if someone is waiting (same transaction)
-        await RegistrationService._promote_from_waitlist(session, activity_id)
-        
-        # Single commit for both withdrawal and promotion
+        # Promote from waitlist (DB handles promotion logic + Redis sync)
+        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
         await session.commit()
         
         # =========================================================
-        # REDIS SYNC (Phase 2): Update State Cache
+        # REDIS SYNC (Standard Path)
         # =========================================================
-        # Mark as withdrawn in Redis so the Atomic Lua script rejects re-registration
-        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        # Update Redis hash to stay in sync
         receipt_data = {
             "status": "WITHDRAWN",
-            "ticket_number": 0, # Not relevant
+            "ticket_number": 0,
             "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
             "registered_at_micro": 0,
             "activity_id": activity_id,
             "student_id": student_id
         }
-        # Set with 7 day TTL (safe default)
-        await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
+        await redis_client.hset(participants_key, str(student_id), json.dumps(receipt_data))
         
-        # CRITICAL FIX: Safe Decrement of Redis Counter
-        # We only decrement if we are NOT disrupting the waitlist sequence.
-        # Logic: 
-        # 1. If Count > Max: Someone is on the waitlist (e.g. Ticket #11). 
-        #    The DB withdrawal already promoted someone. We leave Redis alone
-        #    so the next ticket issued is #12 (No collision).
-        # 2. If Count <= Max: No waitlist. We DECR so the next person can 
-        #    take the open spot immediately.
-        
+        # DECR count: Redis `count` tracks TOTAL people in the system (Registered + Waitlisted).
+        # When someone withdraws, one person leaves the system entirely.
+        # Even if waitlist promotion happens (B fills A's spot), the total decreases by 1:
+        #   Before: 10 registered + 5 waitlist = 15
+        #   After:  10 registered (A out, B promoted) + 4 waitlist = 14
+        # So DECR is always correct on withdrawal.
         count_key = f"activity:{activity_id}:count"
+        await redis_client.decr(count_key)
         
-        if activity.max_participants is None:
-            # Unlimited capacity: Always safe to decrement
-            await redis_client.decr(count_key)
-        else:
-            # Conditional decrement using Lua for atomicity
-            # KEYS[1] = count_key, ARGV[1] = max_participants
-            safe_decr_script = """
-            local current = tonumber(redis.call("GET", KEYS[1]))
-            if current and current <= tonumber(ARGV[1]) then
-                return redis.call("DECR", KEYS[1])
-            end
-            return current
-            """
-            await redis_client.eval(safe_decr_script, 1, count_key, activity.max_participants)
-        
-        assert registration.id is not None
         return WithdrawResponse(
             success=True,
             message="Successfully withdrawn from the activity.",
-            registration_id=registration.id
+            registration_id=registration.id or 0
         )
 
     @staticmethod
     async def leave_waitlist(
         session: AsyncSession,
+        redis_client: redis.Redis,
         activity_id: int,
         student_id: int
     ) -> LeaveWaitlistResponse:
         """
         Remove a student from the waitlist.
         
-        Rules:
-        - Activity must be in PUBLISHED status
-        - Must be done before the lockdown time (waitlist expiration)
-        
-        After leaving:
-        - Status changes to CANCELLED
-        - No promotion needed (leaving gaps is acceptable design decision)
-        
-        Args:
-            session: Database session
-            activity_id: Activity to leave waitlist
-            student_id: Student leaving
-            
-        Returns:
-            LeaveWaitlistResponse
-            
-        Raises:
-            NotFoundError: Activity or waitlist entry not found
-            ValidationError: Activity not published or deadline passed
+        **Fast Path (Redis)**: If the waitlist entry is still pending in Redis,
+        we cancel it there to provide instant feedback.
         """
-        # 1. Fetch activity and validate status
+        # 1. FAST PATH: Check Redis first
+        participants_key = f"activity:{activity_id}:participants"
+        receipt_json = await redis_client.hget(participants_key, str(student_id))
+        
+        if receipt_json:
+            receipt = json.loads(receipt_json)
+            # Only intercept if it's currently WAITLIST status
+            if receipt.get("status") == "WAITLIST":
+                # Check DB to confirm it's not already there (Race condition safety)
+                stmt = select(RegistrationWaitlist).where(
+                    RegistrationWaitlist.activity_id == activity_id,
+                    RegistrationWaitlist.student_id == student_id,
+                    RegistrationWaitlist.status == WaitlistStatus.WAITING
+                )
+                result = await session.exec(stmt)
+                waitlist_entry = result.first()
+                
+                if not waitlist_entry:
+                    # IT'S PENDING! Mark as LEFT_WAITLIST in Redis
+                    receipt["status"] = "LEFT_WAITLIST"
+                    await redis_client.hset(participants_key, str(student_id), json.dumps(receipt))
+                    
+                    # Decrement count (Leaving the system)
+                    count_key = f"activity:{activity_id}:count"
+                    await redis_client.decr(count_key)
+                    
+                    return LeaveWaitlistResponse(
+                        success=True,
+                        message="Removed from waitlist successfully (fast path).",
+                        waitlist_entry_id=0
+                    )
+
+        # 2. STANDARD PATH: Authority DB Logic
+        # Fetch activity and validate status
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
@@ -637,7 +717,7 @@ class RegistrationService:
                 f"Cannot leave waitlist for activity with status '{activity.status.value}'."
             )
             
-        # 2. Validate deadline (same as withdrawal)
+        # Validate deadline (same as withdrawal)
         if activity.start_date:
             now = datetime.now(timezone.utc)
             deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
@@ -648,7 +728,7 @@ class RegistrationService:
                     f"You cannot leave the waitlist less than {WITHDRAWAL_LOCKDOWN_HOURS} hour(s) before the activity starts."
                 )
         
-        # 3. Find waitlist entry
+        # Find waitlist entry
         stmt = select(RegistrationWaitlist).where(
             RegistrationWaitlist.activity_id == activity_id,
             RegistrationWaitlist.student_id == student_id,
@@ -662,10 +742,27 @@ class RegistrationService:
                 "You are not currently on the waitlist for this activity."
             )
             
-        # 4. Update status
+        # Update status
         waitlist_entry.status = WaitlistStatus.CANCELLED
         session.add(waitlist_entry)
         await session.commit()
+        
+        # =========================================================
+        # REDIS SYNC
+        # =========================================================
+        receipt_data = {
+            "status": "LEFT_WAITLIST",
+            "ticket_number": 0,
+            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
+            "registered_at_micro": 0,
+            "activity_id": activity_id,
+            "student_id": student_id
+        }
+        await redis_client.hset(participants_key, str(student_id), json.dumps(receipt_data))
+        
+        # Decrement count
+        count_key = f"activity:{activity_id}:count"
+        await redis_client.decr(count_key)
         
         assert waitlist_entry.id is not None
         return LeaveWaitlistResponse(
@@ -726,16 +823,17 @@ class RegistrationService:
         
         session.add(registration)
         
-        # Promote from waitlist (same transaction)
-        await RegistrationService._promote_from_waitlist(session, activity_id)
+        # Promote from waitlist (same transaction + Redis sync)
+        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
         
         # Single commit for both cancellation and promotion
         await session.commit()
         
         # =========================================================
-        # REDIS SYNC (Phase 2): Update State Cache
+        # REDIS SYNC: Update State Cache
         # =========================================================
-        receipt_key = f"activity:{activity_id}:receipt:{student_id}"
+        # Use the participants hash (same pattern as withdraw/leave_waitlist)
+        participants_key = f"activity:{activity_id}:participants"
         receipt_data = {
             "status": "CANCELLED",
             "ticket_number": 0,
@@ -744,7 +842,11 @@ class RegistrationService:
             "activity_id": activity_id,
             "student_id": student_id
         }
-        await redis_client.setex(receipt_key, 60 * 60 * 24 * 7, json.dumps(receipt_data))
+        await redis_client.hset(participants_key, str(student_id), json.dumps(receipt_data))
+        
+        # DECR count: One person leaves the system (same logic as withdrawal)
+        count_key = f"activity:{activity_id}:count"
+        await redis_client.decr(count_key)
         
         assert registration.id is not None
         return CancelRegistrationResponse(
@@ -764,17 +866,19 @@ class RegistrationService:
     async def _promote_from_waitlist(
         session: AsyncSession,
         activity_id: int,
+        redis_client: redis.Redis,
         auto_commit: bool = False
     ) -> Optional[ActivityRegistration]:
         """
         Promote the next person from waitlist to registered.
         
         Uses FIFO ordering (joined_at ASC).
-     
+        Also updates Redis participant hash to keep it in sync with DB.
         
         Args:
             session: Database session
             activity_id: Activity to promote for
+            redis_client: Redis client for syncing participant status
             auto_commit: If True, commits changes. If False, caller is responsible for commit.
                          Default False to support atomic transactions with caller.
         
@@ -823,6 +927,29 @@ class RegistrationService:
         if auto_commit:
             await session.commit()
             await session.refresh(registration)
+        
+        # =========================================================
+        # REDIS SYNC: Update promoted user's status in Redis
+        # =========================================================
+        # This is CRITICAL. Without this, the endpoint sees:
+        # - Redis: "WAITLIST" (stale)
+        # - DB: "REGISTERED" (correct)
+        # And incorrectly assumes Redis is more recent (pending sync).
+        participants_key = f"activity:{activity_id}:participants"
+        receipt_data = {
+            "status": "REGISTERED",
+            "ticket_number": 0,  # Promoted users don't have a ticket from burst
+            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
+            "registered_at_micro": 0,
+            "activity_id": activity_id,
+            "student_id": next_in_queue.student_id
+        }
+        await redis_client.hset(participants_key, str(next_in_queue.student_id), json.dumps(receipt_data))
+        
+        # NOTE: We do NOT decrement count here because:
+        # - The withdrawing user's DECR already happened in the caller
+        # - The promoted user was already counted as part of the system (as WAITLIST)
+        # - Total stays: (registered - 1 + promoted) + (waitlist - 1) = same total - 1
         
         # NOTE: Future enhancement - emit notification event here
         # await event_bus.publish(WaitlistPromotedEvent(...))

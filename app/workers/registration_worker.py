@@ -129,6 +129,25 @@ async def run_worker():
                     activity_id = int(payload["activity_id"])
                     student_id = int(payload["student_id"])
                     
+                    # ---------------------------------------------------------
+                    # CHECK-AND-MUTATE (Race Condition Fix)
+                    # ---------------------------------------------------------
+                    # Check if the status has changed in Redis since the event was queued.
+                    # This handles the "Fast Path" where a user withdraws before the worker runs.
+                    participants_key = f"activity:{activity_id}:participants"
+                    current_receipt_json = await redis_client.hget(participants_key, str(student_id))
+                    
+                    if current_receipt_json:
+                        current_receipt = json.loads(current_receipt_json)
+                        current_status = current_receipt.get("status")
+                        original_status = payload.get("status")
+                        
+                        if current_status and current_status != original_status:
+                            print(f"ℹ️  Status changed for {student_id}: {original_status} -> {current_status}")
+                            
+                            # Standard mapping (e.g. REGISTERED -> WITHDRAWN, WAITLIST -> LEFT_WAITLIST)
+                            payload["status"] = current_status
+
                     # Calculate age from the captured microsecond time
                     timestamp = float(payload["registered_at_sec"]) + (float(payload["registered_at_micro"]) / 1_000_000)
                     age_seconds = datetime.now(timezone.utc).timestamp() - timestamp
@@ -141,15 +160,22 @@ async def run_worker():
                             session=session,
                             payload=payload
                         )
-                        if success:
-                            # Acknowledge the message only after DB commit
-                            await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+                        
+                        # Acknowledge the message in both cases
+                        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+                        
+                        if not success:
+                            # If saving failed (e.g. DB full), remove from Redis hash
+                            # and decrement the count to correct the drift.
+                            participants_key = f"activity:{activity_id}:participants"
+                            count_key = f"activity:{activity_id}:count"
                             
-                            # CRITICAL: Delete the receipt so the API knows the sync is complete.
-                            # Once deleted, get_activity_for_student will see the DB record 
-                            # and allow actions (like withdraw) to proceed.
-                            receipt_key = f"activity:{activity_id}:receipt:{student_id}"
-                            await redis_client.delete(receipt_key)
+                            await redis_client.hdel(participants_key, str(student_id))
+                            await redis_client.decr(count_key)
+                            
+                            print(f"⚠️  Registration for {student_id} ignored/failed (likely DB full). Corrected Redis count.")
+                        else:
+                            print(f"✅ Registration for {student_id} synced to DB.")
         
         except asyncio.CancelledError:
             print("⚠️  Worker task cancelled")
