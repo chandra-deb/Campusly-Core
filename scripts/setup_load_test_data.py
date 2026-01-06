@@ -22,7 +22,7 @@ from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.activity_registration import ActivityRegistration
-from app.models.enums import UserType, OrgRole, ActivityStatus, RegistrationStatus
+from app.models.enums import UserType, OrgRole, ActivityStatus, ActivityType, RegistrationStatus
 from app.services.attendance_service import AttendanceService
 
 
@@ -93,7 +93,7 @@ class LoadTestDataSetup:
         org = Organization(
             name="Load Test Organization",
             description="Organization for load testing QR attendance",
-            head_user_id=admin.id
+            created_by=admin.id
         )
         session.add(org)
         await session.commit()
@@ -119,7 +119,7 @@ class LoadTestDataSetup:
             user_id=president_user.id,
             student_id="LT-PRES",
             department="Load Testing",
-            year_of_study=4
+            year=4
         )
         session.add(president_student)
         await session.commit()
@@ -130,9 +130,9 @@ class LoadTestDataSetup:
         assert president_student.id is not None
         
         role = OrganizationRole(
-            organization_id=org.id,
+            org_id=org.id,
             student_id=president_student.id,
-            role_type=OrgRole.PRESIDENT
+            role=OrgRole.PRESIDENT
         )
         session.add(role)
         await session.commit()
@@ -146,17 +146,24 @@ class LoadTestDataSetup:
         
         assert org.id is not None
         
+        # Get first admin user to use as created_by
+        stmt = select(User).where(User.user_type == UserType.ADMIN).limit(1)
+        result = await session.exec(stmt)
+        admin_user = result.first()
+        assert admin_user is not None, "Admin user must exist"
+        
         activity = Activity(
-            organization_id=org.id,
+            org_id=org.id,
+            created_by=admin_user.id,
             title="Load Test QR Attendance",
             description="Activity for testing QR code scanning under load",
-            activity_type="General",
+            type=ActivityType.GENERAL,
             status=ActivityStatus.PUBLISHED,
             max_participants=500,
-            registration_opens_at=datetime.now(timezone.utc) - timedelta(days=1),
-            registration_closes_at=datetime.now(timezone.utc) + timedelta(days=7),
-            activity_starts_at=datetime.now(timezone.utc),
-            activity_ends_at=datetime.now(timezone.utc) + timedelta(hours=2)
+            registration_open=datetime.now(timezone.utc) - timedelta(days=1),
+            registration_close=datetime.now(timezone.utc) + timedelta(days=7),
+            start_date=datetime.now(timezone.utc),
+            end_date=datetime.now(timezone.utc) + timedelta(hours=2)
         )
         session.add(activity)
         await session.commit()
@@ -176,12 +183,14 @@ class LoadTestDataSetup:
         assert activity.id is not None
         
         # Create session for today
+        now = datetime.now(timezone.utc)
         activity_session = ActivitySession(
             activity_id=activity.id,
             session_number=1,
-            session_date=datetime.now(timezone.utc).date(),
+            session_date=now.date(),
             location="Load Test Hall",
-            notes="Load testing session"
+            start_time=now,
+            end_time=now + timedelta(hours=2)
         )
         session.add(activity_session)
         await session.commit()
@@ -190,15 +199,14 @@ class LoadTestDataSetup:
         # Create 10-minute window starting now
         assert activity_session.id is not None
         
-        now = datetime.now(timezone.utc)
+        window_now = datetime.now(timezone.utc)
         window = AttendanceWindow(
             session_id=activity_session.id,
             window_number=1,
             qr_token=AttendanceService.generate_qr_token(),
-            opens_at=now,
-            closes_at=now + timedelta(minutes=10),
-            is_active=True,
-            created_by_role_id=None  # System created
+            opens_at=window_now,
+            closes_at=window_now + timedelta(minutes=10),
+            is_active=True
         )
         session.add(window)
         await session.commit()
@@ -220,8 +228,8 @@ class LoadTestDataSetup:
         
         for i in range(self.num_students):
             # Create user
-            userid=str(uuid.uuid4()),
-                 = User(
+            user = User(
+                id=str(uuid.uuid4()),
                 email=f"{self.test_prefix}_{i}@university.edu",
                 name=f"LoadTest Student {i}",
                 password_hash=hash_password(self.default_password),
@@ -235,7 +243,7 @@ class LoadTestDataSetup:
                 user_id=user.id,
                 student_id=f"LT-{i:05d}",
                 department="Load Testing",
-                year_of_study=(i % 4) + 1  # Mix of years 1-4
+                year=(i % 4) + 1  # Mix of years 1-4
             )
             session.add(student)
             students.append(student)
