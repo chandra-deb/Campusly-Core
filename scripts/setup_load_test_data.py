@@ -4,6 +4,7 @@ Creates organization, activity, session, 10-minute window, test students, and re
 """
 import asyncio
 import sys
+import uuid
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -71,9 +72,10 @@ class LoadTestDataSetup:
         from app.core.security import hash_password
         
         admin = User(
+            id=str(uuid.uuid4()),
             email=email,
             name="Load Test Admin",
-            hashed_password=hash_password(self.default_password),
+            password_hash=hash_password(self.default_password),
             user_type=UserType.ADMIN
         )
         session.add(admin)
@@ -102,9 +104,10 @@ class LoadTestDataSetup:
         from app.core.security import hash_password
         
         president_user = User(
+            id=str(uuid.uuid4()),
             email=president_email,
             name="Load Test President",
-            hashed_password=hash_password(self.default_password),
+            password_hash=hash_password(self.default_password),
             user_type=UserType.STUDENT
         )
         session.add(president_user)
@@ -217,10 +220,11 @@ class LoadTestDataSetup:
         
         for i in range(self.num_students):
             # Create user
-            user = User(
+            userid=str(uuid.uuid4()),
+                 = User(
                 email=f"{self.test_prefix}_{i}@university.edu",
                 name=f"LoadTest Student {i}",
-                hashed_password=hash_password(self.default_password),
+                password_hash=hash_password(self.default_password),
                 user_type=UserType.STUDENT
             )
             session.add(user)
