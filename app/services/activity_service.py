@@ -610,6 +610,7 @@ class ActivityService:
         await redis_client.hset(config_key, mapping={
             "max_participants": max_p,
             "waitlist_max": wl_max,
+            "has_waitlist": 1 if activity.has_waitlist else 0,
             "registration_close": reg_close,
             "registration_open": reg_open
         })
@@ -913,6 +914,10 @@ class ActivityService:
         # Step 4: Determine activity_state (ACTIVITY-LEVEL)
         # =====================================================================
         activity_ended = ensure_timezone_aware(activity.end_date) < now
+        registration_not_started = (
+            activity.registration_open and 
+            now < ensure_timezone_aware(activity.registration_open)
+        )
         registration_closed = (
             activity.registration_close and 
             ensure_timezone_aware(activity.registration_close) < now
@@ -920,6 +925,8 @@ class ActivityService:
         
         if activity_ended:
             activity_state = ActivityRegistrationState.ACTIVITY_ENDED
+        elif registration_not_started:
+            activity_state = ActivityRegistrationState.REGISTRATION_NOT_STARTED
         elif registration_closed:
             activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
         else:

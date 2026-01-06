@@ -116,9 +116,17 @@ class ActivityRegistrationState(str, Enum):
     📚 LEARNING NOTE:
     This represents the ACTIVITY's state for registration purposes.
     Used for informational display (badges, secondary UI).
+    
+    STATE MEANINGS:
+    - NOT_STARTED: Registration window hasn't opened yet (show "Opens on X")
+    - OPEN: Registration is currently accepting students
+    - CLOSED: Registration window has ended (show "Registration ended")
+    - CAPACITY_FULL: Seats full but waitlist available
+    - WAITLIST_FULL: Both seats and waitlist are full
     """
-    REGISTRATION_OPEN = "REGISTRATION_OPEN"     # Registration period is open
-    REGISTRATION_CLOSED = "REGISTRATION_CLOSED" # Registration period has ended
+    REGISTRATION_NOT_STARTED = "REGISTRATION_NOT_STARTED"  # Registration hasn't opened yet
+    REGISTRATION_OPEN = "REGISTRATION_OPEN"                 # Registration period is open
+    REGISTRATION_CLOSED = "REGISTRATION_CLOSED"             # Registration period has ended
     CAPACITY_FULL = "CAPACITY_FULL"             # No seats, but waitlist available
     WAITLIST_FULL = "WAITLIST_FULL"             # No seats AND waitlist is full
     ACTIVITY_ENDED = "ACTIVITY_ENDED"           # Activity end_date has passed

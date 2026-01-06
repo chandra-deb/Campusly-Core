@@ -16,6 +16,7 @@ ATOMIC_REGISTRATION_SCRIPT = """
 -- ARGV[3] = student_id
 -- ARGV[4] = activity_id
 -- ARGV[5] = expiry_ttl (not used for HSET, but kept for compatibility)
+-- ARGV[6] = has_waitlist (1 if enabled, 0 if disabled)
 
 -- 1. Idempotency Check: Is this student already in the participants hash?
 local existing = redis.call("HGET", KEYS[2], ARGV[3])
@@ -27,17 +28,18 @@ end
 local current = redis.call("INCR", KEYS[1])
 local max_p = tonumber(ARGV[1])
 local wl_limit = tonumber(ARGV[2])
+local has_waitlist = tonumber(ARGV[6]) == 1
 local status = ""
 
 -- Logic for Status
 if max_p == -1 or current <= max_p then
     status = "REGISTERED"
-elseif wl_limit == -1 or current <= wl_limit then
+elseif has_waitlist and (wl_limit == -1 or current <= wl_limit) then
     status = "WAITLIST"
 else
-    -- Activity and Waitlist are both full
+    -- Activity is full (and waitlist is disabled or full)
     redis.call("DECR", KEYS[1])
-    return cjson.encode({error = "FULL", message = "Activity and waitlist are full"})
+    return cjson.encode({error = "FULL", message = "Activity is full"})
 end
 
 -- 3. Issue Monotonic Ticket Number
