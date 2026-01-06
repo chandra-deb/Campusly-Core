@@ -21,7 +21,7 @@ from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.activity_registration import ActivityRegistration
-from app.models.enums import UserType, RoleType, ActivityStatus, RegistrationStatus
+from app.models.enums import UserType, OrgRole, ActivityStatus, RegistrationStatus
 from app.services.attendance_service import AttendanceService
 
 
@@ -129,7 +129,7 @@ class LoadTestDataSetup:
         role = OrganizationRole(
             organization_id=org.id,
             student_id=president_student.id,
-            role_type=RoleType.PRESIDENT
+            role_type=OrgRole.PRESIDENT
         )
         session.add(role)
         await session.commit()
