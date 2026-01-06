@@ -47,7 +47,7 @@ echo -e "${BLUE}STEP 1: Setting up test data${NC}"
 echo -e "${BLUE}============================================================${NC}"
 cd "$PROJECT_ROOT"
 
-python scripts/setup_load_test_data.py --students $STUDENTS | tee /tmp/load_test_setup.log
+docker exec backend python scripts/setup_load_test_data.py --students $STUDENTS | tee /tmp/load_test_setup.log
 
 # Extract QR token from setup output
 QR_TOKEN=$(grep "QR Token:" /tmp/load_test_setup.log | awk '{print $3}')
@@ -69,7 +69,7 @@ echo -e "${BLUE}============================================================${NC
 
 # Create log file
 MONITOR_LOG="/tmp/load_test_monitor_$$.log"
-python scripts/monitor_db_connections.py > "$MONITOR_LOG" 2>&1 &
+docker exec backend python scripts/monitor_db_connections.py > "$MONITOR_LOG" 2>&1 &
 MONITOR_PID=$!
 
 echo -e "${GREEN}✅ Monitor started (PID: $MONITOR_PID)${NC}"
@@ -90,7 +90,7 @@ echo ""
 echo -e "${YELLOW}⏳ Starting load test with $STUDENTS students...${NC}"
 echo ""
 
-python scripts/load_test_qr_attendance.py \
+docker exec backend python scripts/load_test_qr_attendance.py \
     --url "$API_URL" \
     --qr-token "$QR_TOKEN" \
     --students "$STUDENTS" \
