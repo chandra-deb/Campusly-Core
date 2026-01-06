@@ -68,12 +68,12 @@ class LoadTestDataSetup:
             print(f"✅ Using existing admin: {email}")
             return admin
         
-        from app.core.security import get_password_hash
+        from app.core.security import hash_password
         
         admin = User(
             email=email,
             name="Load Test Admin",
-            hashed_password=get_password_hash(self.default_password),
+            hashed_password=hash_password(self.default_password),
             user_type=UserType.ADMIN
         )
         session.add(admin)
@@ -99,12 +99,12 @@ class LoadTestDataSetup:
         
         # Create president user
         president_email = f"{self.test_prefix}_president@university.edu"
-        from app.core.security import get_password_hash
+        from app.core.security import hash_password
         
         president_user = User(
             email=president_email,
             name="Load Test President",
-            hashed_password=get_password_hash(self.default_password),
+            hashed_password=hash_password(self.default_password),
             user_type=UserType.STUDENT
         )
         session.add(president_user)
@@ -212,7 +212,7 @@ class LoadTestDataSetup:
         """Create test student accounts."""
         print(f"\n👥 Creating {self.num_students} test students...")
         
-        from app.core.security import get_password_hash
+        from app.core.security import hash_password
         students = []
         
         for i in range(self.num_students):
@@ -220,7 +220,7 @@ class LoadTestDataSetup:
             user = User(
                 email=f"{self.test_prefix}_{i}@university.edu",
                 name=f"LoadTest Student {i}",
-                hashed_password=get_password_hash(self.default_password),
+                hashed_password=hash_password(self.default_password),
                 user_type=UserType.STUDENT
             )
             session.add(user)
