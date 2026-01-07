@@ -793,3 +793,304 @@ class AttendanceService:
                 "attended_windows": total_attended
             }
         }
+    
+    @staticmethod
+    async def get_window_attendance_stats(
+        session: AsyncSession,
+        activity_id: int,
+        window_id: int
+    ):
+        """
+        Get attendance statistics for a specific window.
+        
+        Returns all registered students with their scan status for the window.
+        Uses LEFT JOIN to include all registered students whether they scanned or not.
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID (already verified by dependency)
+            window_id: Window ID (already verified by dependency)
+            
+        Returns:
+            WindowAttendanceStatsResponse with all student scan statuses
+            
+        Raises:
+            NotFoundError: If window or activity doesn't exist
+        """
+        from app.models.student import Student
+        from app.models.user import User
+        from app.models.activity import Activity
+        from sqlalchemy.orm import selectinload
+        from app.schemas.attendance import WindowAttendanceStatsResponse, StudentScanStatus
+        
+        # Fetch window with session and activity info
+        stmt = (
+            select(AttendanceWindow)
+            .options(
+                selectinload(AttendanceWindow.session)  # type: ignore
+            )
+            .where(AttendanceWindow.id == window_id)
+        )
+        result = await session.exec(stmt)
+        window = result.first()
+        
+        if not window:
+            raise NotFoundError(f"Window with id {window_id} not found")
+        
+        assert window.id is not None, "Window must have an ID"
+        assert window.session is not None, "Window must have a session"
+        
+        # Fetch the activity
+        activity = await session.get(Activity, window.session.activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity not found for window {window_id}")
+        
+        assert activity.id is not None, "Activity must have an ID"
+        assert activity.title is not None, "Activity must have a title"
+        
+        # Calculate window status
+        now = datetime.now(timezone.utc)
+        is_active = window.opens_at <= now <= window.closes_at
+        is_expired = now > window.closes_at
+        
+        # Get all registered students with their scan status using LEFT JOIN
+        # This single query gets all registered students and their attendance check if it exists
+        from sqlalchemy import and_
+        
+        # Use explicit select_from with ActivityRegistration as the base
+        # This avoids SQLAlchemy's "multiple FROMS" ambiguity error
+        stmt = (
+            select(
+                Student.id,
+                Student.student_id,  # type: ignore
+                User.name,
+                AttendanceCheck.scanned_at
+            )
+            .select_from(ActivityRegistration)
+            .join(Student, Student.id == ActivityRegistration.student_id)  # type: ignore
+            .join(User, User.id == Student.user_id)  # type: ignore
+            .outerjoin(  # LEFT JOIN to get all students
+                AttendanceCheck,
+                and_(
+                    AttendanceCheck.student_id == Student.id,  # type: ignore
+                    AttendanceCheck.window_id == window_id  # type: ignore
+                )
+            )
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+            .order_by(Student.student_id)  # type: ignore
+        )
+        
+        result = await session.exec(stmt)
+        rows = result.all()
+        
+        # Transform to StudentScanStatus objects
+        students = [
+            StudentScanStatus(
+                student_id=row[0] or 0,  # Should never be None, but satisfy type checker
+                student_number=row[1],
+                name=row[2],
+                scanned=row[3] is not None,
+                scanned_at=row[3]
+            )
+            for row in rows
+        ]
+        
+        total_registered = len(students)
+        total_scanned = sum(1 for s in students if s.scanned)
+        
+        return WindowAttendanceStatsResponse(
+            window_id=window.id or 0,  # Already asserted above
+            window_number=window.window_number,
+            opens_at=window.opens_at,
+            closes_at=window.closes_at,
+            is_active=is_active,
+            is_expired=is_expired,
+            activity_id=activity.id,
+            activity_name=activity.title,
+            session_number=window.session.session_number,
+            total_registered=total_registered,
+            total_scanned=total_scanned,
+            students=students
+        )
+
+    @staticmethod
+    async def get_session_attendance_stats(
+        session: AsyncSession,
+        activity_id: int,
+        session_id: int
+    ):
+        """
+        Get aggregate attendance statistics for a session.
+        
+        Returns session-level stats WITHOUT student names (aggregate only).
+        Shows per-window breakdown and completion statistics.
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID (already verified by dependency)
+            session_id: Session ID (already verified by dependency)
+            
+        Returns:
+            SessionAttendanceStatsResponse with aggregate stats
+            
+        Raises:
+            NotFoundError: If session or activity doesn't exist
+        """
+        from app.models.student import Student
+        from app.models.activity import Activity
+        from sqlalchemy import func, case, and_
+        from sqlalchemy.orm import selectinload
+        from app.schemas.attendance import (
+            SessionAttendanceStatsResponse,
+            SessionCompletionStats,
+            WindowSummary
+        )
+        
+        # Fetch session with windows
+        stmt = (
+            select(ActivitySession)
+            .options(selectinload(ActivitySession.attendance_windows))  # type: ignore
+            .where(ActivitySession.id == session_id)
+        )
+        result = await session.exec(stmt)
+        activity_session = result.first()
+        
+        if not activity_session:
+            raise NotFoundError(f"Session with id {session_id} not found")
+        
+        assert activity_session.id is not None, "Session must have an ID"
+        
+        # Fetch the activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        assert activity.id is not None, "Activity must have an ID"
+        assert activity.title is not None, "Activity must have a title"
+        
+        # Get all windows for this session
+        windows = sorted(activity_session.attendance_windows, key=lambda w: w.window_number)
+        window_ids = [w.id for w in windows]
+        total_windows = len(windows)
+        
+        # Get total registered students count
+        registered_count_stmt = (
+            select(func.count(ActivityRegistration.id))  # type: ignore
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+        )
+        result = await session.exec(registered_count_stmt)
+        total_registered = result.one()
+        
+        # Calculate window status
+        now = datetime.now(timezone.utc)
+        
+        # If no windows, return early with zeros
+        if total_windows == 0:
+            return SessionAttendanceStatsResponse(
+                session_id=activity_session.id,
+                session_number=activity_session.session_number,
+                session_date=activity_session.session_date.isoformat(),
+                location=activity_session.location,
+                start_time=activity_session.start_time,
+                end_time=activity_session.end_time,
+                activity_id=activity.id,
+                activity_name=activity.title,
+                total_registered=total_registered,
+                total_windows=0,
+                completion_stats=SessionCompletionStats(
+                    completed_all=0,
+                    completed_partial=0,
+                    completed_none=total_registered
+                ),
+                windows=[]
+            )
+        
+        # Get scan counts per window
+        window_scan_counts_stmt = (
+            select(
+                AttendanceCheck.window_id,
+                func.count(AttendanceCheck.id).label("scan_count")  # type: ignore
+            )
+            .where(AttendanceCheck.window_id.in_(window_ids))  # type: ignore
+            .group_by(AttendanceCheck.window_id)  # type: ignore
+        )
+        result = await session.exec(window_scan_counts_stmt)
+        window_scan_map = {row[0]: row[1] for row in result.all()}
+        
+        # Build WindowSummary list
+        window_summaries = []
+        for w in windows:
+            assert w.id is not None, "Window must have an ID"
+            scan_count = window_scan_map.get(w.id, 0)
+            scan_percentage = (scan_count / total_registered * 100) if total_registered > 0 else 0.0
+            
+            window_summaries.append(WindowSummary(
+                window_id=w.id,
+                window_number=w.window_number,
+                opens_at=w.opens_at,
+                closes_at=w.closes_at,
+                is_active=w.opens_at <= now <= w.closes_at,
+                is_expired=now > w.closes_at,
+                total_scanned=scan_count,
+                scan_percentage=round(scan_percentage, 1)
+            ))
+        
+        # Calculate completion stats:
+        # - Count how many windows each student attended
+        # - Categorize as completed_all, completed_partial, completed_none
+        
+        # Get attendance counts per student for this session's windows
+        student_window_counts_stmt = (
+            select(
+                ActivityRegistration.student_id,
+                func.count(AttendanceCheck.id).label("windows_attended")  # type: ignore
+            )
+            .select_from(ActivityRegistration)
+            .outerjoin(
+                AttendanceCheck,
+                and_(
+                    AttendanceCheck.student_id == ActivityRegistration.student_id,  # type: ignore
+                    AttendanceCheck.window_id.in_(window_ids)  # type: ignore
+                )
+            )
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+            .group_by(ActivityRegistration.student_id)  # type: ignore
+        )
+        result = await session.exec(student_window_counts_stmt)
+        attendance_rows = result.all()
+        
+        # Categorize students
+        completed_all = 0
+        completed_partial = 0
+        completed_none = 0
+        
+        for row in attendance_rows:
+            windows_attended = row[1] or 0
+            if windows_attended == total_windows:
+                completed_all += 1
+            elif windows_attended > 0:
+                completed_partial += 1
+            else:
+                completed_none += 1
+        
+        return SessionAttendanceStatsResponse(
+            session_id=activity_session.id,
+            session_number=activity_session.session_number,
+            session_date=activity_session.session_date.isoformat(),
+            location=activity_session.location,
+            start_time=activity_session.start_time,
+            end_time=activity_session.end_time,
+            activity_id=activity.id,
+            activity_name=activity.title,
+            total_registered=total_registered,
+            total_windows=total_windows,
+            completion_stats=SessionCompletionStats(
+                completed_all=completed_all,
+                completed_partial=completed_partial,
+                completed_none=completed_none
+            ),
+            windows=window_summaries
+        )

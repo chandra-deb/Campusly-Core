@@ -29,33 +29,106 @@ from app.services.attendance_service import AttendanceService
 class LoadTestDataSetup:
     """Setup all data needed for QR attendance load testing."""
     
-    def __init__(self, num_students: int = 200):
+    def __init__(
+        self,
+        num_students: int = 200,
+        president_email: str = "tusar@g.com",
+        president_password: str = "tusar123",
+    ):
         self.num_students = num_students
         self.test_prefix = "loadtest"
         self.default_password = "password123"
+        self.president_email = president_email
+        self.president_password = president_password
         
     async def cleanup_existing_data(self, session: AsyncSession):
-        """Remove any existing load test data."""
+        """Remove any existing load test data using raw SQL for clean deletion."""
         print("🧹 Cleaning up existing load test data...")
         
-        # Delete users with loadtest prefix
-        stmt = select(User).where(User.email.like(f"{self.test_prefix}%"))
-        result = await session.exec(stmt)
-        users = result.all()
+        from sqlalchemy import text
         
-        for user in users:
-            await session.delete(user)
+        # Use raw SQL to delete in proper order, avoiding SQLAlchemy's FK nullification
+        # This is more reliable for cleanup
         
-        # Delete load test organization (cascades to activities, sessions, etc.)
-        stmt = select(Organization).where(Organization.name.like("Load Test%"))
-        result = await session.exec(stmt)
-        orgs = result.all()
+        # Count before deletion
+        result = await session.exec(select(User).where(User.email.like(f"{self.test_prefix}%")))
+        user_count = len(result.all())
         
-        for org in orgs:
-            await session.delete(org)
+        result = await session.exec(select(Organization).where(Organization.name.like("Load Test%")))
+        org_count = len(result.all())
+        
+        # Delete in proper cascade order using raw SQL
+        await session.exec(text("""
+            DELETE FROM activity_registrations 
+            WHERE activity_id IN (
+                SELECT id FROM activities 
+                WHERE org_id IN (
+                    SELECT id FROM organizations WHERE name LIKE 'Load Test%'
+                )
+            )
+        """))
+        
+        await session.exec(text("""
+            DELETE FROM attendance_checks 
+            WHERE window_id IN (
+                SELECT w.id FROM attendance_windows w
+                JOIN activity_sessions s ON w.session_id = s.id
+                JOIN activities a ON s.activity_id = a.id
+                WHERE a.org_id IN (
+                    SELECT id FROM organizations WHERE name LIKE 'Load Test%'
+                )
+            )
+        """))
+        
+        await session.exec(text("""
+            DELETE FROM attendance_windows 
+            WHERE session_id IN (
+                SELECT s.id FROM activity_sessions s
+                JOIN activities a ON s.activity_id = a.id
+                WHERE a.org_id IN (
+                    SELECT id FROM organizations WHERE name LIKE 'Load Test%'
+                )
+            )
+        """))
+        
+        await session.exec(text("""
+            DELETE FROM activity_sessions 
+            WHERE activity_id IN (
+                SELECT id FROM activities 
+                WHERE org_id IN (
+                    SELECT id FROM organizations WHERE name LIKE 'Load Test%'
+                )
+            )
+        """))
+        
+        await session.exec(text("""
+            DELETE FROM activities 
+            WHERE org_id IN (
+                SELECT id FROM organizations WHERE name LIKE 'Load Test%'
+            )
+        """))
+        
+        await session.exec(text("""
+            DELETE FROM organization_roles 
+            WHERE org_id IN (
+                SELECT id FROM organizations WHERE name LIKE 'Load Test%'
+            )
+        """))
+        
+        await session.exec(text("DELETE FROM organizations WHERE name LIKE 'Load Test%'"))
+        
+        await session.exec(text("""
+            DELETE FROM students 
+            WHERE user_id IN (
+                SELECT id FROM users WHERE email LIKE 'loadtest%'
+            )
+        """))
+        
+        await session.exec(text("DELETE FROM users WHERE email LIKE 'loadtest%'"))
         
         await session.commit()
-        print(f"✅ Cleaned up {len(users)} users and {len(orgs)} organizations")
+        
+        print(f"✅ Cleaned up {user_count} users and {org_count} organizations")
     
     async def create_admin(self, session: AsyncSession) -> User:
         """Create or get load test admin."""
@@ -85,8 +158,10 @@ class LoadTestDataSetup:
         print(f"✅ Created admin: {email}")
         return admin
     
-    async def create_organization(self, session: AsyncSession, admin: User) -> Organization:
-        """Create load test organization with president."""
+    async def create_organization(
+        self, session: AsyncSession, admin: User
+    ) -> tuple[Organization, User]:
+        """Create load test organization with provided president account."""
         print("\n📋 Creating organization...")
         
         # Create organization
@@ -99,62 +174,93 @@ class LoadTestDataSetup:
         await session.commit()
         await session.refresh(org)
         
-        # Create president user
-        president_email = f"{self.test_prefix}_president@university.edu"
+        # Create or reuse president user
         from app.core.security import hash_password
-        
-        president_user = User(
-            id=str(uuid.uuid4()),
-            email=president_email,
-            name="Load Test President",
-            password_hash=hash_password(self.default_password),
-            user_type=UserType.STUDENT
-        )
-        session.add(president_user)
-        await session.commit()
-        await session.refresh(president_user)
-        
-        # Create student profile for president
-        president_student = Student(
-            user_id=president_user.id,
-            student_id="LT-PRES",
-            department="Load Testing",
-            year=4
-        )
-        session.add(president_student)
-        await session.commit()
-        await session.refresh(president_student)
-        
-        # Assign president role
+
+        stmt = select(User).where(User.email == self.president_email)
+        result = await session.exec(stmt)
+        president_user = result.first()
+
+        if president_user:
+            president_user.password_hash = hash_password(self.president_password)
+            president_user.user_type = UserType.STUDENT
+            if not president_user.name:
+                president_user.name = "Load Test President"
+            session.add(president_user)
+            await session.commit()
+            await session.refresh(president_user)
+            print(f"✅ Using existing president: {self.president_email}")
+        else:
+            president_user = User(
+                id=str(uuid.uuid4()),
+                email=self.president_email,
+                name="Load Test President",
+                password_hash=hash_password(self.president_password),
+                user_type=UserType.STUDENT,
+            )
+            session.add(president_user)
+            await session.commit()
+            await session.refresh(president_user)
+            print(f"✅ Created president: {self.president_email}")
+
+        # Ensure student profile exists
+        stmt = select(Student).where(Student.user_id == president_user.id)
+        result = await session.exec(stmt)
+        president_student = result.first()
+
+        if not president_student:
+            president_student = Student(
+                user_id=president_user.id,
+                student_id="LT-PRES",
+                department="Load Testing",
+                year=4,
+            )
+            session.add(president_student)
+            await session.commit()
+            await session.refresh(president_student)
+            print("✅ Created student profile for president")
+
+        # Assign president role if missing
         assert org.id is not None
         assert president_student.id is not None
-        
-        role = OrganizationRole(
-            org_id=org.id,
-            student_id=president_student.id,
-            role=OrgRole.PRESIDENT
+
+        stmt = select(OrganizationRole).where(
+            OrganizationRole.org_id == org.id,
+            OrganizationRole.student_id == president_student.id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
         )
-        session.add(role)
-        await session.commit()
-        
-        print(f"✅ Created organization '{org.name}' with president {president_email}")
-        return org
+        result = await session.exec(stmt)
+        role = result.first()
+
+        if not role:
+            role = OrganizationRole(
+                org_id=org.id,
+                student_id=president_student.id,
+                role=OrgRole.PRESIDENT,
+            )
+            session.add(role)
+            await session.commit()
+            print("✅ Assigned president role")
+        else:
+            print("✅ President role already assigned")
+
+        print(
+            f"✅ Organization '{org.name}' ready with president {self.president_email}"
+        )
+        return org, president_user
     
-    async def create_activity(self, session: AsyncSession, org: Organization) -> Activity:
+    async def create_activity(
+        self, session: AsyncSession, org: Organization, created_by_user: User
+    ) -> Activity:
         """Create and publish load test activity."""
         print("\n🎯 Creating activity...")
         
         assert org.id is not None
-        
-        # Get first admin user to use as created_by
-        stmt = select(User).where(User.user_type == UserType.ADMIN).limit(1)
-        result = await session.exec(stmt)
-        admin_user = result.first()
-        assert admin_user is not None, "Admin user must exist"
+        assert created_by_user.id is not None
         
         activity = Activity(
             org_id=org.id,
-            created_by=admin_user.id,
+            created_by=created_by_user.id,
             title="Load Test QR Attendance",
             description="Activity for testing QR code scanning under load",
             type=ActivityType.GENERAL,
@@ -296,8 +402,8 @@ class LoadTestDataSetup:
             
             # Create infrastructure
             admin = await self.create_admin(session)
-            org = await self.create_organization(session, admin)
-            activity = await self.create_activity(session, org)
+            org, president_user = await self.create_organization(session, admin)
+            activity = await self.create_activity(session, org, president_user)
             activity_session, window = await self.create_session_and_window(session, activity)
             
             # Create and register students
@@ -332,6 +438,18 @@ async def main():
         default=200,
         help="Number of test students to create (default: 200)"
     )
+    parser.add_argument(
+        "--president-email",
+        type=str,
+        default="tusar@g.com",
+        help="Email of the president account that should own the activity",
+    )
+    parser.add_argument(
+        "--president-password",
+        type=str,
+        default="tusar123",
+        help="Password to (re)apply to the president account",
+    )
     args = parser.parse_args()
     
     print("="*60)
@@ -340,7 +458,11 @@ async def main():
     print(f"Creating {args.students} test students...")
     print()
     
-    setup = LoadTestDataSetup(num_students=args.students)
+    setup = LoadTestDataSetup(
+        num_students=args.students,
+        president_email=args.president_email,
+        president_password=args.president_password,
+    )
     result = await setup.run_setup()
     
     print("\n📊 Test Data Summary:")
@@ -351,6 +473,8 @@ async def main():
     print(f"   Window Duration: 10 minutes")
     print(f"   Test Email Pattern: {result['test_email_pattern']}")
     print(f"   Default Password: {result['default_password']}")
+    print(f"   President Email: {args.president_email}")
+    print(f"   President Password: {args.president_password}")
     print("\n💡 Save the QR token for load testing!")
 
 

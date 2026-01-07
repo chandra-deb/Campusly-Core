@@ -278,3 +278,92 @@ class AttendanceProgressResponse(BaseModel):
     activity_title: str = Field(..., description="Activity title")
     sessions: list[SessionAttendanceDetail] = Field(..., description="Per-session details")
     summary: AttendanceSummary = Field(..., description="Overall summary")
+
+
+# ==================== Window Statistics Response Schemas ====================
+
+class StudentScanStatus(BaseModel):
+    """Student scan status for a specific attendance window."""
+    
+    student_id: int = Field(..., description="Student ID")
+    student_number: str = Field(..., description="Student number")
+    name: str = Field(..., description="Student name")
+    scanned: bool = Field(..., description="Whether student scanned this window")
+    scanned_at: Optional[datetime] = Field(None, description="When student scanned (None if not scanned)")
+
+
+class WindowAttendanceStatsResponse(BaseModel):
+    """
+    Attendance statistics for a specific window.
+    Shows all registered students and their scan status.
+    """
+    
+    # Window information
+    window_id: int = Field(..., description="Window ID")
+    window_number: int = Field(..., description="Window number within session")
+    opens_at: datetime = Field(..., description="Window opens at")
+    closes_at: datetime = Field(..., description="Window closes at")
+    is_active: bool = Field(..., description="True if window is currently open")
+    is_expired: bool = Field(..., description="True if window has closed")
+    
+    # Activity context
+    activity_id: int = Field(..., description="Activity ID")
+    activity_name: str = Field(..., description="Activity name")
+    session_number: int = Field(..., description="Session number")
+    
+    # Statistics
+    total_registered: int = Field(..., description="Total students registered for activity")
+    total_scanned: int = Field(..., description="Total students who scanned this window")
+    
+    # Detailed student list
+    students: list[StudentScanStatus] = Field(..., description="All registered students with scan status")
+
+
+# ==================== Session Statistics Response Schemas ====================
+
+class WindowSummary(BaseModel):
+    """Summary statistics for a single attendance window (no student names)."""
+    
+    window_id: int = Field(..., description="Window ID")
+    window_number: int = Field(..., description="Window number within session")
+    opens_at: datetime = Field(..., description="Window opens at")
+    closes_at: datetime = Field(..., description="Window closes at")
+    is_active: bool = Field(..., description="True if window is currently open")
+    is_expired: bool = Field(..., description="True if window has closed")
+    total_scanned: int = Field(..., description="Total students who scanned this window")
+    scan_percentage: float = Field(..., description="Percentage of registered students who scanned")
+
+
+class SessionCompletionStats(BaseModel):
+    """Aggregate completion statistics for a session."""
+    
+    completed_all: int = Field(..., description="Students who attended ALL windows")
+    completed_partial: int = Field(..., description="Students who attended SOME windows (1 to n-1)")
+    completed_none: int = Field(..., description="Students who attended NO windows")
+
+
+class SessionAttendanceStatsResponse(BaseModel):
+    """
+    Session-level attendance statistics (aggregate only, no student names).
+    Presidents use this for session overview before drilling into window details.
+    """
+    
+    # Session info
+    session_id: int = Field(..., description="Session ID")
+    session_number: int = Field(..., description="Session number (1, 2, 3...)")
+    session_date: str = Field(..., description="Session date (ISO format)")
+    location: Optional[str] = Field(None, description="Session location")
+    start_time: datetime = Field(..., description="Session start time")
+    end_time: datetime = Field(..., description="Session end time")
+    
+    # Activity context
+    activity_id: int = Field(..., description="Activity ID")
+    activity_name: str = Field(..., description="Activity name")
+    
+    # Aggregate stats
+    total_registered: int = Field(..., description="Total students registered for activity")
+    total_windows: int = Field(..., description="Total attendance windows in this session")
+    completion_stats: SessionCompletionStats = Field(..., description="Completion breakdown")
+    
+    # Per-window breakdown (helps identify problem windows)
+    windows: list[WindowSummary] = Field(..., description="Per-window attendance summary")
