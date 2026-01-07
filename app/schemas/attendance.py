@@ -122,6 +122,95 @@ class QRScanSuccessResponse(BaseModel):
     }
 
 
+# ==================== Mobile App Attendance Schemas ====================
+
+class AttendanceEligibilityResponse(BaseModel):
+    """
+    Response for attendance eligibility check (GET /attendance/check).
+    
+    Used by mobile app to determine what UI to show based on `status`:
+    - "ready": Show "Mark Attendance" button
+    - "completed": Show success state with timestamp
+    - Other statuses: Show appropriate error message
+    """
+    
+    status: str = Field(
+        ..., 
+        description="Status code: ready, completed, window_closed, window_not_open, not_enrolled, invalid_token"
+    )
+    marked_at: Optional[datetime] = Field(
+        default=None, 
+        description="When attendance was marked (only present when status='completed')"
+    )
+    message: Optional[str] = Field(
+        default=None, 
+        description="Human-readable message (for error states)"
+    )
+    
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "status": "ready",
+                    "marked_at": None,
+                    "message": None
+                },
+                {
+                    "status": "completed",
+                    "marked_at": "2026-01-07T14:05:23Z",
+                    "message": None
+                },
+                {
+                    "status": "window_closed",
+                    "marked_at": None,
+                    "message": "The attendance window has closed."
+                }
+            ]
+        }
+    }
+
+
+class AttendanceMarkRequest(BaseModel):
+    """
+    Request to mark attendance (POST /attendance/mark).
+    
+    Frontend sends the token after user solves the math puzzle.
+    Puzzle validation is done on frontend - we just need the token.
+    """
+    
+    token: str = Field(..., min_length=1, description="The signed JWT token from QR code")
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+            }
+        }
+    }
+
+
+class AttendanceMarkResponse(BaseModel):
+    """
+    Response after successfully marking attendance (POST /attendance/mark).
+    
+    Simple success response - frontend will show success animation.
+    """
+    
+    success: bool = Field(default=True, description="Always true on success")
+    marked_at: datetime = Field(..., description="Server timestamp when attendance was recorded")
+    message: str = Field(default="Attendance marked successfully!", description="Success message")
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "success": True,
+                "marked_at": "2026-01-07T14:05:23Z",
+                "message": "Attendance marked successfully!"
+            }
+        }
+    }
+
+
 # Kept for backwards compatibility - may be removed in future
 class QRScanResponse(BaseModel):
     """

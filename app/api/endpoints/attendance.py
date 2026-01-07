@@ -3,7 +3,7 @@ Attendance management endpoints.
 Allows presidents to create QR windows and students to scan QR codes.
 """
 from typing import Annotated
-from fastapi import APIRouter, Depends, status, Request
+from fastapi import APIRouter, Depends, status, Request, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.core import get_session
@@ -23,7 +23,10 @@ from app.schemas.attendance import (
     AttendanceWindowResponse,
     QRScanRequest,
     QRScanSuccessResponse,
-    AttendanceProgressResponse
+    AttendanceProgressResponse,
+    AttendanceEligibilityResponse,
+    AttendanceMarkRequest,
+    AttendanceMarkResponse
 )
 
 
@@ -134,12 +137,109 @@ async def close_window(
     return updated_window
 
 
-# ==================== Student Endpoints ====================
+# ==================== Mobile App Endpoints (Signed Token) ====================
+
+@router.get(
+    "/check",
+    response_model=AttendanceEligibilityResponse,
+    summary="Check attendance eligibility"
+)
+async def check_attendance_eligibility(
+    token: Annotated[str, Query(..., min_length=1, description="Signed JWT token from QR code")],
+    student: Annotated[Student, Depends(get_student_profile)],
+    db: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Check if student can mark attendance for a given QR token.
+    
+    **Permission**: Any authenticated student
+    
+    **Mobile App Flow**:
+    1. User scans QR code → Deep link opens app
+    2. App calls this endpoint to check eligibility
+    3. Based on `status` in response, app shows:
+       - `status="ready"` → Show "Mark Attendance" button
+       - `status="completed"` → Show success state with `marked_at` timestamp
+       - Other statuses → Show error `message`
+    
+    **Response Status Values**:
+    - `ready`: Can mark attendance now
+    - `completed`: Already marked for this window (includes `marked_at`)
+    - `window_closed`: Attendance window has ended
+    - `window_not_open`: Window hasn't started yet
+    - `not_enrolled`: Student not registered for activity
+    - `invalid_token`: QR code is invalid or expired
+    
+    **Note**: This endpoint never throws HTTP errors for business logic.
+    All states are returned in the response body for easier frontend handling.
+    """
+    assert student.id is not None, "Student must have an ID"
+    
+    return await AttendanceService.check_eligibility(
+        session=db,
+        token=token,
+        student_id=student.id
+    )
+
+
+@router.post(
+    "/mark",
+    response_model=AttendanceMarkResponse,
+    summary="Mark attendance",
+    responses={
+        400: {"description": "Window closed or QR expired"},
+        403: {"description": "Not registered for activity"},
+        409: {"description": "Already marked for this window"}
+    }
+)
+async def mark_attendance(
+    request: AttendanceMarkRequest,
+    http_request: Request,
+    student: Annotated[Student, Depends(get_student_profile)],
+    db: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Mark attendance after solving the math puzzle.
+    
+    **Permission**: Any authenticated student
+    
+    **Mobile App Flow**:
+    1. User passes eligibility check (GET /check)
+    2. User solves math puzzle on frontend
+    3. App calls this endpoint to mark attendance
+    4. On success, show celebration animation
+    
+    **Validation**:
+    - Token must be valid (not expired, correct signature)
+    - Student must be registered for the activity
+    - Window must be active and within time range
+    - Student must not have already marked this window
+    
+    **Error Responses**:
+    - `400 Bad Request`: Window closed or token expired
+    - `403 Forbidden`: Not registered for this activity
+    - `409 Conflict`: Already marked for this window
+    """
+    assert student.id is not None, "Student must have an ID"
+    
+    # Extract device info for audit trail
+    user_agent = http_request.headers.get("user-agent")
+    
+    return await AttendanceService.mark_attendance_with_token(
+        session=db,
+        token=request.token,
+        student_id=student.id,
+        device_info=user_agent
+    )
+
+
+# ==================== Legacy Student Endpoints ====================
 
 @router.post(
     "/scan",
     response_model=QRScanSuccessResponse,
-    summary="Scan QR code",
+    summary="Scan QR code (Legacy)",
+    deprecated=True,
     responses={
         400: {"description": "Window closed or QR expired"},
         403: {"description": "Not registered for activity"},
@@ -155,6 +255,9 @@ async def scan_qr_code(
 ):
     """
     Scan a QR code to record attendance.
+    
+    **⚠️ DEPRECATED**: Use GET /check + POST /mark instead.
+    This endpoint is kept for backward compatibility with old clients.
     
     **Permission**: Any authenticated student
     
