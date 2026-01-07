@@ -57,7 +57,7 @@
   What: Update get_activity_for_student (Status Check).
   Why: If the worker is 5 seconds behind, the Database says "Not Registered" but the user is registered.
   How:
-   1. Check Redis Receipt First: Is activity:{id}:receipt:{user_id} there?
+   1. Check Redis Participants Hash: `HGET activity:{id}:participants {user_id}` - is there a receipt?
        * Yes: Return that status ("Confirmed!").
    2. Check Database: If no receipt, fall back to SQL.
 
