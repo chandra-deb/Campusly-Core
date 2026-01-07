@@ -21,7 +21,7 @@ For the critical registration path, we eliminate all synchronous Database depend
 ### Phase 2: State Synchronization (The "Truth Cache")
 **Goal:** Ensure Redis always knows the *current* status of a student, even after Admin actions.
 1.  **Publish Hook:** When Activity is Published -> Write `activity:{id}:config` (Max Capacity, Waitlist Max) to Redis.
-2.  **Withdrawal Hook:** When Student Withdraws -> Update Redis Receipt Key `activity:{id}:receipt:{student_id}` to `status="WITHDRAWN"`.
+2.  **Withdrawal Hook:** When Student Withdraws -> Update Redis Participants Hash `HSET activity:{id}:participants {student_id}` with `status="WITHDRAWN"` and decrement count.
 3.  **Cancellation Hook:** When Admin Cancels -> Update Redis Receipt Key to `status="CANCELLED"`.
 4.  **TTL Strategy:** Set Receipt Key TTL to **"Time until Registration Close + 1 Hour"** (e.g., 24-48 hours). This ensures the "Cache" is valid for the entire active window.
 

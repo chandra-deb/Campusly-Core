@@ -33,8 +33,6 @@ echo -e "${YELLOW}Checking if API server is running...${NC}"
 if ! curl -s "${API_URL%/api}/health" > /dev/null 2>&1; then
     echo -e "${RED}❌ API server is not responding at $API_URL${NC}"
     echo "Please start the server first:"
-    echo "  docker-compose up backend"
-    echo "  OR"
     echo "  python main.py"
     exit 1
 fi
@@ -47,7 +45,7 @@ echo -e "${BLUE}STEP 1: Setting up test data${NC}"
 echo -e "${BLUE}============================================================${NC}"
 cd "$PROJECT_ROOT"
 
-docker exec -w /app backend python scripts/setup_load_test_data.py --students $STUDENTS | tee /tmp/load_test_setup.log
+python scripts/setup_load_test_data.py --students $STUDENTS | tee /tmp/load_test_setup.log
 
 # Extract QR token from setup output
 QR_TOKEN=$(grep "QR Token:" /tmp/load_test_setup.log | awk '{print $3}')
@@ -69,7 +67,8 @@ echo -e "${BLUE}============================================================${NC
 
 # Create log file
 MONITOR_LOG="/tmp/load_test_monitor_$$.log"
-docker exec -w /app backend python scripts/monitor_db_connections.py > "$MONITOR_LOG" 2>&1 &
+cd "$PROJECT_ROOT"
+python scripts/monitor_db_connections.py > "$MONITOR_LOG" 2>&1 &
 MONITOR_PID=$!
 
 echo -e "${GREEN}✅ Monitor started (PID: $MONITOR_PID)${NC}"
@@ -90,7 +89,8 @@ echo ""
 echo -e "${YELLOW}⏳ Starting load test with $STUDENTS students...${NC}"
 echo ""
 
-docker exec -w /app backend python scripts/load_test_qr_attendance.py \
+cd "$PROJECT_ROOT"
+python scripts/load_test_qr_attendance.py \
     --url "$API_URL" \
     --qr-token "$QR_TOKEN" \
     --students "$STUDENTS" \
