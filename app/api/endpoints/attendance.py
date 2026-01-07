@@ -12,7 +12,8 @@ from app.api.dependencies.attendance import (
     get_session_for_president,
     get_window_for_president,
     get_activity_for_registered_student,
-    get_window_with_activity_verification
+    get_window_with_activity_verification,
+    get_session_with_activity_verification
 )
 from app.models.student import Student
 from app.models.activity import Activity
@@ -28,7 +29,8 @@ from app.schemas.attendance import (
     AttendanceEligibilityResponse,
     AttendanceMarkRequest,
     AttendanceMarkResponse,
-    WindowAttendanceStatsResponse
+    WindowAttendanceStatsResponse,
+    SessionAttendanceStatsResponse
 )
 
 
@@ -167,6 +169,37 @@ async def get_window_attendance_stats(
         session=db,
         activity_id=activity_id,
         window_id=window_id
+    )
+
+
+@router.get(
+    "/activities/{activity_id}/sessions/{session_id}/stats",
+    response_model=SessionAttendanceStatsResponse,
+    summary="Get session attendance statistics"
+)
+async def get_session_attendance_stats(
+    activity_id: int,
+    session_id: int,
+    activity_session: Annotated[ActivitySession, Depends(get_session_with_activity_verification)],
+    db: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get aggregate attendance statistics for a session.
+    
+    **Permission**: President of the organization that owns this activity
+    
+    Shows:
+    - Session overview (date, location, timing)
+    - Per-window attendance summary (scan counts and percentages)
+    - Completion statistics (how many completed all/some/no windows)
+    - Does NOT include individual student names (use window stats for that)
+    
+    Use this for session overview before drilling into window-level details.
+    """
+    return await AttendanceService.get_session_attendance_stats(
+        session=db,
+        activity_id=activity_id,
+        session_id=session_id
     )
 
 
