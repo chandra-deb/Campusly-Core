@@ -11,7 +11,8 @@ from app.api.dependencies.auth import get_student_profile
 from app.api.dependencies.attendance import (
     get_session_for_president,
     get_window_for_president,
-    get_activity_for_registered_student
+    get_activity_for_registered_student,
+    get_window_with_activity_verification
 )
 from app.models.student import Student
 from app.models.activity import Activity
@@ -26,7 +27,8 @@ from app.schemas.attendance import (
     AttendanceProgressResponse,
     AttendanceEligibilityResponse,
     AttendanceMarkRequest,
-    AttendanceMarkResponse
+    AttendanceMarkResponse,
+    WindowAttendanceStatsResponse
 )
 
 
@@ -135,6 +137,37 @@ async def close_window(
         window_id=window.id
     )
     return updated_window
+
+
+@router.get(
+    "/activities/{activity_id}/windows/{window_id}/stats",
+    response_model=WindowAttendanceStatsResponse,
+    summary="Get window attendance statistics"
+)
+async def get_window_attendance_stats(
+    activity_id: int,
+    window_id: int,
+    window: Annotated[AttendanceWindow, Depends(get_window_with_activity_verification)],
+    db: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get attendance statistics for a specific window.
+    
+    **Permission**: President of the organization that owns this activity
+    
+    Shows:
+    - All registered students for the activity
+    - Who has scanned this window and who hasn't
+    - Window timing and status (active/expired)
+    - Total counts and percentages
+    
+    Frontend can filter, search, and sort the student list as needed.
+    """
+    return await AttendanceService.get_window_attendance_stats(
+        session=db,
+        activity_id=activity_id,
+        window_id=window_id
+    )
 
 
 # ==================== Mobile App Endpoints (Signed Token) ====================

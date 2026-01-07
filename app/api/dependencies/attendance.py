@@ -189,3 +189,84 @@ async def get_activity_for_registered_student(
         )
     
     return activity
+
+
+async def get_window_with_activity_verification(
+    activity_id: int,
+    window_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)]
+) -> AttendanceWindow:
+    """
+    Fetch an AttendanceWindow and verify it belongs to the specified activity.
+    Also verifies the current user is president of the organization that owns the activity.
+    
+    This prevents presidents from accessing attendance windows of other activities
+    by verifying the window → session → activity chain.
+    
+    Args:
+        activity_id: Activity ID from path (must match window's activity)
+        window_id: AttendanceWindow ID from path
+        current_user: Current authenticated user
+        db: Database session
+        
+    Returns:
+        AttendanceWindow if ownership is verified
+        
+    Raises:
+        NotFoundError: If window doesn't exist or doesn't belong to this activity
+        AuthorizationError: If user is not president of the org
+    """
+    # Fetch window with joins to verify chain
+    from sqlalchemy.orm import selectinload
+    
+    stmt = (
+        select(AttendanceWindow)
+        .options(
+            selectinload(AttendanceWindow.session)
+            .selectinload(ActivitySession.activity)
+        )
+        .where(AttendanceWindow.id == window_id)
+    )
+    result = await db.exec(stmt)
+    window = result.first()
+    
+    if not window:
+        raise NotFoundError(f"Window with id {window_id} not found")
+    
+    # Verify window belongs to the specified activity
+    if window.session.activity_id != activity_id:
+        raise NotFoundError(
+            f"Window {window_id} does not belong to activity {activity_id}"
+        )
+    
+    activity = window.session.activity
+    
+    # Admin override
+    if current_user.user_type == UserType.ADMIN:
+        return window
+    
+    # Must be a student
+    stmt = select(Student).where(Student.user_id == current_user.id)
+    result = await db.exec(stmt)
+    student = result.first()
+    
+    if not student:
+        raise AuthorizationError("User is not a student")
+    
+    # Check Organization Role - must be president
+    stmt = select(OrganizationRole).where(
+        OrganizationRole.student_id == student.id,
+        OrganizationRole.org_id == activity.org_id,
+        OrganizationRole.role == OrgRole.PRESIDENT,
+        OrganizationRole.is_active == True  # noqa: E712
+    )
+    result = await db.exec(stmt)
+    role = result.first()
+    
+    if not role:
+        raise AuthorizationError(
+            "You must be the President of the organization to access this window."
+        )
+    
+    return window

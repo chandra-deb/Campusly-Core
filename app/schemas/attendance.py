@@ -278,3 +278,42 @@ class AttendanceProgressResponse(BaseModel):
     activity_title: str = Field(..., description="Activity title")
     sessions: list[SessionAttendanceDetail] = Field(..., description="Per-session details")
     summary: AttendanceSummary = Field(..., description="Overall summary")
+
+
+# ==================== Window Statistics Response Schemas ====================
+
+class StudentScanStatus(BaseModel):
+    """Student scan status for a specific attendance window."""
+    
+    student_id: int = Field(..., description="Student ID")
+    student_number: str = Field(..., description="Student number")
+    name: str = Field(..., description="Student name")
+    scanned: bool = Field(..., description="Whether student scanned this window")
+    scanned_at: Optional[datetime] = Field(None, description="When student scanned (None if not scanned)")
+
+
+class WindowAttendanceStatsResponse(BaseModel):
+    """
+    Attendance statistics for a specific window.
+    Shows all registered students and their scan status.
+    """
+    
+    # Window information
+    window_id: int = Field(..., description="Window ID")
+    window_number: int = Field(..., description="Window number within session")
+    opens_at: datetime = Field(..., description="Window opens at")
+    closes_at: datetime = Field(..., description="Window closes at")
+    is_active: bool = Field(..., description="True if window is currently open")
+    is_expired: bool = Field(..., description="True if window has closed")
+    
+    # Activity context
+    activity_id: int = Field(..., description="Activity ID")
+    activity_name: str = Field(..., description="Activity name")
+    session_number: int = Field(..., description="Session number")
+    
+    # Statistics
+    total_registered: int = Field(..., description="Total students registered for activity")
+    total_scanned: int = Field(..., description="Total students who scanned this window")
+    
+    # Detailed student list
+    students: list[StudentScanStatus] = Field(..., description="All registered students with scan status")
