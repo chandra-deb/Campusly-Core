@@ -22,6 +22,7 @@ from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistratio
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
+from app.services.attendance_service import AttendanceService
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
@@ -49,6 +50,7 @@ from app.schemas.registration import (
     # Public participant view
     ActivityParticipantsResponse,
 )
+from app.schemas.attendance import ActivityStampEligibilityResponse
 from app.exceptions import ConflictError, ValidationError, NotFoundError
 
 
@@ -603,4 +605,45 @@ async def cancel_student_registration(
         student_id=student_id,
         cancelled_by_user_id=current_user.id,
         reason=request.reason
+    )
+
+
+# =============================================================================
+# Stamp Eligibility Endpoints (President/Admin)
+# =============================================================================
+
+@router.get(
+    "/{activity_id}/stamp-eligibility",
+    response_model=ActivityStampEligibilityResponse,
+    summary="Get stamp eligibility overview for all students"
+)
+async def get_activity_stamp_eligibility(
+    activity_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get comprehensive stamp eligibility data for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Returns**:
+    - All stamp rules configured
+    - Per-student eligibility evaluation (which rules each student meets)
+    - Deduplication: students get max 1 general stamp (first created eligible rule)
+      + per-session stamps (one per session attended)
+    - Summary statistics (issued/pending counts)
+    
+    **Use Case**:
+    Presidents review this page to:
+    - See who is eligible for stamps
+    - Bulk-issue pending stamps
+    - Verify attendance before issuing
+    """
+    # Verify permission (will raise if not authorized)
+    await verifier.verify_modification_permission(activity_id)
+    
+    return await AttendanceService.get_activity_stamp_eligibility(
+        session=session,
+        activity_id=activity_id
     )

@@ -268,16 +268,79 @@ class AttendanceSummary(BaseModel):
     attended_windows: int = Field(..., description="Total windows attended")
 
 
+# ==================== Student Stamp Status Schemas ====================
+
+class StudentRuleStatus(BaseModel):
+    """
+    Eligibility status for a single stamp rule from the student's perspective.
+    Includes progress message showing what's needed to qualify.
+    """
+    
+    rule_id: int = Field(..., description="Stamp rule ID")
+    rule_name: str = Field(..., description="Rule name (e.g., 'Full Attendance')")
+    rule_type: str = Field(..., description="Rule type (ALL_SESSIONS, SESSION_RANGE, PER_SESSION, MANUAL)")
+    is_eligible: bool = Field(..., description="Whether student meets this rule's requirements")
+    is_issued: bool = Field(..., description="Whether stamp has already been issued for this rule")
+    stamp_id: Optional[int] = Field(None, description="Stamp ID if issued")
+    earned_on: Optional[datetime] = Field(None, description="When stamp was earned (if issued)")
+    reason: str = Field(..., description="Eligibility explanation")
+    progress_message: str = Field(..., description="Human-readable progress (e.g., 'Attended 2/4 sessions. Need 2 more')")
+    
+    # For PER_SESSION rules
+    eligible_session_numbers: Optional[list[int]] = Field(
+        None, 
+        description="Session numbers eligible for stamps (PER_SESSION rule only)"
+    )
+    per_session_stamps_issued: int = Field(0, description="Number of per-session stamps already issued")
+    per_session_stamps_pending: int = Field(0, description="Number of per-session stamps pending")
+
+
+class StudentStampStatus(BaseModel):
+    """
+    Complete stamp status for a student in an activity.
+    Summarizes eligibility across all rules with deduplication.
+    """
+    
+    # Summary stats
+    has_rules: bool = Field(..., description="Whether activity has any stamp rules")
+    total_stamps_earned: int = Field(0, description="Total stamps already earned")
+    total_stamps_pending: int = Field(0, description="Total stamps eligible but not yet issued")
+    
+    # General stamp (max 1 from ALL_SESSIONS, SESSION_RANGE, MANUAL rules)
+    general_stamp_eligible: bool = Field(False, description="Eligible for a general stamp")
+    general_stamp_issued: bool = Field(False, description="General stamp already issued")
+    general_stamp_id: Optional[int] = Field(None, description="General stamp ID if issued")
+    general_stamp_rule_name: Optional[str] = Field(None, description="Rule name for general stamp")
+    general_stamp_earned_on: Optional[datetime] = Field(None, description="When general stamp was earned")
+    
+    # Per-session stamps
+    per_session_stamps_eligible: int = Field(0, description="Sessions eligible for stamps")
+    per_session_stamps_issued: int = Field(0, description="Per-session stamps already issued")
+    per_session_stamps_pending: int = Field(0, description="Per-session stamps pending issuance")
+    
+    # Full rule breakdown (so student understands requirements)
+    rules: list[StudentRuleStatus] = Field(
+        default_factory=list, 
+        description="All stamp rules with eligibility status"
+    )
+
+
 class AttendanceProgressResponse(BaseModel):
     """
     Full attendance progress for a student in an activity.
-    Shows per-session and per-window attendance status.
+    Shows per-session and per-window attendance status, plus stamp eligibility.
     """
     
     activity_id: int = Field(..., description="Activity ID")
     activity_title: str = Field(..., description="Activity title")
     sessions: list[SessionAttendanceDetail] = Field(..., description="Per-session details")
     summary: AttendanceSummary = Field(..., description="Overall summary")
+    
+    # NEW: Stamp eligibility status (None if activity has no stamp rules)
+    stamp_status: Optional[StudentStampStatus] = Field(
+        None,
+        description="Stamp eligibility status. None if activity has no stamp rules."
+    )
 
 
 # ==================== Window Statistics Response Schemas ====================
@@ -367,3 +430,73 @@ class SessionAttendanceStatsResponse(BaseModel):
     
     # Per-window breakdown (helps identify problem windows)
     windows: list[WindowSummary] = Field(..., description="Per-window attendance summary")
+
+
+# ==================== Stamp Eligibility Response Schemas ====================
+
+class StampRuleEligibility(BaseModel):
+    """Evaluation result for a single stamp rule."""
+    
+    rule_id: int = Field(..., description="Stamp rule ID")
+    rule_name: str = Field(..., description="Rule name")
+    rule_type: str = Field(..., description="Rule type (SESSION_RANGE, ALL_SESSIONS, PER_SESSION, MANUAL)")
+    rule_description: Optional[str] = Field(None, description="Rule description for students")
+    
+    # Eligibility status
+    is_eligible: bool = Field(..., description="True if student meets this rule's requirements")
+    reason: str = Field(..., description="Why eligible or not (e.g., 'Attended 3 of 5 required sessions')")
+    
+    # For PER_SESSION rules: which sessions are eligible
+    eligible_session_numbers: Optional[list[int]] = Field(None, description="For PER_SESSION: sessions attended")
+
+
+class StudentStampEligibility(BaseModel):
+    """
+    Complete stamp eligibility data for one student.
+    Shows all rules, but deduplication ensures only one general stamp + per-session stamps.
+    """
+    
+    # Student identity
+    student_id: int = Field(..., description="Student ID")
+    student_name: str = Field(..., description="Student full name")
+    registration_status: str = Field(..., description="CONFIRMED, WAITLISTED, or other")
+    
+    # All rules this student was evaluated against
+    all_rules_evaluated: list[StampRuleEligibility] = Field(..., description="All rule evaluations")
+    
+    # General stamp (SESSION_RANGE, ALL_SESSIONS, MANUAL) - max 1
+    general_stamp_status: str = Field(..., description="'issued', 'pending', or 'not_eligible'")
+    general_stamp_id: Optional[int] = Field(None, description="Stamp ID if already issued")
+    general_stamp_rule_id: Optional[int] = Field(None, description="Which rule will/did issue the stamp (first created eligible rule)")
+    general_eligible_rules: list[int] = Field(default_factory=list, description="All general rule IDs student is eligible for")
+    
+    # Per-session stamps - one per session attended
+    per_session_stamp_status: str = Field(..., description="'issued', 'pending', or 'not_eligible'")
+    per_session_stamps_issued_count: int = Field(default=0, description="How many per-session stamps already issued")
+    per_session_stamps_pending_count: int = Field(default=0, description="How many per-session stamps can be issued")
+    per_session_rule_id: Optional[int] = Field(None, description="Which PER_SESSION rule to use (first created)")
+    per_session_eligible_sessions: list[int] = Field(default_factory=list, description="Session numbers eligible for per-session stamps")
+
+
+class ActivityStampEligibilityResponse(BaseModel):
+    """
+    Complete stamp eligibility overview for an activity.
+    Presidents use this to review who's eligible and bulk-issue stamps.
+    """
+    
+    # Activity context
+    activity_id: int = Field(..., description="Activity ID")
+    activity_name: str = Field(..., description="Activity name")
+    total_registered: int = Field(..., description="Total students registered")
+    
+    # Stamp rules configured
+    stamp_rules: list[StampRuleEligibility] = Field(..., description="All stamp rules for this activity (just definitions)")
+    
+    # Student-by-student eligibility
+    students: list[StudentStampEligibility] = Field(..., description="Eligibility data for each registered student")
+    
+    # Summary stats
+    general_stamps_issued: int = Field(..., description="How many general stamps already issued")
+    general_stamps_pending: int = Field(..., description="How many general stamps eligible but not issued")
+    per_session_stamps_issued: int = Field(..., description="How many per-session stamps already issued")
+    per_session_stamps_pending: int = Field(..., description="How many per-session stamps eligible but not issued")

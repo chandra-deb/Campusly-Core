@@ -13,13 +13,18 @@ from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.attendance_check import AttendanceCheck
 from app.models.activity_registration import ActivityRegistration
-from app.models.enums import RegistrationStatus
+from app.models.stamp_rule import StampRule
+from app.models.stamp import Stamp
+from app.models.enums import RegistrationStatus, StampRuleType
 from app.schemas.attendance import (
     AttendanceWindowCreateRequest, 
     QRScanRequest, 
     AttendanceCheckResponse,
     AttendanceEligibilityResponse,
-    AttendanceMarkResponse
+    AttendanceMarkResponse,
+    StampRuleEligibility,
+    StudentStampEligibility,
+    ActivityStampEligibilityResponse
 )
 from app.exceptions import ValidationError, NotFoundError, AuthorizationError, ConflictError
 from app.utils.datetime_utils import ensure_timezone_aware
@@ -782,6 +787,21 @@ class AttendanceService:
                 "windows": windows_data
             })
         
+        # Calculate which sessions the student completed (all windows attended)
+        completed_session_numbers = [
+            s["session_number"] for s in sessions_data if s["is_complete"]
+        ]
+        total_session_count = len(activity.sessions)
+        
+        # Evaluate stamp status
+        stamp_status = await AttendanceService._get_student_stamp_status(
+            session=session,
+            activity_id=activity_id,
+            student_id=student_id,
+            completed_session_numbers=completed_session_numbers,
+            total_sessions=total_session_count
+        )
+        
         return {
             "activity_id": activity_id,
             "activity_title": activity.title,
@@ -791,9 +811,217 @@ class AttendanceService:
                 "completed_sessions": completed_sessions,
                 "total_windows": total_windows,
                 "attended_windows": total_attended
-            }
+            },
+            "stamp_status": stamp_status
         }
     
+    @staticmethod
+    async def _get_student_stamp_status(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int,
+        completed_session_numbers: list[int],
+        total_sessions: int
+    ) -> Optional[dict]:
+        """
+        Get stamp eligibility status for a student in an activity.
+        
+        Evaluates all stamp rules and returns:
+        - Per-rule eligibility with progress messages
+        - General stamp status (max 1 from ALL_SESSIONS, SESSION_RANGE, MANUAL)
+        - Per-session stamp status
+        - Already issued stamps
+        
+        Returns None if activity has no stamp rules.
+        """
+        # Get all stamp rules for this activity
+        stmt = (
+            select(StampRule)
+            .where(StampRule.activity_id == activity_id)
+            .order_by(StampRule.display_order)  # type: ignore[arg-type]
+        )
+        result = await session.exec(stmt)
+        rules = list(result.all())
+        
+        if not rules:
+            return None  # No stamp rules configured
+        
+        # Get all stamps already issued to this student for this activity
+        stmt = (
+            select(Stamp)
+            .where(
+                Stamp.activity_id == activity_id,
+                Stamp.student_id == student_id,
+                Stamp.is_revoked == False  # noqa: E712
+            )
+        )
+        result = await session.exec(stmt)
+        issued_stamps = list(result.all())
+        
+        # Create lookup: rule_id -> list of stamps
+        stamps_by_rule: dict[int, list[Stamp]] = {}
+        for stamp in issued_stamps:
+            if stamp.stamp_rule_id not in stamps_by_rule:
+                stamps_by_rule[stamp.stamp_rule_id] = []
+            stamps_by_rule[stamp.stamp_rule_id].append(stamp)
+        
+        # Evaluate each rule
+        rule_statuses = []
+        general_stamp_eligible = False
+        general_stamp_issued = False
+        general_stamp_id = None
+        general_stamp_rule_name = None
+        general_stamp_earned_on = None
+        first_eligible_general_rule_id = None
+        
+        per_session_stamps_eligible = 0
+        per_session_stamps_issued = 0
+        per_session_stamps_pending = 0
+        
+        for rule in rules:
+            assert rule.id is not None, "Rule must have ID"
+            
+            # Evaluate eligibility
+            is_eligible, reason = AttendanceService._evaluate_stamp_rule(
+                rule=rule,
+                attended_session_numbers=completed_session_numbers,
+                total_sessions=total_sessions
+            )
+            
+            # Check if already issued
+            rule_stamps = stamps_by_rule.get(rule.id, [])
+            is_issued = len(rule_stamps) > 0
+            stamp_id = rule_stamps[0].id if rule_stamps else None
+            earned_on = rule_stamps[0].earned_on if rule_stamps else None
+            
+            # Generate progress message based on rule type
+            progress_message = AttendanceService._generate_progress_message(
+                rule=rule,
+                attended_session_numbers=completed_session_numbers,
+                total_sessions=total_sessions,
+                is_eligible=is_eligible,
+                is_issued=is_issued
+            )
+            
+            # Handle per-session vs general rules
+            eligible_session_numbers = None
+            rule_per_session_issued = 0
+            rule_per_session_pending = 0
+            
+            if rule.rule_type == StampRuleType.PER_SESSION:
+                # For PER_SESSION, eligible for each completed session
+                eligible_session_numbers = completed_session_numbers
+                rule_per_session_issued = len(rule_stamps)
+                rule_per_session_pending = max(0, len(completed_session_numbers) - len(rule_stamps))
+                
+                per_session_stamps_eligible = len(completed_session_numbers)
+                per_session_stamps_issued += rule_per_session_issued
+                per_session_stamps_pending += rule_per_session_pending
+            else:
+                # General rules (ALL_SESSIONS, SESSION_RANGE, MANUAL)
+                if is_issued:
+                    general_stamp_issued = True
+                    general_stamp_id = stamp_id
+                    general_stamp_rule_name = rule.name
+                    general_stamp_earned_on = earned_on
+                elif is_eligible and not general_stamp_eligible:
+                    # First eligible general rule wins (deduplication)
+                    general_stamp_eligible = True
+                    first_eligible_general_rule_id = rule.id
+                    general_stamp_rule_name = rule.name
+            
+            rule_statuses.append({
+                "rule_id": rule.id,
+                "rule_name": rule.name,
+                "rule_type": rule.rule_type.value,
+                "is_eligible": is_eligible,
+                "is_issued": is_issued,
+                "stamp_id": stamp_id,
+                "earned_on": earned_on,
+                "reason": reason,
+                "progress_message": progress_message,
+                "eligible_session_numbers": eligible_session_numbers,
+                "per_session_stamps_issued": rule_per_session_issued,
+                "per_session_stamps_pending": rule_per_session_pending
+            })
+        
+        # Calculate totals
+        total_stamps_earned = len(issued_stamps)
+        total_stamps_pending = (
+            (1 if general_stamp_eligible and not general_stamp_issued else 0) +
+            per_session_stamps_pending
+        )
+        
+        return {
+            "has_rules": True,
+            "total_stamps_earned": total_stamps_earned,
+            "total_stamps_pending": total_stamps_pending,
+            "general_stamp_eligible": general_stamp_eligible,
+            "general_stamp_issued": general_stamp_issued,
+            "general_stamp_id": general_stamp_id,
+            "general_stamp_rule_name": general_stamp_rule_name,
+            "general_stamp_earned_on": general_stamp_earned_on,
+            "per_session_stamps_eligible": per_session_stamps_eligible,
+            "per_session_stamps_issued": per_session_stamps_issued,
+            "per_session_stamps_pending": per_session_stamps_pending,
+            "rules": rule_statuses
+        }
+    
+    @staticmethod
+    def _generate_progress_message(
+        rule: StampRule,
+        attended_session_numbers: list[int],
+        total_sessions: int,
+        is_eligible: bool,
+        is_issued: bool
+    ) -> str:
+        """
+        Generate a human-readable progress message for a stamp rule.
+        
+        Examples:
+        - "✅ Stamp earned!" (issued)
+        - "✅ Eligible! Attended all 4 sessions" (eligible, not issued)
+        - "Attended 2/4 sessions. Need 2 more" (not eligible, ALL_SESSIONS)
+        """
+        if is_issued:
+            return "✅ Stamp earned!"
+        
+        attended_count = len(attended_session_numbers)
+        
+        if rule.rule_type == StampRuleType.ALL_SESSIONS:
+            if is_eligible:
+                return f"✅ Eligible! Attended all {total_sessions} sessions"
+            else:
+                needed = total_sessions - attended_count
+                return f"Attended {attended_count}/{total_sessions} sessions. Need {needed} more"
+        
+        elif rule.rule_type == StampRuleType.SESSION_RANGE:
+            from_session = rule.from_session_number or 1
+            to_session = rule.to_session_number or total_sessions
+            required = rule.required_sessions or 1
+            
+            attended_in_range = sum(
+                1 for sn in attended_session_numbers
+                if from_session <= sn <= to_session
+            )
+            
+            if is_eligible:
+                return f"✅ Eligible! Attended {attended_in_range}/{required} required sessions"
+            else:
+                needed = required - attended_in_range
+                return f"Attended {attended_in_range}/{required} sessions (sessions {from_session}-{to_session}). Need {needed} more"
+        
+        elif rule.rule_type == StampRuleType.PER_SESSION:
+            if attended_count > 0:
+                return f"✅ Eligible for {attended_count} session stamp(s)"
+            else:
+                return "Complete at least 1 session to earn a stamp"
+        
+        elif rule.rule_type == StampRuleType.MANUAL:
+            return "President will award this stamp manually"
+        
+        return "Unknown rule type"
+
     @staticmethod
     async def get_window_attendance_stats(
         session: AsyncSession,
@@ -1094,3 +1322,348 @@ class AttendanceService:
             ),
             windows=window_summaries
         )
+    
+    @staticmethod
+    async def get_activity_stamp_eligibility(
+        session: AsyncSession,
+        activity_id: int
+    ) -> ActivityStampEligibilityResponse:
+        """
+        Get comprehensive stamp eligibility data for all registered students in an activity.
+        
+        Evaluates all stamp rules and determines which students are eligible for stamps.
+        Handles deduplication: students get max 1 general stamp (from first created eligible rule)
+        + per-session stamps (one per session attended, from first created PER_SESSION rule).
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            
+        Returns:
+            Complete eligibility overview with per-student and aggregate stats
+            
+        Raises:
+            NotFoundError: If activity doesn't exist
+        """
+        from app.models.activity import Activity
+        from app.models.student import Student
+        from app.models.user import User
+        from sqlalchemy.orm import selectinload
+        from sqlalchemy import func, and_
+        
+        # Get activity with stamp rules and sessions
+        stmt = (
+            select(Activity)
+            .options(
+                selectinload(Activity.stamp_rules),  # type: ignore
+                selectinload(Activity.sessions)  # type: ignore
+            )
+            .where(Activity.id == activity_id)
+        )
+        result = await session.exec(stmt)
+        activity = result.first()
+        
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Get all registered students with user info
+        stmt = (
+            select(ActivityRegistration, Student, User)
+            .join(Student, ActivityRegistration.student_id == Student.id)  # type: ignore
+            .join(User, Student.user_id == User.id)  # type: ignore
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+            .order_by(User.name)  # type: ignore
+        )
+        result = await session.exec(stmt)
+        registrations = result.all()
+        total_registered = len(registrations)
+        
+        # Get all stamps already issued for this activity
+        stmt = (
+            select(Stamp)
+            .where(Stamp.activity_id == activity_id)
+        )
+        result = await session.exec(stmt)
+        issued_stamps = list(result.all())
+        
+        # Create lookup: student_id -> list of stamps
+        stamps_by_student: dict[int, list[Stamp]] = {}
+        for stamp in issued_stamps:
+            if stamp.student_id not in stamps_by_student:
+                stamps_by_student[stamp.student_id] = []
+            stamps_by_student[stamp.student_id].append(stamp)
+        
+        # Get all attendance checks for this activity (batch load to avoid N+1)
+        stmt = (
+            select(AttendanceCheck)
+            .join(AttendanceWindow)
+            .join(ActivitySession)
+            .where(ActivitySession.activity_id == activity_id)
+            .where(AttendanceCheck.is_valid == True)  # noqa: E712
+        )
+        result = await session.exec(stmt)
+        all_checks = list(result.all())
+        
+        # Create lookup: student_id -> list of checks
+        checks_by_student: dict[int, list[AttendanceCheck]] = {}
+        for check in all_checks:
+            if check.student_id not in checks_by_student:
+                checks_by_student[check.student_id] = []
+            checks_by_student[check.student_id].append(check)
+        
+        # Load all windows grouped by session (for per-session logic)
+        session_ids = [s.id for s in activity.sessions if s.id is not None]
+        windows_by_session: dict[int, list[AttendanceWindow]] = {}
+        
+        if session_ids:
+            stmt = (
+                select(AttendanceWindow)
+                .where(AttendanceWindow.session_id.in_(session_ids))  # type: ignore
+                .order_by(AttendanceWindow.session_id, AttendanceWindow.window_number)  # type: ignore
+            )
+            result = await session.exec(stmt)
+            all_windows = list(result.all())
+            
+            for window in all_windows:
+                if window.session_id not in windows_by_session:
+                    windows_by_session[window.session_id] = []
+                windows_by_session[window.session_id].append(window)
+        
+        # Create session number lookup
+        session_by_id = {s.id: s for s in activity.sessions if s.id is not None}
+        
+        # Sort stamp rules by created_at (for deduplication priority)
+        stamp_rules = sorted(activity.stamp_rules, key=lambda r: r.created_at)
+        
+        # Separate general rules from PER_SESSION rules
+        general_rules = [r for r in stamp_rules if r.rule_type != StampRuleType.PER_SESSION]
+        per_session_rules = [r for r in stamp_rules if r.rule_type == StampRuleType.PER_SESSION]
+        
+        # First PER_SESSION rule wins (if multiple exist)
+        first_per_session_rule = per_session_rules[0] if per_session_rules else None
+        
+        # Evaluate each student
+        student_eligibilities: list[StudentStampEligibility] = []
+        general_stamps_issued_count = 0
+        general_stamps_pending_count = 0
+        per_session_stamps_issued_count = 0
+        per_session_stamps_pending_count = 0
+        
+        for reg, student, user in registrations:
+            assert student.id is not None, "Student ID should not be None"
+            student_checks = checks_by_student.get(student.id, [])
+            student_stamps = stamps_by_student.get(student.id, [])
+            
+            # Get window IDs attended by this student
+            attended_window_ids = {check.window_id for check in student_checks}
+            
+            # Calculate sessions attended (session is "attended" if ANY window was scanned)
+            attended_sessions: set[int] = set()
+            for check in student_checks:
+                # Find which session this window belongs to
+                window_id = check.window_id
+                for sess_id, windows in windows_by_session.items():
+                    if any(w.id == window_id for w in windows):
+                        attended_sessions.add(sess_id)
+                        break
+            
+            # Map to session numbers
+            attended_session_numbers = sorted([
+                session_by_id[sess_id].session_number
+                for sess_id in attended_sessions
+                if sess_id in session_by_id
+            ])
+            
+            # Evaluate all rules for this student
+            all_rule_evaluations: list[StampRuleEligibility] = []
+            eligible_general_rules: list[int] = []
+            
+            for rule in stamp_rules:
+                is_eligible, reason = AttendanceService._evaluate_stamp_rule(
+                    rule=rule,
+                    attended_session_numbers=attended_session_numbers,
+                    total_sessions=len(activity.sessions)
+                )
+                
+                eligible_sessions = None
+                if rule.rule_type == StampRuleType.PER_SESSION and is_eligible:
+                    eligible_sessions = attended_session_numbers
+                
+                all_rule_evaluations.append(
+                    StampRuleEligibility(
+                        rule_id=rule.id,  # type: ignore
+                        rule_name=rule.name,
+                        rule_type=rule.rule_type.value,
+                        rule_description=rule.description,
+                        is_eligible=is_eligible,
+                        reason=reason,
+                        eligible_session_numbers=eligible_sessions
+                    )
+                )
+                
+                # Track eligible general rules
+                if is_eligible and rule.rule_type != StampRuleType.PER_SESSION:
+                    assert rule.id is not None
+                    eligible_general_rules.append(rule.id)
+            
+            # Deduplication: Pick first created eligible general rule
+            first_eligible_general_rule = next(
+                (r for r in general_rules if r.id in eligible_general_rules),
+                None
+            )
+            
+            # Check if general stamp already issued
+            general_stamp = next(
+                (s for s in student_stamps if s.stamp_rule_id in [r.id for r in general_rules]),
+                None
+            )
+            
+            if general_stamp:
+                general_status = "issued"
+                general_stamps_issued_count += 1
+            elif first_eligible_general_rule:
+                general_status = "pending"
+                general_stamps_pending_count += 1
+            else:
+                general_status = "not_eligible"
+            
+            # Per-session stamps logic
+            per_session_status = "not_eligible"
+            per_session_issued = 0
+            per_session_pending = 0
+            per_session_eligible_sessions: list[int] = []
+            
+            if first_per_session_rule and attended_session_numbers:
+                per_session_eligible_sessions = attended_session_numbers
+                
+                # Count how many per-session stamps already issued
+                per_session_issued = sum(
+                    1 for s in student_stamps
+                    if s.stamp_rule_id == first_per_session_rule.id
+                )
+                
+                # Pending = eligible sessions - already issued
+                per_session_pending = len(attended_session_numbers) - per_session_issued
+                
+                if per_session_issued > 0:
+                    per_session_status = "issued"
+                if per_session_pending > 0:
+                    per_session_status = "pending"
+                
+                per_session_stamps_issued_count += per_session_issued
+                per_session_stamps_pending_count += per_session_pending
+            
+            student_eligibilities.append(
+                StudentStampEligibility(
+                    student_id=student.id,  # type: ignore
+                    student_name=user.name,
+                    registration_status=reg.status.value,
+                    all_rules_evaluated=all_rule_evaluations,
+                    general_stamp_status=general_status,
+                    general_stamp_id=general_stamp.id if general_stamp else None,
+                    general_stamp_rule_id=first_eligible_general_rule.id if first_eligible_general_rule else None,
+                    general_eligible_rules=eligible_general_rules,
+                    per_session_stamp_status=per_session_status,
+                    per_session_stamps_issued_count=per_session_issued,
+                    per_session_stamps_pending_count=per_session_pending,
+                    per_session_rule_id=first_per_session_rule.id if first_per_session_rule else None,
+                    per_session_eligible_sessions=per_session_eligible_sessions
+                )
+            )
+        
+        # Build stamp rules overview (just definitions, no student-specific data)
+        rules_overview: list[StampRuleEligibility] = []
+        for rule in stamp_rules:
+            rules_overview.append(
+                StampRuleEligibility(
+                    rule_id=rule.id,  # type: ignore
+                    rule_name=rule.name,
+                    rule_type=rule.rule_type.value,
+                    rule_description=rule.description,
+                    is_eligible=False,  # Not student-specific
+                    reason=AttendanceService._get_rule_description(rule, len(activity.sessions))
+                )
+            )
+        
+        return ActivityStampEligibilityResponse(
+            activity_id=activity.id,  # type: ignore
+            activity_name=activity.title,
+            total_registered=total_registered,
+            stamp_rules=rules_overview,
+            students=student_eligibilities,
+            general_stamps_issued=general_stamps_issued_count,
+            general_stamps_pending=general_stamps_pending_count,
+            per_session_stamps_issued=per_session_stamps_issued_count,
+            per_session_stamps_pending=per_session_stamps_pending_count
+        )
+    
+    @staticmethod
+    def _evaluate_stamp_rule(
+        rule: StampRule,
+        attended_session_numbers: list[int],
+        total_sessions: int
+    ) -> tuple[bool, str]:
+        """
+        Evaluate if attendance meets a stamp rule's requirements.
+        
+        Args:
+            rule: StampRule to evaluate
+            attended_session_numbers: List of session numbers the student attended
+            total_sessions: Total number of sessions in the activity
+            
+        Returns:
+            Tuple of (is_eligible, reason_string)
+        """
+        if rule.rule_type == StampRuleType.ALL_SESSIONS:
+            is_eligible = len(attended_session_numbers) == total_sessions
+            reason = f"Attended {len(attended_session_numbers)} of {total_sessions} sessions (all required)"
+            return is_eligible, reason
+        
+        elif rule.rule_type == StampRuleType.SESSION_RANGE:
+            # Determine which sessions this rule applies to
+            from_session = rule.from_session_number or 1
+            to_session = rule.to_session_number or total_sessions
+            required = rule.required_sessions or 1
+            
+            # Count how many sessions in the range were attended
+            attended_in_range = sum(
+                1 for sn in attended_session_numbers
+                if from_session <= sn <= to_session
+            )
+            
+            is_eligible = attended_in_range >= required
+            reason = f"Attended {attended_in_range} of {required} required sessions (sessions {from_session}-{to_session})"
+            return is_eligible, reason
+        
+        elif rule.rule_type == StampRuleType.PER_SESSION:
+            # Eligible if attended at least one session
+            is_eligible = len(attended_session_numbers) > 0
+            reason = f"Attended {len(attended_session_numbers)} sessions (eligible for per-session stamps)"
+            return is_eligible, reason
+        
+        elif rule.rule_type == StampRuleType.MANUAL:
+            # Manual stamps are not auto-eligible
+            return False, "Manual stamp (issued by president)"
+        
+        return False, "Unknown rule type"
+    
+    @staticmethod
+    def _get_rule_description(rule: StampRule, total_sessions: int) -> str:
+        """Get a human-readable description of a stamp rule."""
+        if rule.rule_type == StampRuleType.ALL_SESSIONS:
+            return f"Attend all {total_sessions} sessions"
+        
+        elif rule.rule_type == StampRuleType.SESSION_RANGE:
+            from_session = rule.from_session_number or 1
+            to_session = rule.to_session_number or total_sessions
+            required = rule.required_sessions or 1
+            return f"Attend {required} sessions from sessions {from_session}-{to_session}"
+        
+        elif rule.rule_type == StampRuleType.PER_SESSION:
+            return "One stamp per session attended"
+        
+        elif rule.rule_type == StampRuleType.MANUAL:
+            return "Manually issued by president"
+        
+        return "Unknown rule"
