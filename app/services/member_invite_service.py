@@ -9,7 +9,6 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
-from app.models.organization_role import OrganizationRole
 from app.models.enums import ActivityStatus, RegistrationStatus
 from app.schemas.member_invite import (
     MemberInviteResponse,
@@ -17,6 +16,7 @@ from app.schemas.member_invite import (
     MemberInviteRevokeResponse,
 )
 from app.exceptions import ValidationError
+from app.services.organization_service import check_org_membership
 
 
 # Priority boost constant for org members using invite link
@@ -117,19 +117,13 @@ class MemberInviteService:
             )
         
         # Count registrations that used this invite token
-        # Note: This requires the `used_member_invite` field on ActivityRegistration
-        # which will be added in Phase 6. For now, return 0.
-        # TODO: Implement usage count when Phase 6 is complete
-        usage_count = 0
-        
-        # Future implementation (Phase 6):
-        # statement = select(func.count(ActivityRegistration.id)).where(
-        #     ActivityRegistration.activity_id == activity.id,
-        #     ActivityRegistration.used_member_invite == True,
-        #     ActivityRegistration.status == RegistrationStatus.REGISTERED
-        # )
-        # result = await session.exec(statement)
-        # usage_count = result.first() or 0
+        statement = select(func.count(ActivityRegistration.id)).where(  # type: ignore[arg-type]
+            ActivityRegistration.activity_id == activity.id,
+            ActivityRegistration.used_member_invite == True,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED
+        )
+        result = await session.exec(statement)
+        usage_count = result.one() or 0
         
         return MemberInviteInfoResponse(
             has_invite=True,
@@ -178,31 +172,6 @@ class MemberInviteService:
         )
     
     @staticmethod
-    async def check_org_membership(
-        session: AsyncSession,
-        student_id: int,
-        org_id: int
-    ) -> bool:
-        """
-        Check if a student has any active role in the organization.
-        
-        Args:
-            session: Database session
-            student_id: Student to check
-            org_id: Organization to check membership in
-            
-        Returns:
-            True if student has an active role (PRESIDENT, VICE_PRESIDENT, or MEMBER)
-        """
-        statement = select(OrganizationRole).where(
-            OrganizationRole.student_id == student_id,
-            OrganizationRole.org_id == org_id,
-            OrganizationRole.is_active == True
-        )
-        result = await session.exec(statement)
-        return result.first() is not None
-    
-    @staticmethod
     async def validate_invite_for_registration(
         session: AsyncSession,
         activity: Activity,
@@ -237,8 +206,8 @@ class MemberInviteService:
         if activity.member_invite_token != invite_token:
             raise ValidationError("Invalid or expired invite link.")
         
-        # 2. Check student is org member
-        is_member = await MemberInviteService.check_org_membership(
+        # 2. Check student is org member (using shared helper)
+        is_member = await check_org_membership(
             session=session,
             student_id=student_id,
             org_id=activity.org_id

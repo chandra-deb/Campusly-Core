@@ -20,12 +20,12 @@
 | 5 | Schemas: Registration schema update | � Complete | 2026-01-31 |
 | 6 | Model: Track invite usage in Registration | 🔴 Not Started | |
 | 7 | Service: Member invite service | 🟢 Complete | 2026-01-31 |
-| 8 | Service: Org membership check helper | 🔴 Not Started | |
+| 8 | Service: Org membership check helper | � Complete | 2026-01-31 |
 | 9 | Tests: Unit and integration tests | 🔴 Not Started | |
 
 **Legend:** 🔴 Not Started | 🟡 In Progress | 🟢 Complete
 
-**Overall Progress:** 5/9 phases complete (56%)
+**Overall Progress:** 6/9 phases complete (67%)
 
 ---
 
@@ -401,10 +401,12 @@ async def check_org_membership(
 ---
 
 ### Phase 5: Schemas — Registration Schema Update
-**Status:** 🔴 Not Started  
+**Status:** � Complete  
 **Files:** `app/schemas/registration.py`
 
-- [ ] Add `used_member_invite: bool` to registration response schema
+- [x] Add `used_member_invite: bool` to registration response schema
+  - Added to `RegistrationResponse` schema
+  - Added to `ActivityRegistrationInfo` schema (for president analytics)
 
 ---
 
@@ -432,12 +434,17 @@ async def check_org_membership(
 ---
 
 ### Phase 8: Service — Org Membership Check Helper
-**Status:** 🔴 Not Started  
+**Status:** � Complete  
 **Files:** `app/services/organization_service.py`
 
-- [ ] Add `check_org_membership()` helper function
-- [ ] Query `OrganizationRole` for active membership
-- [ ] Return boolean result
+- [x] Add `check_org_membership()` helper function
+- [x] Query `OrganizationRole` for active membership
+- [x] Return boolean result
+
+**Implementation Notes:**
+- Created new `organization_service.py` with standalone `check_org_membership()` function
+- Updated `member_invite_service.py` to use the shared helper (DRY principle)
+- Function checks for any active role (PRESIDENT, VICE_PRESIDENT, or MEMBER)
 
 ---
 
