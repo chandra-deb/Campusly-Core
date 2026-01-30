@@ -114,6 +114,12 @@ class RegistrationAtomicResponse(BaseModel):
         default=None,
         description="When final positions will be determined (registration_close)"
     )
+    
+    # Member invite fields
+    used_member_invite: bool = Field(
+        default=False,
+        description="True if registration used org member invite link for priority"
+    )
 
 
 class RegistrationQueuedResponse(BaseModel):

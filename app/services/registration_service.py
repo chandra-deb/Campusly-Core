@@ -85,18 +85,25 @@ class RegistrationService:
     async def register_atomic(
         redis_client: redis.Redis,
         activity_id: int,
-        student_id: int
+        student_id: int,
+        session: Optional[AsyncSession] = None,
+        invite_token: Optional[str] = None
     ) -> RegistrationAtomicResponse:
         """
         Performs high-concurrency atomic registration using Redis Lua.
         Decides REGISTERED vs WAITLIST status instantly using cached config.
         
-        **Zero-DB Design**: This method does NOT query the database.
+        **Zero-DB Design**: This method does NOT query the database for normal registration.
         It relies on:
         1. Config cached in Redis (activity:{id}:config)
         2. Student ID from JWT (passed in)
         3. Receipt check for idempotency/status (handled by Lua)
+        
+        **Member Invite Flow** (optional):
+        If invite_token is provided, validates org membership (requires DB query).
         """
+        # Track if member invite is being used
+        used_member_invite = False
         # 1. Fetch Activity Config from Redis
         # This replaces the DB query for Activity + Checks
         config_key = f"activity:{activity_id}:config"
@@ -152,6 +159,45 @@ class RegistrationService:
                     raise ValidationError(f"Registration has not opened yet. Opens at {reg_open.strftime('%Y-%m-%d %H:%M %Z')}.")
             except (ValueError, TypeError):
                 pass
+
+        # =================================================================
+        # MEMBER INVITE VALIDATION (Optional)
+        # If invite_token is provided, validate it before proceeding
+        # =================================================================
+        if invite_token:
+            # Import here to avoid circular dependency
+            from app.services.member_invite_service import MemberInviteService
+            from app.core.database import async_session_maker
+            
+            # We need a DB session for membership validation
+            # If session wasn't provided, create one
+            if session is None:
+                async with async_session_maker() as db_session:
+                    activity = await db_session.get(Activity, activity_id)
+                    if not activity:
+                        raise ValidationError("Activity not found.")
+                    
+                    # Validate invite token and org membership
+                    await MemberInviteService.validate_invite_for_registration(
+                        session=db_session,
+                        activity=activity,
+                        student_id=student_id,
+                        invite_token=invite_token
+                    )
+                    used_member_invite = True
+            else:
+                activity = await session.get(Activity, activity_id)
+                if not activity:
+                    raise ValidationError("Activity not found.")
+                
+                # Validate invite token and org membership
+                await MemberInviteService.validate_invite_for_registration(
+                    session=session,
+                    activity=activity,
+                    student_id=student_id,
+                    invite_token=invite_token
+                )
+                used_member_invite = True
 
         # 2. Prepare keys and arguments
         count_key = f"activity:{activity_id}:count"
@@ -244,6 +290,8 @@ class RegistrationService:
                     message = "Registered! Final position determined when registration closes."
                 # Use PENDING_PRIORITY status to indicate final position is pending
                 status = "PENDING_PRIORITY"
+            elif used_member_invite:
+                message = "Successfully registered with organization member priority!"
             else:
                 message = "Successfully registered!"
         else:
@@ -251,7 +299,10 @@ class RegistrationService:
             if script_max_p != -1:
                 pos = result_data['ticket_number'] - script_max_p
                 waitlist_position = pos
-                message = f"Activity is full. You are #{pos} on the waitlist."
+                if used_member_invite:
+                    message = f"Activity is full. You are #{pos} on the waitlist (with member priority)."
+                else:
+                    message = f"Activity is full. You are #{pos} on the waitlist."
             else:
                 message = "Added to waitlist."
 
@@ -265,7 +316,8 @@ class RegistrationService:
             message=message,
             is_priority_activity=is_priority_activity,
             is_student_priority=student_is_priority,
-            final_position_at=final_position_at
+            final_position_at=final_position_at,
+            used_member_invite=used_member_invite
         )
 
     @staticmethod

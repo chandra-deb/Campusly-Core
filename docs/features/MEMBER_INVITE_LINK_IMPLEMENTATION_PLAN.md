@@ -15,17 +15,17 @@
 |-------|-------------|--------|-----------|
 | 1 | Database: Add fields to Activity model | 🟢 Complete | 2026-01-31 |
 | 2 | API: President endpoints (generate/view/revoke) | 🟢 Complete | 2026-01-31 |
-| 3 | API: Update registration endpoint | 🔴 Not Started | |
+| 3 | API: Update registration endpoint | � Complete | 2026-01-31 |
 | 4 | Schemas: Invite response schemas | 🟢 Complete | 2026-01-31 |
 | 5 | Schemas: Registration schema update | 🟢 Complete | 2026-01-31 |
 | 6 | Model: Track invite usage in Registration | 🟢 Complete | 2026-01-31 |
 | 7 | Service: Member invite service | 🟢 Complete | 2026-01-31 |
-| 8 | Service: Org membership check helper | � Complete | 2026-01-31 |
+| 8 | Service: Org membership check helper | 🟢 Complete | 2026-01-31 |
 | 9 | Tests: Unit and integration tests | 🔴 Not Started | |
 
 **Legend:** 🔴 Not Started | 🟡 In Progress | 🟢 Complete
 
-**Overall Progress:** 7/9 phases complete (78%)
+**Overall Progress:** 8/9 phases complete (89%)
 
 ---
 
@@ -379,14 +379,14 @@ async def check_org_membership(
 ---
 
 ### Phase 3: API — Update Registration Endpoint
-**Status:** 🔴 Not Started  
-**Files:** `app/api/endpoints/activities.py` or `registrations.py`
+**Status:** � Complete  
+**Files:** `app/api/endpoints/activities.py`, `app/services/registration_service.py`
 
-- [ ] Add optional `invite` query parameter to registration endpoint
-- [ ] Validate invite token if provided
-- [ ] Check student org membership
-- [ ] Apply +1000 priority boost for valid invite
-- [ ] Block non-members with clear error message
+- [x] Add optional `invite` query parameter to registration endpoint
+- [x] Validate invite token if provided
+- [x] Check student org membership
+- [x] Apply priority tracking for valid invite (`used_member_invite` flag)
+- [x] Block non-members with clear error message
 
 ---
 

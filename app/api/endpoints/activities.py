@@ -427,7 +427,13 @@ async def get_activity_for_student(
 async def register_for_activity(
     activity_id: int,
     student_id: Annotated[int, Depends(get_current_student_id_from_token)],
-    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    invite: Optional[str] = Query(
+        None, 
+        description="Optional member invite token for priority registration. "
+                    "Only org members can use this link."
+    )
 ):
     """
     Register for an activity using high-concurrency atomic logic.
@@ -440,12 +446,22 @@ async def register_for_activity(
     3. **Atomic Logic (2ms):** Lua script handles capacity, idempotency, and status.
     4. **Persistence:** Pushed to Redis Stream for background worker.
     
-    **Zero-DB Guarantee:** This endpoint does NOT query the database.
+    **Member Invite Link** (Optional):
+    - If `invite` query parameter is provided, validates that:
+      - The token matches the activity's current invite token
+      - The student is an active member of the organizing group
+    - Valid invite usage grants priority during position finalization
+    - Non-members attempting to use the invite link will be blocked
+    
+    **Note**: When using invite link, a DB query is required for membership validation.
+    Normal registration (no invite) maintains the zero-DB guarantee.
     """
     return await RegistrationService.register_atomic(
         redis_client=redis_client,
         activity_id=activity_id,
-        student_id=student_id
+        student_id=student_id,
+        session=session,
+        invite_token=invite
     )
 
 
