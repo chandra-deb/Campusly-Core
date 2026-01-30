@@ -37,7 +37,7 @@ from app.schemas.activity import (
 )
 from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError
-from app.services.scheduler_service import schedule_waitlist_expiration
+from app.services.scheduler_service import schedule_waitlist_expiration, schedule_priority_finalization
 
 
 class ActivityService:
@@ -550,6 +550,14 @@ class ActivityService:
             activity_start=activity.start_date
         )
         
+        # Schedule priority finalization job if activity has priority departments
+        # This job runs at registration_close to reorder registrations by priority
+        if activity.priority_departments and activity.registration_close:
+            schedule_priority_finalization(
+                activity_id=activity.id,
+                registration_close=activity.registration_close
+            )
+        
         # =========================================================
         # REDIS SYNC: Warm up the cache for high-concurrency (Phase 2)
         # =========================================================
@@ -958,14 +966,32 @@ class ActivityService:
                     activity_state = ActivityRegistrationState.WAITLIST_FULL
         
         # =====================================================================
-        # Step 5 & 6: Build response with calculated actions and deadlines
+        # Step 5: Determine if student is priority (for priority activities)
+        # =====================================================================
+        is_student_priority = False
+        if activity.priority_departments:
+            # Import helper function
+            from app.services.registration_service import is_student_priority as check_priority
+            from app.models.student import Student
+            
+            # Fetch student's department
+            student = await session.get(Student, student_id)
+            if student and student.department:
+                is_student_priority = check_priority(
+                    student.department,
+                    activity.priority_departments
+                )
+        
+        # =====================================================================
+        # Step 6 & 7: Build response with calculated actions and deadlines
         # =====================================================================
         return ActivityService._build_status_response(
             user_state=user_state,
             activity_state=activity_state,
             activity=activity,
             now=now,
-            waitlist_position=waitlist_position
+            waitlist_position=waitlist_position,
+            is_student_priority=is_student_priority
         )
     
     # =========================================================================
@@ -978,7 +1004,8 @@ class ActivityService:
         activity_state: ActivityRegistrationState,
         activity: Activity,
         now: datetime,
-        waitlist_position: Optional[int] = None
+        waitlist_position: Optional[int] = None,
+        is_student_priority: bool = False
     ) -> StudentRegistrationStatusResponse:
         """
         Build a StudentRegistrationStatusResponse with calculated actions and deadlines.
@@ -1035,13 +1062,25 @@ class ActivityService:
             withdrawal_deadline=withdrawal_deadline if show_deadline else None
         )
         
+        # Priority activity fields
+        is_priority_activity = len(activity.priority_departments) > 0
+        # For priority activities, final position is determined at registration_close
+        final_position_at = (
+            ensure_timezone_aware(activity.registration_close) 
+            if is_priority_activity and activity.registration_close 
+            else None
+        )
+        
         return StudentRegistrationStatusResponse(
             user_state=user_state,
             activity_state=activity_state,
             waitlist_position=waitlist_position,
             actions=actions,
             deadlines=deadlines,
-            is_pending=False
+            is_pending=False,
+            is_priority_activity=is_priority_activity,
+            is_student_priority=is_student_priority,
+            final_position_at=final_position_at
         )
     
     @staticmethod
