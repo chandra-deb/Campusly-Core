@@ -58,6 +58,22 @@ from app.exceptions import (
 )
 
 
+def is_student_priority(student_department: str, priority_departments: list[str]) -> bool:
+    """
+    Check if a student's department is in the priority list.
+    
+    Args:
+        student_department: The student's department (e.g., 'AI', 'CST')
+        priority_departments: List of departments that get priority
+        
+    Returns:
+        True if the student's department is in the priority list (case-insensitive)
+    """
+    if not student_department or not priority_departments:
+        return False
+    return student_department.upper() in [d.upper() for d in priority_departments]
+
+
 class RegistrationService:
     """Service for managing activity registrations."""
     
@@ -188,11 +204,50 @@ class RegistrationService:
         status = result_data["status"]
         waitlist_position = None
         
-        # Message logic
+        # Check if this is a priority activity
+        priority_deps_json = config.get("priority_departments", "[]")
+        priority_departments = json.loads(priority_deps_json) if priority_deps_json else []
+        is_priority_activity = len(priority_departments) > 0
+        
+        # For priority activities, determine if student is in a priority department
+        student_is_priority = False
+        final_position_at = None
+        
+        if is_priority_activity and status == "REGISTERED":
+            # Fetch student's department from database
+            # This is acceptable because priority activities are rare
+            # Local import to avoid circular dependency
+            from app.core.database import async_session_maker
+            
+            async with async_session_maker() as db_session:
+                student = await db_session.get(Student, student_id)
+                if student:
+                    student_is_priority = is_student_priority(
+                        student.department, 
+                        priority_departments
+                    )
+            
+            # Parse registration close time for final position
+            reg_close_str = config.get("registration_close", "")
+            if reg_close_str:
+                try:
+                    final_position_at = datetime.fromisoformat(reg_close_str)
+                except (ValueError, TypeError):
+                    pass
+        
+        # Message logic - different for priority vs normal activities
         if status == "REGISTERED":
-            message = "Successfully registered!"
+            if is_priority_activity:
+                if final_position_at:
+                    message = f"Registered! Final position determined at {final_position_at.strftime('%b %d, %Y %H:%M')} UTC."
+                else:
+                    message = "Registered! Final position determined when registration closes."
+                # Use PENDING_PRIORITY status to indicate final position is pending
+                status = "PENDING_PRIORITY"
+            else:
+                message = "Successfully registered!"
         else:
-            # Waitlist message
+            # Waitlist message (same for both activity types)
             if script_max_p != -1:
                 pos = result_data['ticket_number'] - script_max_p
                 waitlist_position = pos
@@ -207,7 +262,10 @@ class RegistrationService:
             registered_at=dt,
             activity_id=result_data["activity_id"],
             student_id=result_data["student_id"],
-            message=message
+            message=message,
+            is_priority_activity=is_priority_activity,
+            is_student_priority=student_is_priority,
+            final_position_at=final_position_at
         )
 
     @staticmethod
