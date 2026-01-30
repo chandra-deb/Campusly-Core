@@ -81,6 +81,7 @@ class ActivityService:
             registration_close=request.registration_close,
             start_date=request.start_date,
             end_date=request.end_date,
+            priority_departments=request.priority_departments,
             status=ActivityStatus.DRAFT,
             created_at=datetime.now(timezone.utc),
             updated_at=datetime.now(timezone.utc)
@@ -612,7 +613,8 @@ class ActivityService:
             "waitlist_max": wl_max,
             "has_waitlist": 1 if activity.has_waitlist else 0,
             "registration_close": reg_close,
-            "registration_open": reg_open
+            "registration_open": reg_open,
+            "priority_departments": json.dumps(activity.priority_departments)
         })
 
         # 3. Populate Activity Details (JSON for get_activity_for_student)
@@ -669,6 +671,7 @@ class ActivityService:
             "created_at": activity.created_at.isoformat(),
             "updated_at": activity.updated_at.isoformat(),
             "published_at": activity.published_at.isoformat() if activity.published_at else None,
+            "priority_departments": activity.priority_departments,
             "sessions": sessions_data,
             "stamp_rules": rules_data
         }
