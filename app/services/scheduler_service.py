@@ -475,11 +475,12 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     # 2. Re-schedule priority finalization jobs
     # =========================================================================
     # Find all PUBLISHED activities with priority_departments and registration_close > now
+    # Note: PostgreSQL JSON doesn't support != operator, so we use json_array_length > 0
     priority_stmt = (
         select(Activity)
         .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
         .where(Activity.registration_close > now)  # type: ignore[arg-type]
-        .where(Activity.priority_departments != [])  # type: ignore[arg-type]
+        .where(func.json_array_length(Activity.priority_departments) > 0)  # type: ignore[arg-type]
     )
     
     result = await session.exec(priority_stmt)
