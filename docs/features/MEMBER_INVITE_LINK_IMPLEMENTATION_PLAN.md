@@ -17,15 +17,15 @@
 | 2 | API: President endpoints (generate/view/revoke) | 🟢 Complete | 2026-01-31 |
 | 3 | API: Update registration endpoint | 🔴 Not Started | |
 | 4 | Schemas: Invite response schemas | 🟢 Complete | 2026-01-31 |
-| 5 | Schemas: Registration schema update | � Complete | 2026-01-31 |
-| 6 | Model: Track invite usage in Registration | 🔴 Not Started | |
+| 5 | Schemas: Registration schema update | 🟢 Complete | 2026-01-31 |
+| 6 | Model: Track invite usage in Registration | 🟢 Complete | 2026-01-31 |
 | 7 | Service: Member invite service | 🟢 Complete | 2026-01-31 |
 | 8 | Service: Org membership check helper | � Complete | 2026-01-31 |
 | 9 | Tests: Unit and integration tests | 🔴 Not Started | |
 
 **Legend:** 🔴 Not Started | 🟡 In Progress | 🟢 Complete
 
-**Overall Progress:** 6/9 phases complete (67%)
+**Overall Progress:** 7/9 phases complete (78%)
 
 ---
 
@@ -411,12 +411,12 @@ async def check_org_membership(
 ---
 
 ### Phase 6: Model — Track Invite Usage in Registration
-**Status:** 🔴 Not Started  
-**Files:** `app/models/registration.py`, migration
+**Status:** � Complete  
+**Files:** `app/models/activity_registration.py`, migration
 
-- [ ] Add `used_member_invite: bool` field to Registration model
-- [ ] Create alembic migration
-- [ ] Run migration and verify
+- [x] Add `used_member_invite: bool` field to ActivityRegistration model
+- [x] Create alembic migration
+- [x] Run migration and verify
 
 ---
 

@@ -102,6 +102,13 @@ class ActivityRegistration(SQLModel, table=True):
     # This snapshot prevents gaming by changing department after registration
     is_priority: bool = Field(default=False)
     
+    # Member Invite Link
+    # True if registration used org member invite link for priority access
+    used_member_invite: bool = Field(
+        default=False,
+        description="Whether registration used org member invite link"
+    )
+    
     # Relationships
     student: Optional["Student"] = Relationship(back_populates="registrations")
     activity: Optional["Activity"] = Relationship(back_populates="registrations")
