@@ -39,6 +39,12 @@ class ActivityCreateRequest(BaseModel):
     start_date: datetime = Field(..., description="Start date and time of activity")
     end_date: datetime = Field(..., description="End date and time of activity")
     
+    # Priority Registration
+    priority_departments: list[str] = Field(
+        default_factory=list,
+        description="List of departments to prioritize (e.g., ['AI', 'CST']). Empty = normal FCFS."
+    )
+    
     @field_validator('end_date')
     @classmethod
     def validate_end_date(cls, v: datetime, info) -> datetime:
@@ -62,7 +68,8 @@ class ActivityCreateRequest(BaseModel):
                 "registration_open": "2025-01-01T00:00:00",
                 "registration_close": "2025-01-15T23:59:59",
                 "start_date": "2025-01-20T09:00:00",
-                "end_date": "2025-01-23T17:00:00"
+                "end_date": "2025-01-23T17:00:00",
+                "priority_departments": []
             }
         }
     }
@@ -231,6 +238,17 @@ class ActivityResponse(BaseModel):
     created_at: datetime = Field(..., description="Creation timestamp")
     updated_at: datetime = Field(..., description="Last update timestamp")
     published_at: Optional[datetime] = Field(None, description="Publication timestamp")
+    
+    # Priority Registration
+    priority_departments: list[str] = Field(
+        default_factory=list, 
+        description="Prioritized departments for registration"
+    )
+    
+    @property
+    def is_priority_activity(self) -> bool:
+        """True if this activity has department prioritization."""
+        return len(self.priority_departments) > 0
     
     model_config = {"from_attributes": True}
 

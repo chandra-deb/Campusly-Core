@@ -78,14 +78,36 @@ class RegistrationAtomicResponse(BaseModel):
     """
     Response schema for atomic registration results.
     Returned immediately after the Lua script executes.
+    
+    For priority activities, status may be 'PENDING_PRIORITY' indicating
+    final position will be determined at registration close.
     """
-    status: str = Field(description="REGISTERED or WAITLIST")
+    status: str = Field(
+        description="REGISTERED, WAITLIST, or PENDING_PRIORITY (for priority activities)"
+    )
     ticket_number: int
-    waitlist_position: Optional[int] = Field(None, description="Initial waitlist position (only if status is WAITLIST)")
+    waitlist_position: Optional[int] = Field(
+        None, 
+        description="Initial waitlist position (only if status is WAITLIST)"
+    )
     registered_at: datetime
     activity_id: int
     student_id: int
     message: str
+    
+    # Priority activity fields
+    is_priority_activity: bool = Field(
+        default=False,
+        description="True if this activity uses department prioritization"
+    )
+    is_student_priority: bool = Field(
+        default=False,
+        description="True if student's department is prioritized"
+    )
+    final_position_at: Optional[datetime] = Field(
+        default=None,
+        description="When final positions will be determined (registration_close)"
+    )
 
 
 class RegistrationQueuedResponse(BaseModel):
