@@ -142,9 +142,9 @@ We will follow the same pattern for priority finalization.
 - [x] Re-schedule on server restart (`reschedule_all_pending_expirations` pattern)
 
 ### Phase 6: API Updates
-- [ ] Update registration endpoint response for priority activities
-- [ ] Add `is_priority_activity` to activity detail responses
-- [ ] Update `/for-student` endpoint for priority-aware status
+- [x] Update registration endpoint response for priority activities
+- [x] Add `is_priority_activity` to activity detail responses
+- [x] Update `/for-student` endpoint for priority-aware status
 
 ### Phase 7: Testing
 - [ ] Unit tests for finalization logic

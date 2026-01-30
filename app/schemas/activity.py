@@ -4,7 +4,7 @@ Used by presidents to create and manage activities.
 """
 from datetime import datetime, date, timezone
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator, computed_field
 from app.models.enums import (
     ActivityStatus,
     ActivityType,
@@ -245,6 +245,7 @@ class ActivityResponse(BaseModel):
         description="Prioritized departments for registration"
     )
     
+    @computed_field
     @property
     def is_priority_activity(self) -> bool:
         """True if this activity has department prioritization."""
@@ -322,6 +323,20 @@ class StudentRegistrationStatusResponse(BaseModel):
     # For Redis pending status check - set to True when registration is being processed
     is_pending: bool = Field(
         default=False, description="True if registration is queued in Redis and being processed"
+    )
+    
+    # Priority activity fields
+    is_priority_activity: bool = Field(
+        default=False,
+        description="True if this activity uses department prioritization"
+    )
+    is_student_priority: bool = Field(
+        default=False,
+        description="True if student's department is in the priority list"
+    )
+    final_position_at: Optional[datetime] = Field(
+        default=None,
+        description="When final positions will be determined (registration_close) for priority activities"
     )
     
     model_config = {

@@ -302,6 +302,15 @@ async def get_activity_for_student(
                 can_register = activity_state == ActivityRegistrationState.REGISTRATION_OPEN
                 can_join_waitlist = activity_state == ActivityRegistrationState.CAPACITY_FULL
                 
+                # Priority activity fields
+                priority_departments = activity_data.get("priority_departments", [])
+                is_priority_activity = len(priority_departments) > 0
+                final_position_at = (
+                    datetime.fromisoformat(reg_close_str) 
+                    if is_priority_activity and reg_close_str 
+                    else None
+                )
+                
                 status_response = StudentRegistrationStatusResponse(
                     user_state=UserRegistrationState.NOT_REGISTERED,
                     activity_state=activity_state,
@@ -313,7 +322,10 @@ async def get_activity_for_student(
                     ),
                     deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
                     is_pending=False,
-                    waitlist_position=None
+                    waitlist_position=None,
+                    is_priority_activity=is_priority_activity,
+                    is_student_priority=False,  # Will be determined at registration time
+                    final_position_at=final_position_at
                 )
                 
                 # Build final response from cached data
