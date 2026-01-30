@@ -6,6 +6,7 @@ from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import Integer, String, ForeignKey, DateTime
+from sqlalchemy.dialects.postgresql import JSON
 from app.models.enums import ActivityStatus, ActivityType
 
 if TYPE_CHECKING:
@@ -103,6 +104,15 @@ class Activity(SQLModel, table=True):
     published_at: Optional[datetime] = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    
+    # Priority Registration
+    # JSON array of department strings that get priority in registration
+    # Empty list = normal FCFS (first-come-first-served)
+    # Example: ["AI", "CST", "IT"] - these departments rank higher at registration close
+    priority_departments: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False, server_default="[]")
     )
     
     # Relationships
