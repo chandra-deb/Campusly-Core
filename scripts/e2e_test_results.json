@@ -1,0 +1,52 @@
+{
+  "summary": {
+    "students_created": 5,
+    "students_logged_in": 5,
+    "students_registered": 5,
+    "students_attended": 5,
+    "windows_created": 1,
+    "errors_count": 0,
+    "duration_seconds": 3.45
+  },
+  "config": {
+    "api_url": "http://localhost:8000/api",
+    "student_count": 5,
+    "activity_id": 103,
+    "session_id": 98,
+    "window_id": 35
+  },
+  "students": [
+    {
+      "email": "e2e_elizabeth.davis.49r0@test.edu",
+      "student_id": 1577,
+      "registered": true,
+      "attended": true
+    },
+    {
+      "email": "e2e_patricia.brown.dgrc@test.edu",
+      "student_id": 1578,
+      "registered": true,
+      "attended": true
+    },
+    {
+      "email": "e2e_susan.smith.yvcv@test.edu",
+      "student_id": 1579,
+      "registered": true,
+      "attended": true
+    },
+    {
+      "email": "e2e_linda.garcia.fd9t@test.edu",
+      "student_id": 1580,
+      "registered": true,
+      "attended": true
+    },
+    {
+      "email": "e2e_susan.martinez.pgym@test.edu",
+      "student_id": 1581,
+      "registered": true,
+      "attended": true
+    }
+  ],
+  "errors": [],
+  "timestamp": "2026-01-07T12:43:17.295451+00:00"
+}
