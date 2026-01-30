@@ -120,10 +120,10 @@ We will follow the same pattern for priority finalization.
 - [x] Add `is_priority: bool` to `ActivityRegistration` for caching
 
 ### Phase 2: Schema Updates
-- [ ] Add `priority_departments` to `ActivityCreateRequest`
-- [ ] Add `priority_departments` to `ActivityResponse` and `ActivityDetailResponse`
-- [ ] Add `is_priority_activity: bool` (computed) to responses
-- [ ] Update registration response for priority activities
+- [x] Add `priority_departments` to `ActivityCreateRequest`
+- [x] Add `priority_departments` to `ActivityResponse` and `ActivityDetailResponse`
+- [x] Add `is_priority_activity: bool` (computed) to responses
+- [x] Update registration response for priority activities
 
 ### Phase 3: Service Layer — Activity
 - [ ] Handle `priority_departments` in `create_activity()`
