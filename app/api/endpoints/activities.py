@@ -23,6 +23,7 @@ from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
 from app.services.attendance_service import AttendanceService
+from app.services.member_invite_service import MemberInviteService
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
@@ -51,6 +52,11 @@ from app.schemas.registration import (
     ActivityParticipantsResponse,
 )
 from app.schemas.attendance import ActivityStampEligibilityResponse
+from app.schemas.member_invite import (
+    MemberInviteResponse,
+    MemberInviteInfoResponse,
+    MemberInviteRevokeResponse,
+)
 from app.exceptions import ConflictError, ValidationError, NotFoundError
 
 
@@ -658,4 +664,102 @@ async def get_activity_stamp_eligibility(
     return await AttendanceService.get_activity_stamp_eligibility(
         session=session,
         activity_id=activity_id
+    )
+
+
+# =============================================================================
+# Member Invite Link Endpoints (President/Admin)
+# =============================================================================
+
+@router.post(
+    "/{activity_id}/member-invite",
+    response_model=MemberInviteResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate member invite link"
+)
+async def generate_member_invite(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Generate or regenerate a secret invite link for organization members.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Business Rules**:
+    - Activity must be in PUBLISHED status
+    - Registration must still be open
+    - Generating a new link invalidates any previous link
+    
+    **Use Case**:
+    Presidents share this link with their organization members.
+    When members use the link to register, they receive a +1000 priority boost,
+    effectively placing them ahead of non-members in the registration queue.
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    
+    return await MemberInviteService.generate_invite_token(
+        session=session,
+        activity=activity
+    )
+
+
+@router.get(
+    "/{activity_id}/member-invite",
+    response_model=MemberInviteInfoResponse,
+    summary="Get member invite link info"
+)
+async def get_member_invite_info(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get current invite link information for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Returns**:
+    - Whether an invite link exists
+    - The invite token and URL (if exists)
+    - When the link was created
+    - How many registrations have used this link
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    
+    return await MemberInviteService.get_invite_info(
+        session=session,
+        activity=activity
+    )
+
+
+@router.delete(
+    "/{activity_id}/member-invite",
+    response_model=MemberInviteRevokeResponse,
+    summary="Revoke member invite link"
+)
+async def revoke_member_invite(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Revoke the current invite link for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Effect**:
+    - Any existing invite link becomes invalid immediately
+    - Organization members can no longer use the link for priority registration
+    - A new link can be generated anytime
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    
+    return await MemberInviteService.revoke_invite(
+        session=session,
+        activity=activity
     )

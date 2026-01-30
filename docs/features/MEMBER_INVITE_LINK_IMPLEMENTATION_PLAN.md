@@ -13,19 +13,19 @@
 
 | Phase | Description | Status | Completed |
 |-------|-------------|--------|-----------|
-| 1 | Database: Add fields to Activity model | � Complete | 2026-01-31 |
-| 2 | API: President endpoints (generate/view/revoke) | 🔴 Not Started | |
+| 1 | Database: Add fields to Activity model | 🟢 Complete | 2026-01-31 |
+| 2 | API: President endpoints (generate/view/revoke) | 🟢 Complete | 2026-01-31 |
 | 3 | API: Update registration endpoint | 🔴 Not Started | |
 | 4 | Schemas: Invite response schemas | 🟢 Complete | 2026-01-31 |
-| 5 | Schemas: Registration schema update | 🔴 Not Started | |
+| 5 | Schemas: Registration schema update | � Complete | 2026-01-31 |
 | 6 | Model: Track invite usage in Registration | 🔴 Not Started | |
-| 7 | Service: Member invite service | 🔴 Not Started | |
+| 7 | Service: Member invite service | 🟢 Complete | 2026-01-31 |
 | 8 | Service: Org membership check helper | 🔴 Not Started | |
 | 9 | Tests: Unit and integration tests | 🔴 Not Started | |
 
 **Legend:** 🔴 Not Started | 🟡 In Progress | 🟢 Complete
 
-**Overall Progress:** 2/9 phases complete (22%)
+**Overall Progress:** 5/9 phases complete (56%)
 
 ---
 
