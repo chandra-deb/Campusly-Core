@@ -136,10 +136,10 @@ We will follow the same pattern for priority finalization.
 - [x] For priority activities: still assign ticket, but response indicates "pending final position"
 - [x] Add helper: `is_student_priority(student_department, priority_departments) -> bool`
 
-### Phase 5: Scheduler — Finalization Job
-- [ ] Create `schedule_priority_finalization(activity_id, registration_close)`
-- [ ] Create `finalize_priority_registrations(activity_id)` job function
-- [ ] Re-schedule on server restart (`reschedule_all_pending_expirations` pattern)
+### Phase 5: Scheduler — Finalization Job ✅
+- [x] Create `schedule_priority_finalization(activity_id, registration_close)`
+- [x] Create `finalize_priority_registrations(activity_id)` job function
+- [x] Re-schedule on server restart (`reschedule_all_pending_expirations` pattern)
 
 ### Phase 6: API Updates
 - [ ] Update registration endpoint response for priority activities
