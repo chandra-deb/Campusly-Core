@@ -27,6 +27,12 @@ class RegistrationResponse(BaseModel):
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
     
+    # Member invite tracking
+    used_member_invite: bool = Field(
+        default=False,
+        description="Whether registration used org member invite link for priority"
+    )
+    
     # Activity info (included for convenience)
     activity_title: Optional[str] = None
     activity_status: Optional[ActivityStatus] = None
@@ -154,6 +160,12 @@ class ActivityRegistrationInfo(BaseModel):
     withdrawn_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
+    
+    # Member invite tracking (for president analytics)
+    used_member_invite: bool = Field(
+        default=False,
+        description="Whether registration used org member invite link"
+    )
 
     class Config:
         from_attributes = True
