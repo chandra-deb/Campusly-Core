@@ -132,9 +132,9 @@ We will follow the same pattern for priority finalization.
 - [x] Include in cache warming (`warm_activity_cache`)
 
 ### Phase 4: Service Layer — Registration
-- [ ] Detect if activity has priority departments
-- [ ] For priority activities: still assign ticket, but response indicates "pending final position"
-- [ ] Add helper: `is_student_priority(student_department, priority_departments) -> bool`
+- [x] Detect if activity has priority departments
+- [x] For priority activities: still assign ticket, but response indicates "pending final position"
+- [x] Add helper: `is_student_priority(student_department, priority_departments) -> bool`
 
 ### Phase 5: Scheduler — Finalization Job
 - [ ] Create `schedule_priority_finalization(activity_id, registration_close)`
