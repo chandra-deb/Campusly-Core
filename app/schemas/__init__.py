@@ -11,6 +11,11 @@ from app.schemas.user import (
     UserResponse,
     StudentProfileResponse
 )
+from app.schemas.member_invite import (
+    MemberInviteResponse,
+    MemberInviteInfoResponse,
+    MemberInviteRevokeResponse
+)
 
 __all__ = [
     "RegisterRequest",
@@ -20,4 +25,7 @@ __all__ = [
     "MessageResponse",
     "UserResponse",
     "StudentProfileResponse",
+    "MemberInviteResponse",
+    "MemberInviteInfoResponse",
+    "MemberInviteRevokeResponse",
 ]
