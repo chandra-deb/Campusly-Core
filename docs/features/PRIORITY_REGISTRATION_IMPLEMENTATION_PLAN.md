@@ -126,10 +126,10 @@ We will follow the same pattern for priority finalization.
 - [x] Update registration response for priority activities
 
 ### Phase 3: Service Layer — Activity
-- [ ] Handle `priority_departments` in `create_activity()`
-- [ ] Validate departments (optional: validate against known list)
-- [ ] Lock `priority_departments` after publish (cannot change)
-- [ ] Include in cache warming (`warm_activity_cache`)
+- [x] Handle `priority_departments` in `create_activity()`
+- [x] Validate departments (optional: validate against known list)
+- [x] Lock `priority_departments` after publish (cannot change)
+- [x] Include in cache warming (`warm_activity_cache`)
 
 ### Phase 4: Service Layer — Registration
 - [ ] Detect if activity has priority departments
