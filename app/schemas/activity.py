@@ -11,6 +11,7 @@ from app.models.enums import (
     StampRuleType,
     UserRegistrationState,
     ActivityRegistrationState,
+    Department,
 )
 
 
@@ -44,6 +45,23 @@ class ActivityCreateRequest(BaseModel):
         default_factory=list,
         description="List of departments to prioritize (e.g., ['AI', 'CST']). Empty = normal FCFS."
     )
+    
+    @field_validator('priority_departments')
+    @classmethod
+    def validate_priority_departments(cls, v: list[str]) -> list[str]:
+        """Validate that all priority departments are valid Department enum values."""
+        if not v:
+            return v
+        
+        valid_departments = {dept.value for dept in Department}
+        invalid = [dept for dept in v if dept not in valid_departments]
+        
+        if invalid:
+            raise ValueError(
+                f"Invalid department(s): {invalid}. "
+                f"Valid options: {sorted(valid_departments)}"
+            )
+        return v
     
     @field_validator('end_date')
     @classmethod

@@ -241,6 +241,17 @@ class RegistrationService:
         if "error" in result_data:
             raise ValidationError(result_data["message"])
 
+        # 4.5 Update Redis receipt with used_member_invite flag
+        # The Lua script doesn't know about member invites, so we update the receipt
+        # and push an updated payload to the stream for the background worker
+        if used_member_invite:
+            result_data["used_member_invite"] = True
+            updated_payload = json.dumps(result_data)
+            # Update the participant hash with the new payload
+            await redis_client.hset(participants_key, str(student_id), updated_payload)
+            # Push updated payload to stream (worker will use latest)
+            await redis_client.xadd(stream_key, {"payload": updated_payload})
+
         # 5. Format for Response
         dt = datetime.fromtimestamp(
             result_data["registered_at_sec"], 
@@ -388,7 +399,8 @@ class RegistrationService:
                     activity_id=activity_id,
                     student_id=student_id,
                     status=RegistrationStatus.REGISTERED,
-                    registered_at=dt
+                    registered_at=dt,
+                    used_member_invite=payload.get("used_member_invite", False)
                 )
                 session.add(registration)
             

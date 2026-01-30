@@ -131,3 +131,50 @@ class ActivityRegistrationState(str, Enum):
     WAITLIST_FULL = "WAITLIST_FULL"             # No seats AND waitlist is full
     ACTIVITY_ENDED = "ACTIVITY_ENDED"           # Activity end_date has passed
     NOT_AVAILABLE = "NOT_AVAILABLE"             # Activity not published/active
+
+
+class Department(str, Enum):
+    """
+    University departments.
+    
+    📚 LEARNING NOTE:
+    Using an enum prevents silent mismatches between student departments
+    and activity priority_departments. Both must use these exact values.
+    
+    Add new departments here when the university adds them.
+    """
+    # Engineering & Technology
+    CS = "CS"                   # Computer Science
+    CST = "CST"                 # Computer Science & Technology
+    AI = "AI"                   # Artificial Intelligence
+    IT = "IT"                   # Information Technology
+    EE = "EE"                   # Electrical Engineering
+    ME = "ME"                   # Mechanical Engineering
+    CE = "CE"                   # Civil Engineering
+    CHE = "CHE"                 # Chemical Engineering
+    
+    # Business & Economics
+    BA = "BA"                   # Business Administration
+    ECON = "ECON"               # Economics
+    FIN = "FIN"                 # Finance
+    MKT = "MKT"                 # Marketing
+    MGT = "MGT"                 # Management
+    
+    # Sciences
+    PHYS = "PHYS"               # Physics
+    CHEM = "CHEM"               # Chemistry
+    BIO = "BIO"                 # Biology
+    MATH = "MATH"               # Mathematics
+    
+    # Social Sciences & Humanities
+    PSY = "PSY"                 # Psychology
+    SOC = "SOC"                 # Sociology
+    POL = "POL"                 # Political Science
+    HIST = "HIST"               # History
+    ENG = "ENG"                 # English / Literature
+    
+    # Other
+    LAW = "LAW"                 # Law
+    MED = "MED"                 # Medicine
+    ART = "ART"                 # Arts & Design
+    COMM = "COMM"               # Communications / Media

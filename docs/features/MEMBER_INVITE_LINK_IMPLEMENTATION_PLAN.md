@@ -3,7 +3,7 @@
 ## 📋 Overview
 
 **Feature:** Secret invite link for organization members to get priority registration  
-**Status:** 🟡 Planning  
+**Status:** � Implemented  
 **Created:** January 31, 2026  
 **Priority:** Medium  
 

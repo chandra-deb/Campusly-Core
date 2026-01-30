@@ -334,12 +334,18 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
             print(f"ℹ️ No REGISTERED entries for activity {activity_id}")
             return {"total": 0, "activity_id": activity_id, "confirmed": 0, "demoted": 0}
         
-        # 3. Sort by: priority (True first), then by registration time
+        # 3. Sort by: member invite priority (highest), department priority, then registration time
+        # Priority order:
+        #   1. used_member_invite=True (org members with invite link) - highest
+        #   2. is_department_priority=True (priority departments)
+        #   3. Regular registrations
+        # Within each tier, sort by registration time (FCFS)
         def sort_key(item: tuple) -> tuple:
             reg, dept = item
-            is_priority = _is_department_priority(dept, priority_deps)
+            is_dept_priority = _is_department_priority(dept, priority_deps)
+            # Sort key: (not member_invite, not dept_priority, registered_at)
             # False < True in Python, so we negate to put priority first
-            return (not is_priority, reg.registered_at)
+            return (not reg.used_member_invite, not is_dept_priority, reg.registered_at)
         
         sorted_registrations = sorted(registrations_with_dept, key=sort_key)
         

@@ -3,7 +3,7 @@ Authentication schemas for request/response validation.
 These are the Pydantic models for the API layer (separate from database models).
 """
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from app.models.enums import UserType
+from app.models.enums import UserType, Department
 
 
 class RegisterRequest(BaseModel):
@@ -16,7 +16,7 @@ class RegisterRequest(BaseModel):
     
     # Student info
     student_id: str = Field(..., min_length=5, max_length=50, description="University student ID")
-    department: str = Field(..., min_length=2, max_length=255, description="Department name")
+    department: Department = Field(..., description="Department (must be a valid Department enum value)")
     year: int = Field(..., ge=1, le=10, description="Current year (1-10)")
     phone: str = Field(max_length=20, description="Phone number is required")
     

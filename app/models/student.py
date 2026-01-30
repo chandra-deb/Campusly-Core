@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import String, ForeignKey, DateTime
+from app.models.enums import Department
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -51,9 +52,8 @@ class Student(SQLModel, table=True):
         max_length=50,
         description="University student ID"
     )
-    department: str = Field(
-        max_length=64,
-        description="Student's department"
+    department: Department = Field(
+        description="Student's department (must be a valid Department enum value)"
     )
     year: int = Field(
         description="Current year (1, 2, 3, 4, etc.)"
