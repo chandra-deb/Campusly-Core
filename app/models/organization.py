@@ -67,7 +67,8 @@ class Organization(SQLModel, table=True):
     created_by_user: Optional["User"] = Relationship(
         sa_relationship_kwargs={
             "foreign_keys": "[Organization.created_by]",
-            "lazy": "joined"
+            "lazy": "joined",
+            "overlaps": "created_organizations"  # Tells SQLAlchemy this is bidirectional with User.created_organizations
         }
     )
     roles: list["OrganizationRole"] = Relationship(back_populates="organization")

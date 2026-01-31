@@ -110,6 +110,81 @@ class AttendanceService:
         registration = result.first()
         return registration is not None
     
+    # ==================== Session Completion Logic ====================
+    # 
+    # IMPORTANT BUSINESS RULE: A session is "complete" when a student has
+    # scanned ALL windows in that session, not just ANY window.
+    # 
+    # This is critical for anti-cheating:
+    # - Multiple windows per session (check-in, midday, check-out) ensure
+    #   students actually attended throughout the entire session.
+    # - A student who only shows up briefly to scan once and leaves should
+    #   NOT be considered as having "completed" the session.
+    # 
+    # This rule affects:
+    # - Student progress display
+    # - Stamp eligibility calculations
+    # - Session attendance reports
+    # ====================================================================
+    
+    @staticmethod
+    def _is_session_complete(
+        session_id: int,
+        scanned_window_ids: set[int],
+        windows_by_session: dict[int, list[AttendanceWindow]]
+    ) -> bool:
+        """
+        Determine if a student has completed a session.
+        
+        A session is complete when the student has scanned ALL windows
+        in that session. This is the anti-cheating rule that ensures
+        students attend throughout the entire session.
+        
+        Args:
+            session_id: The session ID to check
+            scanned_window_ids: Set of window IDs the student has scanned
+            windows_by_session: Mapping of session_id -> list of windows
+        
+        Returns:
+            True if all windows in the session were scanned, False otherwise
+        """
+        windows = windows_by_session.get(session_id, [])
+        if not windows:
+            return False
+        
+        # Get all window IDs for this session (only those with valid IDs)
+        required_window_ids = {w.id for w in windows if w.id is not None}
+        
+        # Session is complete only if ALL windows are scanned
+        return required_window_ids.issubset(scanned_window_ids)
+    
+    @staticmethod
+    def _get_completed_sessions(
+        scanned_window_ids: set[int],
+        windows_by_session: dict[int, list[AttendanceWindow]]
+    ) -> set[int]:
+        """
+        Get set of session IDs that the student has completed.
+        
+        Uses _is_session_complete() to check each session.
+        
+        Args:
+            scanned_window_ids: Set of window IDs the student has scanned
+            windows_by_session: Mapping of session_id -> list of windows
+        
+        Returns:
+            Set of session IDs where all windows were scanned
+        """
+        completed = set()
+        for session_id in windows_by_session.keys():
+            if AttendanceService._is_session_complete(
+                session_id=session_id,
+                scanned_window_ids=scanned_window_ids,
+                windows_by_session=windows_by_session
+            ):
+                completed.add(session_id)
+        return completed
+    
     @staticmethod
     async def create_window(
         session: AsyncSession,
@@ -773,7 +848,15 @@ class AttendanceService:
             
             session_total = len(windows)
             total_windows += session_total
-            is_complete = session_total > 0 and session_attended == session_total
+            
+            # Use helper method for consistent session completion logic across the codebase
+            # This ensures stamp eligibility and student progress use the same definition
+            is_complete = AttendanceService._is_session_complete(
+                session_id=activity_session.id,  # type: ignore
+                scanned_window_ids=scanned_window_ids,
+                windows_by_session=windows_by_session
+            ) if activity_session.id else False
+            
             if is_complete:
                 completed_sessions += 1
             
@@ -1458,15 +1541,13 @@ class AttendanceService:
             # Get window IDs attended by this student
             attended_window_ids = {check.window_id for check in student_checks}
             
-            # Calculate sessions attended (session is "attended" if ANY window was scanned)
-            attended_sessions: set[int] = set()
-            for check in student_checks:
-                # Find which session this window belongs to
-                window_id = check.window_id
-                for sess_id, windows in windows_by_session.items():
-                    if any(w.id == window_id for w in windows):
-                        attended_sessions.add(sess_id)
-                        break
+            # Calculate sessions COMPLETED (session is "complete" when ALL windows are scanned)
+            # This uses the helper method that enforces the anti-cheating rule:
+            # students must attend throughout the entire session, not just show up briefly.
+            attended_sessions = AttendanceService._get_completed_sessions(
+                scanned_window_ids=attended_window_ids,
+                windows_by_session=windows_by_session
+            )
             
             # Map to session numbers
             attended_session_numbers = sorted([
