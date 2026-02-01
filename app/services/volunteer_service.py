@@ -293,9 +293,20 @@ class VolunteerService:
         if not volunteer.is_active:
             raise ValidationError("Your volunteer status has been deactivated")
 
+        # Phase 4: Check for device change (security warning)
+        device_warning = None
+        previous_device = volunteer.shift_device_info
+        if previous_device and device_info and previous_device != device_info:
+            # Device changed - could be legitimate (phone died) or suspicious
+            device_warning = (
+                "Your device has changed from a previous session. "
+                "If you didn't switch devices, please report this to the organizer."
+            )
+
         # Generate new secret key
         secret_key = generate_secret_key()
         now = datetime.now(timezone.utc)
+        server_time = int(now.timestamp())
 
         volunteer.secret_key = secret_key
         volunteer.shift_started_at = now
@@ -326,6 +337,8 @@ class VolunteerService:
             session_number=volunteer.session.session_number,
             activity_title=volunteer.session.activity.title,
             active_windows=active_windows,
+            server_time=server_time,
+            device_warning=device_warning,
         )
 
     @staticmethod
@@ -640,10 +653,22 @@ class VolunteerService:
         volunteer = vol_result.first()
 
         if not volunteer:
-            raise NotFoundError("Volunteer not found for this session")
+            raise NotFoundError(
+                "Volunteer not found for this session",
+                details={
+                    "error_code": "VOLUNTEER_NOT_FOUND",
+                    "hint": "The volunteer may have been removed or the QR code is for a different session."
+                }
+            )
 
         if not volunteer.is_on_shift or not volunteer.secret_key:
-            raise ValidationError("Volunteer is not currently on shift")
+            raise ValidationError(
+                "Volunteer is not currently on shift",
+                details={
+                    "error_code": "VOLUNTEER_OFF_SHIFT",
+                    "hint": "Ask the volunteer to start their shift before scanning."
+                }
+            )
 
         # Validate HMAC token
         matching_interval = validate_token(
@@ -654,7 +679,15 @@ class VolunteerService:
         )
 
         if matching_interval is None:
-            raise ValidationError("Invalid or expired QR code. Please try again.")
+            import time
+            raise ValidationError(
+                "Invalid or expired QR code. Please try again.",
+                details={
+                    "error_code": "TOKEN_INVALID",
+                    "hint": "Wait for the QR code to refresh, then scan again. If this keeps happening, check that your phone's clock is set to automatic.",
+                    "server_time": int(time.time())
+                }
+            )
 
         return volunteer
 

@@ -91,6 +91,34 @@ class ActiveWindowInfo(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class TimeSyncInfo(BaseModel):
+    """Time synchronization check result.
+    
+    Used to detect clock drift between client device and server.
+    Helps volunteers know if their device clock needs adjustment.
+    """
+    
+    server_time: int = Field(..., description="Current server Unix timestamp (UTC)")
+    drift_seconds: int = Field(..., description="Drift in seconds (positive = client ahead, negative = behind)")
+    is_synced: bool = Field(..., description="True if clock is within acceptable drift (±15s)")
+    warning: Optional[str] = Field(None, description="Warning message if clock drift detected")
+    hint: Optional[str] = Field(None, description="Actionable hint to fix clock issues")
+
+
+class TimeSyncCheckRequest(BaseModel):
+    """Request to check time synchronization."""
+    
+    client_timestamp: int = Field(..., description="Client's current Unix timestamp (UTC)")
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "client_timestamp": 1738454400
+            }
+        }
+    }
+
+
 class StartShiftResponse(BaseModel):
     """Response when volunteer starts their shift."""
     
@@ -101,6 +129,13 @@ class StartShiftResponse(BaseModel):
     session_number: int = Field(..., description="Session number")
     activity_title: str = Field(..., description="Activity title")
     active_windows: list[ActiveWindowInfo] = Field(..., description="Windows available for verification")
+    
+    # Phase 4: Time sync and device info
+    server_time: int = Field(..., description="Server Unix timestamp (UTC) - use for clock calibration")
+    device_warning: Optional[str] = Field(
+        None, 
+        description="Warning if device changed from previous shift (security alert)"
+    )
 
 
 class ShiftStatsInfo(BaseModel):

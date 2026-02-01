@@ -708,12 +708,24 @@ class AttendanceService:
         # 2. Get window
         window = await session.get(AttendanceWindow, window_id)
         if not window:
-            raise NotFoundError("Invalid QR code.")
+            raise NotFoundError(
+                "Invalid QR code.",
+                details={
+                    "error_code": "WINDOW_NOT_FOUND",
+                    "hint": "This QR code may be outdated. Ask the volunteer to refresh their QR display."
+                }
+            )
         
         # Get activity_id from window's session
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
-            raise ValidationError("Invalid QR code.")
+            raise ValidationError(
+                "Invalid QR code.",
+                details={
+                    "error_code": "SESSION_NOT_FOUND",
+                    "hint": "The session for this QR code no longer exists."
+                }
+            )
         activity_id = activity_session.activity_id
         
         # 3. Check if student is registered
@@ -723,11 +735,23 @@ class AttendanceService:
             activity_id=activity_id
         )
         if not is_registered:
-            raise AuthorizationError("You are not registered for this activity.")
+            raise AuthorizationError(
+                "You are not registered for this activity.",
+                details={
+                    "error_code": "NOT_REGISTERED",
+                    "hint": "You need to register for this activity before marking attendance."
+                }
+            )
         
         # 4. Check if window is active
         if not window.is_active:
-            raise ValidationError("This attendance window has been closed.")
+            raise ValidationError(
+                "This attendance window has been closed.",
+                details={
+                    "error_code": "WINDOW_CLOSED",
+                    "hint": "The organizer has closed this attendance window."
+                }
+            )
         
         # 5. Check time window
         now = datetime.now(timezone.utc)
@@ -737,10 +761,24 @@ class AttendanceService:
         assert window_closes is not None, "Window closes_at should not be None"
         
         if now < window_opens:
-            raise ValidationError("This QR code is not yet active. Please wait.")
+            raise ValidationError(
+                "This QR code is not yet active. Please wait.",
+                details={
+                    "error_code": "WINDOW_NOT_OPEN",
+                    "hint": f"Attendance opens at {window_opens.isoformat()}. Please wait.",
+                    "opens_at": window_opens.isoformat()
+                }
+            )
         
         if now > window_closes:
-            raise ValidationError("The attendance window has closed.")
+            raise ValidationError(
+                "The attendance window has closed.",
+                details={
+                    "error_code": "WINDOW_EXPIRED",
+                    "hint": "This attendance period has ended. Contact the organizer if you believe this is an error.",
+                    "closed_at": window_closes.isoformat()
+                }
+            )
         
         # 6. Check for duplicate
         stmt = select(AttendanceCheck).where(
@@ -751,7 +789,14 @@ class AttendanceService:
         existing_check = result.first()
         
         if existing_check:
-            raise ConflictError("You have already marked attendance for this window.")
+            raise ConflictError(
+                "You have already marked attendance for this window.",
+                details={
+                    "error_code": "ALREADY_MARKED",
+                    "hint": "Your attendance was already recorded successfully.",
+                    "marked_at": existing_check.scanned_at.isoformat() if existing_check.scanned_at else None
+                }
+            )
         
         # 7. Record attendance with volunteer verification
         attendance_check = AttendanceCheck(

@@ -28,8 +28,11 @@ from app.schemas.volunteer import (
     VolunteerShiftStatusResponse,
     SessionVolunteerStatsResponse,
     ActivityVolunteerSummaryResponse,
+    TimeSyncInfo,
+    TimeSyncCheckRequest,
 )
 from app.services.volunteer_service import VolunteerService
+from app.utils.volunteer_token import check_time_sync
 
 
 router = APIRouter(prefix="/sessions", tags=["Volunteers"])
@@ -288,3 +291,41 @@ async def get_shift_status(
         session_id=volunteer.session_id,
         student_id=volunteer.student_id,
     )
+
+
+# ==================== Phase 4: Time Sync Check ====================
+
+@router.post(
+    "/{session_id}/volunteer/time-check",
+    response_model=TimeSyncInfo,
+    summary="Check device clock synchronization",
+)
+async def check_time_synchronization(
+    session_id: int,
+    request: TimeSyncCheckRequest,
+    student: Annotated[Student, Depends(get_student_profile)],
+):
+    """
+    Check if your device clock is synchronized with the server.
+    
+    **Why this matters:**
+    Volunteer QR codes rotate every 10 seconds. If your device clock is off,
+    the QR codes you generate may be rejected when students scan them.
+    
+    **Recommended usage:**
+    1. Call this endpoint when starting your shift
+    2. If `is_synced` is False, show the `hint` to the user
+    3. Optionally call periodically (every few minutes) to detect drift
+    
+    **Thresholds:**
+    - ±15 seconds: Warning (may cause occasional failures)
+    - ±30 seconds: Error (QR codes will likely fail)
+    
+    **Returns:**
+    - `server_time`: Current server Unix timestamp (use to calibrate)
+    - `drift_seconds`: How far off your clock is (positive = ahead)
+    - `is_synced`: True if within acceptable range
+    - `warning`/`hint`: User-friendly messages if action needed
+    """
+    sync_result = check_time_sync(request.client_timestamp)
+    return TimeSyncInfo(**sync_result)

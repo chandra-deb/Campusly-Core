@@ -756,11 +756,11 @@ President can access after event:
 - [x] Activity-wide volunteer summary (`GET /activities/{id}/volunteers/summary`)
 - [ ] ~~Export to CSV~~ (deferred - not necessary)
 
-### Phase 4: Polish
-- [ ] Time sync warnings
-- [ ] Better error messages
-- [ ] Offline resilience (queue scans if network drops)
-- [ ] Device fingerprinting (optional security enhancement)
+### Phase 4: Polish ✅
+- [x] Time sync warnings (`POST /sessions/{id}/volunteer/time-check` + `check_time_sync()`)
+- [x] Better error messages (structured `details` with `error_code`, `hint`, `server_time`)
+- [x] Device fingerprinting warnings (logged on shift start, warning in response)
+- [ ] ~~Offline resilience~~ (frontend-only concern - queue scans client-side)
 
 ---
 

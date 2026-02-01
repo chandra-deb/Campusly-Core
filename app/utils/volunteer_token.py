@@ -145,3 +145,57 @@ def get_seconds_until_next_rotation() -> int:
     now_seconds = int(time.time())
     elapsed_in_interval = now_seconds % ROTATION_INTERVAL_SECONDS
     return ROTATION_INTERVAL_SECONDS - elapsed_in_interval
+
+
+# ==================== Phase 4: Time Sync Detection ====================
+
+# Time sync thresholds (in seconds)
+TIME_SYNC_WARNING_THRESHOLD = 15  # Warn if drift > 15 seconds
+TIME_SYNC_ERROR_THRESHOLD = 30    # Error hint if drift > 30 seconds
+
+
+def check_time_sync(client_timestamp: int) -> dict:
+    """
+    Check time synchronization between client and server.
+    
+    Compares client-provided timestamp with server time to detect
+    clock drift that could cause QR validation failures.
+    
+    Args:
+        client_timestamp: Unix timestamp from client device
+        
+    Returns:
+        dict with:
+            - server_time: Current server Unix timestamp
+            - drift_seconds: Difference (positive = client ahead, negative = client behind)
+            - is_synced: True if within acceptable drift
+            - warning: Warning message if drift is problematic
+            - hint: Actionable hint for the user if needed
+    """
+    server_timestamp = int(time.time())
+    drift_seconds = client_timestamp - server_timestamp
+    abs_drift = abs(drift_seconds)
+    
+    result = {
+        "server_time": server_timestamp,
+        "drift_seconds": drift_seconds,
+        "is_synced": abs_drift <= TIME_SYNC_WARNING_THRESHOLD,
+        "warning": None,
+        "hint": None,
+    }
+    
+    if abs_drift > TIME_SYNC_ERROR_THRESHOLD:
+        direction = "ahead" if drift_seconds > 0 else "behind"
+        result["warning"] = f"Your device clock is {abs_drift} seconds {direction} of server time."
+        result["hint"] = "Please sync your device clock with network time. On most phones: Settings → Date & Time → Enable 'Automatic date & time'."
+    elif abs_drift > TIME_SYNC_WARNING_THRESHOLD:
+        direction = "ahead" if drift_seconds > 0 else "behind"
+        result["warning"] = f"Your device clock is slightly off ({abs_drift}s {direction}). QR codes may occasionally fail."
+        result["hint"] = "Consider enabling automatic time sync in your device settings."
+    
+    return result
+
+
+def get_server_time() -> int:
+    """Get current server Unix timestamp (UTC)."""
+    return int(time.time())
