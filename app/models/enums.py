@@ -133,6 +133,32 @@ class ActivityRegistrationState(str, Enum):
     NOT_AVAILABLE = "NOT_AVAILABLE"             # Activity not published/active
 
 
+class AttendanceMode(str, Enum):
+    """
+    How attendance is verified for a window.
+    
+    📚 LEARNING NOTE:
+    This determines the QR code behavior:
+    - STATIC_QR: President shows a single QR on projector/screen
+    - VOLUNTEER: Volunteers show rotating QR codes on their phones
+    """
+    STATIC_QR = "STATIC_QR"     # President shows QR on projector
+    VOLUNTEER = "VOLUNTEER"     # Volunteers show rotating QR on their phones
+
+
+class VerificationMode(str, Enum):
+    """
+    How a specific attendance check was verified.
+    
+    📚 LEARNING NOTE:
+    Tracks WHO verified the attendance - useful for auditing:
+    - SELF_SCAN: Student scanned QR themselves (standard flow)
+    - VOLUNTEER_VERIFIED: A volunteer scanned the student
+    """
+    SELF_SCAN = "SELF_SCAN"                   # Student scanned themselves
+    VOLUNTEER_VERIFIED = "VOLUNTEER_VERIFIED"  # Volunteer verified student
+
+
 class Department(str, Enum):
     """
     University departments.

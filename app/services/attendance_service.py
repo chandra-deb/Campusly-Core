@@ -13,6 +13,7 @@ from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.attendance_check import AttendanceCheck
 from app.models.activity_registration import ActivityRegistration
+from app.models.student import Student
 from app.models.stamp_rule import StampRule
 from app.models.stamp import Stamp
 from app.models.enums import RegistrationStatus, StampRuleType
@@ -658,6 +659,145 @@ class AttendanceService:
             success=True,
             marked_at=attendance_check.scanned_at,
             message="Attendance marked successfully!"
+        )
+
+    @staticmethod
+    async def mark_attendance_volunteer(
+        session: AsyncSession,
+        window_id: int,
+        volunteer_id: int,
+        token: str,
+        student_id: int,
+        device_info: Optional[str] = None
+    ) -> AttendanceMarkResponse:
+        """
+        Mark attendance using a volunteer's rotating QR code.
+        
+        This is called when a student scans a volunteer's rotating QR.
+        Validates the HMAC token and records attendance with volunteer tracking.
+        
+        Args:
+            session: Database session
+            window_id: Attendance window ID from QR
+            volunteer_id: Volunteer's student ID from QR
+            token: HMAC token from QR
+            student_id: Student ID marking attendance
+            device_info: Optional device info for audit trail
+        
+        Returns:
+            AttendanceMarkResponse with success status and volunteer name
+        
+        Raises:
+            ValidationError: If token is invalid or window is closed
+            AuthorizationError: If student is not registered
+            ConflictError: If already marked
+            NotFoundError: If window or volunteer not found
+        """
+        from app.models import SessionVolunteer, VolunteerScanLog, VerificationMode
+        from app.services.volunteer_service import VolunteerService
+        from sqlalchemy.orm import selectinload
+        
+        # 1. Validate volunteer token (this also checks volunteer is on shift)
+        volunteer = await VolunteerService.validate_volunteer_token(
+            session=session,
+            window_id=window_id,
+            volunteer_id=volunteer_id,
+            provided_token=token,
+        )
+        
+        # 2. Get window
+        window = await session.get(AttendanceWindow, window_id)
+        if not window:
+            raise NotFoundError("Invalid QR code.")
+        
+        # Get activity_id from window's session
+        activity_session = await session.get(ActivitySession, window.session_id)
+        if not activity_session:
+            raise ValidationError("Invalid QR code.")
+        activity_id = activity_session.activity_id
+        
+        # 3. Check if student is registered
+        is_registered = await AttendanceService.check_student_registration(
+            session=session,
+            student_id=student_id,
+            activity_id=activity_id
+        )
+        if not is_registered:
+            raise AuthorizationError("You are not registered for this activity.")
+        
+        # 4. Check if window is active
+        if not window.is_active:
+            raise ValidationError("This attendance window has been closed.")
+        
+        # 5. Check time window
+        now = datetime.now(timezone.utc)
+        window_opens = ensure_timezone_aware(window.opens_at)
+        window_closes = ensure_timezone_aware(window.closes_at)
+        assert window_opens is not None, "Window opens_at should not be None"
+        assert window_closes is not None, "Window closes_at should not be None"
+        
+        if now < window_opens:
+            raise ValidationError("This QR code is not yet active. Please wait.")
+        
+        if now > window_closes:
+            raise ValidationError("The attendance window has closed.")
+        
+        # 6. Check for duplicate
+        stmt = select(AttendanceCheck).where(
+            AttendanceCheck.student_id == student_id,
+            AttendanceCheck.window_id == window.id
+        )
+        result = await session.exec(stmt)
+        existing_check = result.first()
+        
+        if existing_check:
+            raise ConflictError("You have already marked attendance for this window.")
+        
+        # 7. Record attendance with volunteer verification
+        attendance_check = AttendanceCheck(
+            student_id=student_id,
+            window_id=window.id,  # type: ignore[arg-type]
+            device_info=device_info,
+            is_valid=True,
+            verified_by_student_id=volunteer_id,
+            verification_mode=VerificationMode.VOLUNTEER_VERIFIED,
+        )
+        
+        try:
+            session.add(attendance_check)
+            await session.flush()
+            
+            # 8. Create volunteer scan log for analytics
+            assert attendance_check.id is not None
+            assert volunteer.id is not None
+            scan_log = VolunteerScanLog(
+                session_volunteer_id=volunteer.id,
+                attendance_check_id=attendance_check.id,
+                window_id=window_id,
+                scanned_student_id=student_id,
+            )
+            session.add(scan_log)
+            
+            await session.commit()
+            await session.refresh(attendance_check)
+        except IntegrityError:
+            await session.rollback()
+            raise ConflictError("You have already marked attendance for this window.")
+        
+        # Get volunteer's name for response
+        volunteer_with_student = await session.exec(
+            select(SessionVolunteer)
+            .options(selectinload(SessionVolunteer.student).selectinload(Student.user))
+            .where(SessionVolunteer.id == volunteer.id)
+        )
+        vol = volunteer_with_student.first()
+        volunteer_name = vol.student.user.name if vol else "Volunteer"
+        
+        return AttendanceMarkResponse(
+            success=True,
+            marked_at=attendance_check.scanned_at,
+            message="Attendance marked successfully!",
+            verified_by=volunteer_name
         )
 
     @staticmethod

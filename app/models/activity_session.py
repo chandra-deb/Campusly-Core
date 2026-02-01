@@ -11,6 +11,7 @@ from app.models.enums import SessionStatus
 if TYPE_CHECKING:
     from app.models.activity import Activity
     from app.models.attendance_window import AttendanceWindow
+    from app.models.session_volunteer import SessionVolunteer
 
 
 class ActivitySession(SQLModel, table=True):
@@ -61,6 +62,7 @@ class ActivitySession(SQLModel, table=True):
     # Relationships
     activity: Optional["Activity"] = Relationship(back_populates="sessions")
     attendance_windows: list["AttendanceWindow"] = Relationship(back_populates="session")
+    volunteers: list["SessionVolunteer"] = Relationship(back_populates="session")
     
     def __repr__(self) -> str:
         return f"<ActivitySession(id={self.id}, activity_id={self.activity_id}, session_number={self.session_number}, date={self.session_date})>"

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from app.models.stamp import Stamp
     from app.models.certificate import Certificate
     from app.models.registration_waitlist import RegistrationWaitlist
+    from app.models.session_volunteer import SessionVolunteer
 
 
 class Student(SQLModel, table=True):
@@ -79,6 +80,7 @@ class Student(SQLModel, table=True):
     stamps: list["Stamp"] = Relationship(back_populates="student")
     certificates: list["Certificate"] = Relationship(back_populates="student")
     waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="student")
+    volunteer_assignments: list["SessionVolunteer"] = Relationship(back_populates="student")
     
     def __repr__(self) -> str:
         return f"<Student(id={self.id}, student_id={self.student_id}, department={self.department})>"

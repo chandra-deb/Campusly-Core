@@ -174,17 +174,54 @@ class AttendanceMarkRequest(BaseModel):
     """
     Request to mark attendance (POST /attendance/mark).
     
-    Frontend sends the token after user solves the math puzzle.
-    Puzzle validation is done on frontend - we just need the token.
+    Supports two modes:
+    1. Standard mode: Frontend sends JWT token after math puzzle
+    2. Volunteer mode: Frontend sends volunteer QR data (type="volunteer")
+    
+    For standard mode, just provide 'token'.
+    For volunteer mode, provide type, window_id, volunteer_id, and token.
     """
     
-    token: str = Field(..., min_length=1, description="The signed JWT token from QR code")
+    # Standard mode - JWT token from static QR
+    token: str = Field(..., min_length=1, description="JWT token (standard) or HMAC token (volunteer)")
+    
+    # Volunteer mode - additional fields
+    type: Optional[str] = Field(
+        default=None, 
+        description="Scan type: 'volunteer' for volunteer mode, None for standard"
+    )
+    window_id: Optional[int] = Field(
+        default=None, 
+        description="Window ID (required for volunteer mode)"
+    )
+    volunteer_id: Optional[int] = Field(
+        default=None, 
+        description="Volunteer's student ID (required for volunteer mode)"
+    )
+    
+    @model_validator(mode='after')
+    def check_volunteer_mode_fields(self) -> 'AttendanceMarkRequest':
+        """Validate that volunteer mode has required fields."""
+        if self.type == "volunteer":
+            if not self.window_id:
+                raise ValueError("window_id is required for volunteer mode")
+            if not self.volunteer_id:
+                raise ValueError("volunteer_id is required for volunteer mode")
+        return self
     
     model_config = {
         "json_schema_extra": {
-            "example": {
-                "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-            }
+            "examples": [
+                {
+                    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                },
+                {
+                    "type": "volunteer",
+                    "window_id": 123,
+                    "volunteer_id": 456,
+                    "token": "a1b2c3d4e5f6g7h8"
+                }
+            ]
         }
     }
 
@@ -194,10 +231,16 @@ class AttendanceMarkResponse(BaseModel):
     Response after successfully marking attendance (POST /attendance/mark).
     
     Simple success response - frontend will show success animation.
+    For volunteer-verified attendance, includes volunteer name.
     """
     
     success: bool = Field(default=True, description="Always true on success")
     marked_at: datetime = Field(..., description="Server timestamp when attendance was recorded")
+    message: str = Field(default="Attendance marked successfully!", description="Success message")
+    verified_by: Optional[str] = Field(
+        default=None, 
+        description="Volunteer's name if verified by volunteer, None for self-scan"
+    )
     message: str = Field(default="Attendance marked successfully!", description="Success message")
     
     model_config = {

@@ -16,6 +16,8 @@ from app.models.enums import (
     StampIssueType,
     UserRegistrationState,
     ActivityRegistrationState,
+    AttendanceMode,
+    VerificationMode,
 )
 
 # Base models (minimal dependencies)
@@ -34,6 +36,10 @@ from app.models.stamp_rule import StampRule
 # Attendance models
 from app.models.attendance_window import AttendanceWindow
 from app.models.attendance_check import AttendanceCheck
+
+# Volunteer models
+from app.models.session_volunteer import SessionVolunteer
+from app.models.volunteer_scan_log import VolunteerScanLog
 
 # Registration models
 from app.models.activity_registration import ActivityRegistration
@@ -58,6 +64,8 @@ __all__ = [
     "StampIssueType",
     "UserRegistrationState",
     "ActivityRegistrationState",
+    "AttendanceMode",
+    "VerificationMode",
     # Base models
     "User",
     "Organization",
@@ -71,6 +79,9 @@ __all__ = [
     # Attendance models
     "AttendanceWindow",
     "AttendanceCheck",
+    # Volunteer models
+    "SessionVolunteer",
+    "VolunteerScanLog",
     # Registration models
     "ActivityRegistration",
     "RegistrationWaitlist",

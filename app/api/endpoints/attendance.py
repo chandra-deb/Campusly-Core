@@ -291,6 +291,18 @@ async def mark_attendance(
     # Extract device info for audit trail
     user_agent = http_request.headers.get("user-agent")
     
+    # Check if this is volunteer mode
+    if request.type == "volunteer":
+        return await AttendanceService.mark_attendance_volunteer(
+            session=db,
+            window_id=request.window_id,  # type: ignore[arg-type]
+            volunteer_id=request.volunteer_id,  # type: ignore[arg-type]
+            token=request.token,
+            student_id=student.id,
+            device_info=user_agent
+        )
+    
+    # Standard mode
     return await AttendanceService.mark_attendance_with_token(
         session=db,
         token=request.token,

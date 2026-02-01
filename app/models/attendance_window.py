@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import Integer, ForeignKey, DateTime
+from app.models.enums import AttendanceMode
 
 if TYPE_CHECKING:
     from app.models.activity_session import ActivitySession
@@ -73,6 +74,10 @@ class AttendanceWindow(SQLModel, table=True):
     is_active: bool = Field(
         default=True,
         description="Can be deactivated by president"
+    )
+    attendance_mode: AttendanceMode = Field(
+        default=AttendanceMode.STATIC_QR,
+        description="How attendance is verified: STATIC_QR or VOLUNTEER"
     )
     
     # Timestamps

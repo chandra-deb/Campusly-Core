@@ -166,9 +166,174 @@ Endpoints for managing QR-based attendance. Presidents create and manage attenda
 
 ---
 
+### GET /activities/{activity_id}/windows/{window_id}/stats
+
+**Summary:** Get attendance statistics for a specific window
+
+**Auth:** President of organization that owns this activity
+
+**Path Parameters:**
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| activity_id | int | Activity ID |
+| window_id | int | Attendance window ID |
+
+**Response:** `200 OK`
+```json
+{
+  "window_id": 1,
+  "window_number": 1,
+  "opens_at": "2025-01-20T09:00:00Z",
+  "closes_at": "2025-01-20T09:10:00Z",
+  "is_active": false,
+  "is_expired": true,
+  "activity_id": 10,
+  "activity_name": "Leadership Workshop",
+  "session_number": 1,
+  "total_registered": 45,
+  "total_scanned": 42,
+  "students": [
+    {
+      "student_id": 123,
+      "student_number": "2024001",
+      "name": "Alice Johnson",
+      "scanned": true,
+      "scanned_at": "2025-01-20T09:05:23Z"
+    },
+    {
+      "student_id": 124,
+      "student_number": "2024002",
+      "name": "Bob Smith",
+      "scanned": false,
+      "scanned_at": null
+    }
+  ]
+}
+```
+
+---
+
+### GET /activities/{activity_id}/sessions/{session_id}/stats
+
+**Summary:** Get aggregate attendance statistics for a session
+
+**Auth:** President of organization that owns this activity
+
+**Path Parameters:**
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| activity_id | int | Activity ID |
+| session_id | int | Session ID |
+
+**Response:** `200 OK`
+```json
+{
+  "session_id": 5,
+  "session_number": 1,
+  "session_date": "2025-01-20",
+  "location": "Room 101",
+  "start_time": "2025-01-20T09:00:00Z",
+  "end_time": "2025-01-20T12:00:00Z",
+  "activity_id": 10,
+  "activity_name": "Leadership Workshop",
+  "total_registered": 45,
+  "total_windows": 3,
+  "completion_stats": {
+    "completed_all": 38,
+    "completed_partial": 5,
+    "completed_none": 2
+  },
+  "windows": [
+    {
+      "window_id": 1,
+      "window_number": 1,
+      "opens_at": "2025-01-20T09:00:00Z",
+      "closes_at": "2025-01-20T09:10:00Z",
+      "is_active": false,
+      "is_expired": true,
+      "total_scanned": 43,
+      "scan_percentage": 95.6
+    }
+  ]
+}
+```
+
+---
+
 ## Student Endpoints
 
-### POST /attendance/scan
+### GET /attendance/check (Recommended)
+
+**Summary:** Check if student can mark attendance for a QR token
+
+**Auth:** Any authenticated student
+
+**Query Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| token | string | Yes | The QR token (short or JWT format) |
+
+**Response:** `200 OK`
+```json
+{
+  "status": "ready",
+  "marked_at": null,
+  "message": null
+}
+```
+
+**Status Values:**
+| Status | Meaning | UI Action |
+|--------|---------|-----------|
+| `ready` | Can mark attendance | Show "Mark Attendance" button |
+| `completed` | Already marked | Show success state with `marked_at` timestamp |
+| `window_closed` | Window has ended | Show error message |
+| `window_not_open` | Window not started yet | Show "Please wait" message |
+| `not_enrolled` | Not registered for activity | Show error message |
+| `invalid_token` | QR code invalid/expired | Show error message |
+
+---
+
+### POST /attendance/mark (Recommended)
+
+**Summary:** Mark attendance after solving the math puzzle
+
+**Auth:** Any authenticated student
+
+**Request Body:**
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| token | string | Yes | The QR token from QR code |
+
+**Example Request:**
+```json
+{
+  "token": "Abc123SecureToken456..."
+}
+```
+
+**Response (Success):** `200 OK`
+```json
+{
+  "success": true,
+  "marked_at": "2025-01-20T09:05:23Z",
+  "message": "Attendance marked successfully!"
+}
+```
+
+**Error Responses:**
+| Condition | HTTP | Message |
+|-----------|------|---------|
+| Invalid/expired token | 400 | "Invalid QR code." |
+| Window closed | 400 | "This attendance window has been closed." |
+| Not registered | 403 | "You are not registered for this activity." |
+| Already marked | 409 | "You have already marked attendance for this window." |
+
+---
+
+### POST /attendance/scan (Legacy, Deprecated)
+
+**⚠️ DEPRECATED**: Use `GET /attendance/check` + `POST /attendance/mark` instead.
 
 **Summary:** Scan a QR code to mark attendance
 
@@ -231,7 +396,7 @@ All errors are returned via HTTP status codes with exception details in the resp
 
 ---
 
-### GET /me/activities/{activity_id}/attendance
+### GET /attendance/activities/{activity_id}/progress
 
 **Summary:** View my attendance progress for an activity
 

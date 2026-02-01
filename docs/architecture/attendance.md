@@ -15,9 +15,10 @@
 │ org_id       │       │ session_number   │       │ window_number     │
 │ status       │       │ session_date     │       │ qr_token (unique) │
 │ ...          │       │ location         │       │ opens_at          │
-└──────────────┘       │ total_windows    │       │ closes_at         │
-       │               │ status           │       │ is_active         │
-       │               └──────────────────┘       │ created_at        │
+└──────────────┘       │ start_time       │       │ closes_at         │
+       │               │ end_time         │       │ is_active         │
+       │               │ status           │       │ created_at        │
+       │               └──────────────────┘       │                   │
        │                                          └───────────────────┘
        │                                                   │
        │                                                   │ 1
@@ -85,7 +86,7 @@
        │                                   │<─────────────────────────────────│
        │                                   │                                   │
        │                                   │  2. Generate secure QR token      │
-       │                                   │     secrets.token_urlsafe(32)     │
+       │                                   │     secrets.token_urlsafe(8)      │
        │                                   │                                   │
        │                                   │  3. Calculate window times:       │
        │                                   │     opens_at = NOW                │
