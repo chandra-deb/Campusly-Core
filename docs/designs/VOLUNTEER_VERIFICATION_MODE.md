@@ -750,11 +750,11 @@ President can access after event:
 - [x] Volunteer: See recent scans (polling with `server_time` for efficient 3s polling)
 - [x] Shift status indicators (`GET /{session_id}/volunteer/status`)
 
-### Phase 3: Analytics
+### Phase 3: Analytics ✅
 - [x] Volunteer scan logs table (implemented in Phase 1)
-- [ ] President: Volunteer stats endpoint
-- [ ] Post-event report generation
-- [ ] Export to CSV
+- [x] President: Volunteer stats endpoint (`GET /sessions/{id}/volunteers/stats`)
+- [x] Activity-wide volunteer summary (`GET /activities/{id}/volunteers/summary`)
+- [ ] ~~Export to CSV~~ (deferred - not necessary)
 
 ### Phase 4: Polish
 - [ ] Time sync warnings
