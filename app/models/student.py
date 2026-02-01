@@ -76,7 +76,10 @@ class Student(SQLModel, table=True):
     user: "User" = Relationship(back_populates="student")
     organization_roles: list["OrganizationRole"] = Relationship(back_populates="student")
     registrations: list["ActivityRegistration"] = Relationship(back_populates="student")
-    attendance_checks: list["AttendanceCheck"] = Relationship(back_populates="student")
+    attendance_checks: list["AttendanceCheck"] = Relationship(
+        back_populates="student",
+        sa_relationship_kwargs={"foreign_keys": "[AttendanceCheck.student_id]"}
+    )
     stamps: list["Stamp"] = Relationship(back_populates="student")
     certificates: list["Certificate"] = Relationship(back_populates="student")
     waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="student")

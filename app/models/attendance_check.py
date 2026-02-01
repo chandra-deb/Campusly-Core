@@ -98,7 +98,10 @@ class AttendanceCheck(SQLModel, table=True):
     )
     
     # Relationships
-    student: "Student" = Relationship(back_populates="attendance_checks")
+    student: "Student" = Relationship(
+        back_populates="attendance_checks",
+        sa_relationship_kwargs={"foreign_keys": "[AttendanceCheck.student_id]"}
+    )
     window: "AttendanceWindow" = Relationship(back_populates="attendance_checks")
     verified_by: Optional["Student"] = Relationship(
         sa_relationship_kwargs={"foreign_keys": "[AttendanceCheck.verified_by_student_id]"}
