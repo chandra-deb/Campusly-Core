@@ -299,7 +299,8 @@ class AttendanceService:
             qr_token=qr_token,
             opens_at=opens_at,
             closes_at=closes_at,
-            is_active=True
+            is_active=True,
+            attendance_mode=request.attendance_mode
         )
         
         session.add(window)

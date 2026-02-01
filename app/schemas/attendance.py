@@ -5,6 +5,7 @@ Used by presidents to manage attendance and students to check in.
 from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
+from app.models.enums import AttendanceMode
 
 
 # ==================== Request Schemas ====================
@@ -22,6 +23,12 @@ class AttendanceWindowCreateRequest(BaseModel):
     # Mode 2: Live
     is_live: bool = Field(default=False, description="If True, ignores dates and uses server time")
     duration_minutes: Optional[int] = Field(None, ge=1, le=60, description="Required if is_live is True")
+    
+    # Attendance verification mode
+    attendance_mode: AttendanceMode = Field(
+        default=AttendanceMode.STATIC_QR,
+        description="How attendance is verified: STATIC_QR (projector) or VOLUNTEER (rotating QR on volunteer phones)"
+    )
 
     @model_validator(mode='after')
     def check_consistency(self) -> 'AttendanceWindowCreateRequest':
@@ -49,11 +56,13 @@ class AttendanceWindowCreateRequest(BaseModel):
                 {
                     "opens_at": "2026-01-20T09:00:00",
                     "closes_at": "2026-01-20T09:30:00",
-                    "is_live": False
+                    "is_live": False,
+                    "attendance_mode": "STATIC_QR"
                 },
                 {
                     "is_live": True,
-                    "duration_minutes": 10
+                    "duration_minutes": 10,
+                    "attendance_mode": "VOLUNTEER"
                 }
             ]
         }
@@ -90,6 +99,10 @@ class AttendanceWindowResponse(BaseModel):
     opens_at: datetime = Field(..., description="Window opens at")
     closes_at: datetime = Field(..., description="Window closes at")
     is_active: bool = Field(..., description="Whether window is active")
+    attendance_mode: AttendanceMode = Field(
+        ..., 
+        description="How attendance is verified: STATIC_QR or VOLUNTEER"
+    )
     created_at: datetime = Field(..., description="Creation timestamp")
     
     model_config = {"from_attributes": True}
