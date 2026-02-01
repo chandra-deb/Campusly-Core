@@ -13,9 +13,10 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.api.dependencies.attendance import get_session_for_president
+from app.api.dependencies.activities import ActivityPermissionVerifier, get_activity_verifier
 from app.api.dependencies.volunteer import get_volunteer_assignment
 from app.api.dependencies.core import get_session
-from app.models import User, Student, ActivitySession, SessionVolunteer
+from app.models import User, Student, ActivitySession, SessionVolunteer, Activity
 from app.schemas.volunteer import (
     AssignVolunteersRequest,
     AssignVolunteersResponse,
@@ -24,6 +25,9 @@ from app.schemas.volunteer import (
     StartShiftResponse,
     EndShiftResponse,
     VolunteerScansListResponse,
+    VolunteerShiftStatusResponse,
+    SessionVolunteerStatsResponse,
+    ActivityVolunteerSummaryResponse,
 )
 from app.services.volunteer_service import VolunteerService
 
@@ -104,6 +108,67 @@ async def remove_volunteer(
     )
 
 
+# ==================== President Analytics Endpoints (Phase 3) ====================
+
+@router.get(
+    "/{session_id}/volunteers/stats",
+    response_model=SessionVolunteerStatsResponse,
+    summary="Get volunteer statistics for session",
+)
+async def get_session_volunteer_stats(
+    activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get volunteer performance statistics for a session.
+    
+    **President only.** Returns per-volunteer stats including:
+    - Scan counts
+    - First/last scan timestamps
+    - Windows worked
+    
+    Use this post-event to review volunteer performance.
+    """
+    assert activity_session.id is not None
+    return await VolunteerService.get_session_volunteer_stats(
+        session=db,
+        session_id=activity_session.id,
+    )
+
+
+# Activity-level summary uses a separate router prefix
+activity_router = APIRouter(prefix="/activities", tags=["Volunteers"])
+
+
+@activity_router.get(
+    "/{activity_id}/volunteers/summary",
+    response_model=ActivityVolunteerSummaryResponse,
+    summary="Get activity-wide volunteer summary",
+)
+async def get_activity_volunteer_summary(
+    activity_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get activity-wide volunteer summary across all sessions.
+    
+    **President only.** Returns per-session summaries with:
+    - Volunteer count per session
+    - Total scans per session
+    - Aggregated totals across all sessions
+    
+    Use this for activity-wide analytics.
+    """
+    # Verify president permission and get activity
+    await verifier.verify_modification_permission(activity_id)
+    
+    return await VolunteerService.get_activity_volunteer_summary(
+        session=db,
+        activity_id=activity_id,
+    )
+
+
 # ==================== Volunteer Endpoints ====================
 
 @router.get(
@@ -156,21 +221,70 @@ async def end_shift(
 @router.get(
     "/{session_id}/volunteer/scans",
     response_model=VolunteerScansListResponse,
-    summary="Get your scans",
+    summary="Poll your recent scans",
 )
 async def get_my_scans(
     volunteer: Annotated[SessionVolunteer, Depends(get_volunteer_assignment)],
     db: Annotated[AsyncSession, Depends(get_session)],
-    since: Annotated[Optional[datetime], Query(description="Get scans after this timestamp")] = None,
+    since: Annotated[Optional[datetime], Query(
+        description="Get scans after this timestamp. Use `server_time` from previous response."
+    )] = None,
+    limit: Annotated[int, Query(
+        ge=1, le=100,
+        description="Maximum scans to return (default 50)"
+    )] = 50,
 ):
     """
-    Get list of students you have verified.
+    Poll for your recent scans during current shift.
     
-    Use the `since` parameter for polling updates.
+    **Polling Strategy** (recommended 3-second interval):
+    1. First call: No `since` param → returns all scans this shift
+    2. Subsequent calls: Pass `server_time` from previous response as `since`
+    3. Only new scans are returned, keeping bandwidth minimal
+    
+    **Example Flow**:
+    ```
+    GET /sessions/123/volunteer/scans
+    → { scans: [...], server_time: "2026-01-20T10:00:00Z" }
+    
+    (3 seconds later)
+    GET /sessions/123/volunteer/scans?since=2026-01-20T10:00:00Z
+    → { scans: [only_new_scans], server_time: "2026-01-20T10:00:03Z" }
+    ```
     """
     return await VolunteerService.get_volunteer_scans(
         session=db,
         session_id=volunteer.session_id,
         student_id=volunteer.student_id,
         since=since,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/{session_id}/volunteer/status",
+    response_model=VolunteerShiftStatusResponse,
+    summary="Get your shift status",
+)
+async def get_shift_status(
+    volunteer: Annotated[SessionVolunteer, Depends(get_volunteer_assignment)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get your current shift status and statistics.
+    
+    Returns:
+    - Whether you're currently on shift
+    - How long your shift has been active
+    - Total scans during this shift
+    - Scans in the last minute (useful for rate monitoring)
+    - Number of active attendance windows
+    
+    This endpoint can be polled less frequently than `/scans` (e.g., every 10-30 seconds)
+    to update UI shift indicators.
+    """
+    return await VolunteerService.get_shift_status(
+        session=db,
+        session_id=volunteer.session_id,
+        student_id=volunteer.student_id,
     )

@@ -127,10 +127,46 @@ class VolunteerScanResponse(BaseModel):
 
 
 class VolunteerScansListResponse(BaseModel):
-    """List of scans performed by a volunteer."""
+    """List of scans performed by a volunteer.
     
-    scans: list[VolunteerScanResponse] = Field(..., description="List of scans")
-    total_count: int = Field(..., description="Total number of scans")
+    Optimized for polling:
+    - Use `since` query param to get only new scans
+    - Pass `server_time` as next request's `since` value
+    - Poll every ~3 seconds for near-real-time updates
+    """
+    
+    scans: list[VolunteerScanResponse] = Field(..., description="List of scans (newest first)")
+    total_count: int = Field(..., description="Total scans this shift")
+    has_more: bool = Field(default=False, description="Whether there are more results beyond limit")
+    server_time: datetime = Field(..., description="Server timestamp - use as 'since' for next poll")
+
+
+class VolunteerShiftStatusResponse(BaseModel):
+    """Current shift status and statistics for a volunteer.
+    
+    Used for UI shift indicators showing:
+    - Whether volunteer is on shift
+    - How long shift has been active
+    - Scan rate and total counts
+    """
+    
+    # Identity
+    volunteer_id: int = Field(..., description="SessionVolunteer record ID")
+    session_id: int = Field(..., description="Session ID")
+    session_number: int = Field(..., description="Session number within activity")
+    activity_title: str = Field(..., description="Activity title for display")
+    
+    # Shift state
+    is_on_shift: bool = Field(..., description="Whether currently on shift")
+    shift_started_at: Optional[datetime] = Field(None, description="When current shift started")
+    shift_duration_minutes: Optional[float] = Field(None, description="How long shift has been active")
+    
+    # Stats
+    total_scans: int = Field(..., description="Total scans this shift")
+    scans_last_minute: int = Field(..., description="Scans in the last 60 seconds")
+    
+    # Active windows info
+    active_window_count: int = Field(..., description="Number of currently active windows")
 
 
 class RemoveVolunteerResponse(BaseModel):
@@ -160,3 +196,23 @@ class SessionVolunteerStatsResponse(BaseModel):
     activity_title: str = Field(..., description="Activity title")
     total_volunteer_scans: int = Field(..., description="Total scans by all volunteers")
     volunteers: list[VolunteerStatsResponse] = Field(..., description="Per-volunteer stats")
+
+
+# ==================== Activity-wide Volunteer Summary ====================
+
+class SessionVolunteerSummary(BaseModel):
+    """Summary of volunteer activity for a single session."""
+    
+    session_id: int = Field(..., description="Session ID")
+    session_number: int = Field(..., description="Session number")
+    volunteer_count: int = Field(..., description="Number of volunteers assigned")
+    total_scans: int = Field(..., description="Total scans in this session")
+
+
+class ActivityVolunteerSummaryResponse(BaseModel):
+    """Activity-wide volunteer summary across all sessions."""
+    
+    activity_id: int = Field(..., description="Activity ID")
+    activity_title: str = Field(..., description="Activity title")
+    sessions: list[SessionVolunteerSummary] = Field(..., description="Per-session summaries")
+    total_volunteer_scans: int = Field(..., description="Total scans across all sessions")

@@ -21,6 +21,7 @@ from app.models import (
     VolunteerScanLog,
     AttendanceWindow,
     ActivitySession,
+    Activity,
     Student,
 )
 from app.schemas.volunteer import (
@@ -35,6 +36,10 @@ from app.schemas.volunteer import (
     VolunteerScansListResponse,
     VolunteerScanResponse,
     RemoveVolunteerResponse,
+    VolunteerStatsResponse,
+    SessionVolunteerStatsResponse,
+    SessionVolunteerSummary,
+    ActivityVolunteerSummaryResponse,
 )
 from app.utils.volunteer_token import generate_secret_key, validate_token
 
@@ -394,19 +399,28 @@ class VolunteerService:
         session_id: int,
         student_id: int,
         since: Optional[datetime] = None,
+        limit: int = 50,
     ) -> VolunteerScansListResponse:
         """
-        Get scans performed by a volunteer.
+        Get scans performed by a volunteer during current shift.
+        
+        Optimized for polling:
+        - Returns only scans from current shift
+        - Use `since` param to get only new scans since last poll
+        - Response includes `server_time` to use as next `since` value
         
         Args:
             session: Database session
             session_id: Activity session ID
             student_id: Volunteer's student ID
-            since: Optional timestamp to filter scans after
+            since: Only return scans after this timestamp (for polling)
+            limit: Maximum scans to return (default 50)
             
         Returns:
-            VolunteerScansListResponse with scan list
+            VolunteerScansListResponse with scans and polling metadata
         """
+        now = datetime.now(timezone.utc)
+        
         # Get volunteer assignment
         vol_stmt = select(SessionVolunteer).where(
             SessionVolunteer.session_id == session_id,
@@ -420,6 +434,25 @@ class VolunteerService:
 
         assert volunteer.id is not None
 
+        # If not on shift, return empty with server_time
+        if not volunteer.is_on_shift or not volunteer.shift_started_at:
+            return VolunteerScansListResponse(
+                scans=[],
+                total_count=0,
+                has_more=False,
+                server_time=now,
+            )
+
+        # Base filter: scans from this shift only
+        base_filters = [
+            VolunteerScanLog.session_volunteer_id == volunteer.id,
+            VolunteerScanLog.scanned_at >= volunteer.shift_started_at,
+        ]
+
+        # Add since filter for polling
+        if since:
+            base_filters.append(VolunteerScanLog.scanned_at > since)
+
         # Build query for scan logs
         scan_stmt = (
             select(VolunteerScanLog)
@@ -427,15 +460,18 @@ class VolunteerService:
                 selectinload(VolunteerScanLog.scanned_student).selectinload(Student.user),
                 selectinload(VolunteerScanLog.window),
             )
-            .where(VolunteerScanLog.session_volunteer_id == volunteer.id)
+            .where(*base_filters)
             .order_by(VolunteerScanLog.scanned_at.desc())
+            .limit(limit + 1)  # +1 to detect has_more
         )
-
-        if since:
-            scan_stmt = scan_stmt.where(VolunteerScanLog.scanned_at > since)
 
         scan_result = await session.exec(scan_stmt)
         scans = list(scan_result.all())
+
+        # Check if there are more results
+        has_more = len(scans) > limit
+        if has_more:
+            scans = scans[:limit]
 
         # Build response
         scan_responses = [
@@ -448,9 +484,10 @@ class VolunteerService:
             for log in scans
         ]
 
-        # Get total count (ignoring since filter)
+        # Get total count for this shift
         total_stmt = select(func.count(VolunteerScanLog.id)).where(
-            VolunteerScanLog.session_volunteer_id == volunteer.id
+            VolunteerScanLog.session_volunteer_id == volunteer.id,
+            VolunteerScanLog.scanned_at >= volunteer.shift_started_at,
         )
         total_result = await session.exec(total_stmt)
         total_count = total_result.first() or 0
@@ -458,6 +495,109 @@ class VolunteerService:
         return VolunteerScansListResponse(
             scans=scan_responses,
             total_count=total_count,
+            has_more=has_more,
+            server_time=now,
+        )
+
+    # ==================== Shift Status (Phase 2: Live Feedback) ====================
+
+    @staticmethod
+    async def get_shift_status(
+        session: AsyncSession,
+        session_id: int,
+        student_id: int,
+    ) -> "VolunteerShiftStatusResponse":
+        """
+        Get current shift status and statistics for a volunteer.
+        
+        Returns comprehensive shift info for UI display:
+        - Shift state (on/off, duration)
+        - Scan statistics (total, last minute)
+        - Active window count
+        
+        Args:
+            session: Database session
+            session_id: Activity session ID
+            student_id: Volunteer's student ID
+            
+        Returns:
+            VolunteerShiftStatusResponse with shift status
+            
+        Raises:
+            NotFoundError: If volunteer assignment not found
+        """
+        from datetime import timedelta
+        from app.schemas.volunteer import VolunteerShiftStatusResponse
+        
+        now = datetime.now(timezone.utc)
+        
+        # Get volunteer with session and activity info
+        vol_stmt = (
+            select(SessionVolunteer)
+            .options(
+                selectinload(SessionVolunteer.session)
+                .selectinload(ActivitySession.activity),
+                selectinload(SessionVolunteer.session)
+                .selectinload(ActivitySession.attendance_windows),
+            )
+            .where(
+                SessionVolunteer.session_id == session_id,
+                SessionVolunteer.student_id == student_id,
+            )
+        )
+        vol_result = await session.exec(vol_stmt)
+        volunteer = vol_result.first()
+
+        if not volunteer:
+            raise NotFoundError("Volunteer assignment not found")
+
+        assert volunteer.id is not None
+
+        # Calculate shift duration
+        shift_duration_minutes = None
+        if volunteer.shift_started_at:
+            delta = now - volunteer.shift_started_at
+            shift_duration_minutes = round(delta.total_seconds() / 60, 1)
+
+        # Get scan statistics
+        total_scans = 0
+        scans_last_minute = 0
+
+        if volunteer.shift_started_at:
+            # Total scans this shift
+            total_stmt = select(func.count(VolunteerScanLog.id)).where(
+                VolunteerScanLog.session_volunteer_id == volunteer.id,
+                VolunteerScanLog.scanned_at >= volunteer.shift_started_at,
+            )
+            total_result = await session.exec(total_stmt)
+            total_scans = total_result.first() or 0
+
+            # Scans in last minute
+            one_minute_ago = now - timedelta(minutes=1)
+            recent_stmt = select(func.count(VolunteerScanLog.id)).where(
+                VolunteerScanLog.session_volunteer_id == volunteer.id,
+                VolunteerScanLog.scanned_at >= one_minute_ago,
+            )
+            recent_result = await session.exec(recent_stmt)
+            scans_last_minute = recent_result.first() or 0
+
+        # Count active windows
+        active_window_count = sum(
+            1 for w in volunteer.session.attendance_windows
+            if w.is_active
+        )
+
+        return VolunteerShiftStatusResponse(
+            volunteer_id=volunteer.id,
+            session_id=session_id,
+            session_number=volunteer.session.session_number,
+            activity_title=volunteer.session.activity.title,
+            is_on_shift=volunteer.is_on_shift,
+            shift_started_at=volunteer.shift_started_at,
+            shift_duration_minutes=shift_duration_minutes,
+            total_scans=total_scans,
+            scans_last_minute=scans_last_minute,
+            active_window_count=active_window_count,
         )
 
     # ==================== Token Validation ====================
@@ -517,3 +657,227 @@ class VolunteerService:
             raise ValidationError("Invalid or expired QR code. Please try again.")
 
         return volunteer
+
+    # ==================== Phase 3: Analytics ====================
+
+    @staticmethod
+    async def get_session_volunteer_stats(
+        session: AsyncSession,
+        session_id: int,
+    ) -> SessionVolunteerStatsResponse:
+        """
+        Get volunteer performance statistics for a session.
+        
+        Returns per-volunteer stats including:
+        - Scan counts
+        - First/last scan timestamps
+        - Windows worked
+        
+        Args:
+            session: Database session
+            session_id: Activity session ID
+            
+        Returns:
+            SessionVolunteerStatsResponse with per-volunteer stats
+            
+        Raises:
+            NotFoundError: If session not found
+        """
+        # Get session with activity info
+        session_stmt = (
+            select(ActivitySession)
+            .options(selectinload(ActivitySession.activity))
+            .where(ActivitySession.id == session_id)
+        )
+        session_result = await session.exec(session_stmt)
+        activity_session = session_result.first()
+        
+        if not activity_session:
+            raise NotFoundError("Session not found")
+
+        # Get all volunteers for this session with student info
+        vol_stmt = (
+            select(SessionVolunteer)
+            .options(selectinload(SessionVolunteer.student).selectinload(Student.user))
+            .where(SessionVolunteer.session_id == session_id)
+            .order_by(SessionVolunteer.created_at)
+        )
+        vol_result = await session.exec(vol_stmt)
+        volunteers = list(vol_result.all())
+
+        if not volunteers:
+            return SessionVolunteerStatsResponse(
+                session_id=session_id,
+                session_number=activity_session.session_number,
+                activity_title=activity_session.activity.title,
+                total_volunteer_scans=0,
+                volunteers=[],
+            )
+
+        vol_ids = [v.id for v in volunteers]
+
+        # Get aggregate stats per volunteer: count, min/max timestamps
+        stats_stmt = (
+            select(
+                VolunteerScanLog.session_volunteer_id,
+                func.count(VolunteerScanLog.id).label("scan_count"),
+                func.min(VolunteerScanLog.scanned_at).label("first_scan"),
+                func.max(VolunteerScanLog.scanned_at).label("last_scan"),
+            )
+            .where(VolunteerScanLog.session_volunteer_id.in_(vol_ids))
+            .group_by(VolunteerScanLog.session_volunteer_id)
+        )
+        stats_result = await session.exec(stats_stmt)
+        stats_map = {
+            row[0]: {
+                "count": row[1],
+                "first_scan": row[2],
+                "last_scan": row[3],
+            }
+            for row in stats_result.all()
+        }
+
+        # Get distinct windows per volunteer
+        windows_stmt = (
+            select(
+                VolunteerScanLog.session_volunteer_id,
+                AttendanceWindow.window_number,
+            )
+            .join(AttendanceWindow, VolunteerScanLog.window_id == AttendanceWindow.id)
+            .where(VolunteerScanLog.session_volunteer_id.in_(vol_ids))
+            .distinct()
+        )
+        windows_result = await session.exec(windows_stmt)
+        windows_map: dict[int, list[int]] = {}
+        for row in windows_result.all():
+            vol_id = row[0]
+            window_num = row[1]
+            if vol_id not in windows_map:
+                windows_map[vol_id] = []
+            windows_map[vol_id].append(window_num)
+
+        # Build per-volunteer stats
+        volunteer_stats = []
+        total_scans = 0
+
+        for vol in volunteers:
+            assert vol.id is not None
+            vol_stat = stats_map.get(vol.id, {"count": 0, "first_scan": None, "last_scan": None})
+            scan_count = vol_stat["count"]
+            total_scans += scan_count
+
+            volunteer_stats.append(
+                VolunteerStatsResponse(
+                    student_id=vol.student_id,
+                    name=vol.student.user.name,
+                    scans_count=scan_count,
+                    first_scan_at=vol_stat["first_scan"],
+                    last_scan_at=vol_stat["last_scan"],
+                    windows_worked=sorted(windows_map.get(vol.id, [])),
+                )
+            )
+
+        return SessionVolunteerStatsResponse(
+            session_id=session_id,
+            session_number=activity_session.session_number,
+            activity_title=activity_session.activity.title,
+            total_volunteer_scans=total_scans,
+            volunteers=volunteer_stats,
+        )
+
+    @staticmethod
+    async def get_activity_volunteer_summary(
+        session: AsyncSession,
+        activity_id: int,
+    ) -> ActivityVolunteerSummaryResponse:
+        """
+        Get activity-wide volunteer summary across all sessions.
+        
+        Returns per-session summaries with:
+        - Volunteer count
+        - Total scans per session
+        - Aggregated total across all sessions
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            
+        Returns:
+            ActivityVolunteerSummaryResponse with per-session summaries
+            
+        Raises:
+            NotFoundError: If activity not found
+        """
+        # Get activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError("Activity not found")
+
+        # Get all sessions for this activity
+        sessions_stmt = (
+            select(ActivitySession)
+            .where(ActivitySession.activity_id == activity_id)
+            .order_by(ActivitySession.session_number)
+        )
+        sessions_result = await session.exec(sessions_stmt)
+        activity_sessions = list(sessions_result.all())
+
+        if not activity_sessions:
+            return ActivityVolunteerSummaryResponse(
+                activity_id=activity_id,
+                activity_title=activity.title,
+                sessions=[],
+                total_volunteer_scans=0,
+            )
+
+        session_ids = [s.id for s in activity_sessions]
+
+        # Get volunteer counts per session
+        vol_counts_stmt = (
+            select(
+                SessionVolunteer.session_id,
+                func.count(SessionVolunteer.id).label("vol_count"),
+            )
+            .where(SessionVolunteer.session_id.in_(session_ids))
+            .group_by(SessionVolunteer.session_id)
+        )
+        vol_counts_result = await session.exec(vol_counts_stmt)
+        vol_counts_map = {row[0]: row[1] for row in vol_counts_result.all()}
+
+        # Get scan counts per session (via volunteer scan logs)
+        scan_counts_stmt = (
+            select(
+                SessionVolunteer.session_id,
+                func.count(VolunteerScanLog.id).label("scan_count"),
+            )
+            .join(VolunteerScanLog, VolunteerScanLog.session_volunteer_id == SessionVolunteer.id)
+            .where(SessionVolunteer.session_id.in_(session_ids))
+            .group_by(SessionVolunteer.session_id)
+        )
+        scan_counts_result = await session.exec(scan_counts_stmt)
+        scan_counts_map = {row[0]: row[1] for row in scan_counts_result.all()}
+
+        # Build per-session summaries
+        session_summaries = []
+        total_scans = 0
+
+        for activity_session in activity_sessions:
+            assert activity_session.id is not None
+            scan_count = scan_counts_map.get(activity_session.id, 0)
+            total_scans += scan_count
+
+            session_summaries.append(
+                SessionVolunteerSummary(
+                    session_id=activity_session.id,
+                    session_number=activity_session.session_number,
+                    volunteer_count=vol_counts_map.get(activity_session.id, 0),
+                    total_scans=scan_count,
+                )
+            )
+
+        return ActivityVolunteerSummaryResponse(
+            activity_id=activity_id,
+            activity_title=activity.title,
+            sessions=session_summaries,
+            total_volunteer_scans=total_scans,
+        )

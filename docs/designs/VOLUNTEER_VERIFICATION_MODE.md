@@ -738,20 +738,20 @@ President can access after event:
 
 ## 🚦 Implementation Phases
 
-### Phase 1: Core Volunteer Mode
-- [ ] Database migrations (session_volunteers, attendance_checks updates)
-- [ ] President: Assign/remove volunteers endpoints
-- [ ] Volunteer: Start/end shift endpoints
-- [ ] Frontend: QR generation with HMAC
-- [ ] Backend: Token validation
-- [ ] Student: Scan volunteer QR and mark attendance
+### Phase 1: Core Volunteer Mode ✅
+- [x] Database migrations (session_volunteers, attendance_checks updates)
+- [x] President: Assign/remove volunteers endpoints
+- [x] Volunteer: Start/end shift endpoints
+- [x] Frontend: QR generation with HMAC
+- [x] Backend: Token validation
+- [x] Student: Scan volunteer QR and mark attendance
 
-### Phase 2: Live Feedback
-- [ ] Volunteer: See recent scans (polling)
-- [ ] Shift status indicators
+### Phase 2: Live Feedback ✅
+- [x] Volunteer: See recent scans (polling with `server_time` for efficient 3s polling)
+- [x] Shift status indicators (`GET /{session_id}/volunteer/status`)
 
 ### Phase 3: Analytics
-- [ ] Volunteer scan logs table
+- [x] Volunteer scan logs table (implemented in Phase 1)
 - [ ] President: Volunteer stats endpoint
 - [ ] Post-event report generation
 - [ ] Export to CSV
