@@ -23,6 +23,7 @@ from app.models import (
     ActivitySession,
     Activity,
     Student,
+    User,
 )
 from app.schemas.volunteer import (
     AssignVolunteersResponse,
@@ -40,6 +41,8 @@ from app.schemas.volunteer import (
     SessionVolunteerStatsResponse,
     SessionVolunteerSummary,
     ActivityVolunteerSummaryResponse,
+    StudentSearchResult,
+    StudentSearchResponse,
 )
 from app.utils.volunteer_token import generate_secret_key, validate_token
 
@@ -114,6 +117,7 @@ class VolunteerService:
             volunteers.append((volunteer, student))
 
         await session.flush()
+        await session.commit()
 
         # Build response
         volunteer_responses = []
@@ -243,6 +247,7 @@ class VolunteerService:
             raise NotFoundError("Volunteer assignment not found")
 
         await session.delete(volunteer)
+        await session.commit()
         return RemoveVolunteerResponse(message="Volunteer removed")
 
     # ==================== Volunteer Operations ====================
@@ -315,6 +320,7 @@ class VolunteerService:
 
         session.add(volunteer)
         await session.flush()
+        await session.commit()
 
         # Get active windows
         active_windows = [
@@ -397,6 +403,7 @@ class VolunteerService:
         volunteer.updated_at = now
 
         session.add(volunteer)
+        await session.commit()
 
         return EndShiftResponse(
             message="Shift ended",
@@ -913,4 +920,59 @@ class VolunteerService:
             activity_title=activity.title,
             sessions=session_summaries,
             total_volunteer_scans=total_scans,
+        )
+
+    # ==================== Student Search ====================
+
+    @staticmethod
+    async def search_students(
+        session: AsyncSession,
+        query: str,
+        limit: int = 20,
+    ) -> StudentSearchResponse:
+        """
+        Search students by name or university student ID.
+        
+        Args:
+            session: Database session
+            query: Search query (name or student ID)
+            limit: Maximum results to return
+            
+        Returns:
+            StudentSearchResponse with matching students
+        """
+        search_pattern = f"%{query}%"
+        
+        stmt = (
+            select(Student)
+            .options(selectinload(Student.user))
+            .join(User, Student.user_id == User.id)
+            .where(
+                (User.name.ilike(search_pattern)) |
+                (Student.student_id.ilike(search_pattern))
+            )
+            .order_by(User.name)
+            .limit(limit)
+        )
+        
+        result = await session.exec(stmt)
+        students = list(result.all())
+        
+        results = []
+        for student in students:
+            assert student.id is not None
+            results.append(
+                StudentSearchResult(
+                    student_id=student.id,
+                    university_id=student.student_id,
+                    name=student.user.name,
+                    department=student.department.value,
+                    year=student.year,
+                )
+            )
+        
+        return StudentSearchResponse(
+            query=query,
+            results=results,
+            total=len(results),
         )

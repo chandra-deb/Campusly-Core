@@ -251,3 +251,25 @@ class ActivityVolunteerSummaryResponse(BaseModel):
     activity_title: str = Field(..., description="Activity title")
     sessions: list[SessionVolunteerSummary] = Field(..., description="Per-session summaries")
     total_volunteer_scans: int = Field(..., description="Total scans across all sessions")
+
+
+# ==================== Student Search Schemas ====================
+
+class StudentSearchResult(BaseModel):
+    """A student result from search."""
+    
+    student_id: int = Field(..., description="Student table ID (use this for volunteer assignment)")
+    university_id: str = Field(..., description="University student ID (e.g., STU-2023-0042)")
+    name: str = Field(..., description="Student's full name")
+    department: str = Field(..., description="Department name")
+    year: int = Field(..., description="Current year")
+    
+    model_config = {"from_attributes": True}
+
+
+class StudentSearchResponse(BaseModel):
+    """Response for student search."""
+    
+    query: str = Field(..., description="The search query used")
+    results: list[StudentSearchResult] = Field(..., description="Matching students")
+    total: int = Field(..., description="Total number of results")

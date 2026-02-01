@@ -30,12 +30,42 @@ from app.schemas.volunteer import (
     ActivityVolunteerSummaryResponse,
     TimeSyncInfo,
     TimeSyncCheckRequest,
+    StudentSearchResponse,
 )
 from app.services.volunteer_service import VolunteerService
 from app.utils.volunteer_token import check_time_sync
 
 
 router = APIRouter(prefix="/sessions", tags=["Volunteers"])
+
+# Separate router for student search (not under /sessions prefix)
+student_search_router = APIRouter(tags=["Volunteers"])
+
+
+# ==================== Student Search (for volunteer assignment) ====================
+
+@student_search_router.get(
+    "/students/search",
+    response_model=StudentSearchResponse,
+    summary="Search students for volunteer assignment",
+)
+async def search_students(
+    q: Annotated[str, Query(min_length=2, description="Search query (name or student ID)")],
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+):
+    """
+    Search students by name or university student ID.
+    
+    **Presidents use this** to find students when assigning volunteers.
+    Requires at least 2 characters to search.
+    """
+    return await VolunteerService.search_students(
+        session=db,
+        query=q,
+        limit=limit,
+    )
 
 
 # ==================== President Endpoints ====================
