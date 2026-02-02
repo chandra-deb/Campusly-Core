@@ -120,10 +120,19 @@ class TimeSyncCheckRequest(BaseModel):
 
 
 class StartShiftResponse(BaseModel):
-    """Response when volunteer starts their shift."""
+    """Response when volunteer starts their shift.
     
-    volunteer_id: int = Field(..., description="SessionVolunteer record ID")
-    student_id: int = Field(..., description="Volunteer's student ID")
+    IMPORTANT FOR QR GENERATION:
+    - Use `student_id` (NOT assignment_id) as the 'v' field in QR data
+    - The HMAC token must be generated using: payload = f"{student_id}:{window_id}:{interval}"
+    - The `assignment_id` is only for internal tracking, NOT for QR codes
+    """
+    
+    assignment_id: int = Field(..., description="SessionVolunteer record ID (internal use only, NOT for QR)")
+    student_id: int = Field(
+        ..., 
+        description="Volunteer's student ID - USE THIS for QR 'v' field and token generation"
+    )
     secret_key: str = Field(..., description="64-char secret key for HMAC token generation")
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number")
@@ -136,6 +145,12 @@ class StartShiftResponse(BaseModel):
         None, 
         description="Warning if device changed from previous shift (security alert)"
     )
+    
+    # Keep deprecated field for backward compatibility
+    @property
+    def volunteer_id(self) -> int:
+        """DEPRECATED: Use assignment_id instead. This was confusingly named."""
+        return self.assignment_id
 
 
 class ShiftStatsInfo(BaseModel):

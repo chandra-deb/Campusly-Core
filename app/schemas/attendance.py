@@ -209,7 +209,7 @@ class AttendanceMarkRequest(BaseModel):
     )
     volunteer_id: Optional[int] = Field(
         default=None, 
-        description="Volunteer's student ID (required for volunteer mode)"
+        description="Volunteer's STUDENT ID from QR 'v' field (NOT the SessionVolunteer.id!)"
     )
     
     @model_validator(mode='after')

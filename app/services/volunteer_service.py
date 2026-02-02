@@ -336,7 +336,7 @@ class VolunteerService:
 
         assert volunteer.id is not None
         return StartShiftResponse(
-            volunteer_id=volunteer.id,
+            assignment_id=volunteer.id,
             student_id=student_id,
             secret_key=secret_key,
             session_id=session_id,
@@ -664,7 +664,11 @@ class VolunteerService:
                 "Volunteer not found for this session",
                 details={
                     "error_code": "VOLUNTEER_NOT_FOUND",
-                    "hint": "The volunteer may have been removed or the QR code is for a different session."
+                    "hint": "The volunteer may have been removed, the QR code is for a different session, "
+                           "or the QR is using the wrong ID. Make sure the QR 'v' field contains the "
+                           "volunteer's STUDENT ID (from StartShiftResponse.student_id), not the assignment_id.",
+                    "received_volunteer_id": volunteer_id,
+                    "window_session_id": window.session_id,
                 }
             )
 
