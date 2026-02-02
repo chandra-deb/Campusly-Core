@@ -5,7 +5,7 @@ This module implements TOTP-style token generation for volunteer verification mo
 Volunteers display QR codes with rotating tokens; students scan to mark attendance.
 
 Design Notes:
-- Fixed 10-second rotation interval (not configurable)
+- Fixed 20-second rotation interval (not configurable, increased for testing)
 - Uses HMAC-SHA256 for token generation
 - Grace period of ±1 interval for clock drift tolerance
 - Tokens are 16 characters (first 16 hex chars of HMAC digest)
@@ -18,7 +18,8 @@ import time
 from typing import Optional
 
 # Fixed rotation interval - not configurable per design doc
-ROTATION_INTERVAL_SECONDS = 10
+# Set to 20 seconds for testing (production: 10 seconds)
+ROTATION_INTERVAL_SECONDS = 20
 
 # Accept previous interval for grace period (handles clock drift)
 GRACE_INTERVALS = 1

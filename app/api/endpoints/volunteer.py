@@ -339,7 +339,7 @@ async def check_time_synchronization(
     Check if your device clock is synchronized with the server.
     
     **Why this matters:**
-    Volunteer QR codes rotate every 10 seconds. If your device clock is off,
+    Volunteer QR codes rotate every 20 seconds. If your device clock is off,
     the QR codes you generate may be rejected when students scan them.
     
     **Recommended usage:**
