@@ -54,7 +54,8 @@ Create a new QR code attendance window for a session. Can be created as "live" (
 ```json
 {
   "is_live": true,
-  "duration_minutes": 10
+  "duration_minutes": 10,
+  "attendance_mode": "STATIC_QR"
 }
 ```
 
@@ -63,7 +64,17 @@ Create a new QR code attendance window for a session. Can be created as "live" (
 {
   "is_live": false,
   "opens_at": "2025-01-20T09:00:00Z",
-  "closes_at": "2025-01-20T09:15:00Z"
+  "closes_at": "2025-01-20T09:15:00Z",
+  "attendance_mode": "STATIC_QR"
+}
+```
+
+**For Volunteer Mode Window:**
+```json
+{
+  "is_live": true,
+  "duration_minutes": 30,
+  "attendance_mode": "VOLUNTEER"
 }
 ```
 
@@ -74,6 +85,7 @@ Create a new QR code attendance window for a session. Can be created as "live" (
 | duration_minutes | int | If is_live | Duration in minutes (1-60) |
 | opens_at | datetime | If not is_live | Scheduled open time (ISO 8601) |
 | closes_at | datetime | If not is_live | Scheduled close time (ISO 8601) |
+| attendance_mode | string | No | `STATIC_QR` (default) or `VOLUNTEER` |
 
 **Response:** `201 Created`
 ```json
@@ -85,6 +97,7 @@ Create a new QR code attendance window for a session. Can be created as "live" (
   "opens_at": "2025-01-20T09:00:00Z",
   "closes_at": "2025-01-20T09:10:00Z",
   "is_active": true,
+  "attendance_mode": "STATIC_QR",
   "created_at": "2025-01-20T09:00:00Z"
 }
 ```
@@ -137,6 +150,7 @@ Get all attendance windows for a session, ordered by window number.
     "opens_at": "2025-01-20T09:00:00Z",
     "closes_at": "2025-01-20T09:10:00Z",
     "is_active": true,
+    "attendance_mode": "STATIC_QR",
     "created_at": "2025-01-20T09:00:00Z"
   },
   {
@@ -147,6 +161,7 @@ Get all attendance windows for a session, ordered by window number.
     "opens_at": "2025-01-20T10:30:00Z",
     "closes_at": "2025-01-20T10:40:00Z",
     "is_active": true,
+    "attendance_mode": "VOLUNTEER",
     "created_at": "2025-01-20T10:30:00Z"
   }
 ]
@@ -171,6 +186,7 @@ Get details of a specific attendance window, including QR token for display.
   "opens_at": "2025-01-20T09:00:00Z",
   "closes_at": "2025-01-20T09:10:00Z",
   "is_active": true,
+  "attendance_mode": "STATIC_QR",
   "created_at": "2025-01-20T09:00:00Z"
 }
 ```
@@ -439,6 +455,8 @@ Widget buildProgressCard(SessionAttendanceDetail session) {
 
 ### AttendanceWindow
 ```dart
+enum AttendanceMode { staticQr, volunteer }
+
 class AttendanceWindow {
   final int id;
   final int sessionId;
@@ -447,6 +465,7 @@ class AttendanceWindow {
   final DateTime opensAt;
   final DateTime closesAt;
   final bool isActive;
+  final AttendanceMode attendanceMode;
   final DateTime createdAt;
   
   AttendanceWindow({
@@ -457,6 +476,7 @@ class AttendanceWindow {
     required this.opensAt,
     required this.closesAt,
     required this.isActive,
+    required this.attendanceMode,
     required this.createdAt,
   });
   
@@ -469,9 +489,15 @@ class AttendanceWindow {
       opensAt: DateTime.parse(json['opens_at']),
       closesAt: DateTime.parse(json['closes_at']),
       isActive: json['is_active'],
+      attendanceMode: json['attendance_mode'] == 'VOLUNTEER' 
+          ? AttendanceMode.volunteer 
+          : AttendanceMode.staticQr,
       createdAt: DateTime.parse(json['created_at']),
     );
   }
+  
+  /// Returns true if this window uses volunteer verification
+  bool get isVolunteerMode => attendanceMode == AttendanceMode.volunteer;
 }
 ```
 

@@ -12,11 +12,13 @@ Design Notes:
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
-from sqlalchemy import DateTime
+from sqlalchemy import DateTime, Integer, ForeignKey
+from app.models.enums import VerificationMode
 
 if TYPE_CHECKING:
     from app.models.student import Student
     from app.models.attendance_window import AttendanceWindow
+    from app.models.volunteer_scan_log import VolunteerScanLog
 
 
 class AttendanceCheck(SQLModel, table=True):
@@ -50,8 +52,12 @@ class AttendanceCheck(SQLModel, table=True):
     
     # Foreign Keys (as per ddesign_FINAL.md)
     window_id: int = Field(
-        foreign_key="attendance_windows.id",
-        index=True,
+        sa_column=Column(
+            Integer,
+            ForeignKey("attendance_windows.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        ),
         description="Which attendance window this check belongs to"
     )
     
@@ -79,9 +85,32 @@ class AttendanceCheck(SQLModel, table=True):
         description="Can be set to False if fraud is detected or check needs to be invalidated"
     )
     
+    # Volunteer Verification Fields
+    verified_by_student_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("students.id", ondelete="SET NULL"),
+            nullable=True,
+            index=True
+        ),
+        description="If volunteer-verified, the student ID of the volunteer"
+    )
+    verification_mode: VerificationMode = Field(
+        default=VerificationMode.SELF_SCAN,
+        description="How this attendance was verified: SELF_SCAN or VOLUNTEER_VERIFIED"
+    )
+    
     # Relationships
-    student: "Student" = Relationship(back_populates="attendance_checks")
+    student: "Student" = Relationship(
+        back_populates="attendance_checks",
+        sa_relationship_kwargs={"foreign_keys": "[AttendanceCheck.student_id]"}
+    )
     window: "AttendanceWindow" = Relationship(back_populates="attendance_checks")
+    verified_by: Optional["Student"] = Relationship(
+        sa_relationship_kwargs={"foreign_keys": "[AttendanceCheck.verified_by_student_id]"}
+    )
+    volunteer_scan_log: Optional["VolunteerScanLog"] = Relationship(back_populates="attendance_check")
     
     def __repr__(self) -> str:
         return f"<AttendanceCheck(id={self.id}, student={self.student_id}, window={self.window_id}, valid={self.is_valid})>"

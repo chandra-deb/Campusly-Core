@@ -22,6 +22,8 @@ from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistratio
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
+from app.services.attendance_service import AttendanceService
+from app.services.member_invite_service import MemberInviteService
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
@@ -48,6 +50,12 @@ from app.schemas.registration import (
     CancelRegistrationResponse,
     # Public participant view
     ActivityParticipantsResponse,
+)
+from app.schemas.attendance import ActivityStampEligibilityResponse
+from app.schemas.member_invite import (
+    MemberInviteResponse,
+    MemberInviteInfoResponse,
+    MemberInviteRevokeResponse,
 )
 from app.exceptions import ConflictError, ValidationError, NotFoundError
 
@@ -300,6 +308,15 @@ async def get_activity_for_student(
                 can_register = activity_state == ActivityRegistrationState.REGISTRATION_OPEN
                 can_join_waitlist = activity_state == ActivityRegistrationState.CAPACITY_FULL
                 
+                # Priority activity fields
+                priority_departments = activity_data.get("priority_departments", [])
+                is_priority_activity = len(priority_departments) > 0
+                final_position_at = (
+                    datetime.fromisoformat(reg_close_str) 
+                    if is_priority_activity and reg_close_str 
+                    else None
+                )
+                
                 status_response = StudentRegistrationStatusResponse(
                     user_state=UserRegistrationState.NOT_REGISTERED,
                     activity_state=activity_state,
@@ -311,7 +328,10 @@ async def get_activity_for_student(
                     ),
                     deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
                     is_pending=False,
-                    waitlist_position=None
+                    waitlist_position=None,
+                    is_priority_activity=is_priority_activity,
+                    is_student_priority=False,  # Will be determined at registration time
+                    final_position_at=final_position_at
                 )
                 
                 # Build final response from cached data
@@ -407,7 +427,13 @@ async def get_activity_for_student(
 async def register_for_activity(
     activity_id: int,
     student_id: Annotated[int, Depends(get_current_student_id_from_token)],
-    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    invite: Optional[str] = Query(
+        None, 
+        description="Optional member invite token for priority registration. "
+                    "Only org members can use this link."
+    )
 ):
     """
     Register for an activity using high-concurrency atomic logic.
@@ -420,12 +446,22 @@ async def register_for_activity(
     3. **Atomic Logic (2ms):** Lua script handles capacity, idempotency, and status.
     4. **Persistence:** Pushed to Redis Stream for background worker.
     
-    **Zero-DB Guarantee:** This endpoint does NOT query the database.
+    **Member Invite Link** (Optional):
+    - If `invite` query parameter is provided, validates that:
+      - The token matches the activity's current invite token
+      - The student is an active member of the organizing group
+    - Valid invite usage grants priority during position finalization
+    - Non-members attempting to use the invite link will be blocked
+    
+    **Note**: When using invite link, a DB query is required for membership validation.
+    Normal registration (no invite) maintains the zero-DB guarantee.
     """
     return await RegistrationService.register_atomic(
         redis_client=redis_client,
         activity_id=activity_id,
-        student_id=student_id
+        student_id=student_id,
+        session=session,
+        invite_token=invite
     )
 
 
@@ -559,10 +595,11 @@ async def get_activity_participants(
     
     Use case: Students want to see "who's attending" before deciding to register.
     """
-    return await RegistrationService.get_activity_participants(
+    participants = await RegistrationService.get_activity_participants(
         session=session,
         activity_id=activity_id
     )
+    return participants
 
 
 # =============================================================================
@@ -603,4 +640,143 @@ async def cancel_student_registration(
         student_id=student_id,
         cancelled_by_user_id=current_user.id,
         reason=request.reason
+    )
+
+
+# =============================================================================
+# Stamp Eligibility Endpoints (President/Admin)
+# =============================================================================
+
+@router.get(
+    "/{activity_id}/stamp-eligibility",
+    response_model=ActivityStampEligibilityResponse,
+    summary="Get stamp eligibility overview for all students"
+)
+async def get_activity_stamp_eligibility(
+    activity_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get comprehensive stamp eligibility data for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Returns**:
+    - All stamp rules configured
+    - Per-student eligibility evaluation (which rules each student meets)
+    - Deduplication: students get max 1 general stamp (first created eligible rule)
+      + per-session stamps (one per session attended)
+    - Summary statistics (issued/pending counts)
+    
+    **Use Case**:
+    Presidents review this page to:
+    - See who is eligible for stamps
+    - Bulk-issue pending stamps
+    - Verify attendance before issuing
+    """
+    # Verify permission (will raise if not authorized)
+    await verifier.verify_modification_permission(activity_id)
+    
+    return await AttendanceService.get_activity_stamp_eligibility(
+        session=session,
+        activity_id=activity_id
+    )
+
+
+# =============================================================================
+# Member Invite Link Endpoints (President/Admin)
+# =============================================================================
+
+@router.post(
+    "/{activity_id}/member-invite",
+    response_model=MemberInviteResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate member invite link"
+)
+async def generate_member_invite(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Generate or regenerate a secret invite link for organization members.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Business Rules**:
+    - Activity must be in PUBLISHED status
+    - Registration must still be open
+    - Generating a new link invalidates any previous link
+    
+    **Use Case**:
+    Presidents share this link with their organization members.
+    When members use the link to register, they receive a +1000 priority boost,
+    effectively placing them ahead of non-members in the registration queue.
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    
+    return await MemberInviteService.generate_invite_token(
+        session=session,
+        activity=activity
+    )
+
+
+@router.get(
+    "/{activity_id}/member-invite",
+    response_model=MemberInviteInfoResponse,
+    summary="Get member invite link info"
+)
+async def get_member_invite_info(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get current invite link information for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Returns**:
+    - Whether an invite link exists
+    - The invite token and URL (if exists)
+    - When the link was created
+    - How many registrations have used this link
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    
+    return await MemberInviteService.get_invite_info(
+        session=session,
+        activity=activity
+    )
+
+
+@router.delete(
+    "/{activity_id}/member-invite",
+    response_model=MemberInviteRevokeResponse,
+    summary="Revoke member invite link"
+)
+async def revoke_member_invite(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Revoke the current invite link for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    **Effect**:
+    - Any existing invite link becomes invalid immediately
+    - Organization members can no longer use the link for priority registration
+    - A new link can be generated anytime
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    
+    return await MemberInviteService.revoke_invite(
+        session=session,
+        activity=activity
     )

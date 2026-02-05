@@ -58,6 +58,22 @@ from app.exceptions import (
 )
 
 
+def is_student_priority(student_department: str, priority_departments: list[str]) -> bool:
+    """
+    Check if a student's department is in the priority list.
+    
+    Args:
+        student_department: The student's department (e.g., 'AI', 'CST')
+        priority_departments: List of departments that get priority
+        
+    Returns:
+        True if the student's department is in the priority list (case-insensitive)
+    """
+    if not student_department or not priority_departments:
+        return False
+    return student_department.upper() in [d.upper() for d in priority_departments]
+
+
 class RegistrationService:
     """Service for managing activity registrations."""
     
@@ -69,18 +85,25 @@ class RegistrationService:
     async def register_atomic(
         redis_client: redis.Redis,
         activity_id: int,
-        student_id: int
+        student_id: int,
+        session: Optional[AsyncSession] = None,
+        invite_token: Optional[str] = None
     ) -> RegistrationAtomicResponse:
         """
         Performs high-concurrency atomic registration using Redis Lua.
         Decides REGISTERED vs WAITLIST status instantly using cached config.
         
-        **Zero-DB Design**: This method does NOT query the database.
+        **Zero-DB Design**: This method does NOT query the database for normal registration.
         It relies on:
         1. Config cached in Redis (activity:{id}:config)
         2. Student ID from JWT (passed in)
         3. Receipt check for idempotency/status (handled by Lua)
+        
+        **Member Invite Flow** (optional):
+        If invite_token is provided, validates org membership (requires DB query).
         """
+        # Track if member invite is being used
+        used_member_invite = False
         # 1. Fetch Activity Config from Redis
         # This replaces the DB query for Activity + Checks
         config_key = f"activity:{activity_id}:config"
@@ -137,6 +160,45 @@ class RegistrationService:
             except (ValueError, TypeError):
                 pass
 
+        # =================================================================
+        # MEMBER INVITE VALIDATION (Optional)
+        # If invite_token is provided, validate it before proceeding
+        # =================================================================
+        if invite_token:
+            # Import here to avoid circular dependency
+            from app.services.member_invite_service import MemberInviteService
+            from app.core.database import async_session_maker
+            
+            # We need a DB session for membership validation
+            # If session wasn't provided, create one
+            if session is None:
+                async with async_session_maker() as db_session:
+                    activity = await db_session.get(Activity, activity_id)
+                    if not activity:
+                        raise ValidationError("Activity not found.")
+                    
+                    # Validate invite token and org membership
+                    await MemberInviteService.validate_invite_for_registration(
+                        session=db_session,
+                        activity=activity,
+                        student_id=student_id,
+                        invite_token=invite_token
+                    )
+                    used_member_invite = True
+            else:
+                activity = await session.get(Activity, activity_id)
+                if not activity:
+                    raise ValidationError("Activity not found.")
+                
+                # Validate invite token and org membership
+                await MemberInviteService.validate_invite_for_registration(
+                    session=session,
+                    activity=activity,
+                    student_id=student_id,
+                    invite_token=invite_token
+                )
+                used_member_invite = True
+
         # 2. Prepare keys and arguments
         count_key = f"activity:{activity_id}:count"
         participants_key = f"activity:{activity_id}:participants"
@@ -179,6 +241,17 @@ class RegistrationService:
         if "error" in result_data:
             raise ValidationError(result_data["message"])
 
+        # 4.5 Update Redis receipt with used_member_invite flag
+        # The Lua script doesn't know about member invites, so we update the receipt
+        # and push an updated payload to the stream for the background worker
+        if used_member_invite:
+            result_data["used_member_invite"] = True
+            updated_payload = json.dumps(result_data)
+            # Update the participant hash with the new payload
+            await redis_client.hset(participants_key, str(student_id), updated_payload)
+            # Push updated payload to stream (worker will use latest)
+            await redis_client.xadd(stream_key, {"payload": updated_payload})
+
         # 5. Format for Response
         dt = datetime.fromtimestamp(
             result_data["registered_at_sec"], 
@@ -188,15 +261,59 @@ class RegistrationService:
         status = result_data["status"]
         waitlist_position = None
         
-        # Message logic
+        # Check if this is a priority activity
+        priority_deps_json = config.get("priority_departments", "[]")
+        priority_departments = json.loads(priority_deps_json) if priority_deps_json else []
+        is_priority_activity = len(priority_departments) > 0
+        
+        # For priority activities, determine if student is in a priority department
+        student_is_priority = False
+        final_position_at = None
+        
+        if is_priority_activity and status == "REGISTERED":
+            # Fetch student's department from database
+            # This is acceptable because priority activities are rare
+            # Local import to avoid circular dependency
+            from app.core.database import async_session_maker
+            
+            async with async_session_maker() as db_session:
+                student = await db_session.get(Student, student_id)
+                if student:
+                    student_is_priority = is_student_priority(
+                        student.department, 
+                        priority_departments
+                    )
+            
+            # Parse registration close time for final position
+            reg_close_str = config.get("registration_close", "")
+            if reg_close_str:
+                try:
+                    final_position_at = datetime.fromisoformat(reg_close_str)
+                except (ValueError, TypeError):
+                    pass
+        
+        # Message logic - different for priority vs normal activities
         if status == "REGISTERED":
-            message = "Successfully registered!"
+            if is_priority_activity:
+                if final_position_at:
+                    message = f"Registered! Final position determined at {final_position_at.strftime('%b %d, %Y %H:%M')} UTC."
+                else:
+                    message = "Registered! Final position determined when registration closes."
+                # Use PENDING_PRIORITY status to indicate final position is pending
+                status = "PENDING_PRIORITY"
+            elif used_member_invite:
+                message = "Successfully registered with organization member priority!"
+            else:
+                message = "Successfully registered!"
         else:
-            # Waitlist message
+            # Waitlist message (same for both activity types)
             if script_max_p != -1:
                 pos = result_data['ticket_number'] - script_max_p
                 waitlist_position = pos
-                message = f"Activity is full. You are #{pos} on the waitlist."
+                if used_member_invite:
+                    message = f"Activity is full. You are #{pos} on the waitlist (with member priority)."
+                else:
+                    message = f"Activity is full. You are #{pos} on the waitlist."
             else:
                 message = "Added to waitlist."
 
@@ -207,7 +324,11 @@ class RegistrationService:
             registered_at=dt,
             activity_id=result_data["activity_id"],
             student_id=result_data["student_id"],
-            message=message
+            message=message,
+            is_priority_activity=is_priority_activity,
+            is_student_priority=student_is_priority,
+            final_position_at=final_position_at,
+            used_member_invite=used_member_invite
         )
 
     @staticmethod
@@ -278,7 +399,8 @@ class RegistrationService:
                     activity_id=activity_id,
                     student_id=student_id,
                     status=RegistrationStatus.REGISTERED,
-                    registered_at=dt
+                    registered_at=dt,
+                    used_member_invite=payload.get("used_member_invite", False)
                 )
                 session.add(registration)
             

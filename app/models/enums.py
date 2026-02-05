@@ -131,3 +131,76 @@ class ActivityRegistrationState(str, Enum):
     WAITLIST_FULL = "WAITLIST_FULL"             # No seats AND waitlist is full
     ACTIVITY_ENDED = "ACTIVITY_ENDED"           # Activity end_date has passed
     NOT_AVAILABLE = "NOT_AVAILABLE"             # Activity not published/active
+
+
+class AttendanceMode(str, Enum):
+    """
+    How attendance is verified for a window.
+    
+    📚 LEARNING NOTE:
+    This determines the QR code behavior:
+    - STATIC_QR: President shows a single QR on projector/screen
+    - VOLUNTEER: Volunteers show rotating QR codes on their phones
+    """
+    STATIC_QR = "STATIC_QR"     # President shows QR on projector
+    VOLUNTEER = "VOLUNTEER"     # Volunteers show rotating QR on their phones
+
+
+class VerificationMode(str, Enum):
+    """
+    How a specific attendance check was verified.
+    
+    📚 LEARNING NOTE:
+    Tracks WHO verified the attendance - useful for auditing:
+    - SELF_SCAN: Student scanned QR themselves (standard flow)
+    - VOLUNTEER_VERIFIED: A volunteer scanned the student
+    """
+    SELF_SCAN = "SELF_SCAN"                   # Student scanned themselves
+    VOLUNTEER_VERIFIED = "VOLUNTEER_VERIFIED"  # Volunteer verified student
+
+
+class Department(str, Enum):
+    """
+    University departments.
+    
+    📚 LEARNING NOTE:
+    Using an enum prevents silent mismatches between student departments
+    and activity priority_departments. Both must use these exact values.
+    
+    Add new departments here when the university adds them.
+    """
+    # Engineering & Technology
+    CS = "CS"                   # Computer Science
+    CST = "CST"                 # Computer Science & Technology
+    AI = "AI"                   # Artificial Intelligence
+    IT = "IT"                   # Information Technology
+    EE = "EE"                   # Electrical Engineering
+    ME = "ME"                   # Mechanical Engineering
+    CE = "CE"                   # Civil Engineering
+    CHE = "CHE"                 # Chemical Engineering
+    
+    # Business & Economics
+    BA = "BA"                   # Business Administration
+    ECON = "ECON"               # Economics
+    FIN = "FIN"                 # Finance
+    MKT = "MKT"                 # Marketing
+    MGT = "MGT"                 # Management
+    
+    # Sciences
+    PHYS = "PHYS"               # Physics
+    CHEM = "CHEM"               # Chemistry
+    BIO = "BIO"                 # Biology
+    MATH = "MATH"               # Mathematics
+    
+    # Social Sciences & Humanities
+    PSY = "PSY"                 # Psychology
+    SOC = "SOC"                 # Sociology
+    POL = "POL"                 # Political Science
+    HIST = "HIST"               # History
+    ENG = "ENG"                 # English / Literature
+    
+    # Other
+    LAW = "LAW"                 # Law
+    MED = "MED"                 # Medicine
+    ART = "ART"                 # Arts & Design
+    COMM = "COMM"               # Communications / Media

@@ -86,6 +86,15 @@ Activity
 | `attendance_windows` | QR scanning time slots within a session |
 | `attendance_checks` | Individual student scan records |
 
+### Session Completion Definition
+
+**IMPORTANT**: A session is considered "complete" when a student has scanned **ALL windows** in that session, not just any single window.
+
+This is critical for anti-cheating:
+- Multiple windows per session (check-in, midday, check-out) ensure students actually attended throughout the entire session.
+- A student who only shows up briefly to scan once and leaves is NOT considered as having "completed" the session.
+- This rule affects student progress display, stamp eligibility calculations, and session attendance reports.
+
 ### Window Closing Mechanisms
 
 The system supports **dual closing mechanisms**:
@@ -159,8 +168,10 @@ Benefits:
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| POST | `/attendance/scan` | Scan QR code |
-| GET | `/me/activities/{id}/attendance` | View attendance progress |
+| GET | `/attendance/check?token=...` | Check attendance eligibility |
+| POST | `/attendance/mark` | Mark attendance (after puzzle) |
+| POST | `/attendance/scan` | Scan QR code (legacy, deprecated) |
+| GET | `/attendance/activities/{id}/progress` | View attendance progress |
 
 ---
 

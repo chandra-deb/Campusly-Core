@@ -97,6 +97,18 @@ class ActivityRegistration(SQLModel, table=True):
     # Cancellation reason
     cancellation_reason: Optional[str] = Field(default=None, max_length=500)
     
+    # Priority Registration
+    # Cached at registration time - True if student's department was in activity's priority_departments
+    # This snapshot prevents gaming by changing department after registration
+    is_priority: bool = Field(default=False)
+    
+    # Member Invite Link
+    # True if registration used org member invite link for priority access
+    used_member_invite: bool = Field(
+        default=False,
+        description="Whether registration used org member invite link"
+    )
+    
     # Relationships
     student: Optional["Student"] = Relationship(back_populates="registrations")
     activity: Optional["Activity"] = Relationship(back_populates="registrations")

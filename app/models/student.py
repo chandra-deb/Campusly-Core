@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import String, ForeignKey, DateTime
+from app.models.enums import Department
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     from app.models.stamp import Stamp
     from app.models.certificate import Certificate
     from app.models.registration_waitlist import RegistrationWaitlist
+    from app.models.session_volunteer import SessionVolunteer
 
 
 class Student(SQLModel, table=True):
@@ -51,9 +53,8 @@ class Student(SQLModel, table=True):
         max_length=50,
         description="University student ID"
     )
-    department: str = Field(
-        max_length=64,
-        description="Student's department"
+    department: Department = Field(
+        description="Student's department (must be a valid Department enum value)"
     )
     year: int = Field(
         description="Current year (1, 2, 3, 4, etc.)"
@@ -75,10 +76,14 @@ class Student(SQLModel, table=True):
     user: "User" = Relationship(back_populates="student")
     organization_roles: list["OrganizationRole"] = Relationship(back_populates="student")
     registrations: list["ActivityRegistration"] = Relationship(back_populates="student")
-    attendance_checks: list["AttendanceCheck"] = Relationship(back_populates="student")
+    attendance_checks: list["AttendanceCheck"] = Relationship(
+        back_populates="student",
+        sa_relationship_kwargs={"foreign_keys": "[AttendanceCheck.student_id]"}
+    )
     stamps: list["Stamp"] = Relationship(back_populates="student")
     certificates: list["Certificate"] = Relationship(back_populates="student")
     waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="student")
+    volunteer_assignments: list["SessionVolunteer"] = Relationship(back_populates="student")
     
     def __repr__(self) -> str:
         return f"<Student(id={self.id}, student_id={self.student_id}, department={self.department})>"

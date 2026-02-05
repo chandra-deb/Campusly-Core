@@ -2,7 +2,7 @@
 API Router - Aggregates all endpoint routers.
 """
 from fastapi import APIRouter
-from app.api.endpoints import auth, admin, activities, attendance, student
+from app.api.endpoints import auth, admin, activities, attendance, student, volunteer
 
 # Create main API router
 api_router = APIRouter()
@@ -15,6 +15,9 @@ api_router.include_router(auth.router)  # No prefix here, auth router has its ow
 api_router.include_router(admin.router, prefix="/admin", tags=["Admin"])
 api_router.include_router(activities.router, prefix="/activities", tags=["Activities"])
 api_router.include_router(attendance.router, prefix="/attendance", tags=["Attendance"])
+api_router.include_router(volunteer.router, tags=["Volunteers"])  # /sessions/{id}/volunteers
+api_router.include_router(volunteer.student_search_router, tags=["Volunteers"])  # /students/search
+api_router.include_router(volunteer.activity_router, tags=["Volunteers"])  # Activity-level volunteer stats
 api_router.include_router(student.router)  # Uses /me prefix from the router itself
 # api_router.include_router(users.router, prefix="/users", tags=["Users"])
 # api_router.include_router(organizations.router, prefix="/organizations", tags=["Organizations"])

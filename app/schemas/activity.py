@@ -4,13 +4,14 @@ Used by presidents to create and manage activities.
 """
 from datetime import datetime, date, timezone
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator, computed_field
 from app.models.enums import (
     ActivityStatus,
     ActivityType,
     StampRuleType,
     UserRegistrationState,
     ActivityRegistrationState,
+    Department,
 )
 
 
@@ -39,6 +40,29 @@ class ActivityCreateRequest(BaseModel):
     start_date: datetime = Field(..., description="Start date and time of activity")
     end_date: datetime = Field(..., description="End date and time of activity")
     
+    # Priority Registration
+    priority_departments: list[str] = Field(
+        default_factory=list,
+        description="List of departments to prioritize (e.g., ['AI', 'CST']). Empty = normal FCFS."
+    )
+    
+    @field_validator('priority_departments')
+    @classmethod
+    def validate_priority_departments(cls, v: list[str]) -> list[str]:
+        """Validate that all priority departments are valid Department enum values."""
+        if not v:
+            return v
+        
+        valid_departments = {dept.value for dept in Department}
+        invalid = [dept for dept in v if dept not in valid_departments]
+        
+        if invalid:
+            raise ValueError(
+                f"Invalid department(s): {invalid}. "
+                f"Valid options: {sorted(valid_departments)}"
+            )
+        return v
+    
     @field_validator('end_date')
     @classmethod
     def validate_end_date(cls, v: datetime, info) -> datetime:
@@ -62,7 +86,8 @@ class ActivityCreateRequest(BaseModel):
                 "registration_open": "2025-01-01T00:00:00",
                 "registration_close": "2025-01-15T23:59:59",
                 "start_date": "2025-01-20T09:00:00",
-                "end_date": "2025-01-23T17:00:00"
+                "end_date": "2025-01-23T17:00:00",
+                "priority_departments": []
             }
         }
     }
@@ -232,6 +257,18 @@ class ActivityResponse(BaseModel):
     updated_at: datetime = Field(..., description="Last update timestamp")
     published_at: Optional[datetime] = Field(None, description="Publication timestamp")
     
+    # Priority Registration
+    priority_departments: list[str] = Field(
+        default_factory=list, 
+        description="Prioritized departments for registration"
+    )
+    
+    @computed_field
+    @property
+    def is_priority_activity(self) -> bool:
+        """True if this activity has department prioritization."""
+        return len(self.priority_departments) > 0
+    
     model_config = {"from_attributes": True}
 
 
@@ -304,6 +341,20 @@ class StudentRegistrationStatusResponse(BaseModel):
     # For Redis pending status check - set to True when registration is being processed
     is_pending: bool = Field(
         default=False, description="True if registration is queued in Redis and being processed"
+    )
+    
+    # Priority activity fields
+    is_priority_activity: bool = Field(
+        default=False,
+        description="True if this activity uses department prioritization"
+    )
+    is_student_priority: bool = Field(
+        default=False,
+        description="True if student's department is in the priority list"
+    )
+    final_position_at: Optional[datetime] = Field(
+        default=None,
+        description="When final positions will be determined (registration_close) for priority activities"
     )
     
     model_config = {
