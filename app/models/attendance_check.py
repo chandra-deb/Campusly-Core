@@ -52,8 +52,12 @@ class AttendanceCheck(SQLModel, table=True):
     
     # Foreign Keys (as per ddesign_FINAL.md)
     window_id: int = Field(
-        foreign_key="attendance_windows.id",
-        index=True,
+        sa_column=Column(
+            Integer,
+            ForeignKey("attendance_windows.id", ondelete="CASCADE"),
+            index=True,
+            nullable=False
+        ),
         description="Which attendance window this check belongs to"
     )
     

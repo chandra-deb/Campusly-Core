@@ -87,7 +87,34 @@ class QRScanRequest(BaseModel):
     }
 
 
+class ExtendWindowRequest(BaseModel):
+    """Request to extend a window's closing time."""
+    
+    additional_minutes: int = Field(
+        ...,
+        ge=1,
+        le=120,
+        description="Number of minutes to add to closes_at (1-120)"
+    )
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "additional_minutes": 15
+            }
+        }
+    }
+
+
 # ==================== Response Schemas ====================
+
+class DeleteWindowResponse(BaseModel):
+    """Response after deleting a window."""
+    message: str = Field(..., description="Success message")
+    deleted_window_id: int = Field(..., description="ID of deleted window")
+    deleted_checks_count: int = Field(..., description="Number of attendance checks deleted")
+    deleted_scan_logs_count: int = Field(..., description="Number of volunteer scan logs deleted")
+
 
 class AttendanceWindowResponse(BaseModel):
     """Response for an attendance window."""

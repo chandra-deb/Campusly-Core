@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import logger
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -915,13 +916,129 @@ class AttendanceService:
         window = await session.get(AttendanceWindow, window_id)
         if not window:
             raise NotFoundError(f"Window with id {window_id} not found")
-        
+        print(f"Deactivating window: {window.model_dump()}")        
         window.is_active = False
         session.add(window)
         await session.commit()
         await session.refresh(window)
         
         return window
+    
+    @staticmethod
+    async def activate_window(
+        session: AsyncSession,
+        window_id: int
+    ) -> AttendanceWindow:
+        """
+        Activate an attendance window (allows scans).
+        
+        Args:
+            session: Database session
+            window_id: AttendanceWindow ID
+            
+        Returns:
+            Updated AttendanceWindow object
+            
+        Raises:
+            NotFoundError: If window doesn't exist
+        """
+        window = await session.get(AttendanceWindow, window_id)
+        if not window:
+            raise NotFoundError(f"Window with id {window_id} not found")
+        
+        window.is_active = True
+        session.add(window)
+        await session.commit()
+        await session.refresh(window)
+        
+        return window
+    
+    @staticmethod
+    async def extend_window(
+        session: AsyncSession,
+        window_id: int,
+        additional_minutes: int
+    ) -> AttendanceWindow:
+        """
+        Extend a window's closing time by adding minutes.
+        
+        Args:
+            session: Database session
+            window_id: AttendanceWindow ID
+            additional_minutes: Minutes to add to closes_at
+            
+        Returns:
+            Updated AttendanceWindow object
+            
+        Raises:
+            NotFoundError: If window doesn't exist
+        """
+        window = await session.get(AttendanceWindow, window_id)
+        if not window:
+            raise NotFoundError(f"Window with id {window_id} not found")
+        
+        # Add the additional time to closes_at
+        window.closes_at = window.closes_at + timedelta(minutes=additional_minutes)
+        
+        session.add(window)
+        await session.commit()
+        await session.refresh(window)
+        
+        return window
+    
+    @staticmethod
+    async def delete_window(
+        session: AsyncSession,
+        window_id: int
+    ) -> dict:
+        """
+        Delete an attendance window and all related records (CASCADE).
+        
+        Cascading deletes:
+        - All AttendanceCheck records linked to this window
+        - All VolunteerScanLog records linked to this window
+        
+        Args:
+            session: Database session
+            window_id: Window to delete
+            
+        Returns:
+            Dict with deletion summary
+            
+        Raises:
+            NotFoundError: If window doesn't exist
+        """
+        from app.models.attendance_check import AttendanceCheck
+        from app.models.volunteer_scan_log import VolunteerScanLog
+        
+        # First verify window exists
+        window = await session.get(AttendanceWindow, window_id)
+        if not window:
+            raise NotFoundError(f"Window with id {window_id} not found")
+        
+        # Count related records before deletion (for reporting)
+        checks_stmt = select(func.count()).select_from(AttendanceCheck).where(
+            AttendanceCheck.window_id == window_id
+        )
+        checks_result = await session.exec(checks_stmt)
+        checks_count = checks_result.one()
+        
+        logs_stmt = select(func.count()).select_from(VolunteerScanLog).where(
+            VolunteerScanLog.window_id == window_id
+        )
+        logs_result = await session.exec(logs_stmt)
+        logs_count = logs_result.one()
+        
+        # Delete the window (CASCADE will handle related records)
+        await session.delete(window)
+        await session.commit()
+        
+        return {
+            "message": f"Window {window_id} and all related records deleted successfully",
+            "deleted_window_id": window_id,
+            "deleted_checks_count": checks_count,
+            "deleted_scan_logs_count": logs_count,
+        }
     
     @staticmethod
     async def get_student_attendance_progress(

@@ -23,6 +23,8 @@ from app.services.attendance_service import AttendanceService
 from app.schemas.attendance import (
     AttendanceWindowCreateRequest,
     AttendanceWindowResponse,
+    DeleteWindowResponse,
+    ExtendWindowRequest,
     QRScanRequest,
     QRScanSuccessResponse,
     AttendanceProgressResponse,
@@ -116,21 +118,21 @@ async def get_window(
 
 
 @router.post(
-    "/windows/{window_id}/close",
+    "/windows/{window_id}/deactivate",
     response_model=AttendanceWindowResponse,
-    summary="Close window early"
+    summary="Deactivate attendance window"
 )
-async def close_window(
+async def deactivate_window(
     window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
     db: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
-    Manually close an attendance window (stop accepting scans).
+    Deactivate an attendance window (stop accepting scans).
     
     **Permission**: President of the organization that owns this activity
     
-    Use this to end a window early. The window will no longer accept scans
-    even if the time hasn't expired yet.
+    Sets `is_active = false`. The window will no longer accept scans,
+    but all data is preserved. Can be reactivated later.
     """
     assert window.id is not None, "Window must have an ID"
     
@@ -139,6 +141,92 @@ async def close_window(
         window_id=window.id
     )
     return updated_window
+
+
+@router.post(
+    "/windows/{window_id}/activate",
+    response_model=AttendanceWindowResponse,
+    summary="Activate attendance window"
+)
+async def activate_window(
+    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    db: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Activate an attendance window (allow scans).
+    
+    **Permission**: President of the organization that owns this activity
+    
+    Sets `is_active = true`. Students can scan QR codes again.
+    Use this to reopen a previously closed window.
+    """
+    assert window.id is not None, "Window must have an ID"
+    
+    updated_window = await AttendanceService.activate_window(
+        session=db,
+        window_id=window.id
+    )
+    return updated_window
+
+
+@router.post(
+    "/windows/{window_id}/extend",
+    response_model=AttendanceWindowResponse,
+    summary="Extend window closing time"
+)
+async def extend_window(
+    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    request: "ExtendWindowRequest",
+    db: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Extend a window's closing time by adding minutes.
+    
+    **Permission**: President of the organization that owns this activity
+    
+    Adds the specified minutes to `closes_at`. Useful when you need
+    more time for students to scan QR codes.
+    
+    **Example**: If window closes at 9:30 AM and you add 15 minutes,
+    it will now close at 9:45 AM.
+    """
+    assert window.id is not None, "Window must have an ID"
+    
+    updated_window = await AttendanceService.extend_window(
+        session=db,
+        window_id=window.id,
+        additional_minutes=request.additional_minutes
+    )
+    return updated_window
+
+
+@router.delete(
+    "/windows/{window_id}",
+    response_model=DeleteWindowResponse,
+    summary="Delete attendance window"
+)
+async def delete_window(
+    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    db: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Delete an attendance window and all related records.
+    
+    **Permission**: President of the organization that owns this activity
+    
+    **Cascading deletes**:
+    - All student attendance checks for this window
+    - All volunteer scan logs for this window
+    
+    **Warning**: This action cannot be undone. Use carefully.
+    """
+    assert window.id is not None, "Window must have an ID"
+    
+    result = await AttendanceService.delete_window(
+        session=db,
+        window_id=window.id
+    )
+    return result
 
 
 @router.get(
