@@ -595,10 +595,11 @@ async def get_activity_participants(
     
     Use case: Students want to see "who's attending" before deciding to register.
     """
-    return await RegistrationService.get_activity_participants(
+    participants = await RegistrationService.get_activity_participants(
         session=session,
         activity_id=activity_id
     )
+    return participants
 
 
 # =============================================================================
