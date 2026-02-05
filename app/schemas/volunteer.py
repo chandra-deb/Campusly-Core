@@ -7,7 +7,7 @@ Used by:
 - Students to scan volunteer QR codes (handled in attendance schemas)
 """
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Literal
 from pydantic import BaseModel, Field
 
 
@@ -288,3 +288,32 @@ class StudentSearchResponse(BaseModel):
     query: str = Field(..., description="The search query used")
     results: list[StudentSearchResult] = Field(..., description="Matching students")
     total: int = Field(..., description="Total number of results")
+
+
+# ==================== Volunteer Home Window (Me) ====================
+
+class VolunteerWindowInfo(BaseModel):
+    """Attendance window info for volunteer home quick access."""
+
+    id: int = Field(..., description="Window ID")
+    starts_at: datetime = Field(..., description="Window start time (UTC)")
+    ends_at: datetime = Field(..., description="Window end time (UTC)")
+
+    model_config = {"from_attributes": True}
+
+
+class VolunteerHomeWindowResponse(BaseModel):
+    """Volunteer home quick access response."""
+
+    status: Literal["ready", "upcoming", "none"] = Field(
+        ..., description="Volunteer window status"
+    )
+    session_id: Optional[int] = Field(default=None, description="Session ID")
+    student_id: Optional[int] = Field(default=None, description="Student ID")
+    activity_title: Optional[str] = Field(default=None, description="Activity title")
+    org_name: Optional[str] = Field(default=None, description="Organization name")
+    session_number: Optional[int] = Field(default=None, description="Session sequence number")
+    window: Optional[VolunteerWindowInfo] = Field(
+        default=None, description="Active or upcoming window"
+    )
+    message: Optional[str] = Field(default=None, description="User-friendly message")
