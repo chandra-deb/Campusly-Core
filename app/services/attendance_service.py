@@ -5,6 +5,7 @@ Handles window creation (scheduled and live), QR token generation, and scan vali
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from fastapi import logger
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
