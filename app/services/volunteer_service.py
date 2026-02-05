@@ -25,6 +25,7 @@ from app.models import (
     Student,
     User,
 )
+from app.models.enums import ActivityStatus, SessionStatus, AttendanceMode
 from app.schemas.volunteer import (
     AssignVolunteersResponse,
     VolunteerInfoResponse,
@@ -43,6 +44,8 @@ from app.schemas.volunteer import (
     ActivityVolunteerSummaryResponse,
     StudentSearchResult,
     StudentSearchResponse,
+    VolunteerHomeWindowResponse,
+    VolunteerWindowInfo,
 )
 from app.utils.volunteer_token import generate_secret_key, validate_token
 
@@ -618,6 +621,132 @@ class VolunteerService:
             total_scans=total_scans,
             scans_last_minute=scans_last_minute,
             active_window_count=active_window_count,
+        )
+
+    # ==================== Volunteer Home Window (Me) ====================
+
+    @staticmethod
+    async def get_volunteer_home_window(
+        session: AsyncSession,
+        student_id: int,
+    ) -> VolunteerHomeWindowResponse:
+        """
+        Get the current volunteer window for the student's home quick action.
+
+        Returns:
+            VolunteerHomeWindowResponse with status ready/upcoming/none.
+        """
+        now = datetime.now(timezone.utc)
+
+        vol_stmt = (
+            select(SessionVolunteer)
+            .options(
+                selectinload(SessionVolunteer.session)
+                .selectinload(ActivitySession.activity)
+                .selectinload(Activity.organization),
+                selectinload(SessionVolunteer.session)
+                .selectinload(ActivitySession.attendance_windows),
+            )
+            .where(
+                SessionVolunteer.student_id == student_id,
+                SessionVolunteer.is_active == True,
+            )
+        )
+        vol_result = await session.exec(vol_stmt)
+        volunteers = list(vol_result.all())
+
+        if not volunteers:
+            return VolunteerHomeWindowResponse(
+                status="none",
+                message="You don't have any volunteer shifts assigned",
+            )
+
+        has_assignments = False
+
+        for volunteer in volunteers:
+            has_assignments = True
+            activity_session = volunteer.session
+            activity = activity_session.activity
+
+            if activity_session.status == SessionStatus.CANCELLED:
+                continue
+            if activity and activity.status == ActivityStatus.CANCELLED:
+                continue
+
+            windows = [
+                w for w in activity_session.attendance_windows
+                if w.is_active and w.attendance_mode == AttendanceMode.VOLUNTEER
+            ]
+
+            if not windows:
+                continue
+
+            windows.sort(key=lambda w: w.opens_at)
+
+            live_window = None
+            for window in windows:
+                if window.opens_at <= now <= window.closes_at:
+                    live_window = window
+                    break
+
+            if live_window:
+                assert activity_session.id is not None
+                assert activity is not None
+                assert activity.organization is not None
+                assert live_window.id is not None
+
+                return VolunteerHomeWindowResponse(
+                    status="ready",
+                    session_id=activity_session.id,
+                    student_id=student_id,
+                    activity_title=activity.title,
+                    org_name=activity.organization.name,
+                    session_number=activity_session.session_number,
+                    window=VolunteerWindowInfo(
+                        id=live_window.id,
+                        starts_at=live_window.opens_at,
+                        ends_at=live_window.closes_at,
+                    ),
+                )
+
+            upcoming_window = None
+            for window in windows:
+                if now < window.opens_at:
+                    upcoming_window = window
+                    break
+
+            if upcoming_window:
+                assert activity_session.id is not None
+                assert activity is not None
+                assert activity.organization is not None
+                assert upcoming_window.id is not None
+
+                time_str = upcoming_window.opens_at.strftime("%I:%M %p").lstrip("0")
+
+                return VolunteerHomeWindowResponse(
+                    status="upcoming",
+                    session_id=activity_session.id,
+                    student_id=student_id,
+                    activity_title=activity.title,
+                    org_name=activity.organization.name,
+                    session_number=activity_session.session_number,
+                    window=VolunteerWindowInfo(
+                        id=upcoming_window.id,
+                        starts_at=upcoming_window.opens_at,
+                        ends_at=upcoming_window.closes_at,
+                    ),
+                    message=f"Your shift starts at {time_str}",
+                )
+
+        if has_assignments:
+            return VolunteerHomeWindowResponse(
+                status="none",
+                message="You don't have any active volunteer shifts right now",
+            )
+
+        return VolunteerHomeWindowResponse(
+            status="none",
+            message="You don't have any volunteer shifts assigned",
         )
 
     # ==================== Token Validation ====================
