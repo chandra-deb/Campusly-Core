@@ -632,6 +632,10 @@ class VolunteerService:
     ) -> VolunteerHomeWindowResponse:
         """
         Get the current volunteer window for the student's home quick action.
+        
+        Returns the most relevant volunteer window across all organizations:
+        - Priority 1: Any live window (happening now)
+        - Priority 2: The soonest upcoming window
 
         Returns:
             VolunteerHomeWindowResponse with status ready/upcoming/none.
@@ -661,6 +665,13 @@ class VolunteerService:
                 message="You don't have any volunteer shifts assigned",
             )
 
+        # Track the best windows across all assignments
+        best_live_window = None
+        best_live_context = None  # (volunteer, session, activity, org, window)
+        
+        best_upcoming_window = None
+        best_upcoming_context = None
+        
         has_assignments = False
 
         for volunteer in volunteers:
@@ -668,11 +679,13 @@ class VolunteerService:
             activity_session = volunteer.session
             activity = activity_session.activity
 
+            # Skip cancelled sessions/activities
             if activity_session.status == SessionStatus.CANCELLED:
                 continue
             if activity and activity.status == ActivityStatus.CANCELLED:
                 continue
 
+            # Filter volunteer windows
             windows = [
                 w for w in activity_session.attendance_windows
                 if w.is_active and w.attendance_mode == AttendanceMode.VOLUNTEER
@@ -683,60 +696,71 @@ class VolunteerService:
 
             windows.sort(key=lambda w: w.opens_at)
 
-            live_window = None
+            # Check for live window
             for window in windows:
                 if window.opens_at <= now <= window.closes_at:
-                    live_window = window
+                    # Found a live window - take the first one found
+                    if not best_live_window:
+                        best_live_window = window
+                        best_live_context = (volunteer, activity_session, activity, activity.organization)
                     break
 
-            if live_window:
-                assert activity_session.id is not None
-                assert activity is not None
-                assert activity.organization is not None
-                assert live_window.id is not None
-
-                return VolunteerHomeWindowResponse(
-                    status="ready",
-                    session_id=activity_session.id,
-                    student_id=student_id,
-                    activity_title=activity.title,
-                    org_name=activity.organization.name,
-                    session_number=activity_session.session_number,
-                    window=VolunteerWindowInfo(
-                        id=live_window.id,
-                        starts_at=live_window.opens_at,
-                        ends_at=live_window.closes_at,
-                    ),
-                )
-
-            upcoming_window = None
+            # Check for upcoming window (find the soonest one across all assignments)
             for window in windows:
                 if now < window.opens_at:
-                    upcoming_window = window
+                    # Found an upcoming window - keep if it's sooner than current best
+                    if not best_upcoming_window or window.opens_at < best_upcoming_window.opens_at:
+                        best_upcoming_window = window
+                        best_upcoming_context = (volunteer, activity_session, activity, activity.organization)
                     break
 
-            if upcoming_window:
-                assert activity_session.id is not None
-                assert activity is not None
-                assert activity.organization is not None
-                assert upcoming_window.id is not None
+        # After checking all assignments, return the best window
+        if best_live_window and best_live_context:
+            volunteer, activity_session, activity, org = best_live_context
+            
+            assert activity_session.id is not None
+            assert activity is not None
+            assert org is not None
+            assert best_live_window.id is not None
 
-                time_str = upcoming_window.opens_at.strftime("%I:%M %p").lstrip("0")
+            return VolunteerHomeWindowResponse(
+                status="ready",
+                session_id=activity_session.id,
+                student_id=student_id,
+                activity_title=activity.title,
+                org_name=org.name,
+                session_number=activity_session.session_number,
+                window=VolunteerWindowInfo(
+                    id=best_live_window.id,
+                    starts_at=best_live_window.opens_at,
+                    ends_at=best_live_window.closes_at,
+                ),
+            )
 
-                return VolunteerHomeWindowResponse(
-                    status="upcoming",
-                    session_id=activity_session.id,
-                    student_id=student_id,
-                    activity_title=activity.title,
-                    org_name=activity.organization.name,
-                    session_number=activity_session.session_number,
-                    window=VolunteerWindowInfo(
-                        id=upcoming_window.id,
-                        starts_at=upcoming_window.opens_at,
-                        ends_at=upcoming_window.closes_at,
-                    ),
-                    message=f"Your shift starts at {time_str}",
-                )
+        if best_upcoming_window and best_upcoming_context:
+            volunteer, activity_session, activity, org = best_upcoming_context
+            
+            assert activity_session.id is not None
+            assert activity is not None
+            assert org is not None
+            assert best_upcoming_window.id is not None
+
+            time_str = best_upcoming_window.opens_at.strftime("%I:%M %p").lstrip("0")
+
+            return VolunteerHomeWindowResponse(
+                status="upcoming",
+                session_id=activity_session.id,
+                student_id=student_id,
+                activity_title=activity.title,
+                org_name=org.name,
+                session_number=activity_session.session_number,
+                window=VolunteerWindowInfo(
+                    id=best_upcoming_window.id,
+                    starts_at=best_upcoming_window.opens_at,
+                    ends_at=best_upcoming_window.closes_at,
+                ),
+                message=f"Your shift starts at {time_str}",
+            )
 
         if has_assignments:
             return VolunteerHomeWindowResponse(
