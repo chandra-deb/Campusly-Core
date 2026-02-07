@@ -18,7 +18,7 @@ from app.models.activity_registration import ActivityRegistration
 from app.models.student import Student
 from app.models.stamp_rule import StampRule
 from app.models.stamp import Stamp
-from app.models.enums import RegistrationStatus, StampRuleType
+from app.models.enums import AttendanceMode, RegistrationStatus, StampRuleType
 from app.schemas.attendance import (
     AttendanceWindowCreateRequest, 
     QRScanRequest, 
@@ -605,7 +605,19 @@ class AttendanceService:
                 raise ValidationError("Invalid QR code.")
             activity_id = activity_session.activity_id
         
-        # 3. Check if student is registered
+        # 3. Verify attendance mode (STATIC_QR only)
+        if window.attendance_mode != AttendanceMode.STATIC_QR:
+            raise ValidationError(
+                "This window uses volunteer mode. Use volunteer scanning.",
+                details={
+                    "error_code": "WRONG_ATTENDANCE_MODE",
+                    "expected": AttendanceMode.STATIC_QR,
+                    "actual": window.attendance_mode,
+                    "hint": "Ask the volunteer to show their QR code."
+                }
+            )
+
+        # 4. Check if student is registered
         is_registered = await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
@@ -614,11 +626,11 @@ class AttendanceService:
         if not is_registered:
             raise AuthorizationError("You are not registered for this activity.")
         
-        # 4. Check if window is active
+        # 5. Check if window is active
         if not window.is_active:
             raise ValidationError("This attendance window has been closed.")
         
-        # 5. Check time window
+        # 6. Check time window
         now = datetime.now(timezone.utc)
         window_opens = ensure_timezone_aware(window.opens_at)
         window_closes = ensure_timezone_aware(window.closes_at)
@@ -631,7 +643,7 @@ class AttendanceService:
         if now > window_closes:
             raise ValidationError("The attendance window has closed.")
         
-        # 6. Check for duplicate
+        # 7. Check for duplicate
         stmt = select(AttendanceCheck).where(
             AttendanceCheck.student_id == student_id,
             AttendanceCheck.window_id == window.id
@@ -642,7 +654,7 @@ class AttendanceService:
         if existing_check:
             raise ConflictError("You have already marked attendance for this window.")
         
-        # 7. Record attendance
+        # 8. Record attendance
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
@@ -731,7 +743,19 @@ class AttendanceService:
             )
         activity_id = activity_session.activity_id
         
-        # 3. Check if student is registered
+        # 3. Verify attendance mode (VOLUNTEER only)
+        if window.attendance_mode != AttendanceMode.VOLUNTEER:
+            raise ValidationError(
+                "This window uses static QR mode. Scan the projected QR code.",
+                details={
+                    "error_code": "WRONG_ATTENDANCE_MODE",
+                    "expected": AttendanceMode.VOLUNTEER,
+                    "actual": window.attendance_mode,
+                    "hint": "Find the static QR display for this session."
+                }
+            )
+
+        # 4. Check if student is registered
         is_registered = await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
@@ -746,7 +770,7 @@ class AttendanceService:
                 }
             )
         
-        # 4. Check if window is active
+        # 5. Check if window is active
         if not window.is_active:
             raise ValidationError(
                 "This attendance window has been closed.",
@@ -756,7 +780,7 @@ class AttendanceService:
                 }
             )
         
-        # 5. Check time window
+        # 6. Check time window
         now = datetime.now(timezone.utc)
         window_opens = ensure_timezone_aware(window.opens_at)
         window_closes = ensure_timezone_aware(window.closes_at)
@@ -783,7 +807,7 @@ class AttendanceService:
                 }
             )
         
-        # 6. Check for duplicate
+        # 7. Check for duplicate
         stmt = select(AttendanceCheck).where(
             AttendanceCheck.student_id == student_id,
             AttendanceCheck.window_id == window.id
@@ -801,7 +825,7 @@ class AttendanceService:
                 }
             )
         
-        # 7. Record attendance with volunteer verification
+        # 8. Record attendance with volunteer verification
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
