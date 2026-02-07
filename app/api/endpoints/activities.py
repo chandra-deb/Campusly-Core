@@ -51,7 +51,10 @@ from app.schemas.registration import (
     # Public participant view
     ActivityParticipantsResponse,
 )
-from app.schemas.attendance import ActivityStampEligibilityResponse
+from app.schemas.attendance import (
+    ActivityStampEligibilityResponse,
+    AttendanceProgressResponse
+)
 from app.schemas.member_invite import (
     MemberInviteResponse,
     MemberInviteInfoResponse,
@@ -682,6 +685,39 @@ async def get_activity_stamp_eligibility(
         session=session,
         activity_id=activity_id
     )
+
+
+@router.get(
+    "/{activity_id}/progress",
+    response_model=AttendanceProgressResponse,
+    summary="View attendance progress"
+)
+async def get_attendance_progress(
+    activity_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    View your attendance progress for an activity.
+    
+    **Permission**: Student registered for this activity
+    
+    Shows:
+    - Per-session attendance (windows attended vs total)
+    - Per-window scan status with timestamps
+    - Overall summary (completed sessions, total windows attended)
+    """
+    assert student.id is not None, "Student must have an ID"
+    
+    progress = await AttendanceService.get_student_attendance_progress(
+        session=session,
+        student_id=student.id,
+        activity_id=activity_id
+    )
+    
+    attendance_progress = AttendanceProgressResponse(**progress)
+    print(attendance_progress)
+    return attendance_progress
 
 
 # =============================================================================

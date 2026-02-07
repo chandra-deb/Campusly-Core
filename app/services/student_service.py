@@ -57,8 +57,8 @@ class StudentService:
                 ActivityRegistration.status == RegistrationStatus.REGISTERED,
             )
         )
-        reg_result = await session.exec(reg_stmt)
-        registrations = reg_result.all()
+        reg_result = await session.execute(reg_stmt)
+        registrations = reg_result.scalars().all()
 
         if not registrations:
             return ParticipationHistoryResponse(total_activities=0, activities=[])
@@ -81,8 +81,8 @@ class StudentService:
             .options(selectinload(ActivitySession.attendance_windows))
             .where(ActivitySession.activity_id.in_(activity_ids))  # type: ignore[attr-defined]
         )
-        session_result = await session.exec(session_stmt)
-        all_sessions = session_result.all()
+        session_result = await session.execute(session_stmt)
+        all_sessions = session_result.scalars().all()
 
         # Group sessions by activity, and build windows_by_session mapping
         sessions_by_activity: dict[int, list[ActivitySession]] = defaultdict(list)
@@ -108,8 +108,8 @@ class StudentService:
                 AttendanceCheck.window_id.in_(all_window_ids),  # type: ignore[attr-defined]
                 AttendanceCheck.is_valid == True,  # noqa: E712
             )
-            check_result = await session.exec(check_stmt)
-            scanned_window_ids = set(check_result.all())
+            check_result = await session.execute(check_stmt)
+            scanned_window_ids = set(check_result.scalars().all())
 
         # ------------------------------------------------------------------ #
         # Step 4: In-memory computation of completion per activity
