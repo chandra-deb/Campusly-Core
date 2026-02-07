@@ -170,7 +170,6 @@ class Department(str, Enum):
     Add new departments here when the university adds them.
     """
     # Engineering & Technology
-    CS = "CS"                   # Computer Science
     CST = "CST"                 # Computer Science & Technology
     AI = "AI"                   # Artificial Intelligence
     IT = "IT"                   # Information Technology
