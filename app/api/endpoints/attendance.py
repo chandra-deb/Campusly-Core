@@ -457,35 +457,3 @@ async def scan_qr_code(
         message="Attendance recorded successfully!",
         attendance_check_id=attendance_check.id
     )
-
-
-@router.get(
-    "/activities/{activity_id}/progress",
-    response_model=AttendanceProgressResponse,
-    summary="View attendance progress"
-)
-async def get_attendance_progress(
-    activity: Annotated[Activity, Depends(get_activity_for_registered_student)],
-    student: Annotated[Student, Depends(get_student_profile)],
-    db: Annotated[AsyncSession, Depends(get_session)]
-):
-    """
-    View your attendance progress for an activity.
-    
-    **Permission**: Student registered for this activity
-    
-    Shows:
-    - Per-session attendance (windows attended vs total)
-    - Per-window scan status with timestamps
-    - Overall summary (completed sessions, total windows attended)
-    """
-    assert student.id is not None, "Student must have an ID"
-    assert activity.id is not None, "Activity must have an ID"
-    
-    progress = await AttendanceService.get_student_attendance_progress(
-        session=db,
-        student_id=student.id,
-        activity_id=activity.id
-    )
-    
-    return AttendanceProgressResponse(**progress)

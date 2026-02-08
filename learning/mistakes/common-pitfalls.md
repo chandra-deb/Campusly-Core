@@ -74,3 +74,45 @@ Counted waitlist entries in step 8, then counted again in the else branch instea
 Store the result and reuse it.
 
 **Lesson:** Before writing a query, check if you already have the data.
+
+---
+
+## 🔴 Using `session.exec()` with `selectinload()` (Eager Loading)
+
+**Date:** 2026-02-07
+
+**The Mistake:**
+```python
+stmt = select(ActivityRegistration).options(
+    selectinload(ActivityRegistration.activity)
+)
+result = await session.exec(stmt)
+registrations = result.all()
+
+# Later...
+activity = reg.activity  # 💥 AttributeError: activity
+```
+
+**The Symptom:**
+- `AttributeError: activity` thrown from `sqlalchemy/engine/_py_row.py`
+- The traceback shows `_key_not_found` — meaning it's looking for a column, not a relationship
+- Query itself runs fine with no error
+
+**Why It Happened:**
+`session.exec()` (SQLModel) returns `Row` objects — lightweight tuples with only column data. `session.execute().scalars()` (SQLAlchemy) returns proper ORM model instances with relationships attached.
+
+When you use `selectinload()`, SQLAlchemy executes an extra query to fetch the related data. But `session.exec()` wraps results in `Row` objects that can't hold relationship data. The eager-loaded data is fetched and then **silently discarded**.
+
+**The Fix:**
+```python
+result = await session.execute(stmt)  # Not session.exec()
+registrations = result.scalars().all()  # .scalars() extracts model instances
+```
+
+**The Meta-Mistake:**
+First fix only patched the first query that crashed. The method had 3 queries all using the same wrong pattern. After restarting, the second query hit the same error. **When fixing a pattern bug, audit the entire method/file for all instances.**
+
+**Lesson:**
+- Any query with `.options(selectinload(...))` → MUST use `session.execute().scalars()`
+- `session.exec()` is fine for simple column-only queries
+- When you fix a pattern bug, grep for ALL occurrences, don't just fix the crash site

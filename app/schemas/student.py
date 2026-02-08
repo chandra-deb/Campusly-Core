@@ -1,0 +1,55 @@
+"""
+Student schemas - Request/Response schemas for student-facing features.
+Handles participation history and student-specific views.
+"""
+from datetime import datetime
+from typing import Optional
+from pydantic import BaseModel, Field
+
+from app.models.enums import ActivityStatus, RegistrationStatus
+
+
+# =============================================================================
+# PARTICIPATION HISTORY (GET /me/participation-history)
+# =============================================================================
+
+class ParticipationSummary(BaseModel):
+    """
+    Lightweight summary of a student's participation in a single activity.
+    
+    Used in the participation history list — gives a quick overview
+    without the full per-window breakdown (that's what the drill-down
+    endpoint GET /activities/{id}/attendance/progress is for).
+
+    Note: This summary includes REGISTERED activities only.
+    """
+    activity_id: int
+    activity_title: str
+    activity_status: ActivityStatus
+    registration_status: RegistrationStatus = Field(
+        description="Registration status (REGISTERED only for this endpoint)"
+    )
+    start_date: datetime
+    end_date: datetime
+    total_sessions: int = Field(
+        description="Total number of sessions in this activity"
+    )
+    attended_sessions: int = Field(
+        description="Sessions where the student scanned ALL windows"
+    )
+    completion_percentage: float = Field(
+        ge=0,
+        le=100,
+        description="attended_sessions / total_sessions * 100"
+    )
+
+
+class ParticipationHistoryResponse(BaseModel):
+    """
+    Response wrapper for the participation history list.
+    Contains total count + list of per-activity summaries.
+    
+    Sorted by Activity.start_date descending (most recent first).
+    """
+    total_activities: int
+    activities: list[ParticipationSummary]
