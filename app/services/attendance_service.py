@@ -1227,6 +1227,8 @@ class AttendanceService:
                 "session_id": activity_session.id,
                 "session_number": activity_session.session_number,
                 "session_date": activity_session.session_date.isoformat(),
+                "start_time": activity_session.start_time.isoformat(),
+                "end_time": activity_session.end_time.isoformat(),
                 "total_windows": session_total,
                 "attended_windows": session_attended,
                 "is_complete": is_complete,
