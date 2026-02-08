@@ -198,6 +198,11 @@ class AttendanceService:
         Create an attendance window for a session.
         Supports both pre-scheduled and live/ad-hoc creation.
         
+        **Guardrails**:
+        - Attendance windows must be completely within session start and end times
+        - Cannot extend outside the session boundary
+        - Meaningful validation messages for all failure cases
+        
         Args:
             session: Database session
             session_id: ActivitySession ID
@@ -208,7 +213,7 @@ class AttendanceService:
             
         Raises:
             NotFoundError: If session doesn't exist
-            ValidationError: If request is invalid
+            ValidationError: If request is invalid or outside session boundaries
         """
         # Fetch session
         activity_session = await session.get(ActivitySession, session_id)
@@ -229,6 +234,21 @@ class AttendanceService:
                 raise ValidationError(
                     f"Cannot create live window. Current date ({opens_at.date()}) does not match session date ({activity_session.session_date})."
                 )
+            
+            # GUARDRAIL: Validate live window is within session time boundaries
+            if opens_at < activity_session.start_time:
+                raise ValidationError(
+                    f"Cannot create live window. Current time ({opens_at.strftime('%H:%M:%S')}) "
+                    f"is before session start time ({activity_session.start_time.strftime('%H:%M:%S')}). "
+                    f"Window must start during session hours."
+                )
+            
+            if closes_at > activity_session.end_time:
+                raise ValidationError(
+                    f"Cannot create live window. Closing time would be {closes_at.strftime('%H:%M:%S')}, "
+                    f"which exceeds session end time ({activity_session.end_time.strftime('%H:%M:%S')}). "
+                    f"Please use a shorter duration ({(activity_session.end_time - opens_at).total_seconds() / 60:.0f} minutes max)."
+                )
         else:
             # Scheduled window
             # Schema guarantees opens_at and closes_at are present for scheduled windows
@@ -241,7 +261,7 @@ class AttendanceService:
             # Validate closes_at is after opens_at
             if closes_at <= opens_at:
                 raise ValidationError(
-                    f"Window close time ({closes_at}) must be after open time ({opens_at})."
+                    f"Window close time ({closes_at.strftime('%H:%M:%S')}) must be after open time ({opens_at.strftime('%H:%M:%S')})."
                 )
             
             # Validate maximum duration (24 hours)
@@ -249,7 +269,7 @@ class AttendanceService:
             if closes_at - opens_at > max_duration:
                 raise ValidationError(
                     f"Window duration cannot exceed 24 hours. "
-                    f"Requested duration: {closes_at - opens_at}"
+                    f"Requested duration: {(closes_at - opens_at).total_seconds() / 3600:.1f} hours."
                 )
             
             # Validate that scheduled times are within the session date
@@ -261,6 +281,21 @@ class AttendanceService:
             if closes_at.date() != activity_session.session_date:
                 raise ValidationError(
                     f"Window end date ({closes_at.date()}) must match session date ({activity_session.session_date})."
+                )
+            
+            # GUARDRAIL: Validate window is within session time boundaries
+            if opens_at < activity_session.start_time:
+                raise ValidationError(
+                    f"Window cannot open before session start. "
+                    f"Requested: {opens_at.strftime('%H:%M:%S')}, "
+                    f"Session starts at: {activity_session.start_time.strftime('%H:%M:%S')}."
+                )
+            
+            if closes_at > activity_session.end_time:
+                raise ValidationError(
+                    f"Window cannot close after session end. "
+                    f"Requested: {closes_at.strftime('%H:%M:%S')}, "
+                    f"Session ends at: {activity_session.end_time.strftime('%H:%M:%S')}."
                 )
         
         # Check for overlapping windows in the same session
@@ -532,7 +567,7 @@ class AttendanceService:
         window_closes = ensure_timezone_aware(window.closes_at)
         assert window_opens is not None, "Window opens_at should not be None"
         assert window_closes is not None, "Window closes_at should not be None"
-        
+        print(f"Now: {now}, Opens: {window_opens}, Closes: {window_closes}") 
         if now < window_opens:
             return AttendanceEligibilityResponse(
                 status="window_not_open",

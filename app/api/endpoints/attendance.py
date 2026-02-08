@@ -3,6 +3,7 @@ Attendance management endpoints.
 Allows presidents to create QR windows and students to scan QR codes.
 """
 from typing import Annotated
+from unittest import result
 from fastapi import APIRouter, Depends, status, Request, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -45,7 +46,11 @@ router = APIRouter()
     "/sessions/{session_id}/windows",
     response_model=AttendanceWindowResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Create attendance window"
+    summary="Create attendance window",
+    responses={
+        400: {"description": "Window outside session time boundaries or invalid timing"},
+        409: {"description": "Window overlaps with existing windows"}
+    }
 )
 async def create_attendance_window(
     activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
@@ -60,6 +65,21 @@ async def create_attendance_window(
     **Modes**:
     - **Live**: Set `is_live=true` and `duration_minutes` (creates window starting now)
     - **Scheduled**: Provide `opens_at` and `closes_at` (for future windows)
+    
+    **Guardrails** 🛡️:
+    - Attendance windows must fall **completely within** the session time boundaries
+    - Cannot start before session start time
+    - Cannot end after session end time
+    - Cannot overlap with existing windows in the same session
+    
+    **Example Session Times**: If session is 09:00 AM - 05:00 PM
+    - ✅ Valid: 09:30 AM - 10:00 AM
+    - ❌ Invalid: 08:30 AM - 09:30 AM (starts before session)
+    - ❌ Invalid: 04:30 PM - 05:30 PM (ends after session)
+    
+    **Error Responses**:
+    - `400 Bad Request`: Window times fall outside session boundaries or invalid timing
+    - `409 Conflict`: Window overlaps with existing windows in the same session
     
     The QR token is automatically generated and included in the response.
     Display the QR code on a projector for students to scan.
@@ -329,11 +349,13 @@ async def check_attendance_eligibility(
     """
     assert student.id is not None, "Student must have an ID"
     
-    return await AttendanceService.check_eligibility(
+    result = await AttendanceService.check_eligibility(
         session=db,
         token=token,
         student_id=student.id
     )
+    print(result)
+    return result
 
 
 @router.post(
