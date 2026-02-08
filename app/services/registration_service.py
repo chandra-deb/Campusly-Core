@@ -433,8 +433,8 @@ class RegistrationService:
                 )
                 session.add(waitlist_entry)
 
-            else:
-                # Save to waitlist (Normal "WAITLIST" status)
+            elif status == "WAITLIST":
+                # Save to waitlist (normal WAITLIST status)
                 # We also check waitlist capacity as safety
                 wait_count_stmt = select(func.count(RegistrationWaitlist.id)).where(
                     RegistrationWaitlist.activity_id == activity_id,
@@ -453,6 +453,11 @@ class RegistrationService:
                     joined_at=dt
                 )
                 session.add(waitlist_entry)
+
+            else:
+                # Unknown payload status should not be persisted as waitlist.
+                # Returning False lets the worker log and correct Redis drift.
+                return False
             
             await session.commit()
             return True
