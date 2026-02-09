@@ -747,15 +747,7 @@ class AttendanceService:
         from app.services.volunteer_service import VolunteerService
         from sqlalchemy.orm import selectinload
         
-        # 1. Validate volunteer token (this also checks volunteer is on shift)
-        volunteer = await VolunteerService.validate_volunteer_token(
-            session=session,
-            window_id=window_id,
-            volunteer_id=volunteer_id,
-            provided_token=token,
-        )
-        
-        # 2. Get window
+        # 1. Get window first (needed for early duplicate check)
         window = await session.get(AttendanceWindow, window_id)
         if not window:
             raise NotFoundError(
@@ -766,7 +758,34 @@ class AttendanceService:
                 }
             )
         
-        # Get activity_id from window's session
+        # 2. Early duplicate check (BEFORE token validation for better UX)
+        # This ensures students get clear "already marked" message even if QR expires
+        stmt = select(AttendanceCheck).where(
+            AttendanceCheck.student_id == student_id,
+            AttendanceCheck.window_id == window.id
+        )
+        result = await session.exec(stmt)
+        existing_check = result.first()
+        
+        if existing_check:
+            raise ConflictError(
+                "You have already marked attendance for this window.",
+                details={
+                    "error_code": "ALREADY_MARKED",
+                    "hint": "Your attendance was already recorded successfully.",
+                    "marked_at": existing_check.scanned_at.isoformat() if existing_check.scanned_at else None
+                }
+            )
+        
+        # 3. Validate volunteer token (now that we know they haven't marked yet)
+        volunteer = await VolunteerService.validate_volunteer_token(
+            session=session,
+            window_id=window_id,
+            volunteer_id=volunteer_id,
+            provided_token=token,
+        )
+        
+        # 4. Get activity_id from window's session
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
             raise ValidationError(
@@ -778,7 +797,7 @@ class AttendanceService:
             )
         activity_id = activity_session.activity_id
         
-        # 3. Verify attendance mode (VOLUNTEER only)
+        # 5. Verify attendance mode (VOLUNTEER only)
         if window.attendance_mode != AttendanceMode.VOLUNTEER:
             raise ValidationError(
                 "This window uses static QR mode. Scan the projected QR code.",
@@ -790,7 +809,7 @@ class AttendanceService:
                 }
             )
 
-        # 4. Check if student is registered
+        # 6. Check if student is registered
         is_registered = await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
@@ -805,7 +824,7 @@ class AttendanceService:
                 }
             )
         
-        # 5. Check if window is active
+        # 7. Check if window is active
         if not window.is_active:
             raise ValidationError(
                 "This attendance window has been closed.",
@@ -815,7 +834,7 @@ class AttendanceService:
                 }
             )
         
-        # 6. Check time window
+        # 8. Check time window
         now = datetime.now(timezone.utc)
         window_opens = ensure_timezone_aware(window.opens_at)
         window_closes = ensure_timezone_aware(window.closes_at)
@@ -842,25 +861,7 @@ class AttendanceService:
                 }
             )
         
-        # 7. Check for duplicate
-        stmt = select(AttendanceCheck).where(
-            AttendanceCheck.student_id == student_id,
-            AttendanceCheck.window_id == window.id
-        )
-        result = await session.exec(stmt)
-        existing_check = result.first()
-        
-        if existing_check:
-            raise ConflictError(
-                "You have already marked attendance for this window.",
-                details={
-                    "error_code": "ALREADY_MARKED",
-                    "hint": "Your attendance was already recorded successfully.",
-                    "marked_at": existing_check.scanned_at.isoformat() if existing_check.scanned_at else None
-                }
-            )
-        
-        # 8. Record attendance with volunteer verification
+        # 9. Record attendance with volunteer verification (duplicate check done at step 2)
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
@@ -874,7 +875,7 @@ class AttendanceService:
             session.add(attendance_check)
             await session.flush()
             
-            # 8. Create volunteer scan log for analytics
+            # 10. Create volunteer scan log for analytics
             assert attendance_check.id is not None
             assert volunteer.id is not None
             scan_log = VolunteerScanLog(
@@ -888,6 +889,7 @@ class AttendanceService:
             await session.commit()
             await session.refresh(attendance_check)
         except IntegrityError:
+            # Extremely rare race condition: both requests passed step 2 simultaneously
             await session.rollback()
             raise ConflictError("You have already marked attendance for this window.")
         
