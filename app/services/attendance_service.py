@@ -198,6 +198,11 @@ class AttendanceService:
         Create an attendance window for a session.
         Supports both pre-scheduled and live/ad-hoc creation.
         
+        **Guardrails**:
+        - Attendance windows must be completely within session start and end times
+        - Cannot extend outside the session boundary
+        - Meaningful validation messages for all failure cases
+        
         Args:
             session: Database session
             session_id: ActivitySession ID
@@ -208,7 +213,7 @@ class AttendanceService:
             
         Raises:
             NotFoundError: If session doesn't exist
-            ValidationError: If request is invalid
+            ValidationError: If request is invalid or outside session boundaries
         """
         # Fetch session
         activity_session = await session.get(ActivitySession, session_id)
@@ -229,6 +234,21 @@ class AttendanceService:
                 raise ValidationError(
                     f"Cannot create live window. Current date ({opens_at.date()}) does not match session date ({activity_session.session_date})."
                 )
+            
+            # GUARDRAIL: Validate live window is within session time boundaries
+            if opens_at < activity_session.start_time:
+                raise ValidationError(
+                    f"Cannot create live window. Current time ({opens_at.strftime('%H:%M:%S')}) "
+                    f"is before session start time ({activity_session.start_time.strftime('%H:%M:%S')}). "
+                    f"Window must start during session hours."
+                )
+            
+            if closes_at > activity_session.end_time:
+                raise ValidationError(
+                    f"Cannot create live window. Closing time would be {closes_at.strftime('%H:%M:%S')}, "
+                    f"which exceeds session end time ({activity_session.end_time.strftime('%H:%M:%S')}). "
+                    f"Please use a shorter duration ({(activity_session.end_time - opens_at).total_seconds() / 60:.0f} minutes max)."
+                )
         else:
             # Scheduled window
             # Schema guarantees opens_at and closes_at are present for scheduled windows
@@ -241,7 +261,7 @@ class AttendanceService:
             # Validate closes_at is after opens_at
             if closes_at <= opens_at:
                 raise ValidationError(
-                    f"Window close time ({closes_at}) must be after open time ({opens_at})."
+                    f"Window close time ({closes_at.strftime('%H:%M:%S')}) must be after open time ({opens_at.strftime('%H:%M:%S')})."
                 )
             
             # Validate maximum duration (24 hours)
@@ -249,7 +269,7 @@ class AttendanceService:
             if closes_at - opens_at > max_duration:
                 raise ValidationError(
                     f"Window duration cannot exceed 24 hours. "
-                    f"Requested duration: {closes_at - opens_at}"
+                    f"Requested duration: {(closes_at - opens_at).total_seconds() / 3600:.1f} hours."
                 )
             
             # Validate that scheduled times are within the session date
@@ -261,6 +281,21 @@ class AttendanceService:
             if closes_at.date() != activity_session.session_date:
                 raise ValidationError(
                     f"Window end date ({closes_at.date()}) must match session date ({activity_session.session_date})."
+                )
+            
+            # GUARDRAIL: Validate window is within session time boundaries
+            if opens_at < activity_session.start_time:
+                raise ValidationError(
+                    f"Window cannot open before session start. "
+                    f"Requested: {opens_at.strftime('%H:%M:%S')}, "
+                    f"Session starts at: {activity_session.start_time.strftime('%H:%M:%S')}."
+                )
+            
+            if closes_at > activity_session.end_time:
+                raise ValidationError(
+                    f"Window cannot close after session end. "
+                    f"Requested: {closes_at.strftime('%H:%M:%S')}, "
+                    f"Session ends at: {activity_session.end_time.strftime('%H:%M:%S')}."
                 )
         
         # Check for overlapping windows in the same session
@@ -532,7 +567,7 @@ class AttendanceService:
         window_closes = ensure_timezone_aware(window.closes_at)
         assert window_opens is not None, "Window opens_at should not be None"
         assert window_closes is not None, "Window closes_at should not be None"
-        
+        print(f"Now: {now}, Opens: {window_opens}, Closes: {window_closes}") 
         if now < window_opens:
             return AttendanceEligibilityResponse(
                 status="window_not_open",
@@ -712,15 +747,7 @@ class AttendanceService:
         from app.services.volunteer_service import VolunteerService
         from sqlalchemy.orm import selectinload
         
-        # 1. Validate volunteer token (this also checks volunteer is on shift)
-        volunteer = await VolunteerService.validate_volunteer_token(
-            session=session,
-            window_id=window_id,
-            volunteer_id=volunteer_id,
-            provided_token=token,
-        )
-        
-        # 2. Get window
+        # 1. Get window first (needed for early duplicate check)
         window = await session.get(AttendanceWindow, window_id)
         if not window:
             raise NotFoundError(
@@ -731,7 +758,34 @@ class AttendanceService:
                 }
             )
         
-        # Get activity_id from window's session
+        # 2. Early duplicate check (BEFORE token validation for better UX)
+        # This ensures students get clear "already marked" message even if QR expires
+        stmt = select(AttendanceCheck).where(
+            AttendanceCheck.student_id == student_id,
+            AttendanceCheck.window_id == window.id
+        )
+        result = await session.exec(stmt)
+        existing_check = result.first()
+        
+        if existing_check:
+            raise ConflictError(
+                "You have already marked attendance for this window.",
+                details={
+                    "error_code": "ALREADY_MARKED",
+                    "hint": "Your attendance was already recorded successfully.",
+                    "marked_at": existing_check.scanned_at.isoformat() if existing_check.scanned_at else None
+                }
+            )
+        
+        # 3. Validate volunteer token (now that we know they haven't marked yet)
+        volunteer = await VolunteerService.validate_volunteer_token(
+            session=session,
+            window_id=window_id,
+            volunteer_id=volunteer_id,
+            provided_token=token,
+        )
+        
+        # 4. Get activity_id from window's session
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
             raise ValidationError(
@@ -743,7 +797,7 @@ class AttendanceService:
             )
         activity_id = activity_session.activity_id
         
-        # 3. Verify attendance mode (VOLUNTEER only)
+        # 5. Verify attendance mode (VOLUNTEER only)
         if window.attendance_mode != AttendanceMode.VOLUNTEER:
             raise ValidationError(
                 "This window uses static QR mode. Scan the projected QR code.",
@@ -755,7 +809,7 @@ class AttendanceService:
                 }
             )
 
-        # 4. Check if student is registered
+        # 6. Check if student is registered
         is_registered = await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
@@ -770,7 +824,7 @@ class AttendanceService:
                 }
             )
         
-        # 5. Check if window is active
+        # 7. Check if window is active
         if not window.is_active:
             raise ValidationError(
                 "This attendance window has been closed.",
@@ -780,7 +834,7 @@ class AttendanceService:
                 }
             )
         
-        # 6. Check time window
+        # 8. Check time window
         now = datetime.now(timezone.utc)
         window_opens = ensure_timezone_aware(window.opens_at)
         window_closes = ensure_timezone_aware(window.closes_at)
@@ -807,25 +861,7 @@ class AttendanceService:
                 }
             )
         
-        # 7. Check for duplicate
-        stmt = select(AttendanceCheck).where(
-            AttendanceCheck.student_id == student_id,
-            AttendanceCheck.window_id == window.id
-        )
-        result = await session.exec(stmt)
-        existing_check = result.first()
-        
-        if existing_check:
-            raise ConflictError(
-                "You have already marked attendance for this window.",
-                details={
-                    "error_code": "ALREADY_MARKED",
-                    "hint": "Your attendance was already recorded successfully.",
-                    "marked_at": existing_check.scanned_at.isoformat() if existing_check.scanned_at else None
-                }
-            )
-        
-        # 8. Record attendance with volunteer verification
+        # 9. Record attendance with volunteer verification (duplicate check done at step 2)
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
@@ -839,7 +875,7 @@ class AttendanceService:
             session.add(attendance_check)
             await session.flush()
             
-            # 8. Create volunteer scan log for analytics
+            # 10. Create volunteer scan log for analytics
             assert attendance_check.id is not None
             assert volunteer.id is not None
             scan_log = VolunteerScanLog(
@@ -853,6 +889,7 @@ class AttendanceService:
             await session.commit()
             await session.refresh(attendance_check)
         except IntegrityError:
+            # Extremely rare race condition: both requests passed step 2 simultaneously
             await session.rollback()
             raise ConflictError("You have already marked attendance for this window.")
         
@@ -1192,6 +1229,8 @@ class AttendanceService:
                 "session_id": activity_session.id,
                 "session_number": activity_session.session_number,
                 "session_date": activity_session.session_date.isoformat(),
+                "start_time": activity_session.start_time.isoformat(),
+                "end_time": activity_session.end_time.isoformat(),
                 "total_windows": session_total,
                 "attended_windows": session_attended,
                 "is_complete": is_complete,

@@ -23,4 +23,8 @@ dependencies = [
     "psycopg2-binary>=2.9.11",
     "aiohttp>=3.13.2",
     "gunicorn>=23.0.0",
+    "fakeredis[lua]>=2.21.0",
+    "pytest-cov>=4.1.0",
+    "factory-boy>=3.3.0",
+    "pytest-mock>=3.12.0",
 ]

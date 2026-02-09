@@ -336,6 +336,9 @@ class SessionAttendanceDetail(BaseModel):
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number (1, 2, 3...)")
     session_date: str = Field(..., description="Date of the session")
+    start_time: datetime = Field(..., description="Session start time")
+    end_time: datetime = Field(..., description="Session end time")
+
     total_windows: int = Field(..., description="Total windows in this session")
     attended_windows: int = Field(..., description="Windows attended by student")
     is_complete: bool = Field(..., description="Whether all windows were attended")
