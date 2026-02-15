@@ -3,6 +3,7 @@ import json
 import logging
 from fastapi import Request, status
 from fastapi.responses import JSONResponse
+import sqlalchemy.exc
 from app.exceptions import (
     ValidationError,
     NotFoundError,
@@ -101,3 +102,44 @@ async def conflict_exception_handler(request: Request, exc: Exception):
     Used when resource already exists or state conflict.
     """
     return create_exception_response(status.HTTP_409_CONFLICT, "Conflict Error", exc)
+
+
+async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIError):
+    """
+    Handles database errors from SQLAlchemy (500 → 400).
+    Converts low-level database errors into user-friendly validation errors.
+    """
+    logger = logging.getLogger(__name__)
+    logger.error(f"Database error: {exc}", exc_info=True)
+    
+    error_msg = str(exc.orig) if hasattr(exc, 'orig') else str(exc)
+    
+    # Handle specific database error types
+    if "StringDataRightTruncationError" in error_msg or "value too long" in error_msg.lower():
+        # Extract field name from error if possible
+        if "character varying" in error_msg.lower():
+            user_message = "Input data is too long for one or more fields. Please check your input and try again."
+        else:
+            user_message = "Input data exceeds maximum allowed length."
+    elif "unique constraint" in error_msg.lower() or "duplicate key" in error_msg.lower():
+        user_message = "A record with this information already exists."
+    elif "foreign key" in error_msg.lower():
+        user_message = "Referenced record does not exist."
+    elif "not null" in error_msg.lower():
+        user_message = "Required field is missing."
+    else:
+        user_message = "Database operation failed. Please check your input data."
+    
+    content: Dict[str, Any] = {
+        "error": "Database Error",
+        "message": user_message,
+        "details": error_msg if request.app.state.settings.DEBUG else None
+    }
+    
+    logger.info("Database error response: %s", json.dumps({k: v for k, v in content.items() if v is not None}))
+    print("Database error response:", {k: v for k, v in content.items() if v is not None})
+    
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={k: v for k, v in content.items() if v is not None}
+    )
