@@ -24,10 +24,12 @@ from app.api.exception_handlers import (
     not_found_exception_handler,
     authorization_exception_handler,
     authentication_exception_handler,
-    conflict_exception_handler
+    conflict_exception_handler,
+    database_error_handler
 )
 from sqlalchemy import exc as sa_exc
 from app.api.exception_handlers import sqlalchemy_enum_lookup_handler
+import sqlalchemy.exc
 from app.services.scheduler_service import reschedule_all_pending_expirations
 import redis.asyncio as redis
 
@@ -104,6 +106,8 @@ app.add_exception_handler(AuthenticationError, authentication_exception_handler)
 app.add_exception_handler(ConflictError, conflict_exception_handler)
 # Handle SQLAlchemy LookupError for Enum mismatches (e.g., DB has unexpected enum values)
 app.add_exception_handler(LookupError, sqlalchemy_enum_lookup_handler)
+# Handle database errors (data truncation, constraint violations, etc.)
+app.add_exception_handler(sqlalchemy.exc.DBAPIError, database_error_handler)
 
 # Configure CORS
 app.add_middleware(
