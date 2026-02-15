@@ -758,8 +758,7 @@ class AttendanceService:
                 }
             )
         
-        # 2. Early duplicate check (BEFORE token validation for better UX)
-        # This ensures students get clear "already marked" message even if QR expires
+
         stmt = select(AttendanceCheck).where(
             AttendanceCheck.student_id == student_id,
             AttendanceCheck.window_id == window.id
