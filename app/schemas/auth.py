@@ -12,7 +12,7 @@ class RegisterRequest(BaseModel):
     # User info
     email: EmailStr = Field(..., description="University email address")
     password: str = Field(..., min_length=8, max_length=72, description="Password (8-72 characters)")
-    name: str = Field(..., min_length=2, max_length=255, description="Full name")
+    name: str = Field(..., min_length=2, max_length=100, description="Full name (max 100 characters)")
     
     # Student info
     student_id: str = Field(..., min_length=5, max_length=50, description="University student ID")
