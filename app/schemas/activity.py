@@ -111,6 +111,24 @@ class ActivitySessionCreateRequest(BaseModel):
     }
 
 
+class ActivitySessionUpdateRequest(BaseModel):
+    """Update an existing session (only if session is in the future)."""
+    
+    session_date: date = Field(..., description="The date this session occurs")
+    start_time: datetime = Field(..., description="When session starts (UTC)")
+    end_time: datetime = Field(..., description="When session ends (UTC)")
+    
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "session_date": "2025-01-20",
+                "start_time": "2025-01-20T10:00:00Z",
+                "end_time": "2025-01-20T18:00:00Z"
+            }
+        }
+    }
+
+
 class StampRuleCreateRequest(BaseModel):
     """
     Define a stamp rule for an activity.
