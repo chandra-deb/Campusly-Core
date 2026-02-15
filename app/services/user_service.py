@@ -36,6 +36,29 @@ async def get_user_by_id(user_id: str, session: AsyncSession) -> User:
     return user
 
 
+async def get_user_by_email(email: str, session: AsyncSession) -> User:
+    """
+    Get a user by their email address.
+    
+    Args:
+        email: The email of the user to retrieve
+        session: Database session
+        
+    Returns:
+        User object if found
+        
+    Raises:
+        NotFoundError: If user is not found
+    """
+    result = await session.exec(select(User).where(User.email == email))
+    user = result.first()
+    
+    if not user:
+        raise NotFoundError(f"User with email '{email}' not found")
+    
+    return user
+
+
 async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
     """
     Get enhanced user profile for /me endpoint.
