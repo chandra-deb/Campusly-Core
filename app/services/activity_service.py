@@ -36,7 +36,7 @@ from app.schemas.activity import (
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
 )
-from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
+from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError
 from app.services.scheduler_service import schedule_waitlist_expiration, schedule_priority_finalization
 
@@ -125,14 +125,6 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
 
-        # Validate activity is still in DRAFT status
-        # Only DRAFT activities can have sessions added
-        if activity.status != ActivityStatus.DRAFT:
-            raise ValidationError(
-                f"Cannot add sessions to activity with status '{activity.status.value}'. "
-                "Only DRAFT activities can be modified."
-            )
-
         # Validate date is within activity range
         # Convert datetime to date for comparison
         start_date = activity.start_date.date()
@@ -177,7 +169,7 @@ class ActivityService:
             # Validate registration_close date is at least 1 day before earliest session date
             registration_close = ensure_timezone_aware(activity.registration_close)
             registration_close_date = registration_close.date()
-            one_day_before_earliest = earliest_session_date - timedelta(days=1)
+            one_day_before_earliest = earliest_session_date - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
             
             if registration_close_date > one_day_before_earliest:
                 raise ValidationError(
