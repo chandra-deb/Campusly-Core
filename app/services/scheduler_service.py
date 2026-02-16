@@ -284,11 +284,12 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
     This job runs at registration_close time for activities with priority_departments.
     
     Logic:
-    1. Fetch all REGISTERED students with their departments
-    2. Sort by: is_priority DESC, registered_at ASC
-    3. Top max_participants → stay REGISTERED
-    4. Rest → move to WAITLIST (create RegistrationWaitlist entries)
-    5. Update database
+    1. Fetch ALL students (both REGISTERED and WAITLIST) with their departments
+    2. Sort by: member_invite > is_priority > registered_at (FCFS within tiers)
+    3. Top max_participants → REGISTERED (promote from waitlist if needed)
+    4. Next waitlist_max → WAITLIST (demote from registered if needed)
+    5. Rest → CANCELLED
+    6. Update database
     
     Args:
         activity_id: The activity to finalize
@@ -318,21 +319,57 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
             print(f"ℹ️ Activity {activity_id} has no priority departments, skipping")
             return {"skipped": True, "reason": "No priority departments", "activity_id": activity_id}
         
-        # 2. Fetch all REGISTERED students with their department info via JOIN
-        stmt = (
+        # 2. Fetch ALL students: both REGISTERED and WAITLIST entries
+        # We need to consider everyone who registered before the deadline
+        
+        # 2a. Fetch all REGISTERED students
+        registered_stmt = (
             select(ActivityRegistration, Student.department)
             .join(Student, ActivityRegistration.student_id == Student.id)
             .where(ActivityRegistration.activity_id == activity_id)  # type: ignore[arg-type]
             .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)  # type: ignore[arg-type]
-            .order_by(ActivityRegistration.registered_at)  # Secondary sort preserved
         )
+        result = await session.exec(registered_stmt)
+        registered_with_dept = result.all()
         
-        result = await session.exec(stmt)
-        registrations_with_dept = result.all()  # List of (ActivityRegistration, department)
+        # 2b. Fetch all WAITING waitlist entries with their departments
+        # Note: Waitlist students may NOT have ActivityRegistration entries!
+        # They go directly to waitlist when activity is full.
+        waitlist_stmt = (
+            select(RegistrationWaitlist, Student.department)
+            .join(Student, RegistrationWaitlist.student_id == Student.id)
+            .where(RegistrationWaitlist.activity_id == activity_id)  # type: ignore[arg-type]
+            .where(RegistrationWaitlist.status == WaitlistStatus.WAITING)  # type: ignore[arg-type]
+        )
+        waitlist_result = await session.exec(waitlist_stmt)
+        waitlist_entries = waitlist_result.all()
         
-        if not registrations_with_dept:
-            print(f"ℹ️ No REGISTERED entries for activity {activity_id}")
-            return {"total": 0, "activity_id": activity_id, "confirmed": 0, "demoted": 0}
+        # 2c. Combine into unified pool: (registration_or_waitlist, department, original_status)
+        # For REGISTERED: tuple contains ActivityRegistration
+        # For WAITLIST: tuple contains RegistrationWaitlist (we'll create ActivityRegistration during sort)
+        all_students = []
+        
+        # Add registered students
+        for reg, dept in registered_with_dept:
+            all_students.append((reg, dept, "REGISTERED"))
+        
+        # Add waitlisted students - need to create temporary ActivityRegistration for sorting
+        for waitlist_entry, dept in waitlist_entries:
+            # Create temporary registration object for sorting (won't be saved yet)
+            temp_reg = ActivityRegistration(
+                student_id=waitlist_entry.student_id,
+                activity_id=waitlist_entry.activity_id,
+                registered_at=waitlist_entry.joined_at,  # Use waitlist join time for fair FCFS
+                used_member_invite=False,  # Waitlist entries don't track member_invite
+                is_priority=False  # Will be set during processing
+            )
+            all_students.append((temp_reg, dept, "WAITLIST", waitlist_entry))  # Include waitlist_entry reference
+        
+        if not all_students:
+            print(f"ℹ️ No registrations or waitlist for activity {activity_id}")
+            return {"total": 0, "activity_id": activity_id, "confirmed": 0, "promoted": 0, "demoted": 0}
+        
+        print(f"📊 Total students to reorder: {len(all_students)} (REGISTERED: {len(registered_with_dept)}, WAITLIST: {len(waitlist_entries)})")
         
         # 3. Sort by: member invite priority (highest), department priority, then registration time
         # Priority order:
@@ -341,90 +378,185 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
         #   3. Regular registrations
         # Within each tier, sort by registration time (FCFS)
         def sort_key(item: tuple) -> tuple:
-            reg, dept = item
+            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
+            if len(item) == 4:
+                reg, dept, original_status, waitlist_entry = item
+            else:
+                reg, dept, original_status = item
+            
             is_dept_priority = _is_department_priority(dept, priority_deps)
             # Sort key: (not member_invite, not dept_priority, registered_at)
             # False < True in Python, so we negate to put priority first
             return (not reg.used_member_invite, not is_dept_priority, reg.registered_at)
         
-        sorted_registrations = sorted(registrations_with_dept, key=sort_key)
+        sorted_students = sorted(all_students, key=sort_key)
         
-        # 4. Determine who stays REGISTERED vs gets demoted
-        confirmed = []
-        demoted = []
+        # 4. Determine final positions based on capacity
+        # Top max_participants → REGISTERED
+        # Next waitlist_max → WAITLIST
+        # Rest → CANCELLED
         
-        for i, (reg, dept) in enumerate(sorted_registrations):
+        confirmed_registered = []  # Top N who get REGISTERED
+        confirmed_waitlist = []    # Next M who get WAITLIST
+        rejected = []              # Rest who get CANCELLED
+        
+        for i, item in enumerate(sorted_students):
             if max_participants is None or i < max_participants:
-                confirmed.append((reg, dept))
+                confirmed_registered.append(item)
+            elif has_waitlist:
+                # Check if within waitlist capacity
+                waitlist_position = i - (max_participants or 0)
+                if waitlist_max is None or waitlist_position < waitlist_max:
+                    confirmed_waitlist.append(item)
+                else:
+                    rejected.append(item)
             else:
-                demoted.append((reg, dept))
+                # No waitlist enabled, reject
+                rejected.append(item)
         
-        # 5. Process demoted registrations
+        # 5. Process changes and track statistics
+        promoted_count = 0
         demoted_count = 0
-        waitlisted_count = 0
-        rejected_count = 0
+        stayed_registered_count = 0
+        stayed_waitlist_count = 0
+        cancelled_count = 0
         
         now = datetime.now(timezone.utc)
         
-        for reg, dept in demoted:
-            if has_waitlist:
-                # Check waitlist capacity
-                current_waitlist_count = await session.scalar(
-                    select(func.count(RegistrationWaitlist.id))
-                    .where(RegistrationWaitlist.activity_id == activity_id)  # type: ignore[arg-type]
-                    .where(RegistrationWaitlist.status == WaitlistStatus.WAITING)  # type: ignore[arg-type]
-                )
-                
-                if waitlist_max is None or (current_waitlist_count or 0) < waitlist_max:
-                    # Create waitlist entry
-                    waitlist_entry = RegistrationWaitlist(
-                        activity_id=activity_id,
-                        student_id=reg.student_id,
-                        status=WaitlistStatus.WAITING,
-                        joined_at=now,
-                    )
-                    session.add(waitlist_entry)
-                    
-                    # Update registration status to WITHDRAWN (demoted from main list)
-                    reg.status = RegistrationStatus.WITHDRAWN
-                    reg.withdrawn_at = now
-                    waitlisted_count += 1
-                else:
-                    # Waitlist full - mark as CANCELLED
-                    reg.status = RegistrationStatus.CANCELLED
-                    reg.cancelled_at = now
-                    reg.cancellation_reason = "Priority reordering: waitlist full"
-                    rejected_count += 1
+        # 5a. Process confirmed REGISTERED students
+        for item in confirmed_registered:
+            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
+            if len(item) == 4:
+                reg, dept, original_status, waitlist_entry = item
             else:
-                # No waitlist - mark as CANCELLED
+                reg, dept, original_status = item
+                waitlist_entry = None
+            
+            # Update is_priority flag
+            reg.is_priority = _is_department_priority(dept, priority_deps)
+            
+            if original_status == "WAITLIST":
+                # PROMOTION: Was on waitlist, now gets registered spot
+                # Create actual ActivityRegistration (temp one from sorting)
+                assert waitlist_entry is not None, "Waitlist entry must exist for WAITLIST status"
+                
+                # Create new registration, preserving timestamp from waitlist
+                new_registration = ActivityRegistration(
+                    student_id=reg.student_id,
+                    activity_id=reg.activity_id,
+                    registered_at=waitlist_entry.joined_at,  # ✅ Preserve original timestamp
+                    status=RegistrationStatus.REGISTERED,
+                    is_priority=_is_department_priority(dept, priority_deps),
+                    used_member_invite=False  # Waitlist entries can't use member invite
+                )
+                session.add(new_registration)
+                
+                # Mark waitlist entry as promoted
+                waitlist_entry.status = WaitlistStatus.PROMOTED
+                waitlist_entry.promoted_at = now
+                
+                promoted_count += 1
+                print(f"✅ PROMOTED: Student {reg.student_id} (dept: {dept}) from waitlist to registered")
+            else:
+                # STAYED: Was registered, stays registered
+                # Just update the priority flag
+                stayed_registered_count += 1
+        
+        # 5b. Process confirmed WAITLIST students
+        for item in confirmed_waitlist:
+            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
+            if len(item) == 4:
+                reg, dept, original_status, existing_waitlist = item
+            else:
+                reg, dept, original_status = item
+                existing_waitlist = None
+            
+            if original_status == "REGISTERED":
+                # DEMOTION: Was registered, now goes to waitlist
+                # MVP: Delete ActivityRegistration, create RegistrationWaitlist
+                
+                # Preserve timestamp before deletion
+                preserved_timestamp = reg.registered_at
+                preserved_student_id = reg.student_id
+                
+                # Delete the registration
+                await session.delete(reg)
+                
+                # Check if waitlist entry already exists (defensive)
+                check_waitlist_stmt = (
+                    select(RegistrationWaitlist)
+                    .where(RegistrationWaitlist.activity_id == activity_id)  # type: ignore[arg-type]
+                    .where(RegistrationWaitlist.student_id == preserved_student_id)  # type: ignore[arg-type]
+                )
+                check_result = await session.exec(check_waitlist_stmt)
+                existing_entry = check_result.first()
+                
+                if not existing_entry:
+                    # Create new waitlist entry with preserved timestamp
+                    new_waitlist = RegistrationWaitlist(
+                        activity_id=activity_id,
+                        student_id=preserved_student_id,
+                        status=WaitlistStatus.WAITING,
+                        joined_at=preserved_timestamp,  # ✅ Preserve original registered_at
+                    )
+                    session.add(new_waitlist)
+                else:
+                    # Update existing (shouldn't happen normally)
+                    existing_entry.status = WaitlistStatus.WAITING
+                    existing_entry.joined_at = preserved_timestamp  # ✅ Preserve timestamp
+                
+                demoted_count += 1
+                print(f"⬇️ DEMOTED: Student {preserved_student_id} (dept: {dept}) from registered to waitlist")
+            else:
+                # STAYED: Was on waitlist, stays on waitlist
+                # The waitlist entry already exists, just keep it
+                stayed_waitlist_count += 1
+        
+        # 5c. Process REJECTED students (over capacity)
+        for item in rejected:
+            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
+            if len(item) == 4:
+                reg, dept, original_status, waitlist_entry = item
+            else:
+                reg, dept, original_status = item
+                waitlist_entry = None
+            
+            if original_status == "REGISTERED":
+                # Cancel their registration
                 reg.status = RegistrationStatus.CANCELLED
                 reg.cancelled_at = now
-                reg.cancellation_reason = "Priority reordering: capacity exceeded"
-                rejected_count += 1
+                reg.cancellation_reason = "Priority reordering: over capacity"
+            else:
+                # They were on waitlist - mark as expired
+                assert waitlist_entry is not None, "Waitlist entry must exist for WAITLIST status"
+                waitlist_entry.status = WaitlistStatus.EXPIRED
+                # Note: expired_at field doesn't exist in model, using status change only
             
-            demoted_count += 1
-        
-        # 6. Update is_priority flag for confirmed registrations
-        for reg, dept in confirmed:
-            reg.is_priority = _is_department_priority(dept, priority_deps)
+            cancelled_count += 1
+            print(f"❌ CANCELLED: Student {reg.student_id} (dept: {dept}) - over capacity")
         
         await session.commit()
         
         summary = {
             "activity_id": activity_id,
-            "total_registrations": len(sorted_registrations),
-            "confirmed": len(confirmed),
+            "total_students": len(sorted_students),
+            "final_registered": len(confirmed_registered),
+            "final_waitlist": len(confirmed_waitlist),
+            "final_cancelled": len(rejected),
+            "promoted": promoted_count,
             "demoted": demoted_count,
-            "waitlisted": waitlisted_count,
-            "rejected": rejected_count,
+            "stayed_registered": stayed_registered_count,
+            "stayed_waitlist": stayed_waitlist_count,
+            "cancelled": cancelled_count,
             "priority_departments": priority_deps,
         }
         
         print(f"✅ Finalized priority registrations: {summary}")
         
         # TODO: Future enhancement - send notifications to students about their final status
+        # - Notify promoted students they've been upgraded from waitlist
         # - Notify demoted students they've been moved to waitlist
-        # - Notify rejected students if waitlist was full
+        # - Notify rejected students if over capacity
         
         return summary
 

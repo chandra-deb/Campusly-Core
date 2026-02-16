@@ -30,12 +30,13 @@ from app.models.enums import (
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
+    ActivitySessionUpdateRequest,
     StampRuleCreateRequest,
     StudentRegistrationStatusResponse,
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
 )
-from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
+from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError
 from app.services.scheduler_service import schedule_waitlist_expiration, schedule_priority_finalization
 
@@ -124,14 +125,6 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
 
-        # Validate activity is still in DRAFT status
-        # Only DRAFT activities can have sessions added
-        if activity.status != ActivityStatus.DRAFT:
-            raise ValidationError(
-                f"Cannot add sessions to activity with status '{activity.status.value}'. "
-                "Only DRAFT activities can be modified."
-            )
-
         # Validate date is within activity range
         # Convert datetime to date for comparison
         start_date = activity.start_date.date()
@@ -176,7 +169,7 @@ class ActivityService:
             # Validate registration_close date is at least 1 day before earliest session date
             registration_close = ensure_timezone_aware(activity.registration_close)
             registration_close_date = registration_close.date()
-            one_day_before_earliest = earliest_session_date - timedelta(days=1)
+            one_day_before_earliest = earliest_session_date - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
             
             if registration_close_date > one_day_before_earliest:
                 raise ValidationError(
@@ -211,6 +204,139 @@ class ActivityService:
         await session.refresh(activity_session)
         
         return activity_session
+    
+    @staticmethod
+    async def update_session(
+        session: AsyncSession,
+        activity_id: int,
+        session_id: int,
+        request: ActivitySessionUpdateRequest
+    ) -> ActivitySession:
+        """
+        Update an existing session.
+        Sessions can only be updated if they are in the future (start_time > now).
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            session_id: Session ID to update
+            request: Updated session data
+            
+        Returns:
+            Updated ActivitySession object
+            
+        Raises:
+            NotFoundError: If activity or session doesn't exist
+            ValidationError: If session is live/past or validation fails
+        """
+        # Fetch activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Fetch session
+        activity_session = await session.get(ActivitySession, session_id)
+        if not activity_session:
+            raise NotFoundError(f"Session with id {session_id} not found")
+        
+        # Verify session belongs to activity
+        if activity_session.activity_id != activity_id:
+            raise NotFoundError(f"Session {session_id} does not belong to activity {activity_id}")
+        
+        # Check if session is in future (can only edit future sessions)
+        now = datetime.now(timezone.utc)
+        if activity_session.start_time <= now:
+            raise ValidationError(
+                "Cannot modify a session that is live or has already occurred"
+            )
+        
+        # Validate new date is within activity range
+        start_date = activity.start_date.date()
+        end_date = activity.end_date.date()
+        
+        if request.session_date < start_date or request.session_date > end_date:
+            raise ValidationError(
+                f"Session date must be between {start_date} and {end_date}"
+            )
+        
+        # Check for duplicate session on same date (excluding current session)
+        stmt = select(ActivitySession).where(
+            ActivitySession.activity_id == activity_id,
+            ActivitySession.session_date == request.session_date,
+            ActivitySession.id != session_id
+        )
+        result = await session.exec(stmt)
+        existing = result.first()
+        
+        if existing:
+            raise ValidationError(
+                f"A session already exists for {request.session_date}. "
+                f"Cannot have duplicate sessions on the same date."
+            )
+        
+        # Update session
+        activity_session.session_date = request.session_date
+        activity_session.start_time = request.start_time
+        activity_session.end_time = request.end_time
+        
+        await session.commit()
+        await session.refresh(activity_session)
+        
+        return activity_session
+    
+    @staticmethod
+    async def delete_session(
+        session: AsyncSession,
+        activity_id: int,
+        session_id: int
+    ) -> dict:
+        """
+        Delete a session.
+        Sessions can only be deleted if they are in the future (start_time > now).
+        
+        Args:
+            session: Database session
+            activity_id: Activity ID
+            session_id: Session ID to delete
+            
+        Returns:
+            Dict with deletion confirmation
+            
+        Raises:
+            NotFoundError: If activity or session doesn't exist
+            ValidationError: If session is live/past
+        """
+        # Fetch activity
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        
+        # Fetch session
+        activity_session = await session.get(ActivitySession, session_id)
+        if not activity_session:
+            raise NotFoundError(f"Session with id {session_id} not found")
+        
+        # Verify session belongs to activity
+        if activity_session.activity_id != activity_id:
+            raise NotFoundError(f"Session {session_id} does not belong to activity {activity_id}")
+        
+        # Check if session is in future (can only delete future sessions)
+        now = datetime.now(timezone.utc)
+        if activity_session.start_time <= now:
+            raise ValidationError(
+                "Cannot delete a session that is live or has already occurred"
+            )
+        
+        # Delete session
+        await session.delete(activity_session)
+        await session.commit()
+        
+        return {
+            "session_id": session_id,
+            "activity_id": activity_id,
+            "status": "deleted",
+            "message": f"Session {session_id} deleted successfully"
+        }
     
     @staticmethod
     async def add_stamp_rule(

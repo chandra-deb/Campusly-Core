@@ -28,6 +28,7 @@ from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
+    ActivitySessionUpdateRequest,
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
     StampRuleCreateRequest,
@@ -122,7 +123,8 @@ async def add_session(
     request: ActivitySessionCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
     """
     Add a session (specific date) to an activity.
@@ -141,7 +143,80 @@ async def add_session(
         request=request,
         activity=activity
     )
+    
+    # Invalidate Redis cache so students see updated sessions
+    await redis_client.delete(f"activity:{activity_id}:details")
+    await redis_client.delete(f"activity:{activity_id}:warmed")
+    
     return activity_session
+
+
+@router.patch("/{activity_id}/sessions/{session_id}", response_model=ActivitySessionResponse)
+async def update_session(
+    activity_id: int,
+    session_id: int,
+    request: ActivitySessionUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+):
+    """
+    Update an existing session.
+    
+    **Permission**: President or Admin (creator of activity)
+    
+    **Validation**:
+    - Session must be in the future (cannot edit live or past sessions)
+    - Session date must be within activity's start/end range
+    - Cannot create duplicate sessions on the same date
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    activity_session = await ActivityService.update_session(
+        session=session,
+        activity_id=activity_id,
+        session_id=session_id,
+        request=request
+    )
+    
+    # Invalidate Redis cache so students see updated sessions
+    await redis_client.delete(f"activity:{activity_id}:details")
+    await redis_client.delete(f"activity:{activity_id}:warmed")
+    
+    return activity_session
+
+
+@router.delete("/{activity_id}/sessions/{session_id}", status_code=status.HTTP_200_OK)
+async def delete_session(
+    activity_id: int,
+    session_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+):
+    """
+    Delete a session from an activity.
+    
+    **Permission**: President or Admin (creator of activity)
+    
+    **Validation**:
+    - Session must be in the future (cannot delete live or past sessions)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    result = await ActivityService.delete_session(
+        session=session,
+        activity_id=activity_id,
+        session_id=session_id
+    )
+    
+    # Invalidate Redis cache so students see updated sessions
+    await redis_client.delete(f"activity:{activity_id}:details")
+    await redis_client.delete(f"activity:{activity_id}:warmed")
+    
+    return result
 
 
 @router.post("/{activity_id}/stamp-rules", response_model=StampRuleResponse, status_code=status.HTTP_201_CREATED)
