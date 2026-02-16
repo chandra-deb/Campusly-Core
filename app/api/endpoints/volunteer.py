@@ -259,6 +259,9 @@ async def end_shift(
 async def get_my_scans(
     volunteer: Annotated[SessionVolunteer, Depends(get_volunteer_assignment)],
     db: Annotated[AsyncSession, Depends(get_session)],
+    window_id: Annotated[int, Query(
+        description="Window ID to filter scans for"
+    )],
     since: Annotated[Optional[datetime], Query(
         description="Get scans after this timestamp. Use `server_time` from previous response."
     )] = None,
@@ -268,20 +271,20 @@ async def get_my_scans(
     )] = 50,
 ):
     """
-    Poll for your recent scans during current shift.
+    Poll for your recent scans for a specific attendance window.
     
     **Polling Strategy** (recommended 3-second interval):
-    1. First call: No `since` param → returns all scans this shift
+    1. First call: No `since` param → returns all scans for the selected window
     2. Subsequent calls: Pass `server_time` from previous response as `since`
     3. Only new scans are returned, keeping bandwidth minimal
     
     **Example Flow**:
     ```
-    GET /sessions/123/volunteer/scans
+    GET /sessions/123/volunteer/scans?window_id=456
     → { scans: [...], server_time: "2026-01-20T10:00:00Z" }
     
     (3 seconds later)
-    GET /sessions/123/volunteer/scans?since=2026-01-20T10:00:00Z
+    GET /sessions/123/volunteer/scans?window_id=456&since=2026-01-20T10:00:00Z
     → { scans: [only_new_scans], server_time: "2026-01-20T10:00:03Z" }
     ```
     """
@@ -289,6 +292,7 @@ async def get_my_scans(
         session=db,
         session_id=volunteer.session_id,
         student_id=volunteer.student_id,
+        window_id=window_id,
         since=since,
         limit=limit,
     )
