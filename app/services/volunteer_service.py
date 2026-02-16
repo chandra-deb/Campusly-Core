@@ -421,14 +421,15 @@ class VolunteerService:
         session: AsyncSession,
         session_id: int,
         student_id: int,
+        window_id: int,
         since: Optional[datetime] = None,
         limit: int = 50,
     ) -> VolunteerScansListResponse:
         """
-        Get scans performed by a volunteer during current shift.
+        Get scans performed by a volunteer for a specific attendance window.
         
         Optimized for polling:
-        - Returns only scans from current shift
+        - Returns scans for the selected window
         - Use `since` param to get only new scans since last poll
         - Response includes `server_time` to use as next `since` value
         
@@ -436,6 +437,7 @@ class VolunteerService:
             session: Database session
             session_id: Activity session ID
             student_id: Volunteer's student ID
+            window_id: Attendance window ID to filter scans by
             since: Only return scans after this timestamp (for polling)
             limit: Maximum scans to return (default 50)
             
@@ -457,6 +459,11 @@ class VolunteerService:
 
         assert volunteer.id is not None
 
+        # Validate window belongs to the same session
+        window = await session.get(AttendanceWindow, window_id)
+        if not window or window.session_id != session_id:
+            raise NotFoundError("Window not found for this session")
+
         # If not on shift, return empty with server_time
         if not volunteer.is_on_shift or not volunteer.shift_started_at:
             return VolunteerScansListResponse(
@@ -466,10 +473,10 @@ class VolunteerService:
                 server_time=now,
             )
 
-        # Base filter: scans from this shift only
+        # Base filter: scans for the selected window
         base_filters = [
             VolunteerScanLog.session_volunteer_id == volunteer.id,
-            VolunteerScanLog.scanned_at >= volunteer.shift_started_at,
+            VolunteerScanLog.window_id == window_id,
         ]
 
         # Add since filter for polling
@@ -507,10 +514,10 @@ class VolunteerService:
             for log in scans
         ]
 
-        # Get total count for this shift
+        # Get total count for the selected window
         total_stmt = select(func.count(VolunteerScanLog.id)).where(
             VolunteerScanLog.session_volunteer_id == volunteer.id,
-            VolunteerScanLog.scanned_at >= volunteer.shift_started_at,
+            VolunteerScanLog.window_id == window_id,
         )
         total_result = await session.exec(total_stmt)
         total_count = total_result.first() or 0
