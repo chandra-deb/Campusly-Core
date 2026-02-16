@@ -4,6 +4,7 @@ import logging
 from fastapi import Request, status
 from fastapi.responses import JSONResponse
 import sqlalchemy.exc
+from app.core.config import settings
 from app.exceptions import (
     ValidationError,
     NotFoundError,
@@ -133,7 +134,7 @@ async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIErro
     content: Dict[str, Any] = {
         "error": "Database Error",
         "message": user_message,
-        "details": error_msg if request.app.state.settings.DEBUG else None
+        "details": error_msg if settings.DEBUG else None
     }
     
     logger.info("Database error response: %s", json.dumps({k: v for k, v in content.items() if v is not None}))
