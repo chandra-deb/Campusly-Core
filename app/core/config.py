@@ -57,9 +57,14 @@ class Settings(BaseSettings):
     @property
     def allowed_origins_list(self) -> List[str]:
         """Parse comma-separated origins into a list."""
-        if self.ENVIRONMENT == "local" or self.ALLOWED_ORIGINS == "*":
+        allowed_origins = (self.ALLOWED_ORIGINS or "").strip()
+        if allowed_origins == "*":
             return ["*"]
-        return [origin.strip() for origin in self.ALLOWED_ORIGINS.split(",")]
+
+        if not allowed_origins:
+            return []
+
+        return [origin.strip() for origin in allowed_origins.split(",") if origin.strip()]
     
     @model_validator(mode='after')
     def assemble_db_connection(self) -> 'Settings':
