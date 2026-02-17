@@ -5,6 +5,7 @@ Supports both SQLite (development) and PostgreSQL (production).
 """
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.asyncio.session import async_sessionmaker
+from sqlalchemy import text
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 from app.core.config import settings
@@ -53,12 +54,25 @@ async def init_db() -> None:
     then creates all tables in the database.
     """
     async with engine.begin() as conn:
-        # Import all models to register them with SQLModel
-        # This ensures all tables are created
-        from app import models  # Imports all models via __init__.py
-        
-        # Create all tables
-        await conn.run_sync(SQLModel.metadata.create_all)
+        # Avoid concurrent schema initialization when multiple app workers start up.
+        # This matters in production because gunicorn spawns multiple workers and each
+        # worker runs FastAPI lifespan startup.
+        is_postgres = settings.DATABASE_URL.startswith("postgresql")
+        lock_key = 72418342  # stable app-specific key
+
+        if is_postgres:
+            await conn.execute(text("SELECT pg_advisory_lock(:key)"), {"key": lock_key})
+
+        try:
+            # Import all models to register them with SQLModel
+            # This ensures all tables are created
+            from app import models  # noqa: F401
+
+            # Create all tables
+            await conn.run_sync(SQLModel.metadata.create_all)
+        finally:
+            if is_postgres:
+                await conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
 
 
 async def close_db() -> None:
