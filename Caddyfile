@@ -1,0 +1,33 @@
+{$PUBLIC_DOMAIN} {
+  encode gzip
+
+  # Caddy will automatically:
+  # - Get Let's Encrypt SSL certificate
+  # - Handle HTTPS redirects
+  # - Renew certificates automatically
+
+  # Optional hardening: hide interactive docs/spec from public access
+  handle /api/docs* {
+    respond 404
+  }
+  handle /api/redoc* {
+    respond 404
+  }
+  handle /api/openapi.json {
+    respond 404
+  }
+
+  # API routes - proxy to backend
+  handle /api/* {
+    reverse_proxy backend:8000
+  }
+
+  # Serve Flutter web app
+  handle {
+    root * /srv/flutter
+    try_files {path} /index.html
+    file_server
+  }
+}
+
+
