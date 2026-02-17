@@ -10,6 +10,8 @@ services:
       # This allows POSTGRES_HOST=localhost in .env for local tools/scripts
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:${POSTGRES_PORT}/${POSTGRES_DB}
       - REDIS_URL=redis://redis:${REDIS_PORT}/0
+    expose:
+      - "8000"
     depends_on:
       db:
         condition: service_healthy
@@ -62,21 +64,14 @@ services:
     networks:
       - cams_network
 
-  # 5. The Flutter Frontend
-  frontend:
-    container_name: frontend
-    # We assume the frontend repo is cloned next to this repo: ../CAMS-Frontend
-    build: ../CAMS-Frontend
-    ports:
-      - "80:80"
-    depends_on:
-      - backend
-    networks:
-      - cams_network
+  # Note: Frontend is now deployed separately on Azure Static Web Apps
+  # URL: https://black-tree-07c3e8500.1.azurestaticapps.net/
 
 volumes:
   postgres_data:
+    name: cams-backend_postgres_data
   redis_data:
+    name: cams-backend_redis_data
 
 networks:
   cams_network:

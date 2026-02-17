@@ -21,3 +21,16 @@ services:
   db:
     ports:
       - "5432:5432"
+
+  frontend:
+    build:
+      context: ../CAMS-Frontend
+      dockerfile: Dockerfile.dev
+    volumes:
+      - ../CAMS-Frontend:/app
+    ports:
+      - "8080:8080"
+    # Port 8080 for dev, 80 for prod (nginx)
+    environment:
+      - ENVIRONMENT=local
+    command: flutter run -d web-server --web-hostname 0.0.0.0 --web-port 8080 --dart-define=API_URL=http://backend:8000/api

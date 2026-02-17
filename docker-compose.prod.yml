@@ -5,12 +5,6 @@ services:
     # For now (single server deployment), we can still build, but NO volume mounts for code
     build: .
     restart: always
-    environment:
-      - ENVIRONMENT=production
-      # No "reload" flag in start command
-      # Gunicorn is used via the Dockerfile CMD, so we don't need to override 'command' here
-    ports:
-      - "80:8000"
     logging:
       driver: "json-file"
       options:
@@ -21,11 +15,6 @@ services:
     # image: ghcr.io/yourusername/cams-web:${TAG:-latest}
     build: .
     restart: always
-    deploy:
-      mode: replicated
-      replicas: 4
-    environment:
-      - ENVIRONMENT=production
     logging:
       driver: "json-file"
       options:
@@ -53,11 +42,50 @@ services:
         max-file: "3"
 
   frontend:
+    build:
+      context: ../camps_app
+      dockerfile: Dockerfile
+      target: build
+      args:
+        - API_BASE_URL=/api
     restart: always
-    # In production, we assume the folder is named 'CAMS-Frontend' in the same parent dir
-    build: ../CAMS-Frontend
+    networks:
+      - cams_network
+    volumes:
+      - flutter_build:/app/build/web
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
         max-file: "3"
+
+  caddy:
+    image: caddy:2
+    restart: always
+    depends_on:
+      - backend
+      - frontend
+    environment:
+      - PUBLIC_DOMAIN=${PUBLIC_DOMAIN}
+      - ACME_EMAIL=${ACME_EMAIL}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - flutter_build:/srv/flutter:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - cams_network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  flutter_build:
+  caddy_data:
+  caddy_config:
