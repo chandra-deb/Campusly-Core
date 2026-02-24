@@ -7,8 +7,6 @@ dist/
 wheels/
 *.egg-info
 .cursor/*
-.github/*
-learning
 data
 
 
