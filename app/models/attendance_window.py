@@ -89,7 +89,10 @@ class AttendanceWindow(SQLModel, table=True):
     
     # Relationships
     session: "ActivitySession" = Relationship(back_populates="attendance_windows")
-    attendance_checks: list["AttendanceCheck"] = Relationship(back_populates="window")
+    attendance_checks: list["AttendanceCheck"] = Relationship(
+        back_populates="window",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"}
+    )
     
     def __repr__(self) -> str:
         return f"<AttendanceWindow(id={self.id}, session_id={self.session_id}, window_number={self.window_number}, active={self.is_active})>"
