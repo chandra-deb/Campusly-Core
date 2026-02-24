@@ -1,36 +1,32 @@
 services:
   backend:
+    # 1. Tell Docker how to build the image locally
     build: .
-    volumes:
-      - .:/app
+    # 2. Map the port so you can access it on localhost
     ports:
       - "8000:8000"
+    # 3. Mount your local code into the container so changes reflect immediately
+    volumes:
+      - .:/app
     environment:
       - ENVIRONMENT=local
-    # Override the production Gunicorn command with Uvicorn for hot-reloading
+    # 4. Override the production command to use Uvicorn with hot-reloading
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
   worker:
-    deploy:
-      replicas: 1
+    # Tell Docker how to build the worker locally
+    build: .
     volumes:
       - .:/app
     environment:
       - ENVIRONMENT=local
 
   db:
+    # Expose the DB port locally so you can connect with DBeaver/DataGrip
     ports:
       - "5432:5432"
 
-  frontend:
-    build:
-      context: ../CAMS-Frontend
-      dockerfile: Dockerfile.dev
-    volumes:
-      - ../CAMS-Frontend:/app
+  redis:
+    # Expose Redis locally for debugging
     ports:
-      - "8080:8080"
-    # Port 8080 for dev, 80 for prod (nginx)
-    environment:
-      - ENVIRONMENT=local
-    command: flutter run -d web-server --web-hostname 0.0.0.0 --web-port 8080 --dart-define=API_URL=http://backend:8000/api
+      - "6379:6379"

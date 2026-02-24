@@ -1,70 +1,26 @@
 services:
-  backend:
-    # In prod, we don't build from source; we pull a tagged image
-    # image: ghcr.io/yourusername/cams-web:${TAG:-latest}
-    # For now (single server deployment), we can still build, but NO volume mounts for code
-    build: .
-    restart: always
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  worker:
-    # image: ghcr.io/yourusername/cams-web:${TAG:-latest}
-    build: .
-    restart: always
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  db:
-    restart: always
-    # Tune postgres for prod if needed
-    # command: postgres -c 'max_connections=200'
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  redis:
-    restart: always
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
+  # 1. The Frontend Data Container
   frontend:
-    build:
-      context: ../camps_app
-      dockerfile: Dockerfile
-      target: build
-      args:
-        - API_BASE_URL=/api
-    restart: always
+    image: ${FRONTEND_IMAGE:-ghcr.io/yourusername/cams-frontend:latest}
     networks:
       - cams_network
     volumes:
-      - flutter_build:/app/build/web
+      - flutter_build:/frontend_files
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
         max-file: "3"
 
+  # 2. Caddy (The actual Web Server)
   caddy:
-    image: caddy:2
+    image: ${REGISTRY:-}caddy:2
     restart: always
     depends_on:
-      - backend
-      - frontend
+      frontend:
+        condition: service_completed_successfully
+      backend:
+        condition: service_started
     environment:
       - PUBLIC_DOMAIN=${PUBLIC_DOMAIN}
       - ACME_EMAIL=${ACME_EMAIL}
@@ -85,7 +41,42 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # 3. Backend Logging Override
+  backend:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 4. Worker Logging Override
+  worker:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 5. DB Logging Override
+  db:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 6. Redis Logging Override
+  redis:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   flutter_build:
+    name: ${PROJECT_NAME:-cams}_flutter_build
   caddy_data:
+    name: ${PROJECT_NAME:-cams}_caddy_data
   caddy_config:
+    name: ${PROJECT_NAME:-cams}_caddy_config

@@ -1,0 +1,44 @@
+services:
+  # 1. The Frontend Data Container
+  frontend:
+    image: ${FRONTEND_IMAGE:-ghcr.io/yourusername/cams-frontend:staging}
+    # We don't need 'restart: always' because this container is designed to exit immediately
+    networks:
+      - cams_network
+    volumes:
+      # Map the new directory from the Alpine container to our shared volume
+      - flutter_build:/frontend_files
+
+  # 2. Caddy (The actual Web Server)
+  caddy:
+    image: ${REGISTRY:-}caddy:2
+    restart: always
+    depends_on:
+      # Wait for the frontend container to finish copying files before starting Caddy
+      frontend:
+        condition: service_completed_successfully
+      backend:
+        condition: service_started
+    environment:
+      - PUBLIC_DOMAIN=${PUBLIC_DOMAIN}
+      - ACME_EMAIL=${ACME_EMAIL}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Caddy reads the files from the shared volume
+      - flutter_build:/srv/flutter:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - cams_network
+
+volumes:
+  flutter_build:
+    name: ${PROJECT_NAME:-cams}_flutter_build
+  caddy_data:
+    name: ${PROJECT_NAME:-cams}_caddy_data
+  caddy_config:
+    name: ${PROJECT_NAME:-cams}_caddy_config
