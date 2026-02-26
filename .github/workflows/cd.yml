@@ -11,7 +11,7 @@ permissions:
 
 env:
   REGISTRY_SOURCE: ghcr.io
-  REGISTRY_MIRROR: ghcr.1ms.run
+  REGISTRY_MIRROR: ghcr.io
   IMAGE_NAME: chandra-deb/cams-backend
 
 jobs:
@@ -68,7 +68,7 @@ jobs:
         uses: appleboy/ssh-action@v1.2.0
         env:
           IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
-          GHCR_IMAGE: ${{ env.REGISTRY_MIRROR }}/${{ env.IMAGE_NAME }}
+          GHCR_IMAGE: ${{ env.REGISTRY_SOURCE }}/${{ env.IMAGE_NAME }}
           GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
           BRANCH_NAME: ${{ github.ref_name }}
