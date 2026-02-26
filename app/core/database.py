@@ -67,9 +67,6 @@ async def init_db() -> None:
             # Import all models to register them with SQLModel
             # This ensures all tables are created
             from app import models  # noqa: F401
-
-            # Create all tables
-            await conn.run_sync(SQLModel.metadata.create_all)
         finally:
             if is_postgres:
                 await conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
