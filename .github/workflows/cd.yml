@@ -1,49 +1,55 @@
-name: CD Pipeline (Build & Push)
+name: CD Pipeline
 
-# 1. When should this run?
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main", "staging"]
+  workflow_dispatch:
 
-# 2. Permissions needed to push to GHCR
 permissions:
   contents: read
   packages: write
 
-# 3. Define environment variables for the registry
 env:
-  REGISTRY: ghcr.io
-  # github.repository is "yourusername/CAMS"
-  IMAGE_NAME: ${{ github.repository }}
+  REGISTRY_SOURCE: ghcr.io
+  REGISTRY_MIRROR: ghcr.1ms.run
+  IMAGE_NAME: chandra-deb/cams-backend
 
 jobs:
-  build-and-push-backend:
-    name: Build Backend Image
+  build-and-push:
+    name: Build & Push Backend Image
     runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.vars.outputs.image_tag }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Step A: Log in to GitHub Container Registry
+      - name: Select tag from branch
+        id: vars
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == "main" ]]; then
+            echo "image_tag=prod" >> "$GITHUB_OUTPUT"
+          else
+            echo "image_tag=staging" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Log in to the Container registry
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ${{ env.REGISTRY_SOURCE }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Step B: Extract metadata (tags, labels) for Docker
-      # This automatically tags the image with 'latest' AND the git commit hash (e.g., sha-a1b2c3d)
       - name: Extract metadata (tags, labels) for Docker
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-backend
+          images: ${{ env.REGISTRY_SOURCE }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=latest
+            type=raw,value=${{ steps.vars.outputs.image_tag }}
             type=sha,format=short
 
-      # Step C: Build and push the Docker image
       - name: Build and push Docker image
         uses: docker/build-push-action@v5
         with:
@@ -51,4 +57,100 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  deploy-vm:
+    name: Deploy on Azure VM
+    runs-on: ubuntu-latest
+    needs: build-and-push
+
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+          GHCR_IMAGE: ${{ env.REGISTRY_MIRROR }}/${{ env.IMAGE_NAME }}
+          GHCR_USERNAME: ${{ secrets.GHCR_USERNAME }}
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+          BRANCH_NAME: ${{ github.ref_name }}
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          port: ${{ secrets.VM_PORT || 22 }}
+          envs: IMAGE_TAG,GHCR_IMAGE,GHCR_USERNAME,GHCR_PAT,BRANCH_NAME
+          script: |
+            set -euo pipefail
+
+            cd "${{ secrets.VM_DEPLOY_PATH }}"
+
+            git fetch --all --prune
+            git checkout "$BRANCH_NAME"
+            git reset --hard "origin/$BRANCH_NAME"
+
+            echo "$GHCR_PAT" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+
+            if [[ "$BRANCH_NAME" == "main" ]]; then
+              export BACKEND_IMAGE="${GHCR_IMAGE}:${IMAGE_TAG}"
+              docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml pull backend worker || true
+              docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d backend worker db redis frontend caddy
+
+              CURRENT_REV=$(docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml exec -T backend sh -lc "alembic current | awk 'NR==1{print \$1}'")
+              HEAD_REV=$(docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml exec -T backend sh -lc "alembic heads | awk 'NR==1{print \$1}'")
+              if [[ -z "$CURRENT_REV" || -z "$HEAD_REV" || "$CURRENT_REV" != "$HEAD_REV" ]]; then
+                echo "❌ Alembic revision mismatch in production (current=$CURRENT_REV, head=$HEAD_REV)"
+                docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml logs backend --tail=120
+                exit 1
+              fi
+              echo "✅ Alembic production revision is at head ($HEAD_REV)"
+
+              for i in {1..12}; do
+                if docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml exec -T backend curl -fsS http://localhost:8000/ >/dev/null; then
+                  echo "✅ Backend production health check passed"
+                  break
+                fi
+                if [[ "$i" -eq 12 ]]; then
+                  echo "❌ Backend production health check failed"
+                  docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml logs backend --tail=120
+                  exit 1
+                fi
+                sleep 5
+              done
+            else
+              if [[ ! -f .env.staging ]]; then
+                echo "❌ Missing .env.staging on VM"
+                exit 1
+              fi
+              set -a
+              source .env.staging
+              set +a
+
+              export STAGING_BACKEND_IMAGE="${GHCR_IMAGE}:${IMAGE_TAG}"
+              docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging pull backend_staging worker_staging || true
+              docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging up -d backend_staging worker_staging postgres_staging redis_staging frontend_staging
+              docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging up -d --no-deps caddy
+
+              CURRENT_REV=$(docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging exec -T backend_staging sh -lc "alembic current | awk 'NR==1{print \$1}'")
+              HEAD_REV=$(docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging exec -T backend_staging sh -lc "alembic heads | awk 'NR==1{print \$1}'")
+              if [[ -z "$CURRENT_REV" || -z "$HEAD_REV" || "$CURRENT_REV" != "$HEAD_REV" ]]; then
+                echo "❌ Alembic revision mismatch in staging (current=$CURRENT_REV, head=$HEAD_REV)"
+                docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging logs backend_staging --tail=120
+                exit 1
+              fi
+              echo "✅ Alembic staging revision is at head ($HEAD_REV)"
+
+              for i in {1..12}; do
+                if docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging exec -T backend_staging curl -fsS http://localhost:8000/ >/dev/null; then
+                  echo "✅ Backend staging health check passed"
+                  break
+                fi
+                if [[ "$i" -eq 12 ]]; then
+                  echo "❌ Backend staging health check failed"
+                  docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging logs backend_staging --tail=120
+                  exit 1
+                fi
+                sleep 5
+              done
+            fi
+
+            docker image prune -f
 

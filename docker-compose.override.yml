@@ -10,8 +10,8 @@ services:
       - .:/app
     environment:
       - ENVIRONMENT=local
-    # 4. Override the production command to use Uvicorn with hot-reloading
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    # 4. Run migrations first, then start Uvicorn with hot-reloading
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
 
   worker:
     # Tell Docker how to build the worker locally

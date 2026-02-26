@@ -2,6 +2,7 @@ services:
   # 1. The Frontend Data Container
   frontend:
     image: ${FRONTEND_IMAGE:-ghcr.io/yourusername/cams-frontend:latest}
+    env_file: .env.prod
     networks:
       - cams_network
     volumes:
@@ -15,22 +16,21 @@ services:
   # 2. Caddy (The actual Web Server)
   caddy:
     image: ${REGISTRY:-}caddy:2
+    env_file: .env.prod
     restart: always
     depends_on:
       frontend:
         condition: service_completed_successfully
       backend:
         condition: service_started
-    environment:
-      - PUBLIC_DOMAIN=${PUBLIC_DOMAIN}
-      - ACME_EMAIL=${ACME_EMAIL}
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - flutter_build:/srv/flutter:ro
+      - flutter_build:/srv/frontend/prod:ro
+      - flutter_build_staging:/srv/frontend/staging:ro
       - caddy_data:/data
       - caddy_config:/config
     networks:
@@ -43,6 +43,13 @@ services:
 
   # 3. Backend Logging Override
   backend:
+    env_file: .env.prod
+    environment:
+      - ENVIRONMENT=production
+    networks:
+      cams_network:
+        aliases:
+          - backend_prod
     logging:
       driver: "json-file"
       options:
@@ -51,6 +58,9 @@ services:
 
   # 4. Worker Logging Override
   worker:
+    env_file: .env.prod
+    environment:
+      - ENVIRONMENT=production
     logging:
       driver: "json-file"
       options:
@@ -59,6 +69,7 @@ services:
 
   # 5. DB Logging Override
   db:
+    env_file: .env.prod
     logging:
       driver: "json-file"
       options:
@@ -67,6 +78,7 @@ services:
 
   # 6. Redis Logging Override
   redis:
+    env_file: .env.prod
     logging:
       driver: "json-file"
       options:
@@ -76,6 +88,8 @@ services:
 volumes:
   flutter_build:
     name: ${PROJECT_NAME:-cams}_flutter_build
+  flutter_build_staging:
+    name: ${PROJECT_NAME:-cams}_flutter_build_staging
   caddy_data:
     name: ${PROJECT_NAME:-cams}_caddy_data
   caddy_config:

@@ -1763,7 +1763,7 @@ If your worker is mostly "waiting for the database" or "calling an external API"
 ### 3. Scaling the Web Server (`web`)
 *   **Does it help?** Not really in this setup.
 *   **Why?** The `web` service (Gunicorn/Uvicorn) *already* has an internal worker manager (`-w 10` in your Dockerfile).
-*   Scaling `web` containers creates complexity (you need a Load Balancer like Nginx in front of them to split traffic).
+*   Scaling `web` containers creates complexity (you need a load balancer/reverse proxy in front of them to split traffic).
 *   **Better approach:** Just increase the `-w` (workers) flag in the Gunicorn command inside a single container.
 
 ### 4. Scaling the Database (`db`)

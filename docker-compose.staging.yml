@@ -1,44 +1,83 @@
 services:
-  # 1. The Frontend Data Container
-  frontend:
-    image: ${FRONTEND_IMAGE:-ghcr.io/yourusername/cams-frontend:staging}
-    # We don't need 'restart: always' because this container is designed to exit immediately
+  frontend_staging:
+    image: ${STAGING_FRONTEND_IMAGE:-${FRONTEND_IMAGE:-ghcr.io/yourusername/cams-frontend:staging}}
+    env_file: .env.staging
+    profiles: ["staging"]
     networks:
       - cams_network
     volumes:
-      # Map the new directory from the Alpine container to our shared volume
-      - flutter_build:/frontend_files
+      - flutter_build_staging:/frontend_files
 
-  # 2. Caddy (The actual Web Server)
-  caddy:
-    image: ${REGISTRY:-}caddy:2
+  postgres_staging:
+    image: ${REGISTRY:-}postgres:15-alpine
+    env_file: .env.staging
+    profiles: ["staging"]
     restart: always
-    depends_on:
-      # Wait for the frontend container to finish copying files before starting Caddy
-      frontend:
-        condition: service_completed_successfully
-      backend:
-        condition: service_started
     environment:
-      - PUBLIC_DOMAIN=${PUBLIC_DOMAIN}
-      - ACME_EMAIL=${ACME_EMAIL}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+      - POSTGRES_USER=${STAGING_POSTGRES_USER:-${POSTGRES_USER}}
+      - POSTGRES_PASSWORD=${STAGING_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD}}
+      - POSTGRES_DB=${STAGING_POSTGRES_DB:-camps_staging}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      # Caddy reads the files from the shared volume
-      - flutter_build:/srv/flutter:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      - postgres_staging_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${STAGING_POSTGRES_USER:-${POSTGRES_USER}} -d ${STAGING_POSTGRES_DB:-camps_staging}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cams_network
+
+  redis_staging:
+    image: ${REGISTRY:-}redis:alpine
+    env_file: .env.staging
+    profiles: ["staging"]
+    restart: always
+    volumes:
+      - redis_staging_data:/data
+    networks:
+      - cams_network
+
+  backend_staging:
+    image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:latest}}
+    env_file: .env.staging
+    profiles: ["staging"]
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${STAGING_POSTGRES_USER:-${POSTGRES_USER}}:${STAGING_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD}}@postgres_staging:${POSTGRES_PORT}/${STAGING_POSTGRES_DB:-camps_staging}
+      - REDIS_URL=redis://redis_staging:${REDIS_PORT}/${STAGING_REDIS_DB:-0}
+      - ENVIRONMENT=staging
+    depends_on:
+      postgres_staging:
+        condition: service_healthy
+      redis_staging:
+        condition: service_started
+    networks:
+      cams_network:
+        aliases:
+          - backend_staging
+
+  worker_staging:
+    image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:latest}}
+    env_file: .env.staging
+    profiles: ["staging"]
+    command: python -m app.workers.registration_worker
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${STAGING_POSTGRES_USER:-${POSTGRES_USER}}:${STAGING_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD}}@postgres_staging:${POSTGRES_PORT}/${STAGING_POSTGRES_DB:-camps_staging}
+      - REDIS_URL=redis://redis_staging:${REDIS_PORT}/${STAGING_REDIS_DB:-0}
+      - ENVIRONMENT=staging
+    depends_on:
+      postgres_staging:
+        condition: service_healthy
+      redis_staging:
+        condition: service_started
     networks:
       - cams_network
 
 volumes:
-  flutter_build:
-    name: ${PROJECT_NAME:-cams}_flutter_build
-  caddy_data:
-    name: ${PROJECT_NAME:-cams}_caddy_data
-  caddy_config:
-    name: ${PROJECT_NAME:-cams}_caddy_config
+  flutter_build_staging:
+    name: ${PROJECT_NAME:-cams}_flutter_build_staging
+  postgres_staging_data:
+    name: ${PROJECT_NAME:-cams}_postgres_staging_data
+  redis_staging_data:
+    name: ${PROJECT_NAME:-cams}_redis_staging_data

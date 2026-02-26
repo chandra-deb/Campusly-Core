@@ -20,6 +20,10 @@ COPY uv.lock .
 RUN uv pip install --system --no-cache -r pyproject.toml
 
 
+
 COPY . .
 
-CMD ["gunicorn", "app.main:app", "-w", "5", "-k", "uvicorn.workers.UvicornWorker", "--bind", "0.0.0.0:8000"]
+
+CMD ["sh", "-c", "alembic upgrade head && gunicorn app.main:app -w 5 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000"]
+
+

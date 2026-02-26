@@ -1,33 +1,77 @@
-{$PUBLIC_DOMAIN} {
-  encode gzip
-
-  # Caddy will automatically:
-  # - Get Let's Encrypt SSL certificate
-  # - Handle HTTPS redirects
-  # - Renew certificates automatically
-
-  # Optional hardening: hide interactive docs/spec from public access
-  handle /api/docs* {
-    respond 404
-  }
-  handle /api/redoc* {
-    respond 404
-  }
-  handle /api/openapi.json {
-    respond 404
-  }
-
-  # API routes - proxy to backend
-  handle /api/* {
-    reverse_proxy backend:8000
-  }
-
-  # Serve Flutter web app
-  handle {
-    root * /srv/flutter
-    try_files {path} /index.html
-    file_server
-  }
+# Snippet: Block API documentation endpoints
+(block_api_docs) {
+    handle /api/docs* {
+        respond 404
+    }
+    handle /api/redoc* {
+        respond 404
+    }
+    handle /api/openapi.json {
+        respond 404
+    }
 }
 
+# Snippet: baseline security headers
+(security_headers) {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+}
 
+# Catch-all: block any requests to raw IP or unmatched hosts
+:443 {
+    respond "Access Denied" 403
+}
+
+# Canonical redirect for www -> apex
+www.nuistcams.me {
+    redir https://nuistcams.me{uri} 308
+}
+
+# Production site
+nuistcams.me {
+    encode zstd gzip
+
+    import block_api_docs
+    import security_headers
+
+    # Proxy all API requests to production backend
+    handle /api/* {
+        reverse_proxy backend_prod:8000
+    }
+
+    # Serve production Flutter app
+    handle {
+        root * /srv/frontend/prod
+        try_files {path} /index.html
+        file_server
+    }
+}
+
+# Staging site
+staging.nuistcams.me {
+    encode zstd gzip
+
+    # Protect staging with basic auth (set values via environment)
+    basicauth {
+        {$STAGING_BASIC_AUTH_USER:staging} {$STAGING_BASIC_AUTH_HASH:$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG}
+    }
+
+    import block_api_docs
+    import security_headers
+
+    # Proxy all API requests to staging backend
+    handle /api/* {
+        reverse_proxy backend_staging:8000
+    }
+
+    # Serve staging Flutter app
+    handle {
+        root * /srv/frontend/staging
+        try_files {path} /index.html
+        file_server
+    }
+}

@@ -1,37 +1,41 @@
 name: CI Pipeline
 
-# 1. When should this run?
 on:
   pull_request:
-    branches: [ "main" ]
+    branches: ["main", "staging"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  # 2. Define the job
   test-backend:
-    name: Run Backend Tests
+    name: Test + Compose Validate
     runs-on: ubuntu-latest
 
     steps:
-      # Step A: Download your code onto the GitHub server
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # Step B: Install 'uv' (the fast Python package manager you use)
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
           version: "latest"
 
-      # Step C: Install Python 3.12
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      # Step D: Install your project dependencies
       - name: Install dependencies
         run: uv pip install --system -r pyproject.toml
 
-      # Step E: Run your tests!
       - name: Run Pytest
         run: pytest
+
+      - name: Validate prod compose merge
+        run: docker compose -f docker-compose.yml -f docker-compose.prod.yml config >/dev/null
+
+      - name: Validate staging profile compose merge
+        run: docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging config >/dev/null

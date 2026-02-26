@@ -56,9 +56,7 @@ Caddy (Reverse Proxy + SSL)
 5. **Zero downtime reloads** - Update config without stopping
 
 **Alternatives we didn't use:**
-- **Nginx + Certbot**: Requires manual SSL setup, cron jobs for renewal
 - **Traefik**: More complex, better for multi-domain setups
-- **Just nginx**: No automatic SSL
 
 ### Why Docker Compose?
 
@@ -124,7 +122,7 @@ frontend:
   build:
     context: ../camps_app        # Flutter app location
     dockerfile: Dockerfile
-    target: build                # Stop at build stage (skip nginx)
+    target: build                # Stop at build stage (no web server layer)
     args:
       - API_BASE_URL=/api       # Configure API endpoint
   restart: always
@@ -134,7 +132,7 @@ frontend:
 
 **What happens here:**
 - Docker builds Flutter web app inside container
-- Uses `target: build` to stop at first stage (before nginx layer)
+- Uses `target: build` to stop at first stage (build artifacts only)
 - Build output stored in named volume `flutter_build`
 - Volume shared with Caddy to serve static files
 
@@ -265,9 +263,8 @@ RUN flutter build web --release --dart-define=API_BASE_URL=${API_BASE_URL}
 # Keep container alive so volume stays accessible
 CMD ["tail", "-f", "/dev/null"]
 
-# Stage 2: Serve with Nginx (NOT USED - we skip this)
-FROM nginx:alpine
-# ... This stage is skipped by using target: build
+# No second web-server stage is required.
+# Caddy serves the built Flutter static files directly from the shared volume.
 ```
 
 ### Build Process Explained
@@ -431,7 +428,7 @@ dcprod up -d --build      # Build and start everything
    - Installs Flutter dependencies
    - Builds web app with `/api` as base URL
    - Outputs to volume
-   - Stops at `build` stage (skips nginx)
+  - Stops at `build` stage (static artifacts only)
 
 3. **Starts Database (PostgreSQL)**
    - Creates volume for data persistence
