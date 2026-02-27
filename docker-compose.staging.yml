@@ -1,6 +1,6 @@
 services:
   frontend_staging:
-    image: ${STAGING_FRONTEND_IMAGE:-${FRONTEND_IMAGE:-ghcr.io/yourusername/cams-frontend:staging}}
+    image: ${STAGING_FRONTEND_IMAGE:-${FRONTEND_IMAGE:-ghcr.io/chandra-deb/cams-frontend:staging}}
     env_file: .env.staging
     profiles: ["staging"]
     networks:

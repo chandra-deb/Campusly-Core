@@ -1,0 +1,44 @@
+# Infrastructure layer: Reverse proxy, networking, and shared infrastructure
+# This layer is environment-agnostic and shared between prod and staging
+# 
+# Usage (Single Project Deployment):
+#   Production only: docker compose -f docker-compose.infra.yml -f docker-compose.yml -f docker-compose.prod.yml up -d
+#   Prod + Staging:  docker compose -f docker-compose.infra.yml -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging up -d
+
+services:
+  caddy:
+    image: ${REGISTRY:-}caddy:2
+    env_file: .env.prod
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - flutter_build:/srv/frontend/prod:ro
+      - flutter_build_staging:/srv/frontend/staging:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - cams_network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  flutter_build:
+    name: ${PROJECT_NAME:-cams}_flutter_build
+  flutter_build_staging:
+    name: ${PROJECT_NAME:-cams}_flutter_build_staging
+  caddy_data:
+    name: ${PROJECT_NAME:-cams}_caddy_data
+  caddy_config:
+    name: ${PROJECT_NAME:-cams}_caddy_config
+
+networks:
+  cams_network:
+    name: ${PROJECT_NAME:-cams}_network
+    driver: bridge

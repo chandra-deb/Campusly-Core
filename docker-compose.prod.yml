@@ -1,7 +1,7 @@
 services:
   # 1. The Frontend Data Container
   frontend:
-    image: ${FRONTEND_IMAGE:-ghcr.io/yourusername/cams-frontend:latest}
+    image: ${FRONTEND_IMAGE:-ghcr.io/chandra-deb/cams-frontend:prod}
     env_file: .env.prod
     networks:
       - cams_network
@@ -13,35 +13,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 2. Caddy (The actual Web Server)
-  caddy:
-    image: ${REGISTRY:-}caddy:2
-    env_file: .env.prod
-    restart: always
-    depends_on:
-      frontend:
-        condition: service_completed_successfully
-      backend:
-        condition: service_started
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - flutter_build:/srv/frontend/prod:ro
-      - flutter_build_staging:/srv/frontend/staging:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    networks:
-      - cams_network
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  # 3. Backend Logging Override
+  # 2. Backend Logging Override
   backend:
     env_file: .env.prod
     environment:
@@ -56,7 +28,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 4. Worker Logging Override
+  # 3. Worker Logging Override
   worker:
     env_file: .env.prod
     environment:
@@ -67,7 +39,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 5. DB Logging Override
+  # 4. DB Logging Override
   db:
     env_file: .env.prod
     logging:
@@ -76,7 +48,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 6. Redis Logging Override
+  # 5. Redis Logging Override
   redis:
     env_file: .env.prod
     logging:
@@ -88,9 +60,5 @@ services:
 volumes:
   flutter_build:
     name: ${PROJECT_NAME:-cams}_flutter_build
-  flutter_build_staging:
-    name: ${PROJECT_NAME:-cams}_flutter_build_staging
-  caddy_data:
-    name: ${PROJECT_NAME:-cams}_caddy_data
-  caddy_config:
-    name: ${PROJECT_NAME:-cams}_caddy_config
+
+
