@@ -55,10 +55,10 @@ nuistcams.me {
 staging.nuistcams.me {
 	encode zstd gzip
 
-	// # Protect staging with basic auth (set values via environment)
-	// basic_auth {
-	// 	{$STAGING_BASIC_AUTH_USER:staging} {$STAGING_BASIC_AUTH_HASH:$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG}
-	// }
+	# # Protect staging with basic auth (set values via environment)
+	# basic_auth {
+	# 	{$STAGING_BASIC_AUTH_USER:staging} {$STAGING_BASIC_AUTH_HASH:$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG}
+	# }
 
 	import block_api_docs
 	import security_headers
