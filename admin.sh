@@ -119,20 +119,20 @@ run_docker() {
     local env=$1
     shift
     local service_name="backend"
-    local compose_files=""
+    local compose_args=""
+    local env_file=""
+    local profile_arg=""
 
     case "$env" in
         dev)
             service_name="backend"
-            compose_files=""
+            compose_args="-f docker-compose.infra.yml -f docker-compose.yml"
             ;;
         staging)
             service_name="backend_staging"
-            if [ "$DOCKER_CMD" = "docker" ]; then
-                compose_files="--file docker-compose.yml --file docker-compose.staging.yml"
-            else
-                compose_files="-f docker-compose.yml -f docker-compose.staging.yml"
-            fi
+            compose_args="-f docker-compose.infra.yml -f docker-compose.yml -f docker-compose.staging.yml"
+            env_file="--env-file .env.staging"
+            profile_arg="--profile staging"
             ;;
         prod)
             echo -e "${RED}Error: Production requires direct database access.${NC}"
@@ -149,25 +149,16 @@ run_docker() {
     esac
 
     # Check if Docker container is running
-    if [ "$DOCKER_CMD" = "docker" ]; then
-        if ! docker compose ps $compose_files "$service_name" 2>/dev/null | grep -q "Up"; then
-            echo -e "${YELLOW}Container '$service_name' is not running.${NC}"
-            echo -e "${BLUE}Starting containers...${NC}"
-            $COMPOSE_CMD $compose_files up -d --no-deps "$service_name" 2>/dev/null || true
-            sleep 2
-        fi
-        $COMPOSE_CMD $compose_files exec -T "$service_name" python admin_cli.py "$@"
-    else
-        if ! $COMPOSE_CMD $compose_files ps "$service_name" 2>/dev/null | grep -q "Up"; then
-            echo -e "${YELLOW}Container '$service_name' is not running.${NC}"
-            echo -e "${BLUE}Starting containers...${NC}"
-            $COMPOSE_CMD $compose_files up -d --no-deps "$service_name" 2>/dev/null || true
-            sleep 2
-        fi
-        # Run command in the container
-        echo -e "${BLUE}Running admin CLI in ${env} environment (${service_name})...${NC}"
-        $COMPOSE_CMD $compose_files exec -T "$service_name" python admin_cli.py "$@"
+    if ! $COMPOSE_CMD $env_file $compose_args $profile_arg ps "$service_name" 2>/dev/null | grep -q "Up"; then
+        echo -e "${YELLOW}Container '$service_name' is not running.${NC}"
+        echo -e "${BLUE}Starting containers...${NC}"
+        $COMPOSE_CMD $env_file $compose_args $profile_arg up -d --no-deps "$service_name" 2>/dev/null || true
+        sleep 2
     fi
+
+    # Run command in the container
+    echo -e "${BLUE}Running admin CLI in ${env} environment (${service_name})...${NC}"
+    $COMPOSE_CMD $env_file $compose_args $profile_arg exec -T "$service_name" python admin_cli.py "$@"
 }
 
 # Main execution
