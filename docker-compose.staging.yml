@@ -38,7 +38,7 @@ services:
       - cams_network
 
   backend_staging:
-    image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:latest}}
+    image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:staging}}
     env_file: .env.staging
     profiles: ["staging"]
     restart: always
@@ -57,7 +57,7 @@ services:
           - backend_staging
 
   worker_staging:
-    image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:latest}}
+    image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:staging}}
     env_file: .env.staging
     profiles: ["staging"]
     command: python -m app.workers.registration_worker
