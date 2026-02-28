@@ -38,6 +38,33 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
+# Detect Docker Compose command (docker compose or docker-compose)
+detect_docker_compose() {
+    if command -v docker-compose &> /dev/null; then
+        echo "docker-compose"
+    elif command -v docker &> /dev/null && docker compose version &> /dev/null 2>&1; then
+        echo "docker"  # Will use "docker compose" with space
+    else
+        return 1
+    fi
+}
+
+DOCKER_CMD=$(detect_docker_compose)
+if [ -z "$DOCKER_CMD" ]; then
+    echo -e "${RED}Error: Docker or Docker Compose not found.${NC}"
+    echo "Please install Docker with Docker Compose:"
+    echo "  - Docker Desktop: https://www.docker.com/products/docker-desktop"
+    echo "  - Docker Engine + Compose: https://docs.docker.com/engine/install/"
+    exit 1
+fi
+
+# Use correct docker compose syntax
+if [ "$DOCKER_CMD" = "docker" ]; then
+    COMPOSE_CMD="docker compose"
+else
+    COMPOSE_CMD="docker-compose"
+fi
+
 # Default environment
 ENVIRONMENT="dev"
 USE_DOCKER=true
@@ -92,15 +119,20 @@ run_docker() {
     local env=$1
     shift
     local service_name="backend"
-    local compose_files="-f docker-compose.yml"
+    local compose_files=""
 
     case "$env" in
         dev)
             service_name="backend"
+            compose_files=""
             ;;
         staging)
             service_name="backend_staging"
-            compose_files="-f docker-compose.yml -f docker-compose.staging.yml"
+            if [ "$DOCKER_CMD" = "docker" ]; then
+                compose_files="--file docker-compose.yml --file docker-compose.staging.yml"
+            else
+                compose_files="-f docker-compose.yml -f docker-compose.staging.yml"
+            fi
             ;;
         prod)
             echo -e "${RED}Error: Production requires direct database access.${NC}"
@@ -117,16 +149,25 @@ run_docker() {
     esac
 
     # Check if Docker container is running
-    if ! docker-compose $compose_files ps "$service_name" | grep -q "Up"; then
-        echo -e "${YELLOW}Container '$service_name' is not running.${NC}"
-        echo -e "${BLUE}Starting containers...${NC}"
-        docker-compose $compose_files up -d --no-deps "$service_name" 2>/dev/null || true
-        sleep 2
+    if [ "$DOCKER_CMD" = "docker" ]; then
+        if ! docker compose ps $compose_files "$service_name" 2>/dev/null | grep -q "Up"; then
+            echo -e "${YELLOW}Container '$service_name' is not running.${NC}"
+            echo -e "${BLUE}Starting containers...${NC}"
+            $COMPOSE_CMD $compose_files up -d --no-deps "$service_name" 2>/dev/null || true
+            sleep 2
+        fi
+        $COMPOSE_CMD $compose_files exec -T "$service_name" python admin_cli.py "$@"
+    else
+        if ! $COMPOSE_CMD $compose_files ps "$service_name" 2>/dev/null | grep -q "Up"; then
+            echo -e "${YELLOW}Container '$service_name' is not running.${NC}"
+            echo -e "${BLUE}Starting containers...${NC}"
+            $COMPOSE_CMD $compose_files up -d --no-deps "$service_name" 2>/dev/null || true
+            sleep 2
+        fi
+        # Run command in the container
+        echo -e "${BLUE}Running admin CLI in ${env} environment (${service_name})...${NC}"
+        $COMPOSE_CMD $compose_files exec -T "$service_name" python admin_cli.py "$@"
     fi
-
-    # Run command in the container
-    echo -e "${BLUE}Running admin CLI in ${env} environment (${service_name})...${NC}"
-    docker-compose $compose_files exec -T "$service_name" python admin_cli.py "$@"
 }
 
 # Main execution
