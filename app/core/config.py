@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = True
     ALLOWED_ORIGINS: str = "*"  # Allow all origins in development. In production, set to specific domains.
+    ALLOWED_ORIGIN_REGEX: Optional[str] = None
     
     # Database (Atomic Variables)
     POSTGRES_USER: Optional[str] = "cams_user"
@@ -65,6 +66,12 @@ class Settings(BaseSettings):
             return []
 
         return [origin.strip() for origin in allowed_origins.split(",") if origin.strip()]
+
+    @property
+    def allowed_origin_regex(self) -> Optional[str]:
+        """Normalized CORS origin regex (if configured)."""
+        origin_regex = (self.ALLOWED_ORIGIN_REGEX or "").strip()
+        return origin_regex or None
     
     @model_validator(mode='after')
     def assemble_db_connection(self) -> 'Settings':
