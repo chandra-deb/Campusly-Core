@@ -121,7 +121,10 @@ class SessionVolunteer(SQLModel, table=True):
     session: "ActivitySession" = Relationship(back_populates="volunteers")
     student: "Student" = Relationship(back_populates="volunteer_assignments")
     assigned_by: Optional["User"] = Relationship()
-    scan_logs: list["VolunteerScanLog"] = Relationship(back_populates="session_volunteer")
+    scan_logs: list["VolunteerScanLog"] = Relationship(
+        back_populates="session_volunteer",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan", "passive_deletes": True}
+    )
 
     @property
     def is_on_shift(self) -> bool:

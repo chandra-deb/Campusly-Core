@@ -110,7 +110,10 @@ class AttendanceCheck(SQLModel, table=True):
     verified_by: Optional["Student"] = Relationship(
         sa_relationship_kwargs={"foreign_keys": "[AttendanceCheck.verified_by_student_id]"}
     )
-    volunteer_scan_log: Optional["VolunteerScanLog"] = Relationship(back_populates="attendance_check")
+    volunteer_scan_log: Optional["VolunteerScanLog"] = Relationship(
+        back_populates="attendance_check",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan", "passive_deletes": True}
+    )
     
     def __repr__(self) -> str:
         return f"<AttendanceCheck(id={self.id}, student={self.student_id}, window={self.window_id}, valid={self.is_valid})>"
