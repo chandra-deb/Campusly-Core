@@ -3,7 +3,9 @@
 Index of learned topics.
 
 ## Database & ORM
+- [database-migrations.md](database-migrations.md) — Alembic best practices, autogenerate limitations, manual migrations
 - [database-transactions.md](database-transactions.md) — Transaction atomicity, pessimistic locking, two-phase patterns
+- [sqlalchemy-orm-patterns.md](sqlalchemy-orm-patterns.md) — CASCADE deletes (two-layer), passive_deletes, relationship configurations
 - [sqlalchemy-relationships.md](sqlalchemy-relationships.md) — Relationship patterns, multiple FKs to same table
 
 ## API Design
