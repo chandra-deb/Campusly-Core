@@ -13,14 +13,15 @@ This guide covers setting up the CAMS development environment from scratch.
 | Python | 3.12+ | Runtime |
 | uv | Latest | Package manager |
 | Git | Any | Version control |
-| SQLite | Built-in | Development database |
+| PostgreSQL | 15+ recommended | Primary application database |
+| Redis | 7+ recommended | Registration pipeline and auth code storage |
 
 ### Optional
 
 | Tool | Purpose |
 |------|---------|
-| PostgreSQL | Production database |
 | VS Code | Recommended IDE |
+| SendCloud or Resend account | Transactional email delivery |
 
 ---
 
@@ -42,10 +43,13 @@ source .venv/bin/activate  # Linux/macOS
 # 4. Install dependencies
 uv pip install -e .
 
-# 5. Run database migrations
+# 5. Create environment file
+cp .env.example .env
+
+# 6. Run database migrations
 alembic upgrade head
 
-# 6. Start development server
+# 7. Start development server
 fastapi dev
 
 # Server starts at http://127.0.0.1:8000
@@ -123,19 +127,54 @@ This installs all dependencies from `pyproject.toml`:
 - SQLModel (async ORM)
 - Alembic (migrations)
 - APScheduler (background jobs)
+- Redis client
+- Resend SDK
 - pytest (testing)
 
 ### 7. Environment Configuration
 
-Create a `.env` file (optional for development):
+Create a `.env` file from the example template:
+
+```bash
+cp .env.example .env
+```
+
+Minimum development settings to review:
 
 ```bash
 # .env
-DATABASE_URL=sqlite+aiosqlite:///./cams.db
-DEBUG=true
+ENVIRONMENT=local
+DEBUG=True
+
+# Database / Redis
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_DB=camps_db
+POSTGRES_USER=chandra
+POSTGRES_PASSWORD=unknown
+REDIS_HOST=localhost
+REDIS_PORT=6379
+
+# Auth
+SECRET_KEY=change_me
+
+# Email provider
+EMAIL_PROVIDER=sendcloud
+SENDCLOUD_API_USER=
+SENDCLOUD_API_KEY=
+SENDCLOUD_FROM_EMAIL=noreply@yourdomain.com
+SENDCLOUD_FROM_NAME=CAMS
+
+# Or use Resend instead
+RESEND_API_KEY=
+RESEND_FROM_EMAIL=onboarding@resend.dev
 ```
 
-**Note**: Default configuration works out of the box for development.
+Notes:
+- If email credentials are empty, the app logs email content instead of sending it.
+- `EMAIL_PROVIDER` supports `sendcloud` and `resend`.
+- Verification codes expire after 24 hours.
+- Password reset codes expire after 1 hour.
 
 ### 8. Run Database Migrations
 
@@ -143,7 +182,7 @@ DEBUG=true
 alembic upgrade head
 ```
 
-This creates the SQLite database (`cams.db`) with all tables.
+This applies schema changes, including the `users.email_verified` column used by the verification flow.
 
 ### 9. Start Development Server
 
@@ -182,15 +221,33 @@ Expected response:
 ### 3. Test Authentication
 
 ```bash
-# Base64 encode credentials: admin@test.com:Test123
-curl -H "Authorization: Basic YWRtaW5AdGVzdC5jb206VGVzdDEyMw==" \
-  http://localhost:8000/api/auth/me
+# Login and capture tokens
+curl -X POST http://localhost:8000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email": "admin@test.com", "password": "Test123"}'
 ```
 
 Expected response:
 ```json
-{"id": "...", "email": "admin@test.com", "name": "Test Admin", "user_type": "ADMIN", ...}
+{"access_token": "...", "refresh_token": "...", "token_type": "bearer"}
 ```
+
+Then call the profile endpoint with the access token:
+
+```bash
+curl -H "Authorization: Bearer <access_token>" \
+  http://localhost:8000/api/auth/me
+```
+
+### 4. Test Email Delivery
+
+Use the helper script to validate the configured email provider:
+
+```bash
+python scripts/test_sendcloud.py --to your_email@example.com
+```
+
+The script routes through the shared email service, so it works with either SendCloud or Resend based on `EMAIL_PROVIDER`.
 
 ---
 
@@ -246,7 +303,19 @@ source .venv/bin/activate
 
 ### "Database locked"
 
-SQLite can only handle one write at a time. Stop any other processes using the database.
+Check that PostgreSQL is running and that your database credentials in `.env` are correct.
+
+### "Redis connection error"
+
+Make sure Redis is running and reachable using `REDIS_HOST` and `REDIS_PORT`.
+
+Email verification, password reset, and parts of registration depend on Redis.
+
+### "Emails are not arriving"
+
+- Verify `EMAIL_PROVIDER` is set correctly.
+- Confirm the matching provider credentials are present in `.env`.
+- If credentials are intentionally empty in local development, check the server logs for the generated verification or reset email content.
 
 ### "Port already in use"
 
@@ -270,7 +339,8 @@ chmod +x .venv/bin/activate
 
 - Python (`ms-python.python`)
 - Pylance (`ms-python.vscode-pylance`)
-- SQLite Viewer (`qwtel.sqlite-viewer`)
+- PostgreSQL (`ms-ossdata.vscode-postgresql`)
+- Redis for VS Code (`cweijan.vscode-redis-client`)
 
 ### Workspace Settings
 
@@ -293,23 +363,22 @@ Create `.vscode/settings.json`:
 ### View Database
 
 ```bash
-# Using sqlite3
-sqlite3 cams.db
+# Using psql
+psql -h localhost -U chandra -d camps_db
 
 # Common commands
-.tables          # List tables
-.schema users    # Show table schema
-SELECT * FROM users;
-.quit
+\dt                -- list tables
+\d users           -- show table schema
+SELECT * FROM users LIMIT 10;
+\q                 -- quit
 ```
 
 ### Reset Database
 
 ```bash
-# Delete database file
-rm cams.db
-
-# Re-run migrations
+# Recreate schema from migrations
+dropdb camps_db
+createdb camps_db
 alembic upgrade head
 ```
 
@@ -327,9 +396,17 @@ alembic upgrade head
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DATABASE_URL` | `sqlite+aiosqlite:///./cams.db` | Database connection |
+| `POSTGRES_HOST` | `localhost` | PostgreSQL host |
+| `POSTGRES_PORT` | `5432` | PostgreSQL port |
+| `POSTGRES_DB` | `camps_db` | PostgreSQL database name |
+| `POSTGRES_USER` | `chandra` | PostgreSQL username |
+| `REDIS_HOST` | `localhost` | Redis host |
+| `REDIS_PORT` | `6379` | Redis port |
 | `DEBUG` | `true` | Enable debug mode |
-| `SECRET_KEY` | (generated) | JWT signing key |
+| `SECRET_KEY` | project default | JWT signing key |
+| `EMAIL_PROVIDER` | `sendcloud` | Active transactional email provider |
+| `EMAIL_VERIFICATION_EXPIRE_HOURS` | `24` | Verification code TTL |
+| `PASSWORD_RESET_EXPIRE_HOURS` | `1` | Password reset code TTL |
 
 ---
 

@@ -31,8 +31,9 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 ┌─────────────────────────────────────────────────────────────────┐
 │                     Service Layer                                │
 ├─────────────────────────────────────────────────────────────────┤
-│  auth_service   │  admin_service  │  activity_service           │
-│  attendance_service │ registration_service │ scheduler_service  │
+│  auth_service   │  email_service  │  admin_service              │
+│  activity_service │ attendance_service │ registration_service  │
+│  scheduler_service                                           │
 └────────┬────────┴────────┬────────┴────────┬────────────────────┘
          │                 │                 │
          └─────────────────┼─────────────────┘
@@ -54,10 +55,12 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 | **ORM** | SQLModel (async) | Type-safe database models with Pydantic |
 | **Database** | SQLite (dev) / PostgreSQL (prod) | Relational data storage |
 | **Messaging** | Redis Streams | High-concurrency registration queue |
+| **Ephemeral Auth State** | Redis | Verification codes and password reset codes |
 | **Logic Engine** | Redis Lua | Atomic spot allocation |
 | **Migrations** | Alembic | Database schema versioning |
 | **Background Jobs** | APScheduler | Waitlist expiration scheduling |
-| **Auth** | JWT | Token-based authentication |
+| **Auth** | JWT + bcrypt | Token-based authentication and password hashing |
+| **Email Delivery** | SendCloud / Resend | Transactional verification and reset emails |
 | **API Docs** | OpenAPI/Swagger | Auto-generated at `/docs` |
 
 ---
@@ -82,7 +85,7 @@ app/
 ├── core/                   # Framework configuration
 │   ├── config.py           # Environment settings
 │   ├── database.py         # Async database setup
-│   ├── security.py         # Password hashing (future)
+│   ├── security.py         # JWT, password hashing, verification codes
 │   └── scheduler.py        # APScheduler setup
 │
 ├── models/                 # SQLModel table definitions
@@ -111,6 +114,7 @@ app/
 │
 ├── services/               # Business logic (bulk of code)
 │   ├── auth_service.py
+│   ├── email_service.py
 │   ├── admin_service.py
 │   ├── activity_service.py
 │   ├── attendance_service.py
@@ -174,6 +178,14 @@ async def create_activity(
 - `*Request` - Incoming data validation
 - `*Response` - Outgoing data serialization
 - `*Create` - Creation-specific request bodies
+
+### 5. Auth Side Effects Use Dedicated Infrastructure
+
+Authentication keeps long-lived identity state in PostgreSQL and short-lived verification state in Redis.
+
+- PostgreSQL stores `User`, password hashes, and `email_verified`
+- Redis stores short-lived email verification and password reset codes with TTL
+- `email_service` abstracts provider-specific delivery so auth flows do not depend on one vendor
 
 ---
 

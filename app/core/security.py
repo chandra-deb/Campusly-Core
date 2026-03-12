@@ -158,3 +158,14 @@ def create_tokens_for_user(user_id: str, student_id: int | None = None) -> tuple
     return access_token, refresh_token
 
 
+def generate_verification_code() -> str:
+    """
+    Generate a 6-digit numeric verification code.
+    
+    Uses secrets module for cryptographically secure random generation.
+    Returns a zero-padded string (e.g., "048291").
+    """
+    import secrets
+    return f"{secrets.randbelow(1000000):06d}"
+
+

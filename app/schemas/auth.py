@@ -4,6 +4,19 @@ These are the Pydantic models for the API layer (separate from database models).
 """
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from app.models.enums import UserType, Department
+from app.core.config import settings
+
+
+def normalize_and_validate_university_email(value: str) -> str:
+    """Normalize email and enforce configured university domain."""
+    normalized_email = value.strip().lower()
+    expected_domain = settings.UNIVERSITY_EMAIL_DOMAIN.lower()
+
+    email_parts = normalized_email.rsplit("@", 1)
+    if len(email_parts) != 2 or email_parts[1] != expected_domain:
+        raise ValueError(f"Only @{expected_domain} email addresses are allowed")
+
+    return normalized_email
 
 
 class RegisterRequest(BaseModel):
@@ -44,8 +57,8 @@ class RegisterRequest(BaseModel):
     @field_validator('email')
     @classmethod
     def validate_email(cls, v: str) -> str:
-        """Ensure email is lowercase."""
-        return v.lower()
+        """Ensure email is lowercase and university-scoped."""
+        return normalize_and_validate_university_email(v)
 
 
 class LoginRequest(BaseModel):
@@ -57,8 +70,8 @@ class LoginRequest(BaseModel):
     @field_validator('email')
     @classmethod
     def validate_email(cls, v: str) -> str:
-        """Ensure email is lowercase."""
-        return v.lower()
+        """Ensure email is lowercase and university-scoped."""
+        return normalize_and_validate_university_email(v)
 
 
 class RefreshRequest(BaseModel):
@@ -99,6 +112,79 @@ class MessageResponse(BaseModel):
     }
 
 
+# --- Email Verification & Password Reset Schemas ---
+
+
+class VerifyEmailRequest(BaseModel):
+    """Request schema for email verification with 6-digit code."""
+    email: EmailStr = Field(..., description="Email address that was registered")
+    code: str = Field(..., min_length=6, max_length=6, description="6-digit verification code from email")
+    
+    @field_validator('email')
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return normalize_and_validate_university_email(v)
+    
+    @field_validator('code')
+    @classmethod
+    def validate_code(cls, v: str) -> str:
+        if not v.isdigit():
+            raise ValueError("Code must contain only digits")
+        return v
+
+
+class ForgotPasswordRequest(BaseModel):
+    """Request schema for forgot password (step 1: request reset code)."""
+    email: EmailStr = Field(..., description="Email address of the account")
+    
+    @field_validator('email')
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return normalize_and_validate_university_email(v)
+
+
+class ResetPasswordRequest(BaseModel):
+    """Request schema for password reset (step 2: set new password with code)."""
+    email: EmailStr = Field(..., description="Email address of the account")
+    code: str = Field(..., min_length=6, max_length=6, description="6-digit reset code from email")
+    new_password: str = Field(..., min_length=8, max_length=72, description="New password (8-72 characters)")
+    
+    @field_validator('email')
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return normalize_and_validate_university_email(v)
+    
+    @field_validator('code')
+    @classmethod
+    def validate_code(cls, v: str) -> str:
+        if not v.isdigit():
+            raise ValueError("Code must contain only digits")
+        return v
+    
+    @field_validator('new_password')
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if len(v) < 8:
+            raise ValueError("Password must be at least 8 characters long")
+        if len(v.encode('utf-8')) > 72:
+            raise ValueError("Password is too long (max 72 bytes in UTF-8)")
+        if not any(char.isdigit() for char in v):
+            raise ValueError("Password must contain at least one digit")
+        if not any(char.isalpha() for char in v):
+            raise ValueError("Password must contain at least one letter")
+        return v
+
+
+class ResendVerificationRequest(BaseModel):
+    """Request schema for resending verification email."""
+    email: EmailStr = Field(..., description="Email address to resend verification to")
+    
+    @field_validator('email')
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        return normalize_and_validate_university_email(v)
+
+
 class RegisterAdminRequest(BaseModel):
     """Request schema for admin registration."""
     
@@ -125,5 +211,5 @@ class RegisterAdminRequest(BaseModel):
     @field_validator('email')
     @classmethod
     def validate_email(cls, v: str) -> str:
-        """Ensure email is lowercase."""
-        return v.lower()
+        """Ensure email is lowercase and university-scoped."""
+        return normalize_and_validate_university_email(v)

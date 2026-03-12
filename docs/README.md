@@ -30,11 +30,15 @@ CAMS is a system to digitize university student activities, replacing paper-base
 
 ### Features
 - [Authentication](./features/authentication.md)
+- [Authentication Email Flows](./features/authentication-email-flows.md)
 - [Organizations](./features/organizations.md)
 - [Activities](./features/activities.md)
 - [Registration & Waitlist](./features/registration.md)
 - [Attendance & QR System](./features/attendance.md)
 - [Background Jobs](./features/background-jobs.md)
+
+### API
+- [Authentication API](./api/auth.md)
 
 ### Guides
 - [Project Setup](./guides/setup.md)
@@ -50,7 +54,7 @@ CAMS is a system to digitize university student activities, replacing paper-base
 | Database | PostgreSQL |
 | ORM | SQLModel (async) |
 | Migrations | Alembic |
-| Auth | JWT |
+| Auth | JWT + Redis-backed verification/reset codes |
 | Background Jobs | APScheduler |
 | Timezone | UTC |
 

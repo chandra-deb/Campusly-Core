@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- Email verification flow for student registration using 6-digit Redis-backed codes.
+- Password reset flow using 6-digit Redis-backed codes with one-time use semantics.
+- New `email_verified` field on `users` plus Alembic migration `676a058c718f_add_email_verified_to_users.py`.
+- Transactional email service with provider switching via `EMAIL_PROVIDER`.
+- Resend provider support alongside SendCloud.
+- `scripts/test_sendcloud.py` for manual outbound email integration checks.
 - High-concurrency "Vending Machine" registration pattern using Redis Lua scripts.
 - Microsecond-precise spot allocation for 100% fairness under load.
 - 10-minute "Sync Window" for eventual consistency with PostgreSQL.
@@ -20,6 +26,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Session time fields (`start_time`, `end_time`) to ActivitySession model
 
 ### Changed
+- Student registration now creates unverified accounts and sends a verification code by email.
+- Re-registration now cleans up stale unverified user/student records so expired onboarding attempts do not permanently block the same email or student ID.
+- Student login now blocks access until `email_verified = true`.
+- Auth configuration now includes email provider settings, verification expiry, and password reset expiry values.
+- Environment templates now document SendCloud and Resend settings for local, staging, and production deployments.
+- Dependency lockfiles now include the `resend` package and its transitive requirements.
 - **BREAKING:** `POST /activities/{id}/register` now returns `201 Created` with instant status instead of `202 Accepted`.
 - **PERFORMANCE:** Registration throughput increased from ~50 req/s to 500+ req/s.
 - **BREAKING:** Removed `total_windows` field from ActivitySession model (now calculated dynamically)
@@ -36,6 +48,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Resolved "Future attached to a different loop" error with `asyncpg`
 
 ### Documentation
+- Added authentication API documentation for JWT, verification, and password reset endpoints.
+- Added feature documentation for email verification and password reset flows.
+- Added Flutter integration guide for verification and password reset UX.
+- Added ADR-0008 for Redis-backed verification and reset codes.
 - Created docs folder structure
 - Added background jobs documentation
 - Added registration & waitlist documentation
