@@ -68,6 +68,10 @@ class User(SQLModel, table=True):
         default=True,
         description="Whether user account is active"
     )
+    email_verified: bool = Field(
+        default=False,
+        description="Whether user has verified their email address"
+    )
     
 
     # Relationships
