@@ -51,9 +51,30 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     
     # Admin Setup
-    ADMIN_EMAIL: str = "admin@university.edu"
+    ADMIN_EMAIL: str = "admin@nuist.edu.cn"
     ADMIN_PASSWORD: str = "changeme123"
     ADMIN_NAME: str = "System Administrator"
+
+    # University Email Policy
+    UNIVERSITY_EMAIL_DOMAIN: str = "nuist.edu.cn"
+    
+    # Email Provider Configuration
+    EMAIL_PROVIDER: Literal["sendcloud", "resend"] = "sendcloud"
+
+    # SendCloud Email Configuration
+    SENDCLOUD_API_USER: str = ""
+    SENDCLOUD_API_KEY: str = ""
+    SENDCLOUD_FROM_EMAIL: str = "noreply@yourdomain.com"
+    SENDCLOUD_FROM_NAME: str = "CAMS"
+    SENDCLOUD_API_URL: str = "https://api.sendcloud.net/apiv2/mail/send"
+
+    # Resend Email Configuration
+    RESEND_API_KEY: str = ""
+    RESEND_FROM_EMAIL: str = "onboarding@resend.dev"
+    
+    # Email Verification & Password Reset
+    EMAIL_VERIFICATION_EXPIRE_MINUTES: int = 10
+    PASSWORD_RESET_EXPIRE_HOURS: int = 1
     
     @property
     def allowed_origins_list(self) -> List[str]:
