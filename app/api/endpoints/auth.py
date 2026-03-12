@@ -4,16 +4,21 @@ Handles registration, login, token refresh, and user profile retrieval.
 """
 from typing import Annotated
 from fastapi import APIRouter, Depends, status
+import redis.asyncio as redis
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.api.dependencies.core import get_session
+from app.api.dependencies.core import get_session, get_redis
 from app.schemas.auth import (
     RegisterRequest,
     RegisterAdminRequest,
     LoginRequest,
     RefreshRequest,
     TokenResponse,
-    MessageResponse
+    MessageResponse,
+    VerifyEmailRequest,
+    ForgotPasswordRequest,
+    ResetPasswordRequest,
+    ResendVerificationRequest,
 )
 from app.schemas.user import UserResponse, StudentProfileResponse, MeResponse
 from app.services.auth_service import register_student, register_admin
@@ -59,11 +64,14 @@ async def get_me(
 )
 async def register(
     registration_data: RegisterRequest,
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
 ) -> MessageResponse:
-    """Register a new student user."""
-    await register_student(registration_data, session)
-    return MessageResponse(message="Registration successful! Please login.")
+    """Register a new student user. A verification code will be sent to your email."""
+    await register_student(registration_data, session, redis_client)
+    return MessageResponse(
+        message="Registration successful! Please check your email for your verification code."
+    )
 
 
 @router.post(
@@ -146,8 +154,102 @@ async def refresh_token(
         token_type="bearer"
     )
 
-    
 
+# --- Email Verification & Password Reset Endpoints ---
+
+
+@router.post(
+    "/verify-email",
+    response_model=MessageResponse,
+    summary="Verify email address with 6-digit code",
+)
+async def verify_email(
+    request: VerifyEmailRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> MessageResponse:
+    """
+    Verify a user's email using the 6-digit code from their inbox.
+    
+    The code is sent to the user's email during registration.
+    Once verified, the user can log in.
+    """
+    from app.services.auth_service import verify_email as verify_email_service
+    
+    await verify_email_service(request.email, request.code, session, redis_client)
+    return MessageResponse(message="Email verified successfully! You can now log in.")
+
+
+@router.post(
+    "/resend-verification",
+    response_model=MessageResponse,
+    summary="Resend verification code",
+)
+async def resend_verification(
+    request: ResendVerificationRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> MessageResponse:
+    """
+    Resend the email verification code.
+    
+    Use this if the original code was lost or expired.
+    For security, this endpoint always returns success regardless of
+    whether the email exists.
+    """
+    from app.services.auth_service import resend_verification_email
+    
+    await resend_verification_email(request.email, session, redis_client)
+    return MessageResponse(
+        message="If this email is registered and not yet verified, a new verification code has been sent."
+    )
+
+
+@router.post(
+    "/forgot-password",
+    response_model=MessageResponse,
+    summary="Request password reset code",
+)
+async def forgot_password(
+    request: ForgotPasswordRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> MessageResponse:
+    """
+    Request a password reset code.
+    
+    Sends a 6-digit code to the user's email if the account exists.
+    For security, this endpoint always returns the same response
+    regardless of whether the email exists (prevents email enumeration).
+    """
+    from app.services.auth_service import request_password_reset
+    
+    await request_password_reset(request.email, session, redis_client)
+    return MessageResponse(
+        message="If this email is registered, a password reset code has been sent."
+    )
+
+
+@router.post(
+    "/reset-password",
+    response_model=MessageResponse,
+    summary="Reset password with code",
+)
+async def reset_password(
+    request: ResetPasswordRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> MessageResponse:
+    """
+    Reset password using the 6-digit code from the reset email.
+    
+    The code is single-use — once the password is changed,
+    the same code cannot be used again.
+    """
+    from app.services.auth_service import reset_password as reset_password_service
+    
+    await reset_password_service(request.email, request.code, request.new_password, session, redis_client)
+    return MessageResponse(message="Password reset successfully! You can now log in with your new password.")
 
 
 # @router.get(
