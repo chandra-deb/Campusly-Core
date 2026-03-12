@@ -7,6 +7,7 @@
 | File | Description | Audience |
 |------|-------------|----------|
 | [openapi.yaml](./openapi.yaml) | Full OpenAPI 3.1 specification | All developers |
+| [auth.md](./auth.md) | Authentication, JWT, email verification, password reset | Backend/Mobile developers |
 | [API_QUICK_REFERENCE.md](./API_QUICK_REFERENCE.md) | Quick endpoint reference with auth | All developers |
 | [FLUTTER_INTEGRATION.md](./FLUTTER_INTEGRATION.md) | Flutter/Dart integration guide | Mobile developers |
 | [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic (Legacy) | Mobile/Backend developers |
@@ -22,37 +23,31 @@ Production:  https://api.cams.university.edu/api
 
 ## 🔐 Authentication
 
-CAMS uses **HTTP Basic Authentication**. Include credentials in every request:
+CAMS uses **JWT Bearer authentication** for protected endpoints.
+
+### Public Auth Endpoints
+- `POST /auth/register`
+- `POST /auth/register/admin`
+- `POST /auth/login`
+- `POST /auth/refresh`
+- `POST /auth/verify-email`
+- `POST /auth/resend-verification`
+- `POST /auth/forgot-password`
+- `POST /auth/reset-password`
+
+### Protected Endpoints
+Include the access token in the `Authorization` header:
 
 ```bash
-# Using curl
-curl -u "username:password" http://localhost:8000/api/activities/
-
-# Using header directly
-curl -H "Authorization: Basic dXNlcm5hbWU6cGFzc3dvcmQ=" http://localhost:8000/api/activities/
+curl -H "Authorization: Bearer <access_token>" http://localhost:8000/api/auth/me
 ```
 
-### Encoding Credentials
+### Token Model
+- Access token: 15 minutes
+- Refresh token: 7 days
+- Token type: `bearer`
 
-```python
-# Python
-import base64
-credentials = base64.b64encode(b"username:password").decode()
-header = f"Basic {credentials}"
-```
-
-```dart
-// Dart/Flutter
-import 'dart:convert';
-final credentials = base64Encode(utf8.encode('$username:$password'));
-final header = 'Basic $credentials';
-```
-
-```javascript
-// JavaScript
-const credentials = btoa(`${username}:${password}`);
-const header = `Basic ${credentials}`;
-```
+See [auth.md](./auth.md) for the full authentication API.
 
 ## 👥 Authorization Roles
 
@@ -67,7 +62,13 @@ const header = `Basic ${credentials}`;
 ### Authentication (`/auth`)
 - `POST /auth/register` - Register new student
 - `POST /auth/register/admin` - Register new admin
-- `GET /auth/me` - Test authentication
+- `POST /auth/login` - Login and receive JWT tokens
+- `POST /auth/refresh` - Refresh access token
+- `GET /auth/me` - Get current user profile
+- `POST /auth/verify-email` - Verify email with 6-digit code
+- `POST /auth/resend-verification` - Resend verification code
+- `POST /auth/forgot-password` - Request password reset code
+- `POST /auth/reset-password` - Reset password with code
 
 ### Admin (`/admin`)
 - `GET /admin/organizations` - List all organizations

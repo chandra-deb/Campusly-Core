@@ -68,8 +68,14 @@ CAMS uses a relational database with 13 core tables. The schema supports user ma
 | name | VARCHAR(32) | NOT NULL | Display name |
 | user_type | ENUM | NOT NULL | ADMIN or STUDENT |
 | is_active | BOOLEAN | DEFAULT TRUE | Account status |
+| email_verified | BOOLEAN | DEFAULT FALSE | Whether the user completed email verification |
 | created_at | DATETIME | NOT NULL | Account creation |
 | last_login | DATETIME | NULL | Last login time |
+
+**Migration Note**:
+- migration `676a058c718f_add_email_verified_to_users.py` backfills existing rows as verified during rollout
+- new student accounts default to `email_verified = false`
+- admin bootstrap accounts are created as verified
 
 #### `students`
 | Column | Type | Constraints | Description |
