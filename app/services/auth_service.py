@@ -1,20 +1,37 @@
 """
 Authentication service - Business logic for user authentication.
-Handles registration, login, token creation, and validation.
+Handles registration, login, token creation, email verification, and password reset.
 """
 import logging
 from datetime import datetime, timezone
 import uuid
+import redis.asyncio as redis
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType
-from app.core.security import hash_password, verify_password, create_tokens_for_user, verify_token
+from app.core.security import (
+    hash_password,
+    verify_password,
+    create_tokens_for_user,
+    verify_token,
+    generate_verification_code,
+)
+from app.core.config import settings
 from app.schemas.auth import LoginRequest, RegisterRequest, RegisterAdminRequest
-from app.exceptions import ConflictError, AuthenticationError
+from app.services.email_service import (
+    send_verification_email,
+    send_password_reset_email,
+    send_email_background,
+)
+from app.exceptions import ConflictError, AuthenticationError, ValidationError, NotFoundError
 
 logger = logging.getLogger(__name__)
+
+# Redis key prefixes for verification codes
+VERIFY_EMAIL_PREFIX = "cams:verify_email:"    # cams:verify_email:{user_id} → code
+RESET_PASSWORD_PREFIX = "cams:reset_pwd:"     # cams:reset_pwd:{user_id} → code
 
 async def register_admin(
     registration_data: RegisterAdminRequest,
@@ -50,6 +67,7 @@ async def register_admin(
         password_hash=hash_password(registration_data.password),
         name=registration_data.name,
         user_type=UserType.ADMIN,
+        email_verified=True,
     )
     session.add(user)
     
@@ -60,10 +78,39 @@ async def register_admin(
     return user
 
 
+async def _delete_unverified_user(session: AsyncSession, user: User) -> None:
+    """
+    Delete an unverified user and their associated Student record.
+    
+    This enables re-registration when a user created an account but never
+    verified their email (e.g., verification code expired, email not received,
+    user navigated away from verification screen).
+    
+    Safety: Only call this for users where email_verified is False.
+    The DB-level CASCADE on students.user_id will clean up the Student row,
+    but we delete it explicitly to keep the ORM session consistent.
+    """
+    assert not user.email_verified, "Cannot delete a verified user account"
+    
+    # Delete Student profile first (if exists) to avoid FK issues in ORM
+    result = await session.exec(
+        select(Student).where(Student.user_id == user.id)
+    )
+    student = result.first()
+    if student:
+        await session.delete(student)
+    
+    await session.delete(user)
+    await session.flush()  # Flush deletes within the same transaction
+    
+    logger.info(f"Deleted unverified account for re-registration: {user.email}")
+
+
 async def register_student(
     # TODO: make RegisterRequest align with User and Student models
     registration_data: RegisterRequest,
-    session: AsyncSession
+    session: AsyncSession,
+    redis_client: redis.Redis,
 ) -> User:
     """
     Register a new student user.
@@ -86,7 +133,12 @@ async def register_student(
     )
     existing_user = result.first()
     if existing_user:
-        raise ConflictError("Email already registered")
+        if existing_user.email_verified:
+            raise ConflictError("Email already registered")
+        # Unverified account — delete the stale rows so we can re-create cleanly.
+        # This handles: verification code expired, email never arrived, user swiped
+        # back from verification screen, etc.
+        await _delete_unverified_user(session, existing_user)
     
     # Check if student_id already exists
     result = await session.exec(
@@ -94,7 +146,16 @@ async def register_student(
     )
     existing_student = result.first()
     if existing_student:
-        raise ConflictError("Student ID already registered")
+        # Load the owning user to check verification status
+        result = await session.exec(
+            select(User).where(User.id == existing_student.user_id)
+        )
+        owner = result.first()
+        if owner and owner.email_verified:
+            raise ConflictError("Student ID already registered")
+        # Unverified owner — delete the stale rows
+        if owner:
+            await _delete_unverified_user(session, owner)
     
     # Create User record
     user_id = str(uuid.uuid4())
@@ -104,6 +165,7 @@ async def register_student(
         password_hash=hash_password(registration_data.password),
         name=registration_data.name,
         user_type=UserType.STUDENT,
+        email_verified=False,  # Must verify email before login
     )
     session.add(user)
     
@@ -120,6 +182,16 @@ async def register_student(
     # Commit transaction
     await session.commit()
     await session.refresh(user)
+    
+    # Store verification code in Redis, then fire-and-forget the email.
+    # The endpoint returns immediately — email delivery happens in the background.
+    code = generate_verification_code()
+    await redis_client.setex(
+        f"{VERIFY_EMAIL_PREFIX}{user.id}",
+        settings.EMAIL_VERIFICATION_EXPIRE_MINUTES * 60,  # TTL in seconds
+        code,
+    )
+    send_email_background(send_verification_email(user.email, code))
     
     return user
 
@@ -150,6 +222,12 @@ async def authenticate_user(
     # Verify user exists and password is correct
     if not user or not verify_password(login_data.password, user.password_hash):
         raise AuthenticationError("Incorrect email or password")
+    
+    # Check if email is verified
+    if not user.email_verified:
+        raise AuthenticationError(
+            "Email not verified. Please check your inbox and verify your email before logging in."
+        )
     
     # Check if account is active
     if not user.is_active:
@@ -266,7 +344,216 @@ async def refresh_user_tokens(
     return access_token, refresh_token
 
 
+# --- Email Verification ---
 
 
+async def verify_email(
+    email: str,
+    code: str, 
+    session: AsyncSession,
+    redis_client: redis.Redis,
+) -> None:
+    """
+    Verify a user's email using the 6-digit code sent to their inbox.
+    
+    Flow:
+        1. Find user by email
+        2. Check Redis for stored code matching this user
+        3. Compare codes
+        4. Set email_verified = True
+        5. Delete the code from Redis
+    
+    Args:
+        email: The user's email address
+        code: The 6-digit verification code entered by the user
+        session: Database session
+        redis_client: Redis client
+    
+    Raises:
+        AuthenticationError: If code is invalid or expired
+        NotFoundError: If user doesn't exist
+        ValidationError: If email is already verified
+    """
+    # Find the user by email
+    result = await session.exec(select(User).where(User.email == email))
+    user = result.first()
+    if not user:
+        raise NotFoundError("No account found with this email")
+    
+    # Check if already verified
+    if user.email_verified:
+        raise ValidationError("Email is already verified. You can log in.")
+    
+    # Get the stored code from Redis
+    redis_key = f"{VERIFY_EMAIL_PREFIX}{user.id}"
+    stored_code = await redis_client.get(redis_key)
+    
+    if not stored_code:
+        raise AuthenticationError("Verification code has expired. Please request a new one.")
+    
+    if stored_code != code:
+        raise AuthenticationError("Invalid verification code")
+    
+    # Code matches — mark email as verified
+    user.email_verified = True
+    session.add(user)
+    await session.commit()
+    
+    # Delete the code from Redis (one-time use)
+    await redis_client.delete(redis_key)
+    
+    logger.info(f"Email verified for user {user.email}")
 
+
+async def resend_verification_email(
+    email: str,
+    session: AsyncSession,
+    redis_client: redis.Redis,
+) -> None:
+    """
+    Resend the verification code to a user who hasn't verified yet.
+    
+    Generates a new 6-digit code, stores in Redis, and sends via email.
+    Security: Always returns successfully to prevent email enumeration.
+    
+    Args:
+        email: The email address to resend verification to
+        session: Database session
+        redis_client: Redis client
+    """
+    result = await session.exec(select(User).where(User.email == email))
+    user = result.first()
+    
+    # Silently do nothing if user doesn't exist or is already verified
+    if not user or user.email_verified:
+        logger.info(f"Resend verification for {email} — no action (not found or already verified)")
+        return
+    
+    # Generate new code and store in Redis (overwrites any existing code)
+    code = generate_verification_code()
+    await redis_client.setex(
+        f"{VERIFY_EMAIL_PREFIX}{user.id}",
+        settings.EMAIL_VERIFICATION_EXPIRE_MINUTES * 60,
+        code,
+    )
+    send_email_background(send_verification_email(user.email, code))
+    
+    logger.info(f"Verification code resent to {user.email}")
+
+
+# --- Password Reset ---
+
+
+async def request_password_reset(
+    email: str,
+    session: AsyncSession,
+    redis_client: redis.Redis,
+) -> None:
+    """
+    Request a password reset code for the given email.
+    
+    Generates a 6-digit code, stores in Redis (1hr TTL), sends via email.
+    Security: Always returns successfully to prevent email enumeration.
+    
+    Args:
+        email: The email address requesting password reset
+        session: Database session
+        redis_client: Redis client
+    """
+    result = await session.exec(select(User).where(User.email == email))
+    user = result.first()
+    
+    # Silently do nothing if user doesn't exist, is inactive, or not verified
+    if not user or not user.is_active or not user.email_verified:
+        logger.info(f"Password reset requested for {email} — no action taken")
+        return
+    
+    # Generate code and store in Redis as "code:hash_fragment"
+    # The hash fragment (first 8 chars of password hash) is used for defense-in-depth:
+    # if the password is changed by another mechanism (admin reset, future change-password
+    # feature) while this code is still alive in Redis, the hash fragment won't match
+    # and the code becomes invalid — even though it's still in Redis.
+    code = generate_verification_code()
+    compound_value = f"{code}:{user.password_hash[:8]}"
+    await redis_client.setex(
+        f"{RESET_PASSWORD_PREFIX}{user.id}",
+        settings.PASSWORD_RESET_EXPIRE_HOURS * 3600,
+        compound_value,
+    )
+    send_email_background(send_password_reset_email(user.email, code))
+    
+    logger.info(f"Password reset code sent to {user.email}")
+
+
+async def reset_password(
+    email: str,
+    code: str,
+    new_password: str,
+    session: AsyncSession,
+    redis_client: redis.Redis,
+) -> None:
+    """
+    Reset a user's password using a valid 6-digit code.
+    
+    Flow:
+        1. Find user by email
+        2. Check Redis for stored compound value (code:hash_fragment)
+        3. Compare codes
+        4. Verify password hash fragment (defense-in-depth)
+        5. Update password hash
+        6. Delete the code from Redis (one-time use)
+    
+    Args:
+        email: The user's email address
+        code: The 6-digit reset code from the email
+        new_password: The new password (already validated by schema)
+        session: Database session
+        redis_client: Redis client
+    
+    Raises:
+        AuthenticationError: If code is invalid, expired, or password was changed since code was issued
+        NotFoundError: If user doesn't exist
+    """
+    # Find the user
+    result = await session.exec(select(User).where(User.email == email))
+    user = result.first()
+    if not user:
+        raise NotFoundError("No account found with this email")
+    
+    # Get the stored compound value from Redis (format: "code:hash_fragment")
+    redis_key = f"{RESET_PASSWORD_PREFIX}{user.id}"
+    stored_value = await redis_client.get(redis_key)
+    
+    if not stored_value:
+        raise AuthenticationError("Reset code has expired. Please request a new one.")
+    
+    # Parse compound value
+    try:
+        stored_code, stored_hash_fragment = stored_value.rsplit(":", 1)
+    except ValueError:
+        # Corrupted value — treat as expired
+        await redis_client.delete(redis_key)
+        raise AuthenticationError("Reset code has expired. Please request a new one.")
+    
+    if stored_code != code:
+        raise AuthenticationError("Invalid reset code")
+    
+    # Defense-in-depth: verify password hasn't been changed since the code was issued.
+    # If the password was changed by another mechanism (admin reset, etc.),
+    # the hash fragment won't match and we reject the code.
+    if user.password_hash[:8] != stored_hash_fragment:
+        await redis_client.delete(redis_key)  # Clean up the now-invalid code
+        raise AuthenticationError(
+            "This reset code is no longer valid because your password was recently changed"
+        )
+    
+    # Code matches and hash is valid — update password
+    user.password_hash = hash_password(new_password)
+    session.add(user)
+    await session.commit()
+    
+    # Delete the code from Redis (one-time use)
+    await redis_client.delete(redis_key)
+    
+    logger.info(f"Password reset successfully for user {user.email}")
 
