@@ -138,34 +138,30 @@ class ActivityService:
                 f"Cannot add duplicate sessions on the same date."
             )
         
-        # Validate registration_close is at least 1 day before the earliest session date
+        # Validate registration_close is at least N days before earliest session start datetime
         if activity.registration_close:
-            # Get all existing sessions to find the earliest session date
-            existing_sessions_stmt = select(ActivitySession).where(
+            min_start_stmt = select(func.min(ActivitySession.start_time)).where(
                 ActivitySession.activity_id == activity_id
-            ).order_by(col(ActivitySession.session_date).asc())
-            existing_sessions_result = await session.exec(existing_sessions_stmt)
-            existing_sessions = existing_sessions_result.all()
-            
-            # Determine the earliest session date (including the new one being added)
-            earliest_session_date = request.session_date
-            
-            if existing_sessions:
-                earliest_existing_date = existing_sessions[0].session_date
-                if earliest_existing_date < request.session_date:
-                    earliest_session_date = earliest_existing_date
-            
-            # Validate registration_close date is at least 1 day before earliest session date
+            )
+            min_start_result = await session.exec(min_start_stmt)
+            earliest_existing_start = min_start_result.one()
+
+            requested_start = ensure_timezone_aware(request.start_time)
+            earliest_session_start = requested_start
+            if earliest_existing_start is not None:
+                earliest_existing_start = ensure_timezone_aware(earliest_existing_start)
+                if earliest_existing_start < requested_start:
+                    earliest_session_start = earliest_existing_start
+
             registration_close = ensure_timezone_aware(activity.registration_close)
-            registration_close_date = registration_close.date()
-            one_day_before_earliest = earliest_session_date - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
-            
-            if registration_close_date > one_day_before_earliest:
+            latest_allowed_close = earliest_session_start - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
+
+            if registration_close > latest_allowed_close:
                 raise ValidationError(
-                    f"Registration must close at least 1 day before the first session date. "
-                    f"The earliest session is on {earliest_session_date}, "
-                    f"so registration must close on or before {one_day_before_earliest}. "
-                    f"Current registration_close is {registration_close_date}."
+                    f"Registration must close at least {REGISTRATION_LOCKDOWN_DAYS} day(s) before the first session starts. "
+                    f"Earliest session start is {earliest_session_start.isoformat()}, "
+                    f"so registration must close on or before {latest_allowed_close.isoformat()}. "
+                    f"Current registration_close is {registration_close.isoformat()}."
                 )
         
         # Calculate session number (next in sequence)
@@ -256,6 +252,33 @@ class ActivityService:
                 f"A session already exists for {request.session_date}. "
                 f"Cannot have duplicate sessions on the same date."
             )
+
+        # Validate registration_close is at least N days before earliest session start datetime
+        if activity.registration_close:
+            min_start_stmt = select(func.min(ActivitySession.start_time)).where(
+                ActivitySession.activity_id == activity_id,
+                ActivitySession.id != session_id
+            )
+            min_start_result = await session.exec(min_start_stmt)
+            earliest_other_start = min_start_result.one()
+
+            requested_start = ensure_timezone_aware(request.start_time)
+            earliest_session_start = requested_start
+            if earliest_other_start is not None:
+                earliest_other_start = ensure_timezone_aware(earliest_other_start)
+                if earliest_other_start < requested_start:
+                    earliest_session_start = earliest_other_start
+
+            registration_close = ensure_timezone_aware(activity.registration_close)
+            latest_allowed_close = earliest_session_start - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
+
+            if registration_close > latest_allowed_close:
+                raise ValidationError(
+                    f"Registration must close at least {REGISTRATION_LOCKDOWN_DAYS} day(s) before the first session starts. "
+                    f"Earliest session start is {earliest_session_start.isoformat()}, "
+                    f"so registration must close on or before {latest_allowed_close.isoformat()}. "
+                    f"Current registration_close is {registration_close.isoformat()}."
+                )
         
         # Update session
         activity_session.session_date = request.session_date
