@@ -72,7 +72,6 @@ class ActivityService:
             created_by=created_by_user_id,
             title=request.title,
             description=request.description,
-            location=request.location,
             category=request.category,
             type=request.type,
             max_participants=request.max_participants,
@@ -124,16 +123,6 @@ class ActivityService:
             activity = await session.get(Activity, activity_id)
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
-
-        # Validate date is within activity range
-        # Convert datetime to date for comparison
-        start_date = activity.start_date.date()
-        end_date = activity.end_date.date()
-        
-        if request.session_date < start_date or request.session_date > end_date:
-            raise ValidationError(
-                f"Session date must be between {start_date} and {end_date}"
-            )
         
         # Check for duplicate session on same date
         stmt = select(ActivitySession).where(
@@ -193,6 +182,7 @@ class ActivityService:
             activity_id=activity_id,
             session_number=next_session_number,
             session_date=request.session_date,
+            location=request.location,
             start_time=request.start_time,
             end_time=request.end_time,
             status=SessionStatus.SCHEDULED,
@@ -200,6 +190,8 @@ class ActivityService:
         )
         
         session.add(activity_session)
+        await session.flush()  # Flush so the new session is included in the aggregation
+        await ActivityService._sync_activity_dates(session, activity_id)
         await session.commit()
         await session.refresh(activity_session)
         
@@ -250,15 +242,6 @@ class ActivityService:
                 "Cannot modify a session that is live or has already occurred"
             )
         
-        # Validate new date is within activity range
-        start_date = activity.start_date.date()
-        end_date = activity.end_date.date()
-        
-        if request.session_date < start_date or request.session_date > end_date:
-            raise ValidationError(
-                f"Session date must be between {start_date} and {end_date}"
-            )
-        
         # Check for duplicate session on same date (excluding current session)
         stmt = select(ActivitySession).where(
             ActivitySession.activity_id == activity_id,
@@ -276,9 +259,13 @@ class ActivityService:
         
         # Update session
         activity_session.session_date = request.session_date
+        activity_session.location = request.location
         activity_session.start_time = request.start_time
         activity_session.end_time = request.end_time
         
+        session.add(activity_session)
+        await session.flush()  # Flush so the updated session is included in the aggregation
+        await ActivityService._sync_activity_dates(session, activity_id)
         await session.commit()
         await session.refresh(activity_session)
         
@@ -329,6 +316,8 @@ class ActivityService:
         
         # Delete session
         await session.delete(activity_session)
+        await session.flush()  # Flush so the deleted session is removed from the aggregation
+        await ActivityService._sync_activity_dates(session, activity_id)
         await session.commit()
         
         return {
@@ -612,6 +601,28 @@ class ActivityService:
             current_id = current_rule.dependent_on_rule_id
     
     @staticmethod
+    async def _sync_activity_dates(session: AsyncSession, activity_id: int) -> None:
+        """
+        Dynamically calculate and update the activity start_date and end_date
+        based on its sessions. Assumes recent session changes have been flushed.
+        """
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            return
+
+        stmt = select(
+            func.min(ActivitySession.start_time),
+            func.max(ActivitySession.end_time)
+        ).where(ActivitySession.activity_id == activity_id)
+        
+        result = await session.exec(stmt)
+        min_start, max_end = result.first()
+        
+        activity.start_date = min_start
+        activity.end_date = max_end
+        session.add(activity)
+
+    @staticmethod
     async def publish_activity(
         session: AsyncSession,
         redis_client: redis.Redis,
@@ -765,6 +776,7 @@ class ActivityService:
                 "start_time": s.start_time.isoformat(),
                 "end_time": s.end_time.isoformat(),
                 "status": s.status.value,
+                "location": s.location,
                 "created_at": s.created_at.isoformat()
             })
             
@@ -791,7 +803,6 @@ class ActivityService:
             "created_by": activity.created_by,
             "title": activity.title,
             "description": activity.description,
-            "location": activity.location,
             "category": activity.category,
             "type": activity.type.value,
             "max_participants": activity.max_participants,
@@ -799,8 +810,8 @@ class ActivityService:
             "waitlist_max": activity.waitlist_max,
             "registration_open": activity.registration_open.isoformat() if activity.registration_open else None,
             "registration_close": activity.registration_close.isoformat() if activity.registration_close else None,
-            "start_date": activity.start_date.isoformat(),
-            "end_date": activity.end_date.isoformat(),
+            "start_date": activity.start_date.isoformat() if activity.start_date else None,
+            "end_date": activity.end_date.isoformat() if activity.end_date else None,
             "status": activity.status.value,
             "created_at": activity.created_at.isoformat(),
             "updated_at": activity.updated_at.isoformat(),
@@ -1050,7 +1061,10 @@ class ActivityService:
         # =====================================================================
         # Step 4: Determine activity_state (ACTIVITY-LEVEL)
         # =====================================================================
-        activity_ended = ensure_timezone_aware(activity.end_date) < now
+        activity_ended = (
+            activity.end_date is not None and 
+            ensure_timezone_aware(activity.end_date) < now
+        )
         registration_not_started = (
             activity.registration_open and 
             now < ensure_timezone_aware(activity.registration_open)
