@@ -1,19 +1,18 @@
 """make activity dates optional and move location to sessions
 
-Revision ID: e11d1b400263
+Revision ID: c5e03ff420fe
 Revises: 
-Create Date: 2026-03-19 14:44:44.114495
+Create Date: 2026-03-19 19:01:50.345124
 
 """
 from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
-import sqlmodel
 from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
-revision: str = 'e11d1b400263'
+revision: str = 'c5e03ff420fe'
 down_revision: Union[str, Sequence[str], None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -52,7 +51,7 @@ def upgrade() -> None:
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.String(), nullable=False),
     sa.Column('student_id', sqlmodel.sql.sqltypes.AutoString(length=50), nullable=False),
-    sa.Column('department', sa.Enum('CST', 'AI', 'IT', 'EE', 'ME', 'CE', 'CHE', 'BA', 'ECON', 'FIN', 'MKT', 'MGT', 'PHYS', 'CHEM', 'BIO', 'MATH', 'PSY', 'SOC', 'POL', 'HIST', 'ENG', 'LAW', 'MED', 'ART', 'COMM', name='department'), nullable=False),
+    sa.Column('department', sa.Enum('CST', 'IET', 'AI', 'EIE', 'OTHERS', name='department'), nullable=False),
     sa.Column('year', sa.Integer(), nullable=False),
     sa.Column('phone', sqlmodel.sql.sqltypes.AutoString(length=20), nullable=True),
     sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=True),
