@@ -169,37 +169,8 @@ class Department(str, Enum):
     
     Add new departments here when the university adds them.
     """
-    # Engineering & Technology
-    CST = "CST"                 # Computer Science & Technology
-    AI = "AI"                   # Artificial Intelligence
-    IT = "IT"                   # Information Technology
-    EE = "EE"                   # Electrical Engineering
-    ME = "ME"                   # Mechanical Engineering
-    CE = "CE"                   # Civil Engineering
-    CHE = "CHE"                 # Chemical Engineering
-    
-    # Business & Economics
-    BA = "BA"                   # Business Administration
-    ECON = "ECON"               # Economics
-    FIN = "FIN"                 # Finance
-    MKT = "MKT"                 # Marketing
-    MGT = "MGT"                 # Management
-    
-    # Sciences
-    PHYS = "PHYS"               # Physics
-    CHEM = "CHEM"               # Chemistry
-    BIO = "BIO"                 # Biology
-    MATH = "MATH"               # Mathematics
-    
-    # Social Sciences & Humanities
-    PSY = "PSY"                 # Psychology
-    SOC = "SOC"                 # Sociology
-    POL = "POL"                 # Political Science
-    HIST = "HIST"               # History
-    ENG = "ENG"                 # English / Literature
-    
-    # Other
-    LAW = "LAW"                 # Law
-    MED = "MED"                 # Medicine
-    ART = "ART"                 # Arts & Design
-    COMM = "COMM"               # Communications / Media
+    CST = "CST"
+    IET = "IET"
+    AI = "AI"
+    EIE = "EIE"
+    OTHERS = "OTHERS"
