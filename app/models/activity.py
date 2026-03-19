@@ -58,7 +58,6 @@ class Activity(SQLModel, table=True):
     title: str = Field(max_length=255)
     description: Optional[str] = Field(default=None)
     category: Optional[str] = Field(default=None, max_length=100)  # e.g., "Technology", "Business"
-    location: Optional[str] = Field(default=None, max_length=500)
     type: ActivityType = Field(sa_column_kwargs={"nullable": False})
     
     # Capacity & Waitlist
@@ -77,12 +76,13 @@ class Activity(SQLModel, table=True):
     )
     
     # Activity Period
-    start_date: datetime = Field(
-        sa_column=Column(DateTime(timezone=True),        index=True,
-)
+    start_date: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), index=True, nullable=True)
     )
-    end_date: datetime = Field(
-        sa_column=Column(DateTime(timezone=True))
+    end_date: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True)
     )
     
     # Status

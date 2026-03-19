@@ -1,19 +1,19 @@
-"""Initial migration: create all teables
+"""make activity dates optional and move location to sessions
 
-Revision ID: 595505dfe2bf
+Revision ID: e11d1b400263
 Revises: 
-Create Date: 2026-02-26 20:00:21.746352
+Create Date: 2026-03-19 14:44:44.114495
 
 """
 from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
 import sqlmodel
+from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
-revision: str = '595505dfe2bf'
+revision: str = 'e11d1b400263'
 down_revision: Union[str, Sequence[str], None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
@@ -31,6 +31,7 @@ def upgrade() -> None:
     sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=True),
     sa.Column('last_login', sa.DateTime(timezone=True), nullable=True),
     sa.Column('is_active', sa.Boolean(), nullable=False),
+    sa.Column('email_verified', sa.Boolean(), nullable=False),
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index('idx_users_email', 'users', ['email'], unique=True)
@@ -69,7 +70,6 @@ def upgrade() -> None:
     sa.Column('title', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=False),
     sa.Column('description', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
     sa.Column('category', sqlmodel.sql.sqltypes.AutoString(length=100), nullable=True),
-    sa.Column('location', sqlmodel.sql.sqltypes.AutoString(length=500), nullable=True),
     sa.Column('type', sa.Enum('GENERAL', 'COMPETITION', 'WORKSHOP', 'SEMINAR', 'VOLUNTEER', name='activitytype'), nullable=False),
     sa.Column('max_participants', sa.Integer(), nullable=True),
     sa.Column('has_waitlist', sa.Boolean(), nullable=False),

@@ -39,8 +39,8 @@ class RegistrationResponse(BaseModel):
     activity_start_date: Optional[datetime] = None
     activity_end_date: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 
 class WaitlistPositionResponse(BaseModel):
@@ -60,8 +60,8 @@ class WaitlistPositionResponse(BaseModel):
     activity_title: Optional[str] = None
     activity_status: Optional[ActivityStatus] = None
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 
 class RegistrationResultResponse(BaseModel):
@@ -173,8 +173,8 @@ class ActivityRegistrationInfo(BaseModel):
         description="Whether registration used org member invite link"
     )
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 
 class ActivityWaitlistInfo(BaseModel):
@@ -190,8 +190,8 @@ class ActivityWaitlistInfo(BaseModel):
     status: WaitlistStatus
     joined_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 
 class ActivityRegistrationsResponse(BaseModel):
@@ -266,8 +266,8 @@ class PublicParticipantInfo(BaseModel):
     student_department: Optional[str] = Field(None, description="Department (optional)")
     registered_at: datetime = Field(..., description="High-precision registration time (for transparency)")
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 
 class PublicWaitlistEntry(BaseModel):
@@ -281,8 +281,8 @@ class PublicWaitlistEntry(BaseModel):
     student_department: Optional[str] = Field(None, description="Department (optional)")
     joined_at: datetime = Field(..., description="High-precision join time (for transparency)")
 
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 
 class ActivityParticipantsResponse(BaseModel):
