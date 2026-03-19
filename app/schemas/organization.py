@@ -16,8 +16,8 @@ class OrganizationResponse(BaseModel):
     is_active: bool
     created_by: str
     
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 class OrganizationRoleResponse(BaseModel):
     id: int
@@ -26,8 +26,8 @@ class OrganizationRoleResponse(BaseModel):
     role: OrgRole
     is_active: bool
     
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
 
 
 class PresidentInfoResponse(BaseModel):
@@ -48,5 +48,5 @@ class PresidentInfoResponse(BaseModel):
     name: str
     email: str
     
-    class Config:
-        from_attributes = True
+    model_config = {"from_attributes": True}
+        
