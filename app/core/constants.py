@@ -6,5 +6,5 @@ Application-wide constants.
 # - Waitlist expires
 # - Withdrawals are disabled
 # - Leaving waitlist is disabled
-WITHDRAWAL_LOCKDOWN_HOURS = 0
+WITHDRAWAL_LOCKDOWN_HOURS = 2
 REGISTRATION_LOCKDOWN_DAYS = 0
