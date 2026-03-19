@@ -23,7 +23,6 @@ class ActivityCreateRequest(BaseModel):
     org_id: int = Field(..., description="Organization ID creating this activity")
     title: str = Field(..., min_length=3, max_length=255, description="Activity title")
     description: Optional[str] = Field(None, description="Activity description")
-    location: Optional[str] = Field(None, max_length=500, description="Activity location")
     category: Optional[str] = Field(None, max_length=100, description="Category (e.g., Technology, Business)")
     type: ActivityType = Field(..., description="Activity type")
     
@@ -36,9 +35,9 @@ class ActivityCreateRequest(BaseModel):
     registration_open: Optional[datetime] = Field(None, description="Registration opens at")
     registration_close: Optional[datetime] = Field(None, description="Registration closes at")
     
-    # Activity Period (dates only, sessions define specific times)
-    start_date: datetime = Field(..., description="Start date and time of activity")
-    end_date: datetime = Field(..., description="End date and time of activity")
+    # Activity Period (dynamically calculated based on sessions)
+    start_date: Optional[datetime] = Field(None, description="Start date and time of activity")
+    end_date: Optional[datetime] = Field(None, description="End date and time of activity")
     
     # Priority Registration
     priority_departments: list[str] = Field(
@@ -65,10 +64,11 @@ class ActivityCreateRequest(BaseModel):
     
     @field_validator('end_date')
     @classmethod
-    def validate_end_date(cls, v: datetime, info) -> datetime:
+    def validate_end_date(cls, v: Optional[datetime], info) -> Optional[datetime]:
         """Ensure end_date is not before start_date."""
-        if 'start_date' in info.data and v < info.data['start_date']:
-            raise ValueError("end_date cannot be before start_date")
+        if v is not None and 'start_date' in info.data and info.data['start_date'] is not None:
+            if v < info.data['start_date']:
+                raise ValueError("end_date cannot be before start_date")
         return v
     
     model_config = {
@@ -77,7 +77,6 @@ class ActivityCreateRequest(BaseModel):
                 "org_id": 123,
                 "title": "Winter Coding Bootcamp",
                 "description": "A 4-day intensive workshop on modern web development",
-                "location": "Engineering Building, Room 301",
                 "category": "Technology",
                 "type": "WORKSHOP",
                 "max_participants": 50,
@@ -85,8 +84,6 @@ class ActivityCreateRequest(BaseModel):
                 "waitlist_max": 20,
                 "registration_open": "2025-01-01T00:00:00",
                 "registration_close": "2025-01-15T23:59:59",
-                "start_date": "2025-01-20T09:00:00",
-                "end_date": "2025-01-23T17:00:00",
                 "priority_departments": []
             }
         }
@@ -99,13 +96,15 @@ class ActivitySessionCreateRequest(BaseModel):
     session_date: date = Field(..., description="The date this session occurs")
     start_time: datetime = Field(..., description="When session starts (UTC)")
     end_time: datetime = Field(..., description="When session ends (UTC)")
+    location: Optional[str] = Field(None, description="Location of this specific session", max_length=500)
     
     model_config = {
         "json_schema_extra": {
             "example": {
                 "session_date": "2025-01-20",
                 "start_time": "2025-01-20T09:00:00Z",
-                "end_time": "2025-01-20T17:00:00Z"
+                "end_time": "2025-01-20T17:00:00Z",
+                "location": "Auditorium"
             }
         }
     }
@@ -117,6 +116,7 @@ class ActivitySessionUpdateRequest(BaseModel):
     session_date: date = Field(..., description="The date this session occurs")
     start_time: datetime = Field(..., description="When session starts (UTC)")
     end_time: datetime = Field(..., description="When session ends (UTC)")
+    location: Optional[str] = Field(None, description="Location of this specific session", max_length=500)
     
     model_config = {
         "json_schema_extra": {
@@ -222,6 +222,7 @@ class ActivitySessionResponse(BaseModel):
     activity_id: int = Field(..., description="Parent activity ID")
     session_number: int = Field(..., description="Sequential session number")
     session_date: date = Field(..., description="Date of this session")
+    location: Optional[str] = Field(None, description="Session location")
     start_time: datetime = Field(..., description="When session starts (UTC)")
     end_time: datetime = Field(..., description="When session ends (UTC)")
     status: str = Field(..., description="Session status")
@@ -256,7 +257,6 @@ class ActivityResponse(BaseModel):
     created_by: str = Field(..., description="Creator user ID")
     title: str = Field(..., description="Activity title")
     description: Optional[str] = Field(None, description="Activity description")
-    location: Optional[str] = Field(None, description="Location")
     category: Optional[str] = Field(None, description="Category")
     type: ActivityType = Field(..., description="Activity type")
     
@@ -267,8 +267,8 @@ class ActivityResponse(BaseModel):
     registration_open: Optional[datetime] = Field(None, description="Registration opens at")
     registration_close: Optional[datetime] = Field(None, description="Registration closes at")
     
-    start_date: datetime = Field(..., description="Start date")
-    end_date: datetime = Field(..., description="End date")
+    start_date: Optional[datetime] = Field(None, description="Start date")
+    end_date: Optional[datetime] = Field(None, description="End date")
     status: ActivityStatus = Field(..., description="Activity status")
     
     created_at: datetime = Field(..., description="Creation timestamp")
