@@ -31,7 +31,7 @@ class RegisterRequest(BaseModel):
     student_id: str = Field(..., min_length=5, max_length=50, description="University student ID")
     department: Department = Field(..., description="Department (must be a valid Department enum value)")
     year: int = Field(..., ge=1, le=10, description="Current year (1-10)")
-    phone: str = Field(max_length=20, description="Phone number is required")
+    phone: str | None = Field(None, max_length=20, description="Phone number (optional)")
     
     @field_validator('password')
     @classmethod
