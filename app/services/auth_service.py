@@ -466,8 +466,13 @@ async def request_password_reset(
     result = await session.exec(select(User).where(User.email == email))
     user = result.first()
     
-    # Silently do nothing if user doesn't exist, is inactive, or not verified
-    if not user or not user.is_active or not user.email_verified:
+    # Silently do nothing if user doesn't exist or is inactive.
+    # Only require verified email when verification enforcement is enabled.
+    if (
+        not user
+        or not user.is_active
+        or (settings.REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN and not user.email_verified)
+    ):
         logger.info(f"Password reset requested for {email} — no action taken")
         return
     
