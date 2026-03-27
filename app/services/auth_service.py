@@ -183,15 +183,17 @@ async def register_student(
     await session.commit()
     await session.refresh(user)
     
-    # Store verification code in Redis, then fire-and-forget the email.
-    # The endpoint returns immediately — email delivery happens in the background.
-    code = generate_verification_code()
-    await redis_client.setex(
-        f"{VERIFY_EMAIL_PREFIX}{user.id}",
-        settings.EMAIL_VERIFICATION_EXPIRE_MINUTES * 60,  # TTL in seconds
-        code,
-    )
-    send_email_background(send_verification_email(user.email, code))
+    # Optionally send verification code/email during registration.
+    # When disabled, account remains unverified but login can still work
+    # if REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN is False.
+    if settings.SEND_VERIFICATION_EMAIL_ON_REGISTER:
+        code = generate_verification_code()
+        await redis_client.setex(
+            f"{VERIFY_EMAIL_PREFIX}{user.id}",
+            settings.EMAIL_VERIFICATION_EXPIRE_MINUTES * 60,  # TTL in seconds
+            code,
+        )
+        send_email_background(send_verification_email(user.email, code))
     
     return user
 

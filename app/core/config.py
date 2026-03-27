@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     # Email Verification & Password Reset
     EMAIL_VERIFICATION_EXPIRE_MINUTES: int = 10
     REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN: bool = False
+    SEND_VERIFICATION_EMAIL_ON_REGISTER: bool = False
     PASSWORD_RESET_EXPIRE_HOURS: int = 1
     
     @property

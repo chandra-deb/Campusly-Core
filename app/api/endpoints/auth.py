@@ -26,6 +26,7 @@ from app.services.user_service import get_me_data
 from app.api.dependencies.auth import get_current_user, require_student
 from app.models.user import User
 from app.models.student import Student
+from app.core.config import settings
 
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -69,8 +70,12 @@ async def register(
 ) -> MessageResponse:
     """Register a new student user. A verification code will be sent to your email."""
     await register_student(registration_data, session, redis_client)
+    if settings.SEND_VERIFICATION_EMAIL_ON_REGISTER:
+        message = "Registration successful! Please check your email for your verification code."
+    else:
+        message = "Registration successful! Your account is currently unverified, but login is allowed temporarily."
     return MessageResponse(
-        message="Registration successful! Please check your email for your verification code."
+        message=message
     )
 
 
