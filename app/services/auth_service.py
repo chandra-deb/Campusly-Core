@@ -223,8 +223,9 @@ async def authenticate_user(
     if not user or not verify_password(login_data.password, user.password_hash):
         raise AuthenticationError("Incorrect email or password")
     
-    # Check if email is verified
-    if not user.email_verified:
+    # Optionally enforce email verification at login.
+    # Keep user.email_verified status unchanged even when enforcement is off.
+    if settings.REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN and not user.email_verified:
         raise AuthenticationError(
             "Email not verified. Please check your inbox and verify your email before logging in."
         )
