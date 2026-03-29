@@ -75,3 +75,31 @@ staging.nuistcams.me {
 		file_server
 	}
 }
+
+# Dev API/docs site
+dev.nuistcams.me {
+	encode zstd gzip
+
+	import security_headers
+
+	# Keep docs available on dev for frontend integration.
+	handle /docs* {
+		reverse_proxy backend_dev:8000
+	}
+	handle /redoc* {
+		reverse_proxy backend_dev:8000
+	}
+	handle /openapi.json {
+		reverse_proxy backend_dev:8000
+	}
+
+	# Proxy API requests to dev backend
+	handle /api/* {
+		reverse_proxy backend_dev:8000
+	}
+
+	# Route non-API paths to backend root for simple health/info responses
+	handle {
+		reverse_proxy backend_dev:8000
+	}
+}
