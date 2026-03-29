@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy or update the dev server stack in one command.
-# Usage: ./scripts/deploy-dev.sh [--no-login] [--skip-pull] [--logs]
+# Usage: ./scripts/deploy-dev.sh [--no-login] [--skip-pull] [--logs] [--down] [--down-volumes]
 
 set -euo pipefail
 
@@ -15,6 +15,8 @@ PROFILE_ARGS=(--profile dev)
 NO_LOGIN=0
 SKIP_PULL=0
 SHOW_LOGS=0
+DO_DOWN=0
+DOWN_VOLUMES=0
 
 usage() {
         cat <<'EOF'
@@ -24,6 +26,8 @@ Options:
     --no-login    Do not attempt docker login fallback if pull fails
     --skip-pull   Skip pulling images and just run compose up
     --logs        Follow logs after deployment
+    --down        Stop and remove the dev stack containers
+    --down-volumes  Use with --down to also remove dev volumes (data reset)
     -h, --help    Show this help message
 
 Environment variables:
@@ -58,6 +62,12 @@ while [[ $# -gt 0 ]]; do
         --logs)
             SHOW_LOGS=1
             ;;
+        --down)
+            DO_DOWN=1
+            ;;
+        --down-volumes)
+            DOWN_VOLUMES=1
+            ;;
         -h|--help)
             usage
             exit 0
@@ -89,6 +99,23 @@ fi
 run_compose() {
     "${COMPOSE_CMD[@]}" --env-file "$ENV_FILE" "${COMPOSE_FILES[@]}" "${PROFILE_ARGS[@]}" "$@"
 }
+
+if [[ $DOWN_VOLUMES -eq 1 && $DO_DOWN -eq 0 ]]; then
+    echo "--down-volumes can only be used together with --down"
+    exit 1
+fi
+
+if [[ $DO_DOWN -eq 1 ]]; then
+    echo "Stopping/removing dev stack"
+    if [[ $DOWN_VOLUMES -eq 1 ]]; then
+        run_compose down -v --remove-orphans
+        echo "Dev stack removed, including volumes."
+    else
+        run_compose down --remove-orphans
+        echo "Dev stack removed."
+    fi
+    exit 0
+fi
 
 upsert_bashrc_export() {
     local key="$1"

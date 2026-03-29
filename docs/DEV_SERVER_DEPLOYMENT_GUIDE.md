@@ -77,6 +77,8 @@ Optional flags:
 ./scripts/deploy-dev.sh --no-login
 ./scripts/deploy-dev.sh --skip-pull
 ./scripts/deploy-dev.sh --logs
+./scripts/deploy-dev.sh --down
+./scripts/deploy-dev.sh --down --down-volumes
 ```
 
 Set `GHCR_PAT` only for non-interactive/automation usage:
@@ -134,7 +136,39 @@ docker compose --env-file .env.dev \
   --profile dev up -d backend_dev worker_dev
 ```
 
-## 6. Logs and Troubleshooting
+## 6. Stop Dev Server
+
+Stop and remove dev containers:
+
+```bash
+./scripts/deploy-dev.sh --down
+```
+
+Stop and remove containers plus dev data volumes (full dev reset):
+
+```bash
+./scripts/deploy-dev.sh --down --down-volumes
+```
+
+Manual equivalent:
+
+```bash
+docker compose --env-file .env.dev \
+  -f docker-compose.infra.yml \
+  -f docker-compose.dev.yml \
+  --profile dev down --remove-orphans
+```
+
+With volume cleanup:
+
+```bash
+docker compose --env-file .env.dev \
+  -f docker-compose.infra.yml \
+  -f docker-compose.dev.yml \
+  --profile dev down -v --remove-orphans
+```
+
+## 7. Logs and Troubleshooting
 
 ```bash
 # All dev services
