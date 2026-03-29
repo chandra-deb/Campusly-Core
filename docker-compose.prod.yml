@@ -1,4 +1,8 @@
 services:
+  # 0. Caddy runtime env for production domain and TLS settings
+  caddy:
+    env_file: .env.prod
+
   # 1. The Frontend Data Container
   frontend:
     image: ${FRONTEND_IMAGE:-ghcr.io/chandra-deb/cams-frontend:prod}
