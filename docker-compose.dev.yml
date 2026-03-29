@@ -1,0 +1,78 @@
+services:
+  caddy:
+    # When dev compose is included, use dev env vars for Caddy.
+    env_file: .env.dev
+
+  postgres_dev:
+    image: ${REGISTRY:-}postgres:15-alpine
+    env_file: .env.dev
+    profiles: ["dev"]
+    restart: always
+    environment:
+      - POSTGRES_USER=${DEV_POSTGRES_USER:-chandra_dev}
+      - POSTGRES_PASSWORD=${DEV_POSTGRES_PASSWORD:-change_me_dev}
+      - POSTGRES_DB=${DEV_POSTGRES_DB:-camps_dev}
+    volumes:
+      - postgres_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DEV_POSTGRES_USER:-chandra_dev} -d ${DEV_POSTGRES_DB:-camps_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cams_network
+
+  redis_dev:
+    image: ${REGISTRY:-}redis:alpine
+    env_file: .env.dev
+    profiles: ["dev"]
+    restart: always
+    volumes:
+      - redis_dev_data:/data
+    networks:
+      - cams_network
+
+  backend_dev:
+    image: ${DEV_BACKEND_IMAGE:-${BACKEND_IMAGE:-ghcr.io/chandra-deb/cams-backend:dev}}
+    env_file: .env.dev
+    profiles: ["dev"]
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${DEV_POSTGRES_USER:-chandra_dev}:${DEV_POSTGRES_PASSWORD:-change_me_dev}@postgres_dev:${POSTGRES_PORT:-5432}/${DEV_POSTGRES_DB:-camps_dev}
+      - REDIS_URL=redis://redis_dev:${REDIS_PORT:-6379}/${DEV_REDIS_DB:-0}
+      - ENVIRONMENT=local
+      - DEBUG=True
+    depends_on:
+      postgres_dev:
+        condition: service_healthy
+      redis_dev:
+        condition: service_started
+    networks:
+      cams_network:
+        aliases:
+          - backend_dev
+
+  worker_dev:
+    image: ${DEV_BACKEND_IMAGE:-${BACKEND_IMAGE:-ghcr.io/chandra-deb/cams-backend:dev}}
+    env_file: .env.dev
+    profiles: ["dev"]
+    command: python -m app.workers.registration_worker
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${DEV_POSTGRES_USER:-chandra_dev}:${DEV_POSTGRES_PASSWORD:-change_me_dev}@postgres_dev:${POSTGRES_PORT:-5432}/${DEV_POSTGRES_DB:-camps_dev}
+      - REDIS_URL=redis://redis_dev:${REDIS_PORT:-6379}/${DEV_REDIS_DB:-0}
+      - ENVIRONMENT=local
+      - DEBUG=True
+    depends_on:
+      postgres_dev:
+        condition: service_healthy
+      redis_dev:
+        condition: service_started
+    networks:
+      - cams_network
+
+volumes:
+  postgres_dev_data:
+    name: ${PROJECT_NAME:-cams}_postgres_dev_data
+  redis_dev_data:
+    name: ${PROJECT_NAME:-cams}_redis_dev_data
