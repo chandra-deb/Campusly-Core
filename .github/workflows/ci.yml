@@ -2,7 +2,7 @@ name: CI Pipeline
 
 on:
   pull_request:
-    branches: ["main", "staging"]
+    branches: ["main", "staging", "dev"]
   workflow_dispatch:
 
 concurrency:
@@ -34,8 +34,18 @@ jobs:
       - name: Run Pytest
         run: pytest
 
+      - name: Prepare compose env files
+        run: |
+          cp .env.example .env
+          cp .env.prod.example .env.prod
+          cp .env.staging.example .env.staging
+          cp .env.dev.example .env.dev
+
       - name: Validate prod compose merge
         run: docker compose -f docker-compose.yml -f docker-compose.prod.yml config >/dev/null
 
       - name: Validate staging profile compose merge
         run: docker compose -f docker-compose.yml -f docker-compose.prod.yml -f docker-compose.staging.yml --profile staging config >/dev/null
+
+      - name: Validate dev profile compose merge
+        run: docker compose -f docker-compose.infra.yml -f docker-compose.dev.yml --profile dev config >/dev/null
