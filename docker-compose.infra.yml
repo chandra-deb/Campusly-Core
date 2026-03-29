@@ -8,7 +8,8 @@
 services:
   caddy:
     image: ${REGISTRY:-}caddy:2
-    env_file: .env.prod
+    # Keep infra environment-agnostic. Environment files are selected
+    # by the compose stack/command (prod, staging, or dev) at runtime.
     restart: always
     ports:
       - "80:80"
