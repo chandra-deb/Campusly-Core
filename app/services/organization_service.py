@@ -5,7 +5,25 @@ Contains helper functions for organization membership checks and queries.
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.exceptions import NotFoundError
+from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
+from app.schemas.organization import OrganizationInfoResponse
+
+
+async def get_org_info_by_id(
+    session: AsyncSession,
+    org_id: int,
+) -> OrganizationInfoResponse:
+    """Get basic organization info by ID."""
+    statement = select(Organization).where(Organization.id == org_id)
+    result = await session.exec(statement)
+    org = result.first()
+
+    if not org:
+        raise NotFoundError(f"Organization with id {org_id} not found")
+
+    return OrganizationInfoResponse.model_validate(org)
 
 
 async def check_org_membership(

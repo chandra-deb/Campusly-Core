@@ -46,7 +46,9 @@ class StampRuleType(str, Enum):
 
 class RegistrationStatus(str, Enum):
     """Activity registration status."""
+    PENDING_APPROVAL = "PENDING_APPROVAL"  # Awaiting president/admin decision
     REGISTERED = "REGISTERED"    # Active registration
+    REJECTED = "REJECTED"        # Application rejected by reviewer
     WITHDRAWN = "WITHDRAWN"      # Student withdrew
     CANCELLED = "CANCELLED"      # Registration cancelled by admin/president
 
@@ -57,6 +59,22 @@ class WaitlistStatus(str, Enum):
     PROMOTED = "PROMOTED"
     EXPIRED = "EXPIRED"
     CANCELLED = "CANCELLED"
+
+
+class TeamStatus(str, Enum):
+    """Team registration lifecycle status."""
+    FORMING = "FORMING"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    WAITLISTED = "WAITLISTED"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    CANCELLED = "CANCELLED"
+
+
+class TeamMemberStatus(str, Enum):
+    """Team member participation status."""
+    COMPLETED = "COMPLETED"
+    LEFT = "LEFT"
 
 
 class ActivityType(str, Enum):
@@ -103,8 +121,10 @@ class UserRegistrationState(str, Enum):
     when user_state == REGISTERED && activity_state == ACTIVITY_ENDED.
     """
     NOT_REGISTERED = "NOT_REGISTERED"           # No registration or waitlist entry
+    PENDING_APPROVAL = "PENDING_APPROVAL"       # Applied and waiting for review
     REGISTERED = "REGISTERED"                   # Active registration exists
     WAITLISTED = "WAITLISTED"                   # On waitlist (WAITING status)
+    REJECTED = "REJECTED"                       # Application was rejected
     PREVIOUSLY_WITHDRAWN = "PREVIOUSLY_WITHDRAWN"  # Withdrew, cannot re-register
     PREVIOUSLY_LEFT_WAITLIST = "PREVIOUSLY_LEFT_WAITLIST"  # Left waitlist, cannot re-register
 

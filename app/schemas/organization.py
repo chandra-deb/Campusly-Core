@@ -17,6 +17,15 @@ class OrganizationResponse(BaseModel):
     created_by: str
     
     model_config = {"from_attributes": True}
+
+
+class OrganizationInfoResponse(BaseModel):
+    id: int
+    name: str
+    description: Optional[str]
+    is_active: bool
+
+    model_config = {"from_attributes": True}
         
 
 class OrganizationRoleResponse(BaseModel):

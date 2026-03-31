@@ -14,6 +14,7 @@ from sqlalchemy import literal_column
 
 from app.models.organization import Organization
 from app.models.activity import Activity
+from app.models.registration_track import RegistrationTrack
 from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
@@ -88,6 +89,27 @@ class ActivityService:
         )
         
         session.add(activity)
+
+        # Ensure every activity starts with one default track for compatibility.
+        await session.flush()
+        assert activity.id is not None, "Activity ID should not be None after flush"
+
+        default_track = RegistrationTrack(
+            activity_id=activity.id,
+            name="General",
+            description="Default registration track",
+            display_order=1,
+            is_active=True,
+            requires_approval=False,
+            max_participants=request.max_participants,
+            has_waitlist=request.has_waitlist,
+            waitlist_max=request.waitlist_max,
+            questionnaire_schema={},
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        session.add(default_track)
+
         await session.commit()
         await session.refresh(activity)
         
@@ -692,6 +714,17 @@ class ActivityService:
             raise ValidationError(
                 "Cannot publish activity without any sessions. Add at least one session first."
             )
+
+        # Validate at least one active track exists before publishing.
+        track_stmt = select(RegistrationTrack).where(
+            RegistrationTrack.activity_id == activity_id,
+            RegistrationTrack.is_active.is_(True)
+        )
+        track_result = await session.exec(track_stmt)
+        if not track_result.first():
+            raise ValidationError(
+                "Cannot publish activity without at least one active registration track."
+            )
         
         # Update status
         activity.status = ActivityStatus.PUBLISHED
@@ -1059,8 +1092,12 @@ class ActivityService:
         if existing_registration:
             if existing_registration.status == RegistrationStatus.WITHDRAWN:
                 user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+            elif existing_registration.status == RegistrationStatus.PENDING_APPROVAL:
+                user_state = UserRegistrationState.PENDING_APPROVAL
             elif existing_registration.status == RegistrationStatus.REGISTERED:
                 user_state = UserRegistrationState.REGISTERED
+            elif existing_registration.status == RegistrationStatus.REJECTED:
+                user_state = UserRegistrationState.REJECTED
             else:
                 # CANCELLED registrations: treated as if never registered
                 user_state = UserRegistrationState.NOT_REGISTERED

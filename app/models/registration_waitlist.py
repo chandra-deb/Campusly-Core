@@ -12,6 +12,7 @@ from app.models.enums import WaitlistStatus
 if TYPE_CHECKING:
     from app.models.student import Student
     from app.models.activity import Activity
+    from app.models.registration_track import RegistrationTrack
 
 
 class RegistrationWaitlist(SQLModel, table=True):
@@ -40,6 +41,7 @@ class RegistrationWaitlist(SQLModel, table=True):
         Index("idx_waitlist_activity_student", "activity_id", "student_id", unique=True),
         # Query performance index for FIFO ordering
         Index("idx_waitlist_activity_joined", "activity_id", "joined_at"),
+        Index("idx_waitlist_activity_track_joined", "activity_id", "track_id", "joined_at"),
     )
     
     # Primary Key
@@ -50,6 +52,16 @@ class RegistrationWaitlist(SQLModel, table=True):
         foreign_key="activities.id",
         index=True,
         description="Activity this waitlist entry is for"
+    )
+
+    track_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("registration_tracks.id", ondelete="RESTRICT"),
+            index=True,
+            nullable=False
+        ),
+        description="Track this waitlist entry belongs to"
     )
     
     student_id: int = Field(
@@ -83,6 +95,7 @@ class RegistrationWaitlist(SQLModel, table=True):
     # Relationships
     activity: "Activity" = Relationship(back_populates="waitlist_entries")
     student: "Student" = Relationship(back_populates="waitlist_entries")
+    track: "RegistrationTrack" = Relationship(back_populates="waitlist_entries")
     
     def __repr__(self) -> str:
         return f"<RegistrationWaitlist(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, joined_at={self.joined_at}, status={self.status.value})>"

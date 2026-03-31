@@ -14,8 +14,10 @@ if TYPE_CHECKING:
     from app.models.user import User
     from app.models.activity_session import ActivitySession
     from app.models.stamp_rule import StampRule
+    from app.models.registration_track import RegistrationTrack
     from app.models.activity_registration import ActivityRegistration
     from app.models.registration_waitlist import RegistrationWaitlist
+    from app.models.team import Team
     from app.models.certificate import Certificate
     from app.models.stamp import Stamp
 
@@ -134,8 +136,10 @@ class Activity(SQLModel, table=True):
     creator: Optional["User"] = Relationship(back_populates="created_activities")
     sessions: list["ActivitySession"] = Relationship(back_populates="activity")
     stamp_rules: list["StampRule"] = Relationship(back_populates="activity")
+    registration_tracks: list["RegistrationTrack"] = Relationship(back_populates="activity")
     registrations: list["ActivityRegistration"] = Relationship(back_populates="activity")
     waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="activity")
+    teams: list["Team"] = Relationship(back_populates="activity")
     certificates: list["Certificate"] = Relationship(back_populates="activity")
     stamps: list["Stamp"] = Relationship(back_populates="activity")
     

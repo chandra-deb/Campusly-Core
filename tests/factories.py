@@ -31,6 +31,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.security import hash_password
@@ -39,6 +40,7 @@ from app.models.student import Student
 from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
 from app.models.activity import Activity
+from app.models.registration_track import RegistrationTrack
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.enums import (
@@ -290,7 +292,57 @@ async def create_activity(
     )
     session.add(activity)
     await session.flush()
+
+    # Keep tests aligned with production behavior: every activity has a default track.
+    default_track = RegistrationTrack(
+        activity_id=activity.id,  # type: ignore[arg-type]
+        name="General",
+        description="Factory default track",
+        display_order=1,
+        is_active=True,
+        requires_approval=False,
+        max_participants=max_participants,
+        has_waitlist=has_waitlist,
+        waitlist_max=waitlist_max,
+        questionnaire_schema={},
+    )
+    session.add(default_track)
+    await session.flush()
+
     return activity
+
+
+async def _get_or_create_default_track(
+    session: AsyncSession,
+    activity: Activity,
+) -> RegistrationTrack:
+    """Return the activity's default track, creating one if needed."""
+    assert activity.id is not None, "Activity must be persisted before creating track"
+
+    stmt = select(RegistrationTrack).where(
+        RegistrationTrack.activity_id == activity.id,
+        RegistrationTrack.name == "General",
+    )
+    result = await session.exec(stmt)
+    track = result.first()
+    if track:
+        return track
+
+    track = RegistrationTrack(
+        activity_id=activity.id,
+        name="General",
+        description="Auto-created default track",
+        display_order=1,
+        is_active=True,
+        requires_approval=False,
+        max_participants=activity.max_participants,
+        has_waitlist=activity.has_waitlist,
+        waitlist_max=activity.waitlist_max,
+        questionnaire_schema={},
+    )
+    session.add(track)
+    await session.flush()
+    return track
 
 
 async def create_draft_activity(session: AsyncSession, **kwargs) -> Activity:
@@ -326,6 +378,7 @@ async def create_registration(
     *,
     student: Student,
     activity: Activity,
+    track: Optional[RegistrationTrack] = None,
     status: RegistrationStatus = RegistrationStatus.REGISTERED,
     used_member_invite: bool = False,
     is_priority: bool = False,
@@ -337,9 +390,13 @@ async def create_registration(
     In tests, we skip that pipeline and create directly in DB.
     This is fine because we're testing business logic, not the Redis pipeline.
     """
+    if track is None:
+        track = await _get_or_create_default_track(session, activity)
+
     registration = ActivityRegistration(
         student_id=student.id,  # type: ignore
         activity_id=activity.id,  # type: ignore
+        track_id=track.id,  # type: ignore[arg-type]
         status=status,
         registered_at=datetime.now(timezone.utc),
         is_priority=is_priority,
@@ -355,6 +412,7 @@ async def create_waitlist_entry(
     *,
     student: Student,
     activity: Activity,
+    track: Optional[RegistrationTrack] = None,
     status: WaitlistStatus = WaitlistStatus.WAITING,
     joined_at: Optional[datetime] = None,
 ) -> RegistrationWaitlist:
@@ -367,9 +425,13 @@ async def create_waitlist_entry(
       entry_b = await create_waitlist_entry(session, ..., joined_at=T+1)
     Then entry_a should be promoted first.
     """
+    if track is None:
+        track = await _get_or_create_default_track(session, activity)
+
     entry = RegistrationWaitlist(
         student_id=student.id,  # type: ignore
         activity_id=activity.id,  # type: ignore
+        track_id=track.id,  # type: ignore[arg-type]
         status=status,
         joined_at=joined_at or datetime.now(timezone.utc),
     )

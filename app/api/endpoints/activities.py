@@ -5,7 +5,7 @@ Also includes student registration endpoints.
 """
 from typing import Annotated, Optional
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, status, Query
+from fastapi import APIRouter, Depends, status, Query, Body
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
 import json
@@ -43,6 +43,15 @@ from app.schemas.registration import (
     RegistrationResultResponse,
     RegistrationQueuedResponse,
     RegistrationAtomicResponse,
+    RegisterForTrackRequest,
+    UpdatePendingAnswersRequest,
+    RegistrationTrackCreateRequest,
+    RegistrationTrackUpdateRequest,
+    RegistrationTrackResponse,
+    PendingRegistrationsResponse,
+    ApprovePendingRegistrationRequest,
+    RejectPendingRegistrationRequest,
+    RegistrationResponse,
     WithdrawResponse,
     LeaveWaitlistResponse,
     MyRegistrationsResponse,
@@ -61,13 +70,19 @@ from app.schemas.member_invite import (
     MemberInviteInfoResponse,
     MemberInviteRevokeResponse,
 )
+from app.schemas.organization import OrganizationInfoResponse
 from app.exceptions import ConflictError, ValidationError, NotFoundError
+from app.services.organization_service import get_org_info_by_id
+
+
+ACTIVITY_TAG = "Activities"
+ACTIVITY_REGISTRATION_TAG = "Activity Registration"
 
 
 router = APIRouter()
 
     
-@router.get("", response_model=list[ActivityResponse])
+@router.get("", response_model=list[ActivityResponse], tags=[ACTIVITY_TAG])
 async def list_activities(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
@@ -93,7 +108,26 @@ async def list_activities(
     return activities
 
 
-@router.post("", response_model=ActivityResponse, status_code=status.HTTP_201_CREATED)
+@router.get(
+    "/organizations/{org_id}",
+    response_model=OrganizationInfoResponse,
+    summary="Get organization info",
+    tags=[ACTIVITY_TAG],
+)
+async def get_organization_info(
+    org_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get basic organization information.
+
+    **Permission**: Any authenticated user
+    """
+    return await get_org_info_by_id(session=session, org_id=org_id)
+
+
+@router.post("", response_model=ActivityResponse, status_code=status.HTTP_201_CREATED, tags=[ACTIVITY_TAG])
 async def create_activity(
     request: ActivityCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -117,7 +151,7 @@ async def create_activity(
     return activity
 
 
-@router.post("/{activity_id}/sessions", response_model=ActivitySessionResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/{activity_id}/sessions", response_model=ActivitySessionResponse, status_code=status.HTTP_201_CREATED, tags=[ACTIVITY_TAG])
 async def add_session(
     activity_id: int,
     request: ActivitySessionCreateRequest,
@@ -151,7 +185,7 @@ async def add_session(
     return activity_session
 
 
-@router.patch("/{activity_id}/sessions/{session_id}", response_model=ActivitySessionResponse)
+@router.patch("/{activity_id}/sessions/{session_id}", response_model=ActivitySessionResponse, tags=[ACTIVITY_TAG])
 async def update_session(
     activity_id: int,
     session_id: int,
@@ -187,7 +221,7 @@ async def update_session(
     return activity_session
 
 
-@router.delete("/{activity_id}/sessions/{session_id}", status_code=status.HTTP_200_OK)
+@router.delete("/{activity_id}/sessions/{session_id}", status_code=status.HTTP_200_OK, tags=[ACTIVITY_TAG])
 async def delete_session(
     activity_id: int,
     session_id: int,
@@ -219,7 +253,7 @@ async def delete_session(
     return result
 
 
-@router.post("/{activity_id}/stamp-rules", response_model=StampRuleResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/{activity_id}/stamp-rules", response_model=StampRuleResponse, status_code=status.HTTP_201_CREATED, tags=[ACTIVITY_TAG])
 async def add_stamp_rule(
     activity_id: int,
     request: StampRuleCreateRequest,
@@ -251,7 +285,7 @@ async def add_stamp_rule(
     return stamp_rule
 
 
-@router.patch("/{activity_id}/publish", response_model=ActivityResponse)
+@router.patch("/{activity_id}/publish", response_model=ActivityResponse, tags=[ACTIVITY_TAG])
 async def publish_activity(
     activity_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -281,7 +315,7 @@ async def publish_activity(
     return activity
 
 
-@router.get("/{activity_id}", response_model=ActivityDetailResponse)
+@router.get("/{activity_id}", response_model=ActivityDetailResponse, tags=[ACTIVITY_TAG])
 async def get_activity(
     activity_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -308,7 +342,8 @@ async def get_activity(
 @router.get(
     "/{activity_id}/for-student",
     response_model=ActivityDetailWithStatusResponse,
-    summary="Get activity details with student's registration status"
+    summary="Get activity details with student's registration status",
+    tags=[ACTIVITY_TAG],
 )
 async def get_activity_for_student(
     activity_id: int,
@@ -500,7 +535,8 @@ async def get_activity_for_student(
     "/{activity_id}/register",
     response_model=RegistrationAtomicResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Register for an activity (Atomic)"
+    summary="Register for an activity (Atomic)",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def register_for_activity(
     activity_id: int,
@@ -511,7 +547,11 @@ async def register_for_activity(
         None, 
         description="Optional member invite token for priority registration. "
                     "Only org members can use this link."
-    )
+    ),
+    request: Optional[RegisterForTrackRequest] = Body(
+        default=None,
+        description="Optional track-based registration payload"
+    ),
 ):
     """
     Register for an activity using high-concurrency atomic logic.
@@ -534,6 +574,15 @@ async def register_for_activity(
     **Note**: When using invite link, a DB query is required for membership validation.
     Normal registration (no invite) maintains the zero-DB guarantee.
     """
+    if request is not None:
+        return await RegistrationService.register_with_track(
+            session=session,
+            activity_id=activity_id,
+            student_id=student_id,
+            request=request,
+            invite_token=invite,
+        )
+
     return await RegistrationService.register_atomic(
         redis_client=redis_client,
         activity_id=activity_id,
@@ -546,7 +595,8 @@ async def register_for_activity(
 @router.post(
     "/{activity_id}/withdraw",
     response_model=WithdrawResponse,
-    summary="Withdraw from an activity"
+    summary="Withdraw from an activity",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def withdraw_from_activity(
     activity_id: int,
@@ -577,7 +627,8 @@ async def withdraw_from_activity(
 @router.post(
     "/{activity_id}/waitlist/leave",
     response_model=LeaveWaitlistResponse,
-    summary="Leave the waitlist"
+    summary="Leave the waitlist",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def leave_waitlist(
     activity_id: int,
@@ -604,6 +655,131 @@ async def leave_waitlist(
     )
 
 
+@router.patch(
+    "/{activity_id}/registrations/me/pending-answers",
+    response_model=RegistrationResponse,
+    summary="Update my pending questionnaire answers",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def update_my_pending_answers(
+    activity_id: int,
+    request: UpdatePendingAnswersRequest,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Update questionnaire answers while registration is pending approval.
+
+    **Permission**: Student only
+
+    **Business Rules**:
+    - Allowed only when registration status is PENDING_APPROVAL
+    - Answers must satisfy the track questionnaire schema
+    """
+    assert student.id is not None, "Student must have an ID"
+
+    return await RegistrationService.update_my_pending_answers(
+        session=session,
+        activity_id=activity_id,
+        student_id=student.id,
+        request=request,
+    )
+
+
+# =============================================================================
+# TRACK ENDPOINTS
+# =============================================================================
+
+@router.get(
+    "/{activity_id}/tracks",
+    response_model=list[RegistrationTrackResponse],
+    summary="List registration tracks for an activity",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def list_registration_tracks(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    include_inactive: bool = Query(
+        False,
+        description="Include inactive tracks (requires president/admin permission)",
+    ),
+):
+    """
+    List tracks for an activity.
+
+    **Permission**:
+    - Any authenticated user can list active tracks
+    - include_inactive=true requires president/admin ownership permission
+    """
+    if include_inactive:
+        await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationService.list_tracks(
+        session=session,
+        activity_id=activity_id,
+        include_inactive=include_inactive,
+    )
+
+
+@router.post(
+    "/{activity_id}/tracks",
+    response_model=RegistrationTrackResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a registration track",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def create_registration_track(
+    activity_id: int,
+    request: RegistrationTrackCreateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Create a registration track with questionnaire and approval policy.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationService.create_track(
+        session=session,
+        activity_id=activity_id,
+        request=request,
+    )
+
+
+@router.patch(
+    "/{activity_id}/tracks/{track_id}",
+    response_model=RegistrationTrackResponse,
+    summary="Update a registration track",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def update_registration_track(
+    activity_id: int,
+    track_id: int,
+    request: RegistrationTrackUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Update track settings, questionnaire schema, or approval policy.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationService.update_track(
+        session=session,
+        activity_id=activity_id,
+        track_id=track_id,
+        request=request,
+    )
+
+
 # =============================================================================
 # REGISTRATION MANAGEMENT (President/Admin)
 # =============================================================================
@@ -611,7 +787,8 @@ async def leave_waitlist(
 @router.get(
     "/{activity_id}/registrations",
     response_model=ActivityRegistrationsResponse,
-    summary="List activity registrations"
+    summary="List activity registrations",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def list_activity_registrations(
     activity_id: int,
@@ -643,6 +820,96 @@ async def list_activity_registrations(
     return registrations
 
 
+@router.get(
+    "/{activity_id}/registrations/pending",
+    response_model=PendingRegistrationsResponse,
+    summary="List pending registration applications",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def list_pending_registrations(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    track_id: Optional[int] = Query(
+        None,
+        description="Optional track filter for pending applications",
+    ),
+):
+    """
+    List pending approval registrations for review.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationService.get_pending_registrations(
+        session=session,
+        activity_id=activity_id,
+        track_id=track_id,
+    )
+
+
+@router.post(
+    "/{activity_id}/registrations/{registration_id}/approve",
+    response_model=RegistrationResponse,
+    summary="Approve pending registration",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def approve_pending_registration(
+    activity_id: int,
+    registration_id: int,
+    request: ApprovePendingRegistrationRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Approve one pending registration application.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationService.approve_pending_registration(
+        session=session,
+        activity_id=activity_id,
+        registration_id=registration_id,
+        reviewer_user_id=current_user.id,
+        request=request,
+    )
+
+
+@router.post(
+    "/{activity_id}/registrations/{registration_id}/reject",
+    response_model=RegistrationResponse,
+    summary="Reject pending registration",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def reject_pending_registration(
+    activity_id: int,
+    registration_id: int,
+    request: RejectPendingRegistrationRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Reject one pending registration application.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationService.reject_pending_registration(
+        session=session,
+        activity_id=activity_id,
+        registration_id=registration_id,
+        reviewer_user_id=current_user.id,
+        request=request,
+    )
+
+
 # =============================================================================
 # PUBLIC PARTICIPANT VIEW (FOR ANY AUTHENTICATED USER)
 # =============================================================================
@@ -650,7 +917,8 @@ async def list_activity_registrations(
 @router.get(
     "/{activity_id}/participants",
     response_model=ActivityParticipantsResponse,
-    summary="View activity participants (public)"
+    summary="View activity participants (public)",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def get_activity_participants(
     activity_id: int,
@@ -687,7 +955,8 @@ async def get_activity_participants(
 @router.post(
     "/{activity_id}/registrations/{student_id}/cancel",
     response_model=CancelRegistrationResponse,
-    summary="Cancel a student's registration"
+    summary="Cancel a student's registration",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def cancel_student_registration(
     activity_id: int,
@@ -728,7 +997,8 @@ async def cancel_student_registration(
 @router.get(
     "/{activity_id}/stamp-eligibility",
     response_model=ActivityStampEligibilityResponse,
-    summary="Get stamp eligibility overview for all students"
+    summary="Get stamp eligibility overview for all students",
+    tags=[ACTIVITY_TAG],
 )
 async def get_activity_stamp_eligibility(
     activity_id: int,
@@ -765,7 +1035,8 @@ async def get_activity_stamp_eligibility(
 @router.get(
     "/{activity_id}/progress",
     response_model=AttendanceProgressResponse,
-    summary="View attendance progress"
+    summary="View attendance progress",
+    tags=[ACTIVITY_TAG],
 )
 async def get_attendance_progress(
     activity_id: int,
@@ -803,7 +1074,8 @@ async def get_attendance_progress(
     "/{activity_id}/member-invite",
     response_model=MemberInviteResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Generate member invite link"
+    summary="Generate member invite link",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def generate_member_invite(
     activity_id: int,
@@ -837,7 +1109,8 @@ async def generate_member_invite(
 @router.get(
     "/{activity_id}/member-invite",
     response_model=MemberInviteInfoResponse,
-    summary="Get member invite link info"
+    summary="Get member invite link info",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def get_member_invite_info(
     activity_id: int,
@@ -867,7 +1140,8 @@ async def get_member_invite_info(
 @router.delete(
     "/{activity_id}/member-invite",
     response_model=MemberInviteRevokeResponse,
-    summary="Revoke member invite link"
+    summary="Revoke member invite link",
+    tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def revoke_member_invite(
     activity_id: int,
