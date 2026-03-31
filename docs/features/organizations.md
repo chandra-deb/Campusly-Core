@@ -166,7 +166,7 @@ Authorization: Basic <admin-credentials>
 Content-Type: application/json
 
 {
-  "student_user_id": "uuid-of-student-user"
+  "student_id": "2023123456"
 }
 ```
 
@@ -271,7 +271,7 @@ async def create_organization(
 async def assign_president(
     session: AsyncSession,
     org: Organization,
-    student_user_id: str
+  student_id: str
 ) -> OrganizationRole:
     """
     Assign a student as president of an organization.
@@ -282,7 +282,7 @@ async def assign_president(
     """
     # Get student record
     student = await session.exec(
-        select(Student).where(Student.user_id == student_user_id)
+      select(Student).where(Student.student_id == student_id)
     )
     student = student.first()
     if not student:
