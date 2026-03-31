@@ -52,12 +52,21 @@ def assign_president(
                 if not user:
                     console.print(f"❌ [red]User with email '{student_email}' not found.[/red]")
                     raise typer.Exit(code=1)
+
+                # Resolve student profile to get university student ID
+                statement = select(Student).where(Student.user_id == user.id)
+                result = await session.exec(statement)
+                student = result.first()
+
+                if not student:
+                    console.print(f"❌ [red]Student profile for '{student_email}' not found.[/red]")
+                    raise typer.Exit(code=1)
                 
                 # Assign president
                 role = await admin_service.assign_president(
                     session=session,
                     org=org,
-                    student_user_id=user.id
+                    student_id=student.student_id
                 )
                 
                 console.print(f"✅ [green]Assigned president:[/green]")

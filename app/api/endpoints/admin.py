@@ -1,5 +1,5 @@
 from typing import Annotated
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.core import get_session
@@ -9,11 +9,13 @@ from app.models.organization import Organization
 from app.schemas.organization import (
     OrganizationCreate, 
     OrganizationResponse, 
+    OrganizationUpdate,
+    OrganizationDetailResponse,
     AssignPresidentRequest, 
     OrganizationRoleResponse,
     PresidentInfoResponse
 )
-from app.services import admin_service
+from app.services import admin_service, organization_service
 
 router = APIRouter()
 
@@ -41,7 +43,7 @@ async def create_new_org(
 @router.post(
     "/organizations/{org_id}/president", 
     response_model=OrganizationRoleResponse,
-    summary="Assign a president to an organization"
+    summary="Assign/Update a president to an organization"
 )
 
 async def assign_org_president(
@@ -56,7 +58,7 @@ async def assign_org_president(
     return await admin_service.assign_president(
         session=session,
         org=org,
-        student_user_id=assignment_data.student_user_id
+        student_id=assignment_data.student_id
     )
 
 @router.get(
@@ -94,4 +96,54 @@ async def get_org_president(
 
     return await admin_service.get_president_with_details(
         session=session, org_id=org.id
+    )
+
+
+@router.get(
+    "/organizations/{org_id}",
+    response_model=OrganizationDetailResponse,
+    summary="Get organization details with members and president"
+)
+async def get_organization_details(
+    org: Annotated[Organization, Depends(get_org_for_admin)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    member_skip: int = Query(0, ge=0, description="Number of member rows to skip"),
+    member_limit: int = Query(50, ge=1, le=200, description="Maximum number of members to return"),
+    include_inactive_members: bool = Query(False, description="Include inactive (soft-deleted) members"),
+):
+    """
+    Get organization details, including president and members.
+
+    Only admins who created the organization can access this endpoint.
+    """
+    assert org.id is not None, "Organization must have an ID"
+
+    return await organization_service.get_org_detail_by_id(
+        session=session,
+        org_id=org.id,
+        include_inactive_members=include_inactive_members,
+        member_skip=member_skip,
+        member_limit=member_limit,
+    )
+
+
+@router.patch(
+    "/organizations/{org_id}",
+    response_model=OrganizationResponse,
+    summary="Update an organization"
+)
+async def update_organization(
+    update_data: OrganizationUpdate,
+    org: Annotated[Organization, Depends(get_org_for_admin)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Update organization details (name, description, logo_url, is_active).
+
+    Only admins who created the organization can access this endpoint.
+    """
+    return await organization_service.update_organization(
+        session=session,
+        org=org,
+        update_data=update_data,
     )
