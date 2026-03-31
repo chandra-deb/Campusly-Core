@@ -191,6 +191,19 @@ async def update_organization(
     """Update organization fields with uniqueness validation for name."""
     update_payload = update_data.model_dump(exclude_unset=True)
 
+    if "name" in update_payload:
+        candidate_name = update_payload["name"]
+        if candidate_name is None:
+            raise ValidationError("Organization name cannot be null")
+
+        normalized_name = candidate_name.strip()
+        if not normalized_name:
+            raise ValidationError("Organization name cannot be empty")
+        if len(normalized_name) < 3:
+            raise ValidationError("Organization name must be at least 3 characters long")
+
+        update_payload["name"] = normalized_name
+
     if "name" in update_payload and org.id is not None:
         existing_statement = select(Organization).where(
             Organization.name == update_payload["name"],

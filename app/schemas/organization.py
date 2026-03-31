@@ -17,7 +17,7 @@ class OrganizationCreate(BaseModel):
 
 
 class OrganizationUpdate(BaseModel):
-    name: Optional[str] = Field(None, min_length=3, max_length=64, description="Updated organization name")
+    name: Optional[str] = Field(None, max_length=64, description="Updated organization name")
     description: Optional[str] = Field(None, description="Updated organization description")
     logo_url: Optional[str] = Field(None, max_length=500, description="Updated organization logo URL")
     is_active: Optional[bool] = Field(None, description="Whether organization is active")
