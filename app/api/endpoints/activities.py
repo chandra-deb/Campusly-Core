@@ -18,7 +18,7 @@ from app.api.dependencies.activities import get_activity_verifier, ActivityPermi
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
-from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState
+from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState, UserType
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
@@ -103,7 +103,8 @@ async def list_activities(
         skip=skip,
         limit=limit,
         status=status,
-        org_id=org_id
+        org_id=org_id,
+        require_active_organization=current_user.user_type == UserType.STUDENT,
     )
     return activities
 
@@ -364,7 +365,11 @@ async def get_activity_for_student(
     if not warmed:
         # Cache Miss: Auto-warm the cache (Read-Through)
         # This ensures high performance even if keys expired or were flushed
-        activity = await ActivityService.get_activity_with_details(session, activity_id)
+        activity = await ActivityService.get_activity_with_details(
+            session=session,
+            activity_id=activity_id,
+            require_active_organization=True,
+        )
         if activity and activity.status == ActivityStatus.PUBLISHED:
             await ActivityService.warm_activity_cache(session, redis_client, activity_id)
             warmed = "1" # Flag as warmed for this request
@@ -458,7 +463,8 @@ async def get_activity_for_student(
     # Fetch activity with details
     activity = await ActivityService.get_activity_with_details(
         session=session,
-        activity_id=activity_id
+        activity_id=activity_id,
+        require_active_organization=True,
     )
     
     if not activity:

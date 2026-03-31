@@ -934,7 +934,8 @@ class ActivityService:
     @staticmethod
     async def get_activity_with_details(
         session: AsyncSession,
-        activity_id: int
+        activity_id: int,
+        require_active_organization: bool = False,
     ) -> Optional[Activity]:
         """
         Fetch an activity with its sessions and stamp rules.
@@ -955,6 +956,13 @@ class ActivityService:
                 selectinload(Activity.stamp_rules)  # type: ignore[arg-type]
             )
         )
+
+        if require_active_organization:
+            stmt = (
+                stmt.join(Organization, Activity.org_id == Organization.id)
+                .where(Organization.is_active == True)
+            )
+
         result = await session.exec(stmt)
         activity = result.first()
         
@@ -974,7 +982,8 @@ class ActivityService:
         skip: int = 0,
         limit: int = 20,
         status: Optional[ActivityStatus] = None,
-        org_id: Optional[int] = None
+        org_id: Optional[int] = None,
+        require_active_organization: bool = False,
     ) -> list[Activity]:
         """
         List activities with pagination and filtering.
@@ -990,6 +999,12 @@ class ActivityService:
             List of Activity objects
         """
         stmt = select(Activity)
+
+        if require_active_organization:
+            stmt = (
+                stmt.join(Organization, Activity.org_id == Organization.id)
+                .where(Organization.is_active == True)
+            )
         
         if status:
             stmt = stmt.where(Activity.status == status)
