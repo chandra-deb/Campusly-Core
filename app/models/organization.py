@@ -12,6 +12,9 @@ if TYPE_CHECKING:
     from app.models.organization_role import OrganizationRole
     from app.models.activity import Activity
 
+
+DEFAULT_ORGANIZATION_LOGO_URL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTztPWp7_oGPyUJzDPtESQqkuxTK4o2DuwdhQ&s"
+
 class Organization(SQLModel, table=True):
     """
     Student organization (e.g., Tech Club, Business Society).
@@ -36,6 +39,11 @@ class Organization(SQLModel, table=True):
     description: Optional[str] = Field(
         default=None,
         description="Organization description"
+    )
+    logo_url: Optional[str] = Field(
+        default=DEFAULT_ORGANIZATION_LOGO_URL,
+        max_length=500,
+        description="Public URL for organization logo"
     )
     
     # Foreign Keys
