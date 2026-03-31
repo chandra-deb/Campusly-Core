@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.core import get_session
-from app.api.dependencies.auth import require_admin, get_org_for_admin
+from app.api.dependencies.auth import require_admin, get_org_for_admin, get_current_user
 from app.models.user import User
 from app.models.organization import Organization
 from app.schemas.organization import (
@@ -52,13 +52,13 @@ async def create_new_org(
 async def admin_search_students(
     q: Annotated[str, Query(min_length=2, description="Search query (name or student ID)")],
     session: Annotated[AsyncSession, Depends(get_session)],
-    _: Annotated[User, Depends(require_admin)],
+    _: Annotated[User, Depends(get_current_user)],
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
 ):
     """
-    Search students by name or university student ID for admin workflows.
+    Search students by name or university student ID.
 
-    Admin only. This is a shadow route for `/api/students/search`.
+    Shadow route for `/api/students/search` with the same auth behavior.
     """
     return await VolunteerService.search_students(
         session=session,
