@@ -53,6 +53,10 @@ openapi_tags = [
         "description": "University head/admin management endpoints.",
     },
     {
+        "name": "President",
+        "description": "Organization president member-management endpoints.",
+    },
+    {
         "name": "Activities",
         "description": "Activity lifecycle, sessions, publication, and stamp setup.",
     },
