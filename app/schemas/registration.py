@@ -3,10 +3,226 @@ Registration schemas - Request/Response schemas for activity registration.
 Handles student registration, waitlist, and related operations.
 """
 from datetime import datetime
-from typing import Optional
-from pydantic import BaseModel, Field
+from typing import Optional, Any, Literal
+from pydantic import BaseModel, Field, model_validator
 
 from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus
+
+
+# =============================================================================
+# QUESTIONNAIRE & TRACK SCHEMAS
+# =============================================================================
+
+QuestionFieldType = Literal[
+    "text",
+    "long_text",
+    "single_choice",
+    "multi_choice",
+    "number",
+    "boolean",
+]
+
+
+class QuestionnaireQuestion(BaseModel):
+    """Single question definition for track questionnaire schema."""
+
+    id: str = Field(
+        ...,
+        min_length=1,
+        max_length=64,
+        description="Stable question identifier used as JSON answer key",
+    )
+    label: str = Field(..., min_length=1, max_length=255)
+    field_type: QuestionFieldType = Field(..., alias="type")
+    required: bool = Field(default=False)
+    help_text: Optional[str] = Field(default=None, max_length=500)
+
+    # Choice types
+    options: Optional[list[str]] = Field(
+        default=None,
+        description="Required for single_choice and multi_choice",
+    )
+
+    # Text validation hints
+    min_length: Optional[int] = Field(default=None, ge=0)
+    max_length: Optional[int] = Field(default=None, ge=1)
+
+    # Number validation hints
+    min_value: Optional[float] = Field(default=None)
+    max_value: Optional[float] = Field(default=None)
+
+    @model_validator(mode="after")
+    def validate_question_constraints(self) -> "QuestionnaireQuestion":
+        """Validate type-specific constraints."""
+        is_choice = self.field_type in ("single_choice", "multi_choice")
+        if is_choice:
+            if not self.options:
+                raise ValueError("Choice questions require non-empty options")
+        elif self.options:
+            raise ValueError("Options are only allowed for choice questions")
+
+        if self.min_length is not None and self.max_length is not None:
+            if self.min_length > self.max_length:
+                raise ValueError("min_length cannot exceed max_length")
+
+        if self.min_value is not None and self.max_value is not None:
+            if self.min_value > self.max_value:
+                raise ValueError("min_value cannot exceed max_value")
+
+        return self
+
+    model_config = {"populate_by_name": True}
+
+
+class TrackQuestionnaireSchema(BaseModel):
+    """Questionnaire schema document stored in JSONB for a track."""
+
+    title: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    questions: list[QuestionnaireQuestion] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_unique_question_ids(self) -> "TrackQuestionnaireSchema":
+        """Ensure each question id is unique for deterministic answer parsing."""
+        ids = [q.id for q in self.questions]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Question IDs must be unique")
+        return self
+
+
+class RegistrationTrackCreateRequest(BaseModel):
+    """Create a registration track for an activity."""
+
+    name: str = Field(..., min_length=2, max_length=100)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    display_order: int = Field(default=1, ge=1)
+    is_active: bool = Field(default=True)
+
+    requires_approval: bool = Field(default=False)
+    max_participants: Optional[int] = Field(default=None, gt=0)
+    has_waitlist: bool = Field(default=False)
+    waitlist_max: Optional[int] = Field(default=None, gt=0)
+
+    questionnaire_schema: TrackQuestionnaireSchema = Field(
+        default_factory=TrackQuestionnaireSchema
+    )
+
+    # Team-mode settings
+    team_mode_enabled: bool = Field(default=False)
+    team_size_min: Optional[int] = Field(default=None, ge=2)
+    team_size_max: Optional[int] = Field(default=None, ge=2)
+    team_questions_schema: TrackQuestionnaireSchema = Field(
+        default_factory=TrackQuestionnaireSchema
+    )
+    member_questions_schema: TrackQuestionnaireSchema = Field(
+        default_factory=TrackQuestionnaireSchema
+    )
+
+    @model_validator(mode="after")
+    def validate_team_mode_configuration(self) -> "RegistrationTrackCreateRequest":
+        """Validate team-mode fields when team mode is enabled."""
+        if not self.team_mode_enabled:
+            if self.team_size_min is not None or self.team_size_max is not None:
+                raise ValueError(
+                    "team_size_min/team_size_max require team_mode_enabled=true"
+                )
+            if self.team_questions_schema.questions or self.member_questions_schema.questions:
+                raise ValueError(
+                    "Team/member questionnaire schema requires team_mode_enabled=true"
+                )
+            return self
+
+        if self.team_size_min is None or self.team_size_max is None:
+            raise ValueError(
+                "team_size_min and team_size_max are required when team_mode_enabled=true"
+            )
+        if self.team_size_min > self.team_size_max:
+            raise ValueError("team_size_min cannot exceed team_size_max")
+        return self
+
+
+class RegistrationTrackUpdateRequest(BaseModel):
+    """Partial update for a registration track."""
+
+    name: Optional[str] = Field(default=None, min_length=2, max_length=100)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    display_order: Optional[int] = Field(default=None, ge=1)
+    is_active: Optional[bool] = None
+
+    requires_approval: Optional[bool] = None
+    max_participants: Optional[int] = Field(default=None, gt=0)
+    has_waitlist: Optional[bool] = None
+    waitlist_max: Optional[int] = Field(default=None, gt=0)
+
+    questionnaire_schema: Optional[TrackQuestionnaireSchema] = None
+
+    # Team-mode settings
+    team_mode_enabled: Optional[bool] = None
+    team_size_min: Optional[int] = Field(default=None, ge=2)
+    team_size_max: Optional[int] = Field(default=None, ge=2)
+    team_questions_schema: Optional[TrackQuestionnaireSchema] = None
+    member_questions_schema: Optional[TrackQuestionnaireSchema] = None
+
+    @model_validator(mode="after")
+    def validate_team_mode_update_configuration(self) -> "RegistrationTrackUpdateRequest":
+        """Validate team-mode update fields for internal consistency."""
+        if self.team_size_min is not None and self.team_size_max is not None:
+            if self.team_size_min > self.team_size_max:
+                raise ValueError("team_size_min cannot exceed team_size_max")
+        return self
+
+
+class RegisterForTrackRequest(BaseModel):
+    """Student registration request including selected track and answers."""
+
+    track_id: int = Field(..., description="Track selected by student")
+    answers: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Questionnaire answers keyed by question id",
+    )
+
+
+class UpdatePendingAnswersRequest(BaseModel):
+    """Student answer update while registration is pending approval."""
+
+    answers: dict[str, Any] = Field(default_factory=dict)
+
+
+class ApprovePendingRegistrationRequest(BaseModel):
+    """Approve a pending registration application."""
+
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class RejectPendingRegistrationRequest(BaseModel):
+    """Reject a pending registration application."""
+
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class RegistrationTrackResponse(BaseModel):
+    """Response schema for registration track settings."""
+
+    id: int
+    activity_id: int
+    name: str
+    description: Optional[str] = None
+    display_order: int
+    is_active: bool
+    requires_approval: bool
+    max_participants: Optional[int] = None
+    has_waitlist: bool
+    waitlist_max: Optional[int] = None
+    questionnaire_schema: dict[str, Any] = Field(default_factory=dict)
+    team_mode_enabled: bool = False
+    team_size_min: Optional[int] = None
+    team_size_max: Optional[int] = None
+    team_questions_schema: dict[str, Any] = Field(default_factory=dict)
+    member_questions_schema: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
 
 
 # =============================================================================
@@ -21,11 +237,14 @@ class RegistrationResponse(BaseModel):
     id: int
     activity_id: int
     student_id: int
+    track_id: Optional[int] = None
+    track_name: Optional[str] = None
     status: RegistrationStatus
     registered_at: datetime
     withdrawn_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
+    questionnaire_answers: Optional[dict[str, Any]] = None
     
     # Member invite tracking
     used_member_invite: bool = Field(
@@ -161,11 +380,14 @@ class ActivityRegistrationInfo(BaseModel):
     student_name: str
     student_university_id: str| None  # University student ID But we dont have multi university system yet
     student_department: str
+    track_id: Optional[int] = None
+    track_name: Optional[str] = None
     status: RegistrationStatus
     registered_at: datetime
     withdrawn_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
+    questionnaire_answers: Optional[dict[str, Any]] = None
     
     # Member invite tracking (for president analytics)
     used_member_invite: bool = Field(
@@ -247,6 +469,30 @@ class CancelRegistrationResponse(BaseModel):
     student_id: int
     cancelled_by: str
     reason: str
+
+
+class PendingRegistrationInfo(BaseModel):
+    """Pending registration view for presidents/admins."""
+
+    registration_id: int
+    activity_id: int
+    track_id: int
+    track_name: str
+    student_id: int
+    student_name: str
+    student_university_id: Optional[str] = None
+    student_department: str
+    submitted_at: datetime
+    answers: dict[str, Any] = Field(default_factory=dict)
+
+
+class PendingRegistrationsResponse(BaseModel):
+    """List response for pending registrations in an activity/track."""
+
+    activity_id: int
+    track_id: Optional[int] = None
+    total_pending: int = 0
+    items: list[PendingRegistrationInfo] = Field(default_factory=list)
 
 
 # =============================================================================

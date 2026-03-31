@@ -359,6 +359,7 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
             temp_reg = ActivityRegistration(
                 student_id=waitlist_entry.student_id,
                 activity_id=waitlist_entry.activity_id,
+                track_id=waitlist_entry.track_id,
                 registered_at=waitlist_entry.joined_at,  # Use waitlist join time for fair FCFS
                 used_member_invite=False,  # Waitlist entries don't track member_invite
                 is_priority=False  # Will be set during processing
@@ -444,6 +445,7 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
                 new_registration = ActivityRegistration(
                     student_id=reg.student_id,
                     activity_id=reg.activity_id,
+                    track_id=waitlist_entry.track_id,
                     registered_at=waitlist_entry.joined_at,  # ✅ Preserve original timestamp
                     status=RegistrationStatus.REGISTERED,
                     is_priority=_is_department_priority(dept, priority_deps),
@@ -496,6 +498,7 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
                     new_waitlist = RegistrationWaitlist(
                         activity_id=activity_id,
                         student_id=preserved_student_id,
+                        track_id=reg.track_id,
                         status=WaitlistStatus.WAITING,
                         joined_at=preserved_timestamp,  # ✅ Preserve original registered_at
                     )

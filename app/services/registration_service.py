@@ -25,6 +25,7 @@ from app.core.config import settings
 from app.core.lua_scripts import ATOMIC_REGISTRATION_SCRIPT
 from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
+from app.models.registration_track import RegistrationTrack
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
@@ -36,6 +37,13 @@ from app.models.enums import (
 )
 from app.schemas.registration import (
     RegistrationResponse,
+    RegisterForTrackRequest,
+    UpdatePendingAnswersRequest,
+    RegistrationTrackCreateRequest,
+    RegistrationTrackUpdateRequest,
+    RegistrationTrackResponse,
+    PendingRegistrationInfo,
+    PendingRegistrationsResponse,
     WaitlistPositionResponse,
     RegistrationResultResponse,
     RegistrationAtomicResponse,
@@ -46,6 +54,8 @@ from app.schemas.registration import (
     WithdrawResponse,
     LeaveWaitlistResponse,
     CancelRegistrationResponse,
+    ApprovePendingRegistrationRequest,
+    RejectPendingRegistrationRequest,
     # Public participant schemas
     ActivityParticipantsResponse,
     PublicParticipantInfo,
@@ -76,6 +86,120 @@ def is_student_priority(student_department: str, priority_departments: list[str]
 
 class RegistrationService:
     """Service for managing activity registrations."""
+
+    @staticmethod
+    async def _get_default_track_id(
+        session: AsyncSession,
+        activity_id: int,
+    ) -> int:
+        """Resolve default track id for legacy activity-level registration flow."""
+        stmt = (
+            select(RegistrationTrack)
+            .where(
+                RegistrationTrack.activity_id == activity_id,
+                RegistrationTrack.name == "General",
+            )
+            .limit(1)
+        )
+        result = await session.exec(stmt)
+        track = result.first()
+
+        # Backward compatibility for legacy test fixtures / direct inserts.
+        if not track:
+            activity = await session.get(Activity, activity_id)
+            if not activity:
+                raise NotFoundError(f"Activity with id {activity_id} not found")
+
+            track = RegistrationTrack(
+                activity_id=activity_id,
+                name="General",
+                description="Auto-created default track",
+                display_order=1,
+                is_active=True,
+                requires_approval=False,
+                max_participants=activity.max_participants,
+                has_waitlist=activity.has_waitlist,
+                waitlist_max=activity.waitlist_max,
+                questionnaire_schema={},
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            )
+            session.add(track)
+            await session.flush()
+
+        if track.id is None:
+            raise ValidationError("No default registration track configured for this activity.")
+        return track.id
+
+    @staticmethod
+    def _validate_questionnaire_answers(
+        questionnaire_schema: dict,
+        answers: dict,
+    ) -> None:
+        """Validate submitted answers against track questionnaire schema."""
+        if not questionnaire_schema:
+            if answers:
+                raise ValidationError("This track does not accept questionnaire answers.")
+            return
+
+        questions = questionnaire_schema.get("questions", [])
+        if not isinstance(questions, list):
+            raise ValidationError("Invalid questionnaire schema: questions must be a list.")
+
+        if not isinstance(answers, dict):
+            raise ValidationError("Invalid questionnaire submission: answers must be an object.")
+
+        question_map = {}
+        for item in questions:
+            if not isinstance(item, dict):
+                raise ValidationError("Invalid questionnaire schema: each question must be an object.")
+            qid = item.get("id")
+            if not qid:
+                raise ValidationError("Invalid questionnaire schema: question id is required.")
+            question_map[str(qid)] = item
+
+        # Required-field check.
+        missing_required = []
+        for qid, q in question_map.items():
+            if q.get("required") and (qid not in answers or answers.get(qid) in (None, "", [])):
+                missing_required.append(qid)
+        if missing_required:
+            raise ValidationError(
+                f"Missing required questionnaire answers: {', '.join(missing_required)}"
+            )
+
+        # Validate answer keys and basic type compatibility.
+        for qid, value in answers.items():
+            if qid not in question_map:
+                raise ValidationError(f"Unknown questionnaire field: {qid}")
+
+            field_type = question_map[qid].get("type")
+            options = question_map[qid].get("options") or []
+
+            if field_type in ("text", "long_text"):
+                if value is not None and not isinstance(value, str):
+                    raise ValidationError(f"Answer for '{qid}' must be a string.")
+            elif field_type == "number":
+                if value is not None and not isinstance(value, (int, float)):
+                    raise ValidationError(f"Answer for '{qid}' must be a number.")
+            elif field_type == "boolean":
+                if value is not None and not isinstance(value, bool):
+                    raise ValidationError(f"Answer for '{qid}' must be a boolean.")
+            elif field_type == "single_choice":
+                if value is not None and not isinstance(value, str):
+                    raise ValidationError(f"Answer for '{qid}' must be a string option.")
+                if value is not None and options and value not in options:
+                    raise ValidationError(f"Invalid option for '{qid}'.")
+            elif field_type == "multi_choice":
+                if value is not None and not isinstance(value, list):
+                    raise ValidationError(f"Answer for '{qid}' must be a list of options.")
+                if isinstance(value, list) and options:
+                    invalid_options = [opt for opt in value if opt not in options]
+                    if invalid_options:
+                        raise ValidationError(
+                            f"Invalid options for '{qid}': {', '.join(map(str, invalid_options))}"
+                        )
+
     
     # =========================================================================
     # ATOMIC REGISTRATION (REDIS-FIRST)
@@ -332,6 +456,651 @@ class RegistrationService:
         )
 
     @staticmethod
+    async def register_with_track(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int,
+        request: RegisterForTrackRequest,
+        invite_token: Optional[str] = None,
+    ) -> RegistrationAtomicResponse:
+        """
+        Register a student for a specific track.
+
+        Track policy:
+        - requires_approval=True: creates PENDING_APPROVAL application.
+        - requires_approval=False: direct REGISTERED or WAITLIST decision in DB.
+
+        NOTE: This path is track-accurate and uses DB locking. It intentionally
+        bypasses Redis Lua atomic script until track-aware Redis keys are added.
+        """
+        now = datetime.now(timezone.utc)
+
+        # 1. Activity-level eligibility checks.
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        if activity.status != ActivityStatus.PUBLISHED:
+            raise ValidationError(
+                f"Cannot register for activity with status '{activity.status.value}'. "
+                "Only PUBLISHED activities accept registrations."
+            )
+
+        if activity.registration_open and now < ensure_timezone_aware(activity.registration_open):
+            raise ValidationError(
+                f"Registration opens on {activity.registration_open.strftime('%Y-%m-%d %H:%M')}. "
+                "Please try again later."
+            )
+        if activity.registration_close and now > ensure_timezone_aware(activity.registration_close):
+            raise ValidationError(
+                f"Registration closed on {activity.registration_close.strftime('%Y-%m-%d %H:%M')}."
+            )
+
+        # 2. Validate selected track.
+        track = await session.get(RegistrationTrack, request.track_id)
+        if not track or track.activity_id != activity_id:
+            raise NotFoundError(f"Registration track {request.track_id} not found for this activity.")
+        if not track.is_active:
+            raise ValidationError("This registration track is not active.")
+        if track.team_mode_enabled:
+            raise ValidationError(
+                "This track requires team registration. Use the team registration endpoints."
+            )
+        assert track.id is not None, "Track ID should not be None for persisted track"
+
+        # 3. Idempotency and re-registration rules.
+        existing_reg = await RegistrationService._get_existing_registration(
+            session, activity_id, student_id
+        )
+        if existing_reg:
+            if existing_reg.status == RegistrationStatus.WITHDRAWN:
+                raise ValidationError(
+                    "You previously withdrew from this activity. Re-registration is not allowed."
+                )
+            if existing_reg.status == RegistrationStatus.REGISTERED:
+                raise ConflictError("You are already registered for this activity.")
+            if existing_reg.status == RegistrationStatus.PENDING_APPROVAL:
+                raise ConflictError("You already have a pending application for this activity.")
+            if existing_reg.status == RegistrationStatus.REJECTED:
+                raise ValidationError("Your previous application was rejected.")
+            if existing_reg.status == RegistrationStatus.CANCELLED:
+                raise ValidationError(
+                    "Your registration was cancelled. Please contact organizers for support."
+                )
+
+        existing_waitlist = await RegistrationService._get_existing_waitlist_entry(
+            session, activity_id, student_id
+        )
+        if existing_waitlist:
+            if existing_waitlist.status == WaitlistStatus.WAITING:
+                position = await RegistrationService._calculate_waitlist_position(
+                    session,
+                    activity_id,
+                    student_id,
+                    track_id=existing_waitlist.track_id,
+                )
+                raise ConflictError(
+                    f"You are already on the waitlist at position {position}."
+                )
+            if existing_waitlist.status == WaitlistStatus.CANCELLED:
+                raise ValidationError(
+                    "You previously left the waitlist for this activity. Re-registration is not allowed."
+                )
+
+        # 4. Questionnaire validation.
+        answers = request.answers or {}
+        RegistrationService._validate_questionnaire_answers(
+            track.questionnaire_schema or {},
+            answers,
+        )
+
+        # 5. Optional member-invite validation (same behavior as atomic flow).
+        used_member_invite = False
+        if invite_token:
+            from app.services.member_invite_service import MemberInviteService
+
+            await MemberInviteService.validate_invite_for_registration(
+                session=session,
+                activity=activity,
+                student_id=student_id,
+                invite_token=invite_token,
+            )
+            used_member_invite = True
+
+        # 6. Approval-required tracks go directly to pending.
+        if track.requires_approval:
+            registration = ActivityRegistration(
+                activity_id=activity_id,
+                student_id=student_id,
+                track_id=track.id,
+                status=RegistrationStatus.PENDING_APPROVAL,
+                registered_at=now,
+                questionnaire_answers=answers,
+                questionnaire_submitted_at=now,
+                questionnaire_updated_at=now,
+                used_member_invite=used_member_invite,
+            )
+            session.add(registration)
+            await session.commit()
+            await session.refresh(registration)
+
+            return RegistrationAtomicResponse(
+                status=RegistrationStatus.PENDING_APPROVAL.value,
+                ticket_number=registration.id or 0,
+                waitlist_position=None,
+                registered_at=registration.registered_at,
+                activity_id=activity_id,
+                student_id=student_id,
+                message="Application submitted. Waiting for president approval.",
+                is_priority_activity=False,
+                is_student_priority=False,
+                final_position_at=None,
+                used_member_invite=used_member_invite,
+            )
+
+        # 7. Direct-registration track path with lock and per-track capacity.
+        track_stmt = (
+            select(RegistrationTrack)
+            .where(RegistrationTrack.id == track.id)
+            .with_for_update()
+        )
+        track_result = await session.exec(track_stmt)
+        locked_track = track_result.first()
+        assert locked_track is not None
+        assert locked_track.id is not None, "Track ID should not be None for persisted track"
+
+        registered_count_stmt = select(func.count(ActivityRegistration.id)).where(
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.track_id == locked_track.id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+        )
+        registered_count = (await session.exec(registered_count_stmt)).one() or 0
+
+        wait_count_stmt = select(func.count(RegistrationWaitlist.id)).where(
+            RegistrationWaitlist.activity_id == activity_id,
+            RegistrationWaitlist.track_id == locked_track.id,
+            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+        )
+        wait_count = (await session.exec(wait_count_stmt)).one() or 0
+
+        can_register = (
+            locked_track.max_participants is None
+            or (registered_count < locked_track.max_participants and wait_count == 0)
+        )
+
+        if can_register:
+            registration = ActivityRegistration(
+                activity_id=activity_id,
+                student_id=student_id,
+                track_id=locked_track.id,
+                status=RegistrationStatus.REGISTERED,
+                registered_at=now,
+                questionnaire_answers=answers,
+                questionnaire_submitted_at=now,
+                questionnaire_updated_at=now,
+                used_member_invite=used_member_invite,
+            )
+            session.add(registration)
+            await session.commit()
+            await session.refresh(registration)
+
+            return RegistrationAtomicResponse(
+                status=RegistrationStatus.REGISTERED.value,
+                ticket_number=registration.id or 0,
+                waitlist_position=None,
+                registered_at=registration.registered_at,
+                activity_id=activity_id,
+                student_id=student_id,
+                message="Successfully registered.",
+                is_priority_activity=False,
+                is_student_priority=False,
+                final_position_at=None,
+                used_member_invite=used_member_invite,
+            )
+
+        if not locked_track.has_waitlist:
+            raise ValidationError("This track is full and does not have a waitlist.")
+
+        if locked_track.waitlist_max is not None and wait_count >= locked_track.waitlist_max:
+            raise ValidationError("This track is full and the waitlist is also full.")
+
+        waitlist_entry = RegistrationWaitlist(
+            activity_id=activity_id,
+            student_id=student_id,
+            track_id=locked_track.id,
+            status=WaitlistStatus.WAITING,
+            joined_at=now,
+        )
+        session.add(waitlist_entry)
+        await session.commit()
+        await session.refresh(waitlist_entry)
+
+        waitlist_position = await RegistrationService._calculate_waitlist_position(
+            session,
+            activity_id,
+            student_id,
+            track_id=locked_track.id,
+        )
+
+        return RegistrationAtomicResponse(
+            status="WAITLIST",
+            ticket_number=waitlist_entry.id or 0,
+            waitlist_position=waitlist_position,
+            registered_at=waitlist_entry.joined_at,
+            activity_id=activity_id,
+            student_id=student_id,
+            message=f"Track is full. You are #{waitlist_position} on the waitlist.",
+            is_priority_activity=False,
+            is_student_priority=False,
+            final_position_at=None,
+            used_member_invite=used_member_invite,
+        )
+
+    @staticmethod
+    async def list_tracks(
+        session: AsyncSession,
+        activity_id: int,
+        include_inactive: bool = True,
+    ) -> list[RegistrationTrackResponse]:
+        """List registration tracks for an activity."""
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        stmt = select(RegistrationTrack).where(RegistrationTrack.activity_id == activity_id)
+        if not include_inactive:
+            stmt = stmt.where(RegistrationTrack.is_active.is_(True))
+        stmt = stmt.order_by(
+            col(RegistrationTrack.display_order).asc(),
+            col(RegistrationTrack.created_at).asc(),
+        )
+
+        result = await session.exec(stmt)
+        tracks = result.all()
+        return [RegistrationTrackResponse.model_validate(track) for track in tracks]
+
+    @staticmethod
+    async def create_track(
+        session: AsyncSession,
+        activity_id: int,
+        request: RegistrationTrackCreateRequest,
+    ) -> RegistrationTrackResponse:
+        """Create a registration track (DRAFT activities only)."""
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError(
+                f"Cannot modify tracks for activity status '{activity.status.value}'. "
+                "Tracks are editable only in DRAFT."
+            )
+
+        duplicate_stmt = select(RegistrationTrack).where(
+            RegistrationTrack.activity_id == activity_id,
+            RegistrationTrack.name == request.name,
+        )
+        duplicate_result = await session.exec(duplicate_stmt)
+        if duplicate_result.first():
+            raise ConflictError(
+                f"Track with name '{request.name}' already exists for this activity."
+            )
+
+        track = RegistrationTrack(
+            activity_id=activity_id,
+            name=request.name,
+            description=request.description,
+            display_order=request.display_order,
+            is_active=request.is_active,
+            requires_approval=request.requires_approval,
+            max_participants=request.max_participants,
+            has_waitlist=request.has_waitlist,
+            waitlist_max=request.waitlist_max,
+            questionnaire_schema=request.questionnaire_schema.model_dump(by_alias=True),
+            team_mode_enabled=request.team_mode_enabled,
+            team_size_min=request.team_size_min,
+            team_size_max=request.team_size_max,
+            team_questions_schema=request.team_questions_schema.model_dump(by_alias=True),
+            member_questions_schema=request.member_questions_schema.model_dump(by_alias=True),
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        session.add(track)
+        await session.commit()
+        await session.refresh(track)
+
+        return RegistrationTrackResponse.model_validate(track)
+
+    @staticmethod
+    async def update_track(
+        session: AsyncSession,
+        activity_id: int,
+        track_id: int,
+        request: RegistrationTrackUpdateRequest,
+    ) -> RegistrationTrackResponse:
+        """Update a registration track (DRAFT activities only)."""
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError(
+                f"Cannot modify tracks for activity status '{activity.status.value}'. "
+                "Tracks are editable only in DRAFT."
+            )
+
+        track = await session.get(RegistrationTrack, track_id)
+        if not track or track.activity_id != activity_id:
+            raise NotFoundError(f"Track with id {track_id} not found for this activity")
+
+        if request.name is not None and request.name != track.name:
+            duplicate_stmt = select(RegistrationTrack).where(
+                RegistrationTrack.activity_id == activity_id,
+                RegistrationTrack.name == request.name,
+                RegistrationTrack.id != track_id,
+            )
+            duplicate_result = await session.exec(duplicate_stmt)
+            if duplicate_result.first():
+                raise ConflictError(
+                    f"Track with name '{request.name}' already exists for this activity."
+                )
+            track.name = request.name
+
+        if request.description is not None:
+            track.description = request.description
+        if request.display_order is not None:
+            track.display_order = request.display_order
+        if request.is_active is not None:
+            track.is_active = request.is_active
+        if request.requires_approval is not None:
+            track.requires_approval = request.requires_approval
+        if request.max_participants is not None:
+            track.max_participants = request.max_participants
+        if request.has_waitlist is not None:
+            track.has_waitlist = request.has_waitlist
+        if request.waitlist_max is not None:
+            track.waitlist_max = request.waitlist_max
+        if request.questionnaire_schema is not None:
+            track.questionnaire_schema = request.questionnaire_schema.model_dump(by_alias=True)
+        if request.team_mode_enabled is not None:
+            track.team_mode_enabled = request.team_mode_enabled
+            if not request.team_mode_enabled:
+                track.team_size_min = None
+                track.team_size_max = None
+                track.team_questions_schema = {}
+                track.member_questions_schema = {}
+        if request.team_size_min is not None:
+            track.team_size_min = request.team_size_min
+        if request.team_size_max is not None:
+            track.team_size_max = request.team_size_max
+        if request.team_questions_schema is not None:
+            track.team_questions_schema = request.team_questions_schema.model_dump(by_alias=True)
+        if request.member_questions_schema is not None:
+            track.member_questions_schema = request.member_questions_schema.model_dump(by_alias=True)
+
+        if track.team_mode_enabled:
+            if track.team_size_min is None or track.team_size_max is None:
+                raise ValidationError(
+                    "team_size_min and team_size_max are required when team_mode_enabled is true."
+                )
+            if track.team_size_min > track.team_size_max:
+                raise ValidationError("team_size_min cannot exceed team_size_max.")
+
+        track.updated_at = datetime.now(timezone.utc)
+        session.add(track)
+        await session.commit()
+        await session.refresh(track)
+
+        return RegistrationTrackResponse.model_validate(track)
+
+    @staticmethod
+    async def update_my_pending_answers(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int,
+        request: UpdatePendingAnswersRequest,
+    ) -> RegistrationResponse:
+        """Allow student to update answers while status is PENDING_APPROVAL."""
+        stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.activity),  # type: ignore[arg-type]
+                selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
+            )
+            .where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.student_id == student_id,
+                ActivityRegistration.status == RegistrationStatus.PENDING_APPROVAL,
+            )
+            .limit(1)
+        )
+        result = await session.exec(stmt)
+        registration = result.first()
+        if not registration:
+            raise NotFoundError("No pending registration found for this activity.")
+
+        track = registration.track
+        if not track:
+            raise ValidationError("Pending registration track is missing.")
+
+        activity = registration.activity
+        if activity and activity.registration_close:
+            now = datetime.now(timezone.utc)
+            if now > ensure_timezone_aware(activity.registration_close):
+                raise ValidationError("Cannot edit answers after registration close.")
+
+        answers = request.answers or {}
+        RegistrationService._validate_questionnaire_answers(
+            track.questionnaire_schema or {},
+            answers,
+        )
+
+        registration.questionnaire_answers = answers
+        registration.questionnaire_updated_at = datetime.now(timezone.utc)
+        session.add(registration)
+        await session.commit()
+        await session.refresh(registration)
+
+        return RegistrationResponse(
+            id=registration.id or 0,
+            activity_id=registration.activity_id,
+            student_id=registration.student_id,
+            track_id=registration.track_id,
+            track_name=track.name,
+            status=registration.status,
+            registered_at=registration.registered_at,
+            withdrawn_at=registration.withdrawn_at,
+            cancelled_at=registration.cancelled_at,
+            cancellation_reason=registration.cancellation_reason,
+            questionnaire_answers=registration.questionnaire_answers,
+            used_member_invite=registration.used_member_invite,
+            activity_title=activity.title if activity else None,
+            activity_status=activity.status if activity else None,
+            activity_start_date=activity.start_date if activity else None,
+            activity_end_date=activity.end_date if activity else None,
+        )
+
+    @staticmethod
+    async def get_pending_registrations(
+        session: AsyncSession,
+        activity_id: int,
+        track_id: Optional[int] = None,
+    ) -> PendingRegistrationsResponse:
+        """Get pending approval registrations for president/admin review."""
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.student)  # type: ignore[arg-type]
+                .selectinload(Student.user),  # type: ignore[arg-type]
+                selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
+            )
+            .where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.PENDING_APPROVAL,
+            )
+            .order_by(col(ActivityRegistration.registered_at).asc())
+        )
+        if track_id is not None:
+            stmt = stmt.where(ActivityRegistration.track_id == track_id)
+
+        result = await session.exec(stmt)
+        registrations = result.all()
+
+        items = [
+            PendingRegistrationInfo(
+                registration_id=reg.id or 0,
+                activity_id=reg.activity_id,
+                track_id=reg.track_id,
+                track_name=reg.track.name if reg.track else "Unknown",
+                student_id=reg.student_id,
+                student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
+                student_university_id=reg.student.student_id if reg.student else None,
+                student_department=reg.student.department if reg.student else "Unknown",
+                submitted_at=reg.questionnaire_submitted_at or reg.registered_at,
+                answers=reg.questionnaire_answers or {},
+            )
+            for reg in registrations
+        ]
+
+        return PendingRegistrationsResponse(
+            activity_id=activity_id,
+            track_id=track_id,
+            total_pending=len(items),
+            items=items,
+        )
+
+    @staticmethod
+    async def approve_pending_registration(
+        session: AsyncSession,
+        activity_id: int,
+        registration_id: int,
+        reviewer_user_id: str,
+        request: ApprovePendingRegistrationRequest,
+    ) -> RegistrationResponse:
+        """Approve a pending registration and enforce capacity by REGISTERED only."""
+        stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.activity),  # type: ignore[arg-type]
+                selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
+            )
+            .where(
+                ActivityRegistration.id == registration_id,
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.PENDING_APPROVAL,
+            )
+            .limit(1)
+        )
+        result = await session.exec(stmt)
+        registration = result.first()
+        if not registration:
+            raise NotFoundError("Pending registration not found.")
+
+        track = registration.track
+        if not track:
+            raise ValidationError("Registration track not found.")
+
+        registered_count_stmt = select(func.count(ActivityRegistration.id)).where(
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.track_id == track.id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+        )
+        registered_count = (await session.exec(registered_count_stmt)).one() or 0
+
+        if track.max_participants is not None and registered_count >= track.max_participants:
+            raise ValidationError(
+                "Track is at capacity. Reject an existing registration or use waitlist flow first."
+            )
+
+        registration.status = RegistrationStatus.REGISTERED
+        registration.reviewed_by = reviewer_user_id
+        registration.reviewed_at = datetime.now(timezone.utc)
+        registration.review_note = request.note
+        session.add(registration)
+        await session.commit()
+        await session.refresh(registration)
+
+        activity = registration.activity
+        return RegistrationResponse(
+            id=registration.id or 0,
+            activity_id=registration.activity_id,
+            student_id=registration.student_id,
+            track_id=registration.track_id,
+            track_name=track.name,
+            status=registration.status,
+            registered_at=registration.registered_at,
+            withdrawn_at=registration.withdrawn_at,
+            cancelled_at=registration.cancelled_at,
+            cancellation_reason=registration.cancellation_reason,
+            questionnaire_answers=registration.questionnaire_answers,
+            used_member_invite=registration.used_member_invite,
+            activity_title=activity.title if activity else None,
+            activity_status=activity.status if activity else None,
+            activity_start_date=activity.start_date if activity else None,
+            activity_end_date=activity.end_date if activity else None,
+        )
+
+    @staticmethod
+    async def reject_pending_registration(
+        session: AsyncSession,
+        activity_id: int,
+        registration_id: int,
+        reviewer_user_id: str,
+        request: RejectPendingRegistrationRequest,
+    ) -> RegistrationResponse:
+        """Reject a pending registration application."""
+        stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.activity),  # type: ignore[arg-type]
+                selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
+            )
+            .where(
+                ActivityRegistration.id == registration_id,
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.PENDING_APPROVAL,
+            )
+            .limit(1)
+        )
+        result = await session.exec(stmt)
+        registration = result.first()
+        if not registration:
+            raise NotFoundError("Pending registration not found.")
+
+        registration.status = RegistrationStatus.REJECTED
+        registration.reviewed_by = reviewer_user_id
+        registration.reviewed_at = datetime.now(timezone.utc)
+        registration.review_note = request.reason
+        session.add(registration)
+        await session.commit()
+        await session.refresh(registration)
+
+        track = registration.track
+        activity = registration.activity
+        return RegistrationResponse(
+            id=registration.id or 0,
+            activity_id=registration.activity_id,
+            student_id=registration.student_id,
+            track_id=registration.track_id,
+            track_name=track.name if track else None,
+            status=registration.status,
+            registered_at=registration.registered_at,
+            withdrawn_at=registration.withdrawn_at,
+            cancelled_at=registration.cancelled_at,
+            cancellation_reason=registration.cancellation_reason,
+            questionnaire_answers=registration.questionnaire_answers,
+            used_member_invite=registration.used_member_invite,
+            activity_title=activity.title if activity else None,
+            activity_status=activity.status if activity else None,
+            activity_start_date=activity.start_date if activity else None,
+            activity_end_date=activity.end_date if activity else None,
+        )
+
+    @staticmethod
     async def get_registration_receipt(
         redis_client: redis.Redis,
         activity_id: int,
@@ -364,6 +1133,7 @@ class RegistrationService:
         status = payload["status"]
         activity_id = payload["activity_id"]
         student_id = payload["student_id"]
+        payload_track_id = payload.get("track_id")
         
         # Convert raw microsecond time to timezone-aware datetime
         dt = datetime.fromtimestamp(
@@ -380,16 +1150,26 @@ class RegistrationService:
             
             if not activity:
                 return False # Activity gone?
+
+            if payload_track_id is None:
+                track_id = await RegistrationService._get_default_track_id(session, activity_id)
+            else:
+                track_id = int(payload_track_id)
+
+            track = await session.get(RegistrationTrack, track_id)
+            if not track or track.activity_id != activity_id:
+                return False
                 
             if status == "REGISTERED":
                 count_stmt = select(func.count(ActivityRegistration.id)).where(
                     ActivityRegistration.activity_id == activity_id,
+                    ActivityRegistration.track_id == track_id,
                     ActivityRegistration.status == RegistrationStatus.REGISTERED
                 )
                 count_result = await session.exec(count_stmt)
                 current_count = count_result.one() or 0
                 
-                if activity.max_participants is not None and current_count >= activity.max_participants:
+                if track.max_participants is not None and current_count >= track.max_participants:
                     # DB is actually full! (Redis drift)
                     # We "silently ignore" by returning False
                     return False
@@ -398,6 +1178,7 @@ class RegistrationService:
                 registration = ActivityRegistration(
                     activity_id=activity_id,
                     student_id=student_id,
+                    track_id=track_id,
                     status=RegistrationStatus.REGISTERED,
                     registered_at=dt,
                     used_member_invite=payload.get("used_member_invite", False)
@@ -414,6 +1195,7 @@ class RegistrationService:
                 registration = ActivityRegistration(
                     activity_id=activity_id,
                     student_id=student_id,
+                    track_id=track_id,
                     status=reg_status,
                     registered_at=dt,
                     withdrawn_at=dt if reg_status == RegistrationStatus.WITHDRAWN else None,
@@ -428,6 +1210,7 @@ class RegistrationService:
                 waitlist_entry = RegistrationWaitlist(
                     activity_id=activity_id,
                     student_id=student_id,
+                    track_id=track_id,
                     status=WaitlistStatus.CANCELLED,
                     joined_at=dt
                 )
@@ -438,17 +1221,19 @@ class RegistrationService:
                 # We also check waitlist capacity as safety
                 wait_count_stmt = select(func.count(RegistrationWaitlist.id)).where(
                     RegistrationWaitlist.activity_id == activity_id,
+                    RegistrationWaitlist.track_id == track_id,
                     RegistrationWaitlist.status == WaitlistStatus.WAITING
                 )
                 wait_count_result = await session.exec(wait_count_stmt)
                 wait_count = wait_count_result.one() or 0
                 
-                if activity.waitlist_max is not None and wait_count >= activity.waitlist_max:
+                if track.waitlist_max is not None and wait_count >= track.waitlist_max:
                     return False
                     
                 waitlist_entry = RegistrationWaitlist(
                     activity_id=activity_id,
                     student_id=student_id,
+                    track_id=track_id,
                     status=WaitlistStatus.WAITING,
                     joined_at=dt
                 )
@@ -509,6 +1294,8 @@ class RegistrationService:
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        default_track_id = await RegistrationService._get_default_track_id(session, activity_id)
         
         # 2. Check activity is published
         if activity.status != ActivityStatus.PUBLISHED:
@@ -607,6 +1394,7 @@ class RegistrationService:
             registration = ActivityRegistration(
                 activity_id=activity_id,
                 student_id=student_id,
+                track_id=default_track_id,
                 status=RegistrationStatus.REGISTERED,
                 registered_at=datetime.now(timezone.utc)
             )
@@ -646,12 +1434,18 @@ class RegistrationService:
             
             # Add to waitlist
             waitlist_entry = await RegistrationService._add_to_waitlist(
-                session, activity_id, student_id
+                session,
+                activity_id,
+                student_id,
+                track_id=default_track_id,
             )
             
             # Calculate position dynamically based on joined_at ordering
             position = await RegistrationService._calculate_waitlist_position(
-                session, activity_id, student_id
+                session,
+                activity_id,
+                student_id,
+                track_id=default_track_id,
             )
             
             return RegistrationResultResponse(
@@ -756,7 +1550,12 @@ class RegistrationService:
         session.add(registration)
         
         # Promote from waitlist (DB handles promotion logic + Redis sync)
-        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+        await RegistrationService._promote_from_waitlist(
+            session,
+            activity_id,
+            redis_client,
+            track_id=registration.track_id,
+        )
         await session.commit()
         
         # =========================================================
@@ -951,7 +1750,12 @@ class RegistrationService:
         session.add(registration)
         
         # Promote from waitlist (same transaction + Redis sync)
-        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+        await RegistrationService._promote_from_waitlist(
+            session,
+            activity_id,
+            redis_client,
+            track_id=registration.track_id,
+        )
         
         # Single commit for both cancellation and promotion
         await session.commit()
@@ -994,6 +1798,7 @@ class RegistrationService:
         session: AsyncSession,
         activity_id: int,
         redis_client: redis.Redis,
+        track_id: Optional[int] = None,
         auto_commit: bool = False
     ) -> Optional[ActivityRegistration]:
         """
@@ -1031,10 +1836,21 @@ class RegistrationService:
             .order_by(col(RegistrationWaitlist.joined_at).asc())
             .limit(1)
         )
+        if track_id is not None:
+            stmt = stmt.where(RegistrationWaitlist.track_id == track_id)
         result = await session.exec(stmt)
         next_in_queue = result.first()
         
         if not next_in_queue:
+            if track_id is not None:
+                # If individual waitlist is empty, try to promote one waitlisted team.
+                from app.services.team_registration_service import TeamRegistrationService
+
+                await TeamRegistrationService.promote_waitlisted_team_if_possible(
+                    session=session,
+                    activity_id=activity_id,
+                    track_id=track_id,
+                )
             return None  # Waitlist is empty
         
         # Update waitlist entry
@@ -1046,6 +1862,7 @@ class RegistrationService:
         registration = ActivityRegistration(
             activity_id=activity_id,
             student_id=next_in_queue.student_id,
+            track_id=next_in_queue.track_id,
             status=RegistrationStatus.REGISTERED,
             registered_at=datetime.now(timezone.utc)
         )
@@ -1069,7 +1886,8 @@ class RegistrationService:
             "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
             "registered_at_micro": 0,
             "activity_id": activity_id,
-            "student_id": next_in_queue.student_id
+            "student_id": next_in_queue.student_id,
+            "track_id": next_in_queue.track_id,
         }
         await redis_client.hset(participants_key, str(next_in_queue.student_id), json.dumps(receipt_data))
         
@@ -1107,13 +1925,21 @@ class RegistrationService:
         # Fetch registrations with activity info
         reg_stmt = (
             select(ActivityRegistration)
-            .options(selectinload(ActivityRegistration.activity))  # type: ignore
+            .options(
+                selectinload(ActivityRegistration.activity),  # type: ignore[arg-type]
+                selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
+            )
             .where(ActivityRegistration.student_id == student_id)
         )
         
         if not include_withdrawn:
             reg_stmt = reg_stmt.where(
-                ActivityRegistration.status == RegistrationStatus.REGISTERED
+                col(ActivityRegistration.status).in_(
+                    [
+                        RegistrationStatus.REGISTERED,
+                        RegistrationStatus.PENDING_APPROVAL,
+                    ]
+                )
             )
         
         reg_stmt = reg_stmt.order_by(col(ActivityRegistration.registered_at).desc())
@@ -1141,11 +1967,15 @@ class RegistrationService:
                 id=reg.id,  # type: ignore
                 activity_id=reg.activity_id,
                 student_id=reg.student_id,
+                track_id=reg.track_id,
+                track_name=reg.track.name if reg.track else None,
                 status=reg.status,
                 registered_at=reg.registered_at,
                 withdrawn_at=reg.withdrawn_at,
                 cancelled_at=reg.cancelled_at,
                 cancellation_reason=reg.cancellation_reason,
+                questionnaire_answers=reg.questionnaire_answers,
+                used_member_invite=reg.used_member_invite,
                 activity_title=reg.activity.title if reg.activity else None,
                 activity_status=reg.activity.status if reg.activity else None,
                 activity_start_date=reg.activity.start_date if reg.activity else None,
@@ -1158,7 +1988,10 @@ class RegistrationService:
         waitlist_responses = []
         for entry in waitlist_entries:
             position = await RegistrationService._calculate_waitlist_position(
-                session, entry.activity_id, entry.student_id
+                session,
+                entry.activity_id,
+                entry.student_id,
+                track_id=entry.track_id,
             )
             waitlist_responses.append(
                 WaitlistPositionResponse(
@@ -1209,7 +2042,8 @@ class RegistrationService:
             select(ActivityRegistration)
             .options(
                 selectinload(ActivityRegistration.student)  # type: ignore[arg-type]
-                .selectinload(Student.user)  # type: ignore[arg-type]
+                .selectinload(Student.user),  # type: ignore[arg-type]
+                selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
             )
             .where(ActivityRegistration.activity_id == activity_id)
         )
@@ -1247,11 +2081,15 @@ class RegistrationService:
                 student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
                 student_university_id=reg.student.student_id if reg.student else "Unknown",
                 student_department=reg.student.department if reg.student else "Unknown",
+                track_id=reg.track_id,
+                track_name=reg.track.name if reg.track else None,
                 status=reg.status,
                 registered_at=reg.registered_at,
                 withdrawn_at=reg.withdrawn_at,
                 cancelled_at=reg.cancelled_at,
-                cancellation_reason=reg.cancellation_reason
+                cancellation_reason=reg.cancellation_reason,
+                questionnaire_answers=reg.questionnaire_answers,
+                used_member_invite=reg.used_member_invite,
             )
             for reg in registrations
         ]
@@ -1260,7 +2098,10 @@ class RegistrationService:
         waitlist_infos = []
         for entry in waitlist_entries:
             position = await RegistrationService._calculate_waitlist_position(
-                session, activity_id, entry.student_id
+                session,
+                activity_id,
+                entry.student_id,
+                track_id=entry.track_id,
             )
             waitlist_infos.append(
                 ActivityWaitlistInfo(
@@ -1452,13 +2293,16 @@ class RegistrationService:
     @staticmethod
     async def _count_active_registrations(
         session: AsyncSession,
-        activity_id: int
+        activity_id: int,
+        track_id: Optional[int] = None,
     ) -> int:
         """Count registrations with REGISTERED status."""
         stmt = select(func.count(ActivityRegistration.id)).where(  # type: ignore[arg-type]
             ActivityRegistration.activity_id == activity_id,
             ActivityRegistration.status == RegistrationStatus.REGISTERED
         )
+        if track_id is not None:
+            stmt = stmt.where(ActivityRegistration.track_id == track_id)
         result = await session.exec(stmt)
         count = result.one()
         return count or 0
@@ -1466,13 +2310,16 @@ class RegistrationService:
     @staticmethod
     async def _count_waiting_entries(
         session: AsyncSession,
-        activity_id: int
+        activity_id: int,
+        track_id: Optional[int] = None,
     ) -> int:
         """Count waitlist entries with WAITING status."""
         stmt = select(func.count(RegistrationWaitlist.id)).where(  # type: ignore[arg-type]
             RegistrationWaitlist.activity_id == activity_id,
             RegistrationWaitlist.status == WaitlistStatus.WAITING
         )
+        if track_id is not None:
+            stmt = stmt.where(RegistrationWaitlist.track_id == track_id)
         result = await session.exec(stmt)
         count = result.one()
         return count or 0
@@ -1481,7 +2328,8 @@ class RegistrationService:
     async def _calculate_waitlist_position(
         session: AsyncSession,
         activity_id: int,
-        student_id: int
+        student_id: int,
+        track_id: Optional[int] = None,
     ) -> Optional[int]:
         """
         Calculate a student's position in the waitlist based on FIFO ordering.
@@ -1503,6 +2351,8 @@ class RegistrationService:
             RegistrationWaitlist.student_id == student_id,
             RegistrationWaitlist.status == WaitlistStatus.WAITING
         )
+        if track_id is not None:
+            stmt = stmt.where(RegistrationWaitlist.track_id == track_id)
         result = await session.exec(stmt)
         entry = result.first()
         
@@ -1515,6 +2365,8 @@ class RegistrationService:
             RegistrationWaitlist.status == WaitlistStatus.WAITING,
             RegistrationWaitlist.joined_at < entry.joined_at
         )
+        if track_id is not None:
+            count_stmt = count_stmt.where(RegistrationWaitlist.track_id == track_id)
         count_result = await session.exec(count_stmt)
         earlier_count = count_result.one() or 0
         
@@ -1525,7 +2377,8 @@ class RegistrationService:
     async def _add_to_waitlist(
         session: AsyncSession,
         activity_id: int,
-        student_id: int
+        student_id: int,
+        track_id: int,
     ) -> RegistrationWaitlist:
         """
         Add a student to the waitlist.
@@ -1536,6 +2389,7 @@ class RegistrationService:
         waitlist_entry = RegistrationWaitlist(
             activity_id=activity_id,
             student_id=student_id,
+            track_id=track_id,
             status=WaitlistStatus.WAITING,
             joined_at=datetime.now(timezone.utc)
         )

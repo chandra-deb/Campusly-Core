@@ -42,6 +42,42 @@ logging.getLogger("uvicorn.access").setLevel(logging.INFO)
 # Global Redis client
 r = None
 
+
+openapi_tags = [
+    {
+        "name": "Authentication",
+        "description": "Login, token refresh, and authentication endpoints.",
+    },
+    {
+        "name": "Admin",
+        "description": "University head/admin management endpoints.",
+    },
+    {
+        "name": "Activities",
+        "description": "Activity lifecycle, sessions, publication, and stamp setup.",
+    },
+    {
+        "name": "Activity Registration",
+        "description": "Student registration, waitlist, approvals, tracks, and invite links.",
+    },
+    {
+        "name": "Team Registration",
+        "description": "Competition team registration and team workflows.",
+    },
+    {
+        "name": "Attendance",
+        "description": "Attendance windows, QR validation, and check-in operations.",
+    },
+    {
+        "name": "Volunteers",
+        "description": "Volunteer assignment and volunteer operations.",
+    },
+    {
+        "name": "Student (Me)",
+        "description": "Current student self-service endpoints.",
+    },
+]
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -95,6 +131,7 @@ app = FastAPI(
     version=settings.APP_VERSION,
     description="Campus Activity Management System API",
     lifespan=lifespan,
+    openapi_tags=openapi_tags,
 
 )
 

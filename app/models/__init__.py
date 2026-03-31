@@ -11,6 +11,8 @@ from app.models.enums import (
     StampRuleType,
     RegistrationStatus,
     WaitlistStatus,
+    TeamStatus,
+    TeamMemberStatus,
     ActivityType,
     CertificateType,
     StampIssueType,
@@ -42,8 +44,10 @@ from app.models.session_volunteer import SessionVolunteer
 from app.models.volunteer_scan_log import VolunteerScanLog
 
 # Registration models
+from app.models.registration_track import RegistrationTrack
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
+from app.models.team import Team, TeamMember
 
 # Achievement models
 from app.models.stamp import Stamp
@@ -59,6 +63,8 @@ __all__ = [
     "StampRuleType",
     "RegistrationStatus",
     "WaitlistStatus",
+    "TeamStatus",
+    "TeamMemberStatus",
     "ActivityType",
     "CertificateType",
     "StampIssueType",
@@ -83,8 +89,11 @@ __all__ = [
     "SessionVolunteer",
     "VolunteerScanLog",
     # Registration models
+    "RegistrationTrack",
     "ActivityRegistration",
     "RegistrationWaitlist",
+    "Team",
+    "TeamMember",
     # Achievement models
     "Stamp",
     "Certificate",

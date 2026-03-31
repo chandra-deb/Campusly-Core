@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from app.models.certificate import Certificate
     from app.models.registration_waitlist import RegistrationWaitlist
     from app.models.session_volunteer import SessionVolunteer
+    from app.models.team import Team, TeamMember
 
 
 class Student(SQLModel, table=True):
@@ -84,6 +85,11 @@ class Student(SQLModel, table=True):
     certificates: list["Certificate"] = Relationship(back_populates="student")
     waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="student")
     volunteer_assignments: list["SessionVolunteer"] = Relationship(back_populates="student")
+    led_teams: list["Team"] = Relationship(
+        back_populates="leader",
+        sa_relationship_kwargs={"foreign_keys": "[Team.leader_student_id]"},
+    )
+    team_memberships: list["TeamMember"] = Relationship(back_populates="student")
     
     def __repr__(self) -> str:
         return f"<Student(id={self.id}, student_id={self.student_id}, department={self.department})>"
