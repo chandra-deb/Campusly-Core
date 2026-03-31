@@ -34,11 +34,12 @@ async def create_new_org(
     Create a new organization.
     Only admins can perform this action.
     """
-    return await admin_service.create_organization(
+    new_org = await admin_service.create_organization(
         session=session, 
         org_data=org_data, 
         admin_id=current_user.id
     )
+    return await organization_service.to_organization_response(session=session, org=new_org)
 
 @router.post(
     "/organizations/{org_id}/president", 
@@ -74,7 +75,11 @@ async def get_organizations(
     Get a list of all organizations.
     Only admins can perform this action.
     """
-    return await admin_service.get_all_organizations(session=session, admin_id=admin.id)
+    organizations = await admin_service.get_all_organizations(session=session, admin_id=admin.id)
+    return await organization_service.to_organization_responses(
+        session=session,
+        organizations=organizations,
+    )
 
 
 @router.get(

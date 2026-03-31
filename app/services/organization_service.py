@@ -66,6 +66,70 @@ def _to_member_response(role: OrganizationRole) -> OrganizationMemberResponse:
     )
 
 
+async def _get_admin_email_by_id(session: AsyncSession, admin_user_id: str | None) -> str | None:
+    """Resolve an admin user ID to email for API response payloads."""
+    if not admin_user_id:
+        return None
+
+    admin_user = await session.get(User, admin_user_id)
+    if not admin_user:
+        return None
+
+    return admin_user.email
+
+
+async def to_organization_response(
+    session: AsyncSession,
+    org: Organization,
+) -> OrganizationResponse:
+    """Map an Organization model to OrganizationResponse with creator email."""
+    assert org.id is not None, "Organization ID should not be None for existing organization"
+
+    created_by_email = await _get_admin_email_by_id(session=session, admin_user_id=org.created_by)
+
+    return OrganizationResponse(
+        id=org.id,
+        name=org.name,
+        description=org.description,
+        logo_url=org.logo_url,
+        is_active=org.is_active,
+        created_by=created_by_email,
+    )
+
+
+async def to_organization_responses(
+    session: AsyncSession,
+    organizations: list[Organization],
+) -> list[OrganizationResponse]:
+    """Map a list of Organization models to response payloads with creator emails."""
+    if not organizations:
+        return []
+
+    creator_ids = {org.created_by for org in organizations if org.created_by}
+    creator_email_map: dict[str, str] = {}
+
+    if creator_ids:
+        statement = select(User.id, User.email).where(User.id.in_(creator_ids))
+        result = await session.exec(statement)
+        creator_email_map = {user_id: email for user_id, email in result.all()}
+
+    responses: list[OrganizationResponse] = []
+    for org in organizations:
+        assert org.id is not None, "Organization ID should not be None for existing organization"
+        responses.append(
+            OrganizationResponse(
+                id=org.id,
+                name=org.name,
+                description=org.description,
+                logo_url=org.logo_url,
+                is_active=org.is_active,
+                created_by=creator_email_map.get(org.created_by) if org.created_by else None,
+            )
+        )
+
+    return responses
+
+
 async def _get_role_with_details(session: AsyncSession, role_id: int) -> OrganizationRole:
     """Fetch an organization role with student+user eager loaded."""
     statement = (
@@ -143,7 +207,7 @@ async def update_organization(
     await session.commit()
     await session.refresh(org)
 
-    return OrganizationResponse.model_validate(org)
+    return await to_organization_response(session=session, org=org)
 
 
 async def get_president_for_org(
@@ -235,6 +299,7 @@ async def get_org_detail_by_id(
         skip=member_skip,
         limit=member_limit,
     )
+    created_by_email = await _get_admin_email_by_id(session=session, admin_user_id=org.created_by)
 
     return OrganizationDetailResponse(
         id=org.id,
@@ -242,7 +307,7 @@ async def get_org_detail_by_id(
         description=org.description,
         logo_url=org.logo_url,
         is_active=org.is_active,
-        created_by=org.created_by,
+        created_by=created_by_email,
         president=president,
         members=members_page.members,
         total_members=members_page.total,
