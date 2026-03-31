@@ -15,7 +15,9 @@ from app.schemas.organization import (
     OrganizationRoleResponse,
     PresidentInfoResponse
 )
+from app.schemas.volunteer import StudentSearchResponse
 from app.services import admin_service, organization_service
+from app.services.volunteer_service import VolunteerService
 
 router = APIRouter()
 
@@ -40,6 +42,29 @@ async def create_new_org(
         admin_id=current_user.id
     )
     return await organization_service.to_organization_response(session=session, org=new_org)
+
+
+@router.get(
+    "/students/search",
+    response_model=StudentSearchResponse,
+    summary="Search students for admin flows",
+)
+async def admin_search_students(
+    q: Annotated[str, Query(min_length=2, description="Search query (name or student ID)")],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    _: Annotated[User, Depends(require_admin)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+):
+    """
+    Search students by name or university student ID for admin workflows.
+
+    Admin only. This is a shadow route for `/api/students/search`.
+    """
+    return await VolunteerService.search_students(
+        session=session,
+        query=q,
+        limit=limit,
+    )
 
 @router.post(
     "/organizations/{org_id}/president", 
