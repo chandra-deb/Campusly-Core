@@ -276,6 +276,7 @@ class StudentSearchResult(BaseModel):
     student_id: int = Field(..., description="Student table ID (use this for volunteer assignment)")
     university_id: str = Field(..., description="University student ID (e.g., STU-2023-0042)")
     name: str = Field(..., description="Student's full name")
+    email: str = Field(..., description="Student's email address")
     department: str = Field(..., description="Department name")
     year: int = Field(..., description="Current year")
     

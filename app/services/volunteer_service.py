@@ -1130,6 +1130,7 @@ class VolunteerService:
                     student_id=student.id,
                     university_id=student.student_id,
                     name=student.user.name,
+                    email=student.user.email,
                     department=student.department.value,
                     year=student.year,
                 )
