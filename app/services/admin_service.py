@@ -2,14 +2,27 @@ from datetime import datetime, timezone
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel import select
+from sqlalchemy import func
 from sqlalchemy.orm import selectinload
 
-from app.models.enums import UserType, OrgRole
+from app.models.enums import UserType, OrgRole, ActivityStatus, RegistrationStatus
+from app.models.activity import Activity
+from app.models.activity_registration import ActivityRegistration
 from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
 from app.models.student import Student
-from app.schemas.organization import OrganizationCreate, PresidentInfoResponse
+from app.schemas.organization import (
+    AdminStatsOverviewResponse,
+    OrganizationCreate,
+    PresidentInfoResponse,
+)
 from app.exceptions import ConflictError, ValidationError, NotFoundError
+
+
+async def _count_statement(session: AsyncSession, statement) -> int:
+    """Execute a scalar COUNT statement and normalize NULL to zero."""
+    result = await session.exec(statement)
+    return int(result.one() or 0)
 
 async def create_organization(
     session: AsyncSession, org_data: OrganizationCreate, admin_id: str
@@ -207,5 +220,78 @@ async def get_president_with_details(
         user_id=role.student.user.id,
         name=role.student.user.name,
         email=role.student.user.email,
+    )
+
+
+async def get_admin_stats_overview(
+    session: AsyncSession,
+    admin_id: str,
+) -> AdminStatsOverviewResponse:
+    """Return admin dashboard KPI counts in one response payload."""
+
+    total_organizations_stmt = select(func.count(Organization.id)).where(
+        Organization.created_by == admin_id
+    )
+
+    active_organizations_stmt = select(func.count(Organization.id)).where(
+        Organization.created_by == admin_id,
+        Organization.is_active == True,
+    )
+
+    active_president_exists = (
+        select(OrganizationRole.id)
+        .where(
+            OrganizationRole.org_id == Organization.id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
+            OrganizationRole.is_active == True,
+        )
+        .exists()
+    )
+    organizations_without_president_stmt = select(func.count(Organization.id)).where(
+        Organization.created_by == admin_id,
+        Organization.is_active == True,
+        ~active_president_exists,
+    )
+
+    total_activities_stmt = select(func.count(Activity.id)).where(
+        Activity.created_by == admin_id
+    )
+
+    active_activities_stmt = select(func.count(Activity.id)).where(
+        Activity.created_by == admin_id,
+        Activity.status.in_([ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE]),
+    )
+
+    total_registrations_stmt = (
+        select(func.count(ActivityRegistration.id))
+        .select_from(ActivityRegistration)
+        .join(Activity, Activity.id == ActivityRegistration.activity_id)
+        .where(
+            Activity.created_by == admin_id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+        )
+    )
+
+    total_students_stmt = select(func.count(Student.id))
+
+    total_organizations = await _count_statement(session, total_organizations_stmt)
+    active_organizations = await _count_statement(session, active_organizations_stmt)
+    organizations_without_president = await _count_statement(
+        session,
+        organizations_without_president_stmt,
+    )
+    total_activities = await _count_statement(session, total_activities_stmt)
+    active_activities = await _count_statement(session, active_activities_stmt)
+    total_registrations = await _count_statement(session, total_registrations_stmt)
+    total_students = await _count_statement(session, total_students_stmt)
+
+    return AdminStatsOverviewResponse(
+        total_organizations=total_organizations,
+        active_organizations=active_organizations,
+        organizations_without_president=organizations_without_president,
+        total_activities=total_activities,
+        active_activities=active_activities,
+        total_registrations=total_registrations,
+        total_students=total_students,
     )
 
