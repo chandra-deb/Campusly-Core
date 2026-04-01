@@ -253,21 +253,30 @@ async def get_admin_stats_overview(
         ~active_president_exists,
     )
 
-    total_activities_stmt = select(func.count(Activity.id)).where(
-        Activity.created_by == admin_id
+    total_activities_stmt = (
+        select(func.count(Activity.id))
+        .select_from(Activity)
+        .join(Organization, Organization.id == Activity.org_id)
+        .where(Organization.created_by == admin_id)
     )
 
-    active_activities_stmt = select(func.count(Activity.id)).where(
-        Activity.created_by == admin_id,
-        Activity.status.in_([ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE]),
+    active_activities_stmt = (
+        select(func.count(Activity.id))
+        .select_from(Activity)
+        .join(Organization, Organization.id == Activity.org_id)
+        .where(
+            Organization.created_by == admin_id,
+            Activity.status.in_([ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE]),
+        )
     )
 
     total_registrations_stmt = (
         select(func.count(ActivityRegistration.id))
         .select_from(ActivityRegistration)
         .join(Activity, Activity.id == ActivityRegistration.activity_id)
+        .join(Organization, Organization.id == Activity.org_id)
         .where(
-            Activity.created_by == admin_id,
+            Organization.created_by == admin_id,
             ActivityRegistration.status == RegistrationStatus.REGISTERED,
         )
     )
