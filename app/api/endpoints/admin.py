@@ -7,6 +7,7 @@ from app.api.dependencies.auth import require_admin, get_org_for_admin, get_curr
 from app.models.user import User
 from app.models.organization import Organization
 from app.schemas.organization import (
+    AdminStatsOverviewResponse,
     OrganizationCreate, 
     OrganizationResponse, 
     OrganizationUpdate,
@@ -104,6 +105,23 @@ async def get_organizations(
     return await organization_service.to_organization_responses(
         session=session,
         organizations=organizations,
+    )
+
+
+@router.get(
+    "/stats/overview",
+    response_model=AdminStatsOverviewResponse,
+    summary="Get admin dashboard overview stats",
+)
+async def get_admin_stats_overview(
+    session: Annotated[AsyncSession, Depends(get_session)],
+    admin: Annotated[User, Depends(require_admin)],
+):
+    """Return KPI counters used by the admin dashboard homepage."""
+
+    return await admin_service.get_admin_stats_overview(
+        session=session,
+        admin_id=admin.id,
     )
 
 
