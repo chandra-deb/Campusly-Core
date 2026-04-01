@@ -145,3 +145,15 @@ class OrganizationDetailResponse(BaseModel):
     members: list[OrganizationMemberResponse]
     total_members: int
 
+
+class AdminStatsOverviewResponse(BaseModel):
+    """Platform KPI counters shown on the admin dashboard home."""
+
+    total_organizations: int
+    active_organizations: int
+    organizations_without_president: int
+    total_activities: int
+    active_activities: int
+    total_registrations: int
+    total_students: int
+
