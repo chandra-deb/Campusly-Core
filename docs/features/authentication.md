@@ -49,17 +49,26 @@ See [Authentication Email Flows](./authentication-email-flows.md) for the detail
 
 ## Technical Details
 
-### Token Model
-- access token expiry: 15 minutes
-- refresh token expiry: 7 days
-- token type claim distinguishes access and refresh tokens
-- access tokens include `sub` and may include `student_id`
+### Token Model & Fast-Lane Authorization
+- **Access token expiry**: 15 minutes.
+- **Refresh token expiry**: 7 days.
+- **Fast-Lane**: Access tokens include the `sub` (User ID) and the `student_id`. This allows student-only endpoints to bypass an extra database lookup by loading the `student_id` directly from the token, improving performance significantly via the `get_current_student_id_from_token` dependency.
+- **Token Type Verification**: The JWT payload includes a `type` claim (`access` or `refresh`) which is explicitly checked to prevent refresh tokens from being used for generic API access.
+
+### Password Hashing
+- Uses `bcrypt` for secure storage.
+- Automatically handles bcrypt's maximum 72-byte password limit by gracefully truncating the encoded password bytes before hashing and checking, resolving potential crash vectors on overly long inputs.
 
 ### Protected Endpoints
 Protected endpoints use FastAPI dependencies to:
-- verify bearer tokens
-- load the current user
-- enforce admin-only or student-only access
+- Process `HTTPBearer` authorization securely.
+- Extract and verify the JWT signature.
+- Load the current user (`get_current_user`).
+- Conditionally load attached profiles (e.g., `get_current_user_with_student_profile`).
+- Enforce Role-Based Access Control (`require_admin` or `require_student`).
+
+### Stale Registration Cleanup
+If a user creates an account but fails to verify their email (e.g., they lose the 6-digit OTP code or it expires), the system gracefully allows re-registration. By checking if `email_verified` is `False`, the backend safely runs `_delete_unverified_user` to purge the old stalled row and regenerates a fresh account record.
 
 ### Role Model
 - `ADMIN` users manage organizations and administration flows
