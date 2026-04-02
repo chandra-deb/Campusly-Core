@@ -1,5 +1,19 @@
 # Role-Based Access Control (RBAC) & Identity Workflow
 
+## Summary
+
+The Campus Activity Management System (CAMS) leverages a two-tiered identity and role-based access control (RBAC) architecture. Authentication and authorization verify users at two boundaries: **System-level (Global Roles)** and **Context-level (Organization-Scoped Roles)**. Fast and secure permission checks are strictly enforced through FastAPI's robust dependency injection framework, keeping complex business logic out of the route handlers.
+
+## Why This Architecture Exists
+
+A standard single-table user system (e.g., just `users` where everyone is an Admin or User) is insufficient for a multi-tenant university environment. This architecture was explicitly designed to solve several domain problems:
+
+1. **Separation of Authentication vs. Domain Identity:** A person logging in (the `User`) is functionally distinct from their presence as a university entity (the `Student`). Separating these tables allows us to handle auth protocols (passwords, JWTs, password resets) without polluting the student profile, which contains rigid university data (department, student ID, year).
+2. **Context-Specific Authority:** A student might be the `PRESIDENT` of the "Tech Club" but a regular `MEMBER` (or not even affiliated) with the "Business Society". Adding an `is_president` flag to the `Student` table would give them global permissions to modify *any* club. The `organization_roles` mapping resolves this by scoping their authority strictly to specific `org_id` bounds.
+3. **Route Security via Dependency Injection:** By modeling roles relationally, we can secure endpoints using FastAPI's dependency injection (`Depends()`). Instead of scattering `if user.role != PRESIDENT:` across 50 route handlers, the route signature itself guarantees that any user making it to the business logic already possesses the correct role for the specific parameterized organization.
+
+---
+
 ## Data Model
 
 ```mermaid
@@ -84,7 +98,7 @@ CAMS distinguishes clearly between overarching system permissions and targeted a
 
 ### Global Roles (`User.user_type`)
 Assigned at the `User` level via the `UserType` enum. 
-*   **`ADMIN`**: Represents University Administrators. They have global, unrestricted permissions to manage organizations, assign presidents, and oversee analytics. They are not students and cannot register for regular activities.
+*   **`ADMIN`**: Represents University Administrators. In the current codebase, organization management is **owner-scoped**: an admin can manage organizations and assign presidents only for organizations they created (`org.created_by == current_user.id`). Admin-only capabilities remain system-level, but organization write access is not cross-admin global.
 *   **`STUDENT`**: Represents an everyday user. A `STUDENT` can browse activities, register, generate QR codes for attendance, and earn certificates. 
 
 ### Organization-Scoped Roles (`organization_role.py`)
@@ -119,6 +133,8 @@ The security model checks strictly for ownership before granting resource access
 
 *   **For Admins (`get_org_for_admin`)**: Used to ensure that while an ADMIN can manage an organization, they must be the *creator and owner* of that specific organization (`org.created_by == current_user.id`).
 *   **For Presidents (`require_president_of_org`)**: Queries the database to strictly ensure `student.id` + `org_id` + `OrgRole.PRESIDENT` + `is_active == True` is a complete match. By validating these claims as dependencies natively in the route signature, an unauthorized user literally cannot execute the body of an API request.
+
+This owner-scoped admin boundary is the current source-of-truth behavior for organization-specific admin operations.
 
 ---
 
