@@ -39,7 +39,7 @@ If you're looking for something specific, browse the directory map:
 | [`api/`](./api/) | Technical endpoint documentation grouped by domain. |
 | [`features/`](./features/) | Explanations of business logic and user flows (e.g., QR attendance, waitlists). |
 | [`designs/`](./designs/) | Technical Specifications & RFCs (deep-dives into complex, cross-stack features). |
-| [`guides/`](./guides/) | How-to guides grouped by category (`frontend/`, `admin-cli/`, `deployment/`, `testing/`). |
+| [`guides/`](./guides/) | How-to guides grouped by category (`frontend/`, `admin-cli/`, `deployment/`, `testing/`, `jwt/`). |
 | [`decisions/`](./decisions/) | Architecture Decision Records (ADRs) explaining *why* technical choices were made. |
 | [`roadmap/`](./roadmap/) | Feature backlogs, scope fixes, and future plans. |
 | [`changelog/`](./changelog/) | Version history and release notes. |

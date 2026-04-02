@@ -8,6 +8,7 @@ Developer guides for working with the CAMS project.
 |-------|-------------|--------|
 | [Setup](./setup.md) | Project setup and installation | ✅ Complete |
 | [Development](./development.md) | Development workflow and practices | ✅ Complete |
+| [JWT Developer Guide](./jwt/developer-guide.md) | How to use Auth Dependencies to protect endpoints | ✅ Complete |
 | [Testing](./testing.md) | Testing guide | 📝 Planned |
 | [Deployment](./deployment.md) | Deployment instructions | 📝 Planned |
 

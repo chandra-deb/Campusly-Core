@@ -7,7 +7,7 @@ Detailed documentation of CAMS features, including user flows, business logic, a
 | Feature | Description | Status |
 |---------|-------------|--------|
 | [Authentication](./authentication.md) | JWT auth, bearer tokens, role-based access control | ✅ Complete |
-| [Authentication Email Flows](./authentication-email-flows.md) | Email verification and password reset with Redis-backed codes | ✅ Complete |
+| [Authentication Email Flows](./authentication.md) | Email verification and password reset with Redis-backed codes | ✅ Complete |
 | [Organizations](./organizations.md) | Organization management, president assignment | ✅ Complete |
 | [Activities](./activities.md) | Activity lifecycle, publishing, sessions | ✅ Complete |
 | [Registration](./registration.md) | Student registration, waitlist system | ✅ Complete |
