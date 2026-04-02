@@ -120,6 +120,8 @@ After core maturity, CAMS can expand into:
 The long-term vision is not only activity management, but a connected
 engagement intelligence layer for universities.
 
+For roadmap-level outcomes, see [Expected impact](09-roadmap-and-next-steps.md#expected-impact) and [Conclusion](09-roadmap-and-next-steps.md#conclusion).
+
 ## Read deeper
 
 - [Features overview](../../features/README.md)

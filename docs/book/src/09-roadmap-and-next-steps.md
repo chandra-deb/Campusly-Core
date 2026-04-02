@@ -93,6 +93,22 @@ Trade-off summary:
 5. Add a formal Performance and Incentive Framework that evaluates organizations, activities, and participants with metrics-based scoring plus incentive mechanisms (awards, recognition, rankings) to improve engagement and activity quality.
 6. Define a Multi-University Activity Network model for shared activity catalogs, benchmarking contracts, and collaboration governance between institutions.
 
+## Expected impact
+
+- Simplifies activity management for students and organizers.
+- Improves fairness and transparency in participation outcomes.
+- Enables more data-driven decision-making for universities.
+- Encourages innovation through structured evaluation and incentive mechanisms.
+- Provides a scalable foundation for broader institutional adoption.
+- Significantly reduces time-consuming manual activity administration for authorities and organizations.
+
+## Conclusion
+
+CAMS is designed to move beyond a traditional activity management tool and
+evolve into a data-driven student engagement platform. With a working core
+system and a clear roadmap of enhancements, it has strong potential for
+institutional adoption at broader scale.
+
 ## Read deeper
 
 - [Roadmap index](../../roadmap/README.md)
