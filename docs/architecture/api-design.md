@@ -162,13 +162,15 @@ async def list_activities(
 
 ## Authentication
 
-### HTTP Basic Auth
+### JWT Bearer Token
 
-CAMS uses HTTP Basic Authentication:
+CAMS uses JSON Web Tokens (JWT) for authentication via the HTTP Bearer scheme:
 
 ```
-Authorization: Basic base64(email:password)
+Authorization: Bearer <your.jwt.token>
 ```
+
+Tokens are obtained by authenticating against the `/api/auth/login` endpoint.
 
 ### Dependencies
 
@@ -178,6 +180,10 @@ from app.api.dependencies.auth import (
     require_admin,         # Must be ADMIN
     require_student,       # Must be STUDENT
     get_student_profile,   # Get Student record
+)
+from app.api.dependencies.activities import (
+    get_org_for_president, # Verifies user is a president of the org
+    verify_activity_ownership, # Verifies ownership of activity before modifying
 )
 ```
 

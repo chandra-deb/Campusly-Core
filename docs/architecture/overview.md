@@ -72,61 +72,75 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 app/
 ├── api/                    # HTTP layer
 │   ├── dependencies/       # FastAPI dependency injection
-│   │   ├── auth.py         # Authentication dependencies
 │   │   ├── activities.py   # Activity permission verification
 │   │   ├── attendance.py   # Attendance permission verification
-│   │   └── volunteer.py    # Volunteer assignment/shift verification
+│   │   ├── auth.py         # Authentication dependencies
+│   │   ├── core.py         # Core API dependencies
+│   │   └── volunteer.py    # Volunteer assignment verification
 │   ├── endpoints/          # Route handlers (thin)
-│   │   ├── auth.py         # /api/auth routes
-│   │   ├── admin.py        # /api/admin routes
-│   │   ├── president.py    # /api/president routes
 │   │   ├── activities.py   # /api/activities routes
-│   │   ├── team_registration.py # /api/activities/{id}/teams routes
+│   │   ├── admin.py        # /api/admin routes
 │   │   ├── attendance.py   # /api/attendance routes
-│   │   ├── volunteer.py    # /api/sessions/{id}/volunteers and volunteer shift routes
-│   │   └── student.py      # /api/me routes
+│   │   ├── auth.py         # /api/auth routes
+│   │   ├── president.py    # /api/president routes
+│   │   ├── student.py      # /api/me routes
+│   │   ├── team_registration.py # /api/activities/{id}/teams routes
+│   │   └── volunteer.py    # Volunteer routes
 │   └── exception_handlers.py
 │
 ├── core/                   # Framework configuration
 │   ├── config.py           # Environment settings
 │   ├── database.py         # Async database setup
-│   ├── security.py         # JWT, password hashing, verification codes
-│   └── scheduler.py        # APScheduler setup
+│   ├── scheduler.py        # APScheduler setup
+│   └── security.py         # JWT, password hashing, verification
 │
 ├── models/                 # SQLModel table definitions
-│   ├── user.py
-│   ├── student.py
+│   ├── activity.py
+│   ├── activity_registration.py
+│   ├── activity_session.py
+│   ├── attendance_check.py
+│   ├── attendance_window.py
+│   ├── certificate.py
+│   ├── enums.py
 │   ├── organization.py
 │   ├── organization_role.py
-│   ├── activity.py
-│   ├── activity_session.py
-│   ├── attendance_window.py
-│   ├── attendance_check.py
-│   ├── activity_registration.py
+│   ├── registration_track.py
 │   ├── registration_waitlist.py
-│   ├── stamp_rule.py
+│   ├── session_volunteer.py
 │   ├── stamp.py
-│   ├── certificate.py
-│   └── enums.py
+│   ├── stamp_rule.py
+│   ├── student.py
+│   ├── team.py
+│   ├── user.py
+│   └── volunteer_scan_log.py
 │
 ├── schemas/                # Pydantic request/response schemas
-│   ├── auth.py
-│   ├── user.py
-│   ├── organization.py
 │   ├── activity.py
 │   ├── attendance.py
-│   └── registration.py
+│   ├── auth.py
+│   ├── member_invite.py
+│   ├── organization.py
+│   ├── registration.py
+│   ├── student.py
+│   ├── team_registration.py
+│   ├── user.py
+│   └── volunteer.py
 │
 ├── services/               # Business logic (bulk of code)
-│   ├── auth_service.py
-│   ├── email_service.py
-│   ├── admin_service.py
 │   ├── activity_service.py
+│   ├── admin_service.py
 │   ├── attendance_service.py
-│   ├── team_registration_service.py
+│   ├── auth_service.py
+│   ├── department_service.py
+│   ├── email_service.py
+│   ├── member_invite_service.py
+│   ├── organization_service.py
 │   ├── registration_service.py
-│   ├── volunteer_service.py
-│   └── scheduler_service.py
+│   ├── scheduler_service.py
+│   ├── student_service.py
+│   ├── team_registration_service.py
+│   ├── user_service.py
+│   └── volunteer_service.py
 │
 ├── exceptions.py           # Custom exception classes
 └── main.py                 # Application factory

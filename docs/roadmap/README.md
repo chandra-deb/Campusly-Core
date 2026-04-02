@@ -10,4 +10,4 @@ Planning, scope control, and future feature direction documents.
 | [FEATURE_IDEAS_BACKLOG.md](./FEATURE_IDEAS_BACKLOG.md) | Backlog of feature ideas |
 | [POST_MVP_FEATURE_PLANNING.md](./POST_MVP_FEATURE_PLANNING.md) | Post-MVP feature planning |
 | [ATTENDANCE_EVOLUTION.md](./ATTENDANCE_EVOLUTION.md) | Attendance system future evolution |
-| [Activity Registration Improvement.md](./Activity%20Registration%20Improvement.md) | Registration system improvement review and plan |
+| [Activity Registration Improvement.md](./Activity Registration Improvement.md) | Registration system improvement review and plan |
