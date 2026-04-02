@@ -3,6 +3,9 @@
 ## Status
 Accepted
 
+## Date
+2025-12-26
+
 ## Context
 Our application uses `asyncpg` as the database driver for PostgreSQL, which is strictly tied to the `asyncio` event loop where the connection was created. 
 
@@ -14,6 +17,13 @@ This caused a `RuntimeError` because the global `async_engine` (created on the m
 We switched from `BackgroundScheduler` to `AsyncIOScheduler`.
 
 `AsyncIOScheduler` is designed to run jobs directly on the main application event loop. This allows scheduled jobs to share the same execution context as the FastAPI application and, crucially, share the same database connection pool without loop affinity conflicts.
+
+## Supersession
+This ADR supersedes the scheduler runtime implementation detail in ADR-0002.
+
+- Superseded detail: ADR-0002's use of `BackgroundScheduler`
+- Current runtime: `AsyncIOScheduler` in `app/core/scheduler.py`
+- Still valid from ADR-0002: using APScheduler as the in-process scheduling library for CAMS
 
 ## Consequences
 

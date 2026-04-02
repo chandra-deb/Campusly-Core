@@ -42,26 +42,24 @@ This is one endpoint with two execution modes, not two separate endpoints.
 
 ## Runtime Architecture
 
-```text
-Client
-  |
-  | POST /api/activities/{id}/register
-  v
-API Router
-  |-- Atomic mode (no body) ---------------------------> Redis Lua
-  |                                                      |\
-  |                                                      | \-> Receipt in participants hash
-  |                                                      | \-> Event in Redis Stream
-  |                                                      |
-  |                                                      v
-  |                                                 Immediate API response
-  |
-  |-- Track mode (body.track_id) -----------------------> PostgreSQL transactional path
-                                                         (row locks, policy checks, direct write)
+```mermaid
+flowchart TD
+    client[Client]
+    router[API Router<br/>POST /api/activities/{id}/register]
 
-Redis Stream Worker ---> PostgreSQL durable rows (eventual for atomic mode)
+    client --> router
 
-Scheduler Jobs ---> waitlist expiration and priority finalization
+    router -->|Atomic mode: no body| lua[Redis Lua]
+    lua --> receipt[(Participants hash receipt)]
+    lua --> stream[(Redis Stream event)]
+    lua --> immediate[Immediate API response]
+
+    router -->|Track mode: body.track_id| tx[(PostgreSQL transactional path<br/>row locks + policy checks + direct write)]
+
+    stream --> worker[Redis Stream Worker]
+    worker --> durable[(PostgreSQL durable rows<br/>eventual for atomic mode)]
+
+    scheduler[Scheduler Jobs] --> jobs[Waitlist expiration<br/>Priority finalization]
 ```
 
 ## Registration Mode Matrix
@@ -197,3 +195,4 @@ Team:
 - ADR-0007: `docs/decisions/0007-atomic-registration-vending-machine.md`
 - ADR-0011: `docs/decisions/0011-hybrid-activity-registration-architecture.md`
 - ADR-0012: `docs/decisions/0012-registration-consistency-hardening-roadmap.md`
+- ADR-0019: `docs/decisions/0019-redis-first-read-model-and-pending-state-overlay-for-student-activity-detail.md`

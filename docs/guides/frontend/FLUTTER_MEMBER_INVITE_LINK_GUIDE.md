@@ -11,12 +11,12 @@
 1. [Feature Overview](#feature-overview)
 2. [API Endpoints Reference](#api-endpoints-reference)
 3. [Data Models](#data-models)
-4. [President Side — Invite Management UI](#president-side--invite-management-ui)
-5. [Student Side — Using Invite Links](#student-side--using-invite-links)
+4. [President Side — Invite Management UI](#president-side-invite-management-ui)
+5. [Student Side — Using Invite Links](#student-side-using-invite-links)
 6. [Deep Link Handling](#deep-link-handling)
 7. [State Management](#state-management)
 8. [Code Examples](#code-examples)
-9. [UI Mockups](#ui-mockups)
+9. [President UI](#president-ui)
 10. [Error Handling](#error-handling)
 11. [Testing Scenarios](#testing-scenarios)
 
@@ -1241,5 +1241,5 @@ For API questions or issues, contact the backend team with:
 - Expected vs actual behavior
 
 **Related Documentation:**
-- [Member Invite Implementation Plan](features/MEMBER_INVITE_LINK_IMPLEMENTATION_PLAN.md)
+- [Member Invite Implementation Plan](../../features/MEMBER_INVITE_LINK_IMPLEMENTATION_PLAN.md)
 - [Priority Registration Guide](FLUTTER_PRIORITY_REGISTRATION_GUIDE.md)

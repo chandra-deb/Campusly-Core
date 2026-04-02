@@ -334,6 +334,6 @@ app.add_typer(activities.app, name="activities")
 ---
 
 ## 📚 Related Documentation
-- [Quick Reference](ADMIN_CLI_QUICK_REF.md)
-- [Setup Guide](ADMIN_CLI_SETUP.md)
-- [Full Documentation](docs/ADMIN_CLI_GUIDE.md)
+- [Quick Reference](../../../ADMIN_CLI_QUICK_REF.md)
+- [Setup Guide](../../../ADMIN_CLI_SETUP.md)
+- [Full Documentation](./ADMIN_CLI_GUIDE.md)

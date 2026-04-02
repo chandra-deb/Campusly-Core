@@ -269,9 +269,9 @@ Migration is successful when:
 - **Migration Guide**: [docs/JWT_MIGRATION_GUIDE.md](JWT_MIGRATION_GUIDE.md)
 - **Quick Start**: [docs/JWT_QUICKSTART.md](JWT_QUICKSTART.md)
 - **Implementation Summary**: [docs/JWT_IMPLEMENTATION_SUMMARY.md](JWT_IMPLEMENTATION_SUMMARY.md)
-- **Test Script**: [scripts/test_jwt_auth.py](../scripts/test_jwt_auth.py)
-- **Migration Script**: [scripts/migrate_passwords.py](../scripts/migrate_passwords.py)
-- **JWT Helper**: [scripts/jwt_helper.py](../scripts/jwt_helper.py)
+- **Test Script**: [scripts/test_jwt_auth.py](../../../scripts/test_jwt_auth.py)
+- **Migration Script**: [scripts/migrate_passwords.py](../../../scripts/migrate_passwords.py)
+- **JWT Helper**: [scripts/jwt_helper.py](../../../scripts/jwt_helper.py)
 
 ---
 

@@ -48,4 +48,4 @@ A separate worker process reads from the stream and saves the records to Postgre
 
 ## Related
 - [Registration Feature Guide](../features/registration.md)
-- [Flutter Migration Guide](../FLUTTER_REGISTRATION_MIGRATION_GUIDE.md)
+- [Flutter Migration Guide](../guides/frontend/FLUTTER_REGISTRATION_MIGRATION_GUIDE.md)

@@ -203,9 +203,9 @@ While test suite updates are handled separately, these changes require:
 
 ## Related Documentation
 
-- [Attendance API Documentation](api/attendance.md)
-- [Attendance Architecture](architecture/attendance.md)
-- [Flutter Integration Guide](api/attendance_api_flutter.md)
+- [Attendance API Documentation](../api/attendance.md)
+- [Attendance Architecture](../architecture/attendance.md)
+- [Flutter Integration Guide](../api/attendance_api_flutter.md)
 
 ---
 

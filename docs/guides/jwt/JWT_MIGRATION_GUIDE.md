@@ -33,33 +33,33 @@ Successfully migrated from HTTP Basic Authentication to JWT (JSON Web Token) aut
 
 ### Files Modified
 
-1. **[app/core/security.py](../app/core/security.py)**
+1. **[app/core/security.py](../../../app/core/security.py)**
    - ✅ Enabled bcrypt password hashing
    - ✅ Added JWT token creation functions
    - ✅ Added JWT token verification functions
 
-2. **[app/api/dependencies/auth.py](../app/api/dependencies/auth.py)**
+2. **[app/api/dependencies/auth.py](../../../app/api/dependencies/auth.py)**
    - ✅ Replaced `HTTPBasic` with `HTTPBearer`
    - ✅ Updated `get_current_user()` to decode JWT tokens
    - ✅ Added token validation and user verification
 
-3. **[app/services/auth_service.py](../app/services/auth_service.py)**
+3. **[app/services/auth_service.py](../../../app/services/auth_service.py)**
    - ✅ Added `authenticate_and_create_tokens()` function
    - ✅ Added `refresh_user_tokens()` function
    - ✅ Added last_login timestamp update
 
-4. **[app/api/endpoints/auth.py](../app/api/endpoints/auth.py)**
+4. **[app/api/endpoints/auth.py](../../../app/api/endpoints/auth.py)**
    - ✅ Implemented `POST /auth/login` endpoint
    - ✅ Implemented `POST /auth/refresh` endpoint
 
 ### New Scripts
 
-1. **[scripts/migrate_passwords.py](../scripts/migrate_passwords.py)**
+1. **[scripts/migrate_passwords.py](../../../scripts/migrate_passwords.py)**
    - Migrates existing plaintext passwords to bcrypt hashes
    - Safe with rollback on error
    - Validates each hash after creation
 
-2. **[scripts/test_jwt_auth.py](../scripts/test_jwt_auth.py)**
+2. **[scripts/test_jwt_auth.py](../../../scripts/test_jwt_auth.py)**
    - Comprehensive JWT authentication test suite
    - Tests all authentication flows
 
@@ -282,7 +282,7 @@ Authorization: Bearer <access_token>
 
 ## ⚙️ Configuration
 
-Update [.env](../.env) file:
+Update [.env](../../../.env) file:
 
 ```env
 # JWT Configuration

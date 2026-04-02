@@ -7,7 +7,12 @@ Central documentation hub for the Campus Activity Management System (CAMS).
 ### Product and Architecture
 - [System Architecture Overview](./architecture/overview.md)
 - [Database Design](./architecture/database.md)
+- [Volunteer TOTP Attendance Architecture](./architecture/volunteer-totp-attendance.md)
+- [Team Registration Architecture](./architecture/team-registration.md)
 - [Architecture Decision Records](./decisions/README.md)
+- [CAMS Technical Consolidation Report (2026-04-03)](./reviews/CAMS_TECHNICAL_REPORT_2026-04-03.md)
+- [CAMS Storybook (UX-first)](./book/src/SUMMARY.md)
+- [Technical Representative Reading Guide](./guides/technical-representative-reading-guide.md)
 
 ### API Consumers (Web and Mobile)
 - [API Documentation Index](./api/README.md)
@@ -25,6 +30,7 @@ Central documentation hub for the Campus Activity Management System (CAMS).
 |--------|---------|------------|
 | [api](./api/) | API contracts, endpoint references, and integration notes | [api/README.md](./api/README.md) |
 | [architecture](./architecture/) | System architecture, data modeling, and technical design patterns | [architecture/README.md](./architecture/README.md) |
+| [book](./book/) | User-journey-first mdBook narrative with deep links to canonical docs | [book/src/SUMMARY.md](./book/src/SUMMARY.md) |
 | [changelog](./changelog/) | Version history and release notes | [changelog/README.md](./changelog/README.md) |
 | [decisions](./decisions/) | ADRs that record key architecture decisions and trade-offs | [decisions/README.md](./decisions/README.md) |
 | [designs](./designs/) | Deep-dive design documents and RFC-style specs | [designs/README.md](./designs/README.md) |

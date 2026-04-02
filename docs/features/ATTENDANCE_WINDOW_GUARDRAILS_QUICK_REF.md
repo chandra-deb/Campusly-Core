@@ -48,6 +48,6 @@ Blocked Windows:
 
 ## Code Location
 
-**Service Layer**: [app/services/attendance_service.py#L192-L290](app/services/attendance_service.py#L192-L290)  
-**Endpoint**: [app/api/endpoints/attendance.py#L43-L94](app/api/endpoints/attendance.py#L43-L94)  
+**Service Layer**: [app/services/attendance_service.py#L192-L290](../../app/services/attendance_service.py#L192-L290)  
+**Endpoint**: [app/api/endpoints/attendance.py#L43-L94](../../app/api/endpoints/attendance.py#L43-L94)  
 **Full Docs**: [ATTENDANCE_WINDOW_GUARDRAILS.md](ATTENDANCE_WINDOW_GUARDRAILS.md)

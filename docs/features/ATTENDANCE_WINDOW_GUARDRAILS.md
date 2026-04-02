@@ -150,13 +150,13 @@ if closes_at > activity_session.end_time:
 
 ### Files Modified
 
-1. **[app/services/attendance_service.py](app/services/attendance_service.py#L192-L290)**
+1. **[app/services/attendance_service.py](../../app/services/attendance_service.py#L192-L290)**
    - Enhanced `create_window()` with session boundary validation
    - Added meaningful error messages with formatted timestamps
    - Separate validation paths for live and scheduled windows
    - Helpful suggestions (e.g., max available duration)
 
-2. **[app/api/endpoints/attendance.py](app/api/endpoints/attendance.py#L43-L94)**
+2. **[app/api/endpoints/attendance.py](../../app/api/endpoints/attendance.py#L43-L94)**
    - Updated endpoint documentation with guardrails
    - Added HTTP response descriptions (400, 409)
    - Added example valid/invalid scenarios in docstring
@@ -250,6 +250,6 @@ This prevents back-and-forth error cycles with the API.
 ## 📞 Related Documentation
 
 - [Attendance System Design](ATTENDANCE_SYSTEM_UPDATES.md)
-- [Activity Session Model](app/models/activity_session.py)
-- [Attendance Service](app/services/attendance_service.py)
-- [Attendance Endpoints](app/api/endpoints/attendance.py)
+- [Activity Session Model](../../app/models/activity_session.py)
+- [Attendance Service](../../app/services/attendance_service.py)
+- [Attendance Endpoints](../../app/api/endpoints/attendance.py)

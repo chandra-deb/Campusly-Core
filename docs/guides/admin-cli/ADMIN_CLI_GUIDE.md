@@ -310,6 +310,6 @@ docker-compose -f docker-compose.yml -f docker-compose.staging.yml exec backend_
 ---
 
 ## 📚 Related Files
-- [admin.sh](../admin.sh) - Main script
-- [admin_cli.py](../admin_cli.py) - CLI entry point
-- [app/cli/commands/](../app/cli/commands/) - Command implementations
+- [admin.sh](../../../admin.sh) - Main script
+- [admin_cli.py](../../../admin_cli.py) - CLI entry point
+- [app/cli/commands/](../../../app/cli/commands/) - Command implementations

@@ -313,9 +313,9 @@ ActivityRegistrationState parseState(String value) {
 
 ## 🔗 Related Documentation
 
-- [Backend Commit](../commits/4dda334) - Full implementation details
-- [API Response Schema](./api/activity_registration_status.md)
-- [Enum Documentation](../app/models/enums.py)
+- Backend Commit: 4dda334 (full implementation details)
+- [API Response Schema](../../api/activities_api_flutter.md)
+- [Enum Documentation](../../../app/models/enums.py)
 
 ---
 

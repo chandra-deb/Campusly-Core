@@ -255,8 +255,8 @@ case 'PREVIOUSLY_LEFT_WAITLIST':
 
 ## 📚 Related Documentation
 
-- [Registration Status API](./api/activities_api_flutter.md#get-activity-for-student)
-- [User Registration States](../decisions/0004-student-registration-status-calculation.md)
+- [Registration Status API](../../api/activities_api_flutter.md)
+- [User Registration States](../../decisions/0004-student-registration-status-calculation.md)
 
 ---
 

@@ -9,6 +9,8 @@ Team registration in CAMS is a track-scoped workflow for activities that require
 - Approval and waitlist behavior are track-driven.
 - Team approval produces per-student records in `activity_registrations` for leader and members.
 
+> Decision context: see [ADR-0013: Team Registration Architecture and Capacity Semantics](../decisions/0013-team-registration-architecture-and-capacity-semantics.md).
+
 This architecture is implemented primarily in:
 
 - `app/api/endpoints/team_registration.py`

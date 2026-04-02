@@ -30,7 +30,7 @@ What are the trade-offs?
 
 | ADR | Title | Status | Date |
 |-----|-------|--------|------|
-| [0002](./0002-apscheduler-for-background-jobs.md) | APScheduler for Background Jobs | Accepted | 2025-11-30 |
+| [0002](./0002-apscheduler-for-background-jobs.md) | APScheduler for Background Jobs | Superseded by [0006](./0006-async-scheduler-for-database-ops.md) | 2025-11-30 |
 | [0003](./0003-mvp-attendance-anti-cheat-strategy.md) | MVP Attendance Anti-Cheat Strategy | Accepted | 2025-12-01 |
 | [0004](./0004-student-registration-status-calculation.md) | Student Registration Status Calculation | Accepted | 2025-12-10 |
 | [0005](./0005-public-participants-endpoint.md) | Separate Public Participants Endpoint | Accepted | 2025-12-11 |
@@ -41,8 +41,15 @@ What are the trade-offs?
 | [0010](./0010-admin-analytics-overview-query-strategy.md) | Admin Analytics Overview Query Strategy | Accepted | 2026-04-02 |
 | [0011](./0011-hybrid-activity-registration-architecture.md) | Hybrid Activity Registration Architecture | Accepted | 2026-04-02 |
 | [0012](./0012-registration-consistency-hardening-roadmap.md) | Registration Consistency Hardening Roadmap | Proposed | 2026-04-02 |
+| [0013](./0013-team-registration-architecture-and-capacity-semantics.md) | Team Registration Architecture and Capacity Semantics | Accepted | 2026-04-03 |
+| [0014](./0014-jwt-student-claim-fast-path-for-high-traffic-endpoints.md) | JWT Student-Claim Fast Path for High-Traffic Endpoints | Accepted | 2026-04-03 |
+| [0016](./0016-postgres-advisory-lock-for-multi-worker-startup-init-critical-section.md) | Postgres Advisory Lock for Multi-Worker Startup Init Critical Section | Accepted | 2026-04-03 |
+| [0017](./0017-attendance-token-strategy-short-db-token-primary-with-jwt-fallback.md) | Attendance Token Strategy: Short DB Token Primary with Signed JWT Fallback | Accepted | 2026-04-03 |
+| [0018](./0018-volunteer-totp-verification-and-shift-key-lifecycle.md) | Volunteer TOTP Verification and Shift-Key Lifecycle | Accepted | 2026-04-03 |
+| [0019](./0019-redis-first-read-model-and-pending-state-overlay-for-student-activity-detail.md) | Redis-First Read Model and Pending-State Overlay for Student Activity Detail | Accepted | 2026-04-03 |
+| [0020](./0020-priority-finalization-ranking-policy-at-registration-close.md) | Priority Finalization Ranking Policy at Registration Close | Accepted | 2026-04-03 |
 
-Note: ADR numbering starts at 0002 in this repository snapshot.
+Note: ADR numbering starts at 0002 in this repository snapshot. ADR-0015 is intentionally unused after duplicate cleanup to preserve stable references.
 
 ## Adding a New ADR
 

@@ -84,6 +84,8 @@ CAMS provides a single registration feature with policy-driven behavior:
 - Team-enabled tracks must use team endpoints, not individual registration endpoints.
 - Approval-required tracks do not immediately grant `REGISTERED`.
 - Waitlist behavior is FIFO for individual promotions.
+- In track-based flows, waitlist promotion is scoped to the same `track_id`.
+- MVP guardrail: do not combine `priority_departments` with multi-track activities.
 - Withdrawal and waitlist leave can be blocked near event start by lockdown policy.
 - Registration window and activity publication rules are always enforced.
 
@@ -153,6 +155,8 @@ For complete request/response contracts, see `docs/api/activities.md` and `docs/
 
 - Architecture: `docs/architecture/activity-registration.md`
 - Design spec: `docs/designs/multitrack_activity_registration.md`
+- Member invite flow: `docs/features/member-invite-link.md`
 - ADR-0007: `docs/decisions/0007-atomic-registration-vending-machine.md`
 - ADR-0011: `docs/decisions/0011-hybrid-activity-registration-architecture.md`
 - ADR-0012: `docs/decisions/0012-registration-consistency-hardening-roadmap.md`
+- Priority finalization: `docs/features/priority-registration-finalization.md`

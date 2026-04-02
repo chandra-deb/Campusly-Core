@@ -23,7 +23,7 @@
 12. [State Management Integration](#state-management-integration)
 13. [Complete Code Examples](#complete-code-examples)
 14. [Testing Checklist](#testing-checklist)
-15. [Common Issues & Solutions](#common-issues--solutions)
+15. [Common Issues & Solutions](#common-issues-solutions)
 
 ---
 
@@ -1473,7 +1473,7 @@ eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLWlkIiwiZXhwIjoxNzAyOTE1MjA
 
 If you encounter issues during migration:
 
-1. **Backend Issues**: Check [JWT_MIGRATION_GUIDE.md](JWT_MIGRATION_GUIDE.md)
+1. **Backend Issues**: Check [JWT_MIGRATION_GUIDE.md](../jwt/JWT_MIGRATION_GUIDE.md)
 2. **API Endpoint Changes**: Refer to backend API documentation
 3. **Token Format**: Use JWT decoder to inspect tokens
 4. **Network Errors**: Check backend server logs

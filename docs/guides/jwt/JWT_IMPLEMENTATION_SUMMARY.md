@@ -11,29 +11,29 @@
 
 ### 1. Core Authentication System
 
-#### ✅ Password Hashing ([app/core/security.py](../app/core/security.py))
+#### ✅ Password Hashing ([app/core/security.py](../../../app/core/security.py))
 - Enabled bcrypt password hashing (replaced placeholders)
 - Secure password verification
 - Work factor automatically managed by passlib
 
-#### ✅ JWT Token Management ([app/core/security.py](../app/core/security.py))
+#### ✅ JWT Token Management ([app/core/security.py](../../../app/core/security.py))
 - `create_access_token()` - 15-minute expiry
 - `create_refresh_token()` - 7-day expiry
 - `verify_token()` - Validates JWT signature, expiration, type
 - `create_tokens_for_user()` - Helper to create both tokens
 
-#### ✅ Authentication Dependency ([app/api/dependencies/auth.py](../app/api/dependencies/auth.py))
+#### ✅ Authentication Dependency ([app/api/dependencies/auth.py](../../../app/api/dependencies/auth.py))
 - Switched from `HTTPBasic` to `HTTPBearer`
 - Updated `get_current_user()` to decode JWT tokens
 - Added user existence and active status verification
 - All downstream dependencies (require_admin, require_student, etc.) automatically work
 
-#### ✅ Auth Service Layer ([app/services/auth_service.py](../app/services/auth_service.py))
+#### ✅ Auth Service Layer ([app/services/auth_service.py](../../../app/services/auth_service.py))
 - `authenticate_and_create_tokens()` - Login flow
 - `refresh_user_tokens()` - Token refresh flow
 - Last login timestamp tracking
 
-#### ✅ API Endpoints ([app/api/endpoints/auth.py](../app/api/endpoints/auth.py))
+#### ✅ API Endpoints ([app/api/endpoints/auth.py](../../../app/api/endpoints/auth.py))
 - `POST /auth/login` - Authenticate and receive tokens
 - `POST /auth/refresh` - Refresh access token
 - `GET /auth/me` - Now uses JWT instead of Basic Auth
@@ -42,7 +42,7 @@
 
 ## 🛠️ Migration Tools
 
-### ✅ Password Migration Script ([scripts/migrate_passwords.py](../scripts/migrate_passwords.py))
+### ✅ Password Migration Script ([scripts/migrate_passwords.py](../../../scripts/migrate_passwords.py))
 **Purpose**: Migrate existing plaintext passwords to bcrypt hashes
 
 **Features**:
@@ -59,7 +59,7 @@ python scripts/migrate_passwords.py
 
 ---
 
-### ✅ JWT Test Suite ([scripts/test_jwt_auth.py](../scripts/test_jwt_auth.py))
+### ✅ JWT Test Suite ([scripts/test_jwt_auth.py](../../../scripts/test_jwt_auth.py))
 **Purpose**: Comprehensive testing of JWT authentication flow
 
 **Tests**:
@@ -79,7 +79,7 @@ python scripts/test_jwt_auth.py
 
 ---
 
-### ✅ JWT Helper Module ([scripts/jwt_helper.py](../scripts/jwt_helper.py))
+### ✅ JWT Helper Module ([scripts/jwt_helper.py](../../../scripts/jwt_helper.py))
 **Purpose**: Reusable JWT authentication for test scripts
 
 **Features**:
@@ -152,15 +152,15 @@ Quick reference for:
 
 The following scripts still use HTTP Basic Auth and need to be updated:
 
-1. **[scripts/register_all_students_api.py](../scripts/register_all_students_api.py)**
+1. **[scripts/register_all_students_api.py](../../../scripts/register_all_students_api.py)**
    - Line 28: `auth = httpx.BasicAuth(email, password)`
    - Update to use JWT tokens
 
-2. **[scripts/create_random_activity.py](../scripts/create_random_activity.py)**
+2. **[scripts/create_random_activity.py](../../../scripts/create_random_activity.py)**
    - Line 18: `auth = httpx.BasicAuth(username, password)`
    - Update to use JWT tokens
 
-3. **[scripts/generate_api_docs.py](../scripts/generate_api_docs.py)**
+3. **[scripts/generate_api_docs.py](../../../scripts/generate_api_docs.py)**
    - Multiple references to "basicAuth"
    - Update security scheme to Bearer tokens
 
@@ -170,7 +170,7 @@ These can be updated using the `jwt_helper.py` module.
 
 ## 🔐 Security Configuration
 
-### Environment Variables ([.env](../.env))
+### Environment Variables ([.env](../../../.env))
 
 ```env
 # JWT Configuration

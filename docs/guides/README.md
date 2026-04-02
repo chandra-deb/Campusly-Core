@@ -10,6 +10,7 @@ Practical guides for development, deployment, testing, authentication, and front
 | [development.md](./development.md) | Day-to-day development workflow and conventions |
 | [deployment.md](./deployment.md) | Entry point to deployment guide category |
 | [testing.md](./testing.md) | Entry point to testing guide category |
+| [technical-representative-reading-guide.md](./technical-representative-reading-guide.md) | Guided reading flow for technical representatives across book, features, architecture, and ADR docs |
 | [CICD_SETUP.md](./CICD_SETUP.md) | CI and CD setup guidance |
 | [DEPLOYMENT_AND_WORKFLOW.md](./DEPLOYMENT_AND_WORKFLOW.md) | Deployment workflow overview |
 
@@ -37,3 +38,11 @@ Practical guides for development, deployment, testing, authentication, and front
 1. [frontend/README.md](./frontend/README.md)
 2. [../api/README.md](../api/README.md)
 3. [jwt/README.md](./jwt/README.md)
+
+### Technical Representative
+
+1. [technical-representative-reading-guide.md](./technical-representative-reading-guide.md)
+2. [../book/src/SUMMARY.md](../book/src/SUMMARY.md)
+3. [../features/README.md](../features/README.md)
+4. [../architecture/README.md](../architecture/README.md)
+5. [../decisions/README.md](../decisions/README.md)

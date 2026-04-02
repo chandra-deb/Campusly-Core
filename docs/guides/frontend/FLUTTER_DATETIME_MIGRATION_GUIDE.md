@@ -17,7 +17,7 @@
 6. [Code Examples](#code-examples)
 7. [Migration Steps](#migration-steps)
 8. [Testing Checklist](#testing-checklist)
-9. [Common Issues & Solutions](#common-issues--solutions)
+9. [Common Issues & Solutions](#common-issues-solutions)
 
 ---
 
@@ -826,7 +826,7 @@ if (now > session.startTime) { ... }
 - [Flutter DateTime Documentation](https://api.flutter.dev/flutter/dart-core/DateTime-class.html)
 - [ISO 8601 Format](https://en.wikipedia.org/wiki/ISO_8601)
 - [UTC Timezone Best Practices](https://en.wikipedia.org/wiki/Coordinated_Universal_Time)
-- [CAMS API Documentation](./api/README.md)
+- [CAMS API Documentation](../../api/README.md)
 
 ---
 
@@ -834,7 +834,7 @@ if (now > session.startTime) { ... }
 
 If you encounter issues during migration:
 
-1. Check this guide's [Common Issues](#common-issues--solutions) section
+1. Check this guide's [Common Issues](#common-issues-solutions) section
 2. Review API error responses for validation details
 3. Contact the backend team with:
    - API endpoint that's failing

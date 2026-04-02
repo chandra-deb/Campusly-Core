@@ -2,11 +2,17 @@
 
 ## Status
 
-Accepted
+Superseded by ADR-0006
 
 ## Date
 
 2025-11-30
+
+## Superseded By
+
+- [ADR-0006: AsyncIOScheduler for Database Operations](./0006-async-scheduler-for-database-ops.md)
+- Superseded scope: scheduler runtime implementation (`BackgroundScheduler` -> `AsyncIOScheduler`)
+- Still valid from this ADR: choosing APScheduler as the scheduling library for CAMS
 
 ## Context
 
@@ -52,6 +58,8 @@ When an activity's registration period ends, all waitlist entries should be auto
 ## Decision
 
 Use **APScheduler** with exact-time scheduling.
+
+Update (2025-12-26): The original `BackgroundScheduler` implementation was replaced by `AsyncIOScheduler` to align with async DB operations. See ADR-0006.
 
 ### Implementation
 

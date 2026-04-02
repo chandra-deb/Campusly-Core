@@ -328,7 +328,7 @@ async def test_register(client, student_with_token, activity):
 ### High-Priority Tests (Review These First)
 
 #### 1. **FIFO Waitlist Promotion**
-**File:** [tests/test_registration/test_withdraw.py](tests/test_registration/test_withdraw.py#L88-L170)
+**File:** [tests/test_registration/test_withdraw.py](../../../tests/test_registration/test_withdraw.py#L88-L170)
 
 **Why critical:** This is complex business logic. If wrong, unfair promotions happen.
 
@@ -339,7 +339,7 @@ async def test_register(client, student_with_token, activity):
 - Redis count updates correctly
 
 #### 2. **Withdrawal Deadline Enforcement**
-**File:** [tests/test_registration/test_withdraw.py](tests/test_registration/test_withdraw.py#L272-L329)
+**File:** [tests/test_registration/test_withdraw.py](../../../tests/test_registration/test_withdraw.py#L272-L329)
 
 **Why critical:** Prevents last-minute dropouts.
 
@@ -349,7 +349,7 @@ async def test_register(client, student_with_token, activity):
 - Error message is clear
 
 #### 3. **Atomic Registration (Capacity Check)**
-**File:** [tests/test_registration/test_register_happy.py](tests/test_registration/test_register_happy.py#L76-L115)
+**File:** [tests/test_registration/test_register_happy.py](../../../tests/test_registration/test_register_happy.py#L76-L115)
 
 **Why critical:** Prevents over-registration.
 
@@ -359,7 +359,7 @@ async def test_register(client, student_with_token, activity):
 - Counter increments atomically
 
 #### 4. **Idempotent Registration**
-**File:** [tests/test_registration/test_register_happy.py](tests/test_registration/test_register_happy.py#L118-L165)
+**File:** [tests/test_registration/test_register_happy.py](../../../tests/test_registration/test_register_happy.py#L118-L165)
 
 **Why critical:** Prevents duplicate registrations if user clicks twice.
 
