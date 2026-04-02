@@ -48,7 +48,8 @@ async def create_new_org(
 @router.get(
     "/students/search",
     response_model=StudentSearchResponse,
-    summary="Search students for admin flows",
+    summary="Search students for admin flows (deprecated)",
+    deprecated=True,
 )
 async def admin_search_students(
     q: Annotated[str, Query(min_length=2, description="Search query (name or student ID)")],
@@ -59,7 +60,7 @@ async def admin_search_students(
     """
     Search students by name or university student ID.
 
-    Shadow route for `/api/students/search` with the same auth behavior.
+    Deprecated shadow route for `/api/students/search` with the same auth behavior.
     """
     return await VolunteerService.search_students(
         session=session,
