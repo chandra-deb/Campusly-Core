@@ -87,11 +87,17 @@ class PresidentInfoResponse(BaseModel):
 
 
 class OrganizationMemberCreateRequest(BaseModel):
-    student_user_id: str = Field(..., description="UUID of the student user to add")
+    student_id: int = Field(
+        ...,
+        ge=1,
+        description="Numeric student table ID to add"
+    )
     role: OrgRole = Field(
         default=OrgRole.MEMBER,
         description="Role to assign (MEMBER or VICE_PRESIDENT)"
     )
+
+    model_config = {"extra": "forbid"}
 
     @field_validator("role")
     @classmethod
