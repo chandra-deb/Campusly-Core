@@ -8,42 +8,31 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 
 ## Architecture Diagram
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Client Layer                              │
-├─────────────────────────────────────────────────────────────────┤
-│   Flutter App     │    Web Frontend    │    OpenAPI Docs        │
-│   (Mobile)        │    (Future)        │    (/docs)             │
-└────────┬──────────┴────────┬───────────┴────────┬───────────────┘
-         │                   │                    │
-         └───────────────────┼────────────────────┘
-                             │ HTTP/REST
-                             ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                        API Layer (FastAPI)                       │
-├─────────────────────────────────────────────────────────────────┤
-│  /api/auth      │  /api/admin     │  /api/president             │
-│  /api/activities│  /api/activities/*/teams │ /api/activities/*/volunteers │
-│  /api/attendance│  /api/sessions/*/volunteers │ /api/students/search, /api/me │
-└────────┬────────┴────────┬────────┴────────┬────────────────────┘
-         │                 │                 │
-         └─────────────────┼─────────────────┘
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     Service Layer                                │
-├─────────────────────────────────────────────────────────────────┤
-│  auth_service   │  email_service  │  admin_service              │
-│  activity_service │ attendance_service │ registration_service  │
-│  team_registration_service │ volunteer_service │ scheduler_service │
-└────────┬────────┴────────┬────────┴────────┬────────────────────┘
-         │                 │                 │
-         └─────────────────┼─────────────────┘
-                           ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     Data Layer                                   │
-├─────────────────────────────────────────────────────────────────┤
-│  SQLModel (Async)  │  Alembic Migrations  │  SQLite/PostgreSQL  │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph Client[Client Layer]
+        c1[Flutter App<br/>Mobile]
+        c2[Web Frontend<br/>Future]
+        c3[OpenAPI Docs<br/>/docs]
+    end
+
+    subgraph API[API Layer FastAPI]
+        a["/api/auth • /api/admin • /api/president<br/>/api/activities • /api/activities/*/teams • /api/activities/*/volunteers<br/>/api/attendance • /api/sessions/*/volunteers • /api/students/search • /api/me"]
+    end
+
+    subgraph Service[Service Layer]
+        s[auth_service • email_service • admin_service<br/>activity_service • attendance_service • registration_service<br/>team_registration_service • volunteer_service • scheduler_service]
+    end
+
+    subgraph Data[Data Layer]
+        d[SQLModel Async • Alembic Migrations • SQLite/PostgreSQL]
+    end
+
+    c1 -->|HTTP REST| a
+    c2 -->|HTTP REST| a
+    c3 -->|HTTP REST| a
+    a --> s
+    s --> d
 ```
 
 ---
@@ -220,21 +209,25 @@ Authentication keeps long-lived identity state in PostgreSQL and short-lived ver
 
 ### Role Hierarchy
 
-```
-ADMIN (university-wide)
-   └── Can manage all organizations
-   └── Can create organizations
-   └── Can assign presidents
+```mermaid
+flowchart TD
+  admin[ADMIN<br/>university-wide]
+  president[PRESIDENT<br/>organization-scoped]
+  student[STUDENT<br/>activity-scoped]
 
-PRESIDENT (organization-scoped)
-   └── Is also a STUDENT (has Student record)
-   └── Can only manage activities for their organization
-   └── Has OrganizationRole linking them to org
+  admin -->|assigns and manages| president
+  president -->|is also| student
 
-STUDENT (activity-scoped)
-   └── Can view published activities
-   └── Can register for activities
-   └── Can scan QR codes for registered activities
+  admin --> a1[Manage all organizations]
+  admin --> a2[Create organizations]
+  admin --> a3[Assign presidents]
+
+  president --> p1[Manage activities for their organization]
+  president --> p2[Linked by OrganizationRole]
+
+  student --> s1[View published activities]
+  student --> s2[Register for activities]
+  student --> s3[Scan QR for registered activities]
 ```
 
 ---
@@ -243,8 +236,11 @@ STUDENT (activity-scoped)
 
 ### Activity Lifecycle
 
-```
-DRAFT → PUBLISHED → (sessions happen) → COMPLETED
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT
+    DRAFT --> PUBLISHED: publish
+    PUBLISHED --> COMPLETED: sessions finished
 ```
 
 1. President creates activity in DRAFT
@@ -256,28 +252,42 @@ DRAFT → PUBLISHED → (sessions happen) → COMPLETED
 
 ### Registration Flow
 
-```
-Student registers → REGISTERED (or WAITLISTED if full)
-                        ↓
-                 Student attends sessions
-                        ↓
-                 System tracks attendance
-                        ↓
-                 System evaluates stamp rules
-                        ↓
-                 Stamp awarded if rules met
+```mermaid
+flowchart TD
+        start["Student calls register endpoint"] --> mode{"Track payload present?"}
+
+        mode -->|No| redisPath["Redis atomic path"]
+        redisPath --> redisDecision{"Capacity result"}
+        redisDecision -->|Spot available| registered["REGISTERED"]
+        redisDecision -->|Queued| waitlisted["WAITLISTED"]
+
+        mode -->|Yes, with track_id| trackPath["Track transactional path"]
+        trackPath --> policy{"Track policy"}
+        policy -->|Approval required| pending["PENDING_APPROVAL"]
+        policy -->|Direct and spot available| registered
+        policy -->|Direct and full| waitlisted
+
+        pending --> moderation{"President or admin review"}
+        moderation -->|Approve| registered
+        moderation -->|Reject| rejected["REJECTED"]
+
+        waitlisted --> promoted["Promoted from waitlist"]
+        promoted --> registered
+
+        registered --> attend["Student attends sessions"]
+        attend --> tracked["System tracks attendance"]
+        tracked --> evaluate["System evaluates stamp rules"]
+        evaluate --> awarded["Stamp awarded if rules are met"]
 ```
 
 ### Attendance Flow
 
-```
-President creates AttendanceWindow with QR token
-                        ↓
-Students scan QR during open window
-                        ↓
-System validates: registered? window open? not duplicate?
-                        ↓
-AttendanceCheck record created
+```mermaid
+flowchart TD
+    create[President creates AttendanceWindow with QR token] --> scan[Students scan QR during open window]
+    scan --> validate{Validation checks pass?}
+    validate -->|registered + window open + not duplicate| record[AttendanceCheck record created]
+    validate -->|any check fails| reject[Reject scan]
 ```
 
 ---
@@ -286,4 +296,7 @@ AttendanceCheck record created
 
 - [Database Design](./database.md) - ERD and schema details
 - [API Design Principles](./api-design.md) - REST conventions
+- [Bootstrap and Router Composition](./bootstrap-and-router-composition.md) - FastAPI lifespan startup and API router assembly
+- [Activity Registration Architecture](./activity-registration.md) - hybrid Redis plus track-transactional flow
 - [Attendance Architecture](./attendance.md) - Attendance data model
+- [Volunteer TOTP Attendance Architecture](./volunteer-totp-attendance.md) - Volunteer rotating token flow, validation pipeline, and scan audit model
