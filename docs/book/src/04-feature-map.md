@@ -41,6 +41,51 @@ feature docs and the architectural decisions that shape behavior.
 
 ## How CAMS solves it (feature and API behavior)
 
+### Current system (implemented features)
+
+Student features:
+
+- Activity registration and withdrawal with FIFO waitlist support
+- Visibility of registered participants with timestamps
+- QR-based attendance marking
+- Personal activity participation history
+
+Organizer features:
+
+- Activity creation and publishing
+- Configurable registration system (including waitlist and priority rules)
+- Priority-based registration (for example, by major or eligibility)
+- Attendance window configuration
+- Attendance statistics and tracking
+- Volunteer-based attendance operations using dynamic rotating QR (TOTP-style)
+
+Recently implemented extensions (now baseline, not proposed):
+
+- Team-based registration
+- Role-based participation (audience, participant, volunteer)
+- Configurable registration schemas per activity
+- Organizer-defined questionnaires during registration
+- Organization member management
+- Organization-level performance tracking
+
+### Innovation and key contributions
+
+#### Intelligent registration system
+
+- Hybrid model combining FIFO fairness and priority-based selection
+
+#### Secure attendance mechanism
+
+- QR-based attendance enhanced with time-sensitive rotating tokens (TOTP-style)
+- Distributed attendance verification via assigned volunteers for scale and anti-cheat control
+
+#### Data intelligence layer
+
+- Participation trend analysis (for example, by major, activity type, and time)
+- Attendance reliability tracking (including no-show detection)
+- Activity popularity metrics
+- Organization performance metrics
+
 | Capability group | User-visible promise | What became easier | What became safer | Current constraint | Owner tags | Core feature docs | Maturity |
 |---|---|---|---|---|---|---|---|
 | Identity and account trust | Sign in and recover access without role confusion | One auth path for students and admins | Email verification and reset protection reduce account abuse | Email channel reliability is still an external dependency | Platform, Student | [Authentication](../../features/authentication.md), [Authentication email flows](../../features/authentication-email-flows.md), [Users and students](../../features/users-students.md) | Complete |
