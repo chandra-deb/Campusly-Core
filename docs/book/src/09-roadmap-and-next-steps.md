@@ -42,6 +42,8 @@ The roadmap is easiest to follow as a state progression, not a task list:
 
 - Registration modes, team flows, and anti-cheat strength increase without fragmenting the student entry flow.
 - Analytics evolve from overview metrics into exportable, decision-grade reporting.
+- Performance and incentive frameworks can be introduced to evaluate organizations, activities, and participants using metrics-based scoring.
+- Incentive mechanisms (awards, recognition, rankings) can reinforce participation quality, not only participation volume.
 
 ## How CAMS solves it (feature and API behavior)
 
@@ -76,6 +78,7 @@ Trade-off summary:
 2. Add student-facing timeline language for pending, promoted, approved, rejected, and finalized states across all registration modes.
 3. Publish reliability SLOs for registration/attendance pathways so operational quality is measurable, not assumed.
 4. Tighten decision hygiene by keeping ADR status and roadmap references synchronized each iteration.
+5. Add a formal Performance and Incentive Framework that evaluates organizations, activities, and participants with metrics-based scoring plus incentive mechanisms (awards, recognition, rankings) to improve engagement and activity quality.
 
 ## Read deeper
 
