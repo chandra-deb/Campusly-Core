@@ -40,6 +40,8 @@ What are the trade-offs?
 | [0008](./0008-use-redis-codes-for-email-verification-and-password-reset.md) | Redis Codes for Email Verification and Password Reset | Accepted | 2026-03-11 |
 | [0009](./0009-dual-model-rbac-architecture.md) | Dual-Model Role-Based Access Control (RBAC) | Accepted | 2026-04-02 |
 | [0010](./0010-admin-analytics-overview-query-strategy.md) | Admin Analytics Overview Query Strategy | Accepted | 2026-04-02 |
+| [0011](./0011-hybrid-activity-registration-architecture.md) | Hybrid Activity Registration Architecture | Accepted | 2026-04-02 |
+| [0012](./0012-registration-consistency-hardening-roadmap.md) | Registration Consistency Hardening Roadmap | Proposed | 2026-04-02 |
 
 ## Adding a New ADR
 
