@@ -3,27 +3,47 @@
 ## Why this chapter matters
 
 Campus activity programs shape student growth, leadership, and scholarship
-opportunities, but many universities still run them with fragmented tools.
-When registration, attendance, and evaluation are split across paper, sheets,
-and chat threads, trust breaks down and improvement becomes guesswork.
+opportunities. Universities regularly organize these activities through many
+student organizations, but operations are often fragmented across manual
+coordination, spreadsheets, chat threads, and isolated systems. This creates
+avoidable friction in registration, attendance tracking, and performance
+evaluation, while weakening trust in outcomes.
 
-This chapter frames CAMS as a product response to that gap: a platform that
-turns activity operations into a reliable, auditable, and improvable system.
+This chapter frames CAMS as the product response: a centralized, scalable
+Activity Management System that streamlines planning and execution, protects
+fair participation, and provides data-driven insights for continuous
+improvement. The goal is not only faster operations, but reliable, auditable
+evidence for students, presidents, and university administrators.
 
-## User goals and pain points
+## Problem statement
 
-- Students want fair access to activities, clear participation records, and confidence that records are not lost.
-- Presidents want to publish and run activities quickly while still enforcing transparent registration and attendance policies.
-- University admins want trusted evidence for scholarship review, organization performance, and policy decisions.
+Current activity management in universities faces several persistent challenges:
 
-Common pain points across roles:
+- Lack of a centralized system for managing activities and participants
+- Inefficient registration processes with no fairness guarantees
+- Manual or unreliable attendance tracking
+- No structured way to evaluate participation and engagement
+- Limited visibility into organizational and activity performance
+- Very inefficient stamp-checking workflows for scholarship evaluation by authorities
+- Students sometimes lose activity cards and, with them, proof of participation
+- No practical mechanism for cross-organization or cross-university learning
+- Weak performance evaluation loops, making it harder for university authorities to identify problems and improve activity design
 
-- No centralized source of truth for activities and participation lifecycle
-- Slow, manual registration handling with weak fairness guarantees
-- Attendance records that are easy to dispute or hard to verify
-- Time-consuming manual stamp checking for scholarship workflows
-- Low visibility into what makes activities or organizations effective
-- No practical path for cross-organization or cross-university benchmarking
+Together, these issues reduce trust, increase administrative overhead, and
+limit continuous improvement in campus activity programs.
+
+## Objectives
+
+The main objectives of this project are:
+
+- To design and implement a centralized activity management platform
+- To ensure fair and configurable registration mechanisms
+- To provide secure and scalable attendance tracking
+- To enable data-driven insights for students, organizations, and authorities
+- To build a foundation for future multi-university collaboration and benchmarking
+
+These objectives convert the problem statement into clear product and
+architecture priorities for CAMS.
 
 ## User journey and key states
 
@@ -63,9 +83,13 @@ Security and reliability are built into behavior, not added later:
 - Flexible registration modes (team-based and role-based)
 - Custom questionnaires per activity
 
-Planned extensions align with the same lifecycle:
+Implemented extensions in the current system include:
 
-- Organization management workflows and internal performance tracking
+- Organization management workflows with president-scoped member operations
+- Internal performance tracking signals from attendance and volunteer analytics
+
+Longer-term optional scope includes:
+
 - Optional learning materials and light assessment support
 
 ## Design trade-offs and key decisions
