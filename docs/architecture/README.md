@@ -1,15 +1,20 @@
 # Architecture Documentation
 
-Technical architecture and design documentation for CAMS.
+Technical architecture and system design references for CAMS.
 
-## Contents
+## Core Architecture Docs
 
-- [System Overview](./overview.md) - High-level system architecture
-- [Database Design](./database.md) - ERD, table schemas, relationships
-- [API Design Principles](./api-design.md) - API conventions and patterns
-- [Attendance System](./attendance.md) - Attendance data model and flows
-- [Activity Registration System](./activity-registration.md) - Hybrid registration architecture (Redis atomic + transactional DB)
+| File | Purpose |
+|------|---------|
+| [overview.md](./overview.md) | High-level system architecture and layering |
+| [database.md](./database.md) | Data model, constraints, indexes, and enum references |
+| [api-design.md](./api-design.md) | API conventions, patterns, and request/response design rules |
+| [attendance.md](./attendance.md) | Attendance architecture, validation flow, and state model |
+| [activity-registration.md](./activity-registration.md) | Hybrid registration architecture (Redis atomic + transactional DB) |
+| [IMPLEMENTATION_REFERENCE_EN.md](./IMPLEMENTATION_REFERENCE_EN.md) | English implementation reference notes |
 
 ## Diagrams
 
-- [ERD Diagram](./diagrams/erd.md) - Entity Relationship Diagram
+| File | Purpose |
+|------|---------|
+| [diagrams/erd.md](./diagrams/erd.md) | Central ERD diagram index |

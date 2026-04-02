@@ -1,59 +1,41 @@
 # CAMS Documentation
 
-**Campus Activity Management System** - Technical Documentation
+Central documentation hub for the Campus Activity Management System (CAMS).
 
-Welcome to the CAMS documentation! To help you find exactly what you need as quickly as possible, please select the path that best matches your role below.
+## Start Here
 
----
+### Product and Architecture
+- [System Architecture Overview](./architecture/overview.md)
+- [Database Design](./architecture/database.md)
+- [Architecture Decision Records](./decisions/README.md)
 
-## 🧭 Start Here (Role-Based Navigation)
+### API Consumers (Web and Mobile)
+- [API Documentation Index](./api/README.md)
+- [OpenAPI Specification](./api/openapi.yaml)
+- [Frontend Integration Guides](./guides/frontend/README.md)
 
-### 📊 For Technical Representatives & Product Managers
-*Get a high-level understanding of the system, business logic, and database flow.*
-- **[System Architecture Overview](./architecture/overview.md)** - How the backend operates at a high level.
-- **[Database Design & ERD](./architecture/database.md)** - Core entities and relationships.
-- **[Feature Deep Dives](./features/)** - Detailed explanations of business logic (e.g., [Attendance & Anti-Cheat](./features/attendance.md), [Authentication](./features/authentication.md)).
+### Backend Contributors
+- [API Design Principles](./architecture/api-design.md)
+- [Feature Documentation](./features/README.md)
+- [Developer Guides](./guides/README.md)
 
-### 📱 For Frontend Developers
-*Everything related to integrating client applications (mobile, web, etc.) with the CAMS backend.*
-- **[API Reference](./api/README.md)** - Endpoints, expected payloads, and Swagger/OpenAPI details.
-- **[Frontend Integration Guides](./guides/frontend/)** - Generic state management, datetime handling rules, and API integration guides.
-- **[Authentication API](./api/auth.md)** - How to log in and handle JWTs.
+## Documentation Map
 
-### ⚙️ For Backend (FastAPI) Developers
-*Guidelines, deployment, and structural rules for maintaining the Python backend.*
-- **[API Design Principles](./architecture/api-design.md)** - Rules for creating endpoints and returning responses.
-- **[Architecture Decision Records (ADR)](./decisions/)** - Why we chose certain patterns (e.g., async SQLModel, Background Jobs).
-- **[Admin CLI & Tools](./guides/admin-cli/)** - Using the terminal tools for database reset and admin creation.
-- **[Deployment Guides](./guides/deployment/)** - Instructions for DEV, Staging, and Production environments.
+| Folder | Purpose | Start Here |
+|--------|---------|------------|
+| [api](./api/) | API contracts, endpoint references, and integration notes | [api/README.md](./api/README.md) |
+| [architecture](./architecture/) | System architecture, data modeling, and technical design patterns | [architecture/README.md](./architecture/README.md) |
+| [changelog](./changelog/) | Version history and release notes | [changelog/README.md](./changelog/README.md) |
+| [decisions](./decisions/) | ADRs that record key architecture decisions and trade-offs | [decisions/README.md](./decisions/README.md) |
+| [designs](./designs/) | Deep-dive design documents and RFC-style specs | [designs/README.md](./designs/README.md) |
+| [features](./features/) | Feature-level behavior, business rules, and implementation notes | [features/README.md](./features/README.md) |
+| [guides](./guides/) | Setup, development, deployment, testing, frontend, and JWT guides | [guides/README.md](./guides/README.md) |
+| [optimization](./optimization/) | Performance and scalability ideas, experiments, and plans | [optimization/README.md](./optimization/README.md) |
+| [reviews](./reviews/) | Technical reviews and audit-style reports | [reviews/README.md](./reviews/README.md) |
+| [roadmap](./roadmap/) | MVP scope, future roadmap, and planning artifacts | [roadmap/README.md](./roadmap/README.md) |
 
----
+## Documentation Conventions
 
-## 📁 Full Documentation Structure
-
-If you're looking for something specific, browse the directory map:
-
-| Folder | What's Inside |
-|--------|-------------|
-| [`architecture/`](./architecture/) | High-level system design, database schemas, and API conventions. |
-| [`api/`](./api/) | Technical endpoint documentation grouped by domain. |
-| [`features/`](./features/) | Explanations of business logic and user flows (e.g., QR attendance, waitlists). |
-| [`designs/`](./designs/) | Technical Specifications & RFCs (deep-dives into complex, cross-stack features). |
-| [`guides/`](./guides/) | How-to guides grouped by category (`frontend/`, `admin-cli/`, `deployment/`, `testing/`, `jwt/`). |
-| [`decisions/`](./decisions/) | Architecture Decision Records (ADRs) explaining *why* technical choices were made. |
-| [`roadmap/`](./roadmap/) | Feature backlogs, scope fixes, and future plans. |
-| [`changelog/`](./changelog/) | Version history and release notes. |
-
----
-
-## 🛠️ Core Tech Stack
-
-| Component | Technology |
-|-----------|------------|
-| **Backend** | FastAPI (Python 3.11+) |
-| **Database** | PostgreSQL + SQLModel (async) |
-| **Auth** | JWT + Redis (for verification codes) |
-| **Migrations** | Alembic |
-| **Background Jobs**| Async APScheduler |
-
-*Note: Some documents in the indexes may be marked as `[PLANNED]` if they are scheduled to be written in an upcoming phase.*
+- Source of truth for current API behavior: OpenAPI and domain API docs in [api](./api/).
+- Design rationale: ADRs in [decisions](./decisions/) and design specs in [designs](./designs/).
+- Historical proposals and migration notes are kept, but they should not override canonical docs.

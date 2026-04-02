@@ -1,29 +1,39 @@
 # Guides
 
-Developer guides for working with the CAMS project.
+Practical guides for development, deployment, testing, authentication, and frontend integration.
 
-## Contents
+## Primary Guides
 
-| Guide | Description | Status |
-|-------|-------------|--------|
-| [Setup](./setup.md) | Project setup and installation | ✅ Complete |
-| [Development](./development.md) | Development workflow and practices | ✅ Complete |
-| [JWT Developer Guide](./jwt/developer-guide.md) | How to use Auth Dependencies to protect endpoints | ✅ Complete |
-| [Testing](./testing.md) | Testing guide | 📝 Planned |
-| [Deployment](./deployment.md) | Deployment instructions | 📝 Planned |
+| File | Purpose |
+|------|---------|
+| [setup.md](./setup.md) | Project setup and local environment bootstrapping |
+| [development.md](./development.md) | Day-to-day development workflow and conventions |
+| [deployment.md](./deployment.md) | Entry point to deployment guide category |
+| [testing.md](./testing.md) | Entry point to testing guide category |
+| [CICD_SETUP.md](./CICD_SETUP.md) | CI and CD setup guidance |
+| [DEPLOYMENT_AND_WORKFLOW.md](./DEPLOYMENT_AND_WORKFLOW.md) | Deployment workflow overview |
 
-## Quick Links
+## Category Indexes
 
-### Getting Started
+| Category | Index | Scope |
+|----------|-------|-------|
+| Admin CLI | [admin-cli/README.md](./admin-cli/README.md) | Operational CLI usage, architecture, and runbooks |
+| Deployment | [deployment/README.md](./deployment/README.md) | Dev and production deployment playbooks |
+| Frontend | [frontend/README.md](./frontend/README.md) | Flutter integration and migration guides |
+| JWT | [jwt/README.md](./jwt/README.md) | JWT migration and RBAC auth implementation notes |
+| Testing | [testing/README.md](./testing/README.md) | Test strategy and review guidance |
 
-1. Follow the [Setup Guide](./setup.md) to install dependencies
-2. Read the [Development Workflow](./development.md) for day-to-day practices
+## Suggested Reading Paths
 
-### Common Tasks
+### New Backend Contributor
 
-| Task | Guide Section |
-|------|---------------|
-| Start dev server | [Setup: Quick Start](./setup.md#quick-start) |
-| Run tests | [Development: Testing](./development.md#testing) |
-| Add new feature | [Development: Adding a New Feature](./development.md#adding-a-new-feature) |
-| Create migration | [Development: Database Operations](./development.md#database-operations) |
+1. [setup.md](./setup.md)
+2. [development.md](./development.md)
+3. [jwt/developer-guide.md](./jwt/developer-guide.md)
+4. [testing/README.md](./testing/README.md)
+
+### Mobile Integration Contributor
+
+1. [frontend/README.md](./frontend/README.md)
+2. [../api/README.md](../api/README.md)
+3. [jwt/README.md](./jwt/README.md)

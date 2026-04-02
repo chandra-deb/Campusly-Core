@@ -22,8 +22,9 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 ┌─────────────────────────────────────────────────────────────────┐
 │                        API Layer (FastAPI)                       │
 ├─────────────────────────────────────────────────────────────────┤
-│  /api/auth      │  /api/admin     │  /api/activities            │
-│  /api/attendance│  /api/me        │                             │
+│  /api/auth      │  /api/admin     │  /api/president             │
+│  /api/activities│  /api/activities/*/teams │ /api/activities/*/volunteers │
+│  /api/attendance│  /api/sessions/*/volunteers │ /api/students/search, /api/me │
 └────────┬────────┴────────┬────────┴────────┬────────────────────┘
          │                 │                 │
          └─────────────────┼─────────────────┘
@@ -33,7 +34,7 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 ├─────────────────────────────────────────────────────────────────┤
 │  auth_service   │  email_service  │  admin_service              │
 │  activity_service │ attendance_service │ registration_service  │
-│  scheduler_service                                           │
+│  team_registration_service │ volunteer_service │ scheduler_service │
 └────────┬────────┴────────┬────────┴────────┬────────────────────┘
          │                 │                 │
          └─────────────────┼─────────────────┘
@@ -73,12 +74,16 @@ app/
 │   ├── dependencies/       # FastAPI dependency injection
 │   │   ├── auth.py         # Authentication dependencies
 │   │   ├── activities.py   # Activity permission verification
-│   │   └── attendance.py   # Attendance permission verification
+│   │   ├── attendance.py   # Attendance permission verification
+│   │   └── volunteer.py    # Volunteer assignment/shift verification
 │   ├── endpoints/          # Route handlers (thin)
 │   │   ├── auth.py         # /api/auth routes
 │   │   ├── admin.py        # /api/admin routes
+│   │   ├── president.py    # /api/president routes
 │   │   ├── activities.py   # /api/activities routes
+│   │   ├── team_registration.py # /api/activities/{id}/teams routes
 │   │   ├── attendance.py   # /api/attendance routes
+│   │   ├── volunteer.py    # /api/sessions/{id}/volunteers and volunteer shift routes
 │   │   └── student.py      # /api/me routes
 │   └── exception_handlers.py
 │
@@ -118,7 +123,9 @@ app/
 │   ├── admin_service.py
 │   ├── activity_service.py
 │   ├── attendance_service.py
+│   ├── team_registration_service.py
 │   ├── registration_service.py
+│   ├── volunteer_service.py
 │   └── scheduler_service.py
 │
 ├── exceptions.py           # Custom exception classes

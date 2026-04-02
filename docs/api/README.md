@@ -12,9 +12,12 @@
 | [FLUTTER_INTEGRATION.md](./FLUTTER_INTEGRATION.md) | Flutter/Dart integration guide | Mobile developers |
 | [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic (Legacy) | Mobile/Backend developers |
 | [registration.md](./registration.md) | Registration API (High Concurrency) | Mobile/Backend developers |
+| [team-registration.md](./team-registration.md) | Team registration flow for team-enabled tracks | Mobile/Backend developers |
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
+| [volunteer.md](./volunteer.md) | Volunteer assignment, shift, and scan polling endpoints | Backend/Mobile developers |
 | [users.md](./users.md) | Current student profile and `/me` isolation | Backend/Mobile developers |
 | [organizations.md](./organizations.md) | Organization creation and RBAC assignment | Backend/Mobile developers |
+| [president-members.md](./president-members.md) | President-scoped organization member management | Backend/Mobile developers |
 | [admin.md](./admin.md) | Admin analytics, dashboard KPIs, and management endpoints | Backend/Mobile developers |
 
 ## 🔗 Base URL
@@ -90,85 +93,110 @@ See [auth.md](./auth.md) for the full authentication API.
 - `POST /activities/{id}/register` - Register for activity
 - `POST /activities/{id}/withdraw` - Withdraw from activity
 
+### Team Registration (`/activities/{activity_id}/teams`)
+- `POST /activities/{id}/teams` - Create a team
+- `POST /activities/{id}/teams/join` - Join by team token
+- `PATCH /activities/{id}/teams/{team_id}/leader-answers` - Update leader answers
+- `PATCH /activities/{id}/teams/{team_id}/members/me/answers` - Update member answers
+- `POST /activities/{id}/teams/{team_id}/submit` - Submit team registration
+- `GET /activities/{id}/teams/{team_id}/me` - View my team details
+- `GET /activities/{id}/teams` - List teams (President/Admin)
+- `GET /activities/{id}/teams/pending` - List pending teams (President/Admin)
+- `POST /activities/{id}/teams/{team_id}/approve` - Approve team (President/Admin)
+- `POST /activities/{id}/teams/{team_id}/reject` - Reject team (President/Admin)
+
 ### Attendance (`/attendance`)
 - `POST /attendance/sessions/{id}/windows` - Create QR window
 - `GET /attendance/sessions/{id}/windows` - List windows
 - `POST /attendance/scan` - Scan QR code
-- `PATCH /attendance/windows/{id}/deactivate` - Deactivate window
+- `POST /attendance/windows/{id}/deactivate` - Deactivate window
 
-### Student (`/me`)
-- `GET /me/registrations` - Get my registrations
-- `GET /me/volunteer-window` - Get my current volunteer scanning window
-- `GET /me/participation-history` - Get my overall participation history
+### Volunteers (`/sessions`, `/students`, `/activities`)
+- `GET /students/search` - Search students for volunteer assignment
+- `POST /sessions/{id}/volunteers` - Assign volunteers (President/Admin)
+- `GET /sessions/{id}/volunteers` - List session volunteers (President/Admin)
+- `DELETE /sessions/{id}/volunteers/{student_id}` - Remove volunteer (President/Admin)
+- `GET /sessions/{id}/volunteers/stats` - Session volunteer stats (President/Admin)
+- `GET /activities/{id}/volunteers/summary` - Activity volunteer summary (President/Admin)
+- `GET /sessions/{id}/volunteer/start` - Start volunteer shift
+- `POST /sessions/{id}/volunteer/end` - End volunteer shift
+- `GET /sessions/{id}/volunteer/scans` - Poll volunteer scans
+- `GET /sessions/{id}/volunteer/status` - Get shift status
+# CAMS API Documentation
 
-## 📊 Response Format
+This folder contains API contracts, integration guides, and historical proposal notes.
 
-### Success Response
-```json
-{
-  "id": 1,
-  "title": "Winter Bootcamp",
-  "status": "PUBLISHED"
-}
-```
+## Read Order
 
-### Error Response
-```json
-{
-  "detail": "Activity not found"
-}
-```
+1. [openapi.yaml](./openapi.yaml) for machine-readable contract and endpoint inventory.
+2. Domain docs in this folder (auth, users, organizations, admin, registration, attendance).
+3. [API_QUICK_REFERENCE.md](./API_QUICK_REFERENCE.md) for a compact endpoint view.
+4. Client-specific guides and proposal notes for migration context.
 
-## ⚠️ Common Error Codes
+## Canonical API References
+
+| File | Scope | Notes |
+|------|-------|-------|
+| [openapi.yaml](./openapi.yaml) | Full API schema | Primary source for code generation and endpoint signatures |
+| [API_QUICK_REFERENCE.md](./API_QUICK_REFERENCE.md) | Compact endpoint list | Human-friendly summary; validate with OpenAPI for latest contract |
+| [auth.md](./auth.md) | Authentication and token lifecycle | JWT, verification, password reset |
+| [users.md](./users.md) | Student self-service endpoints | All /me endpoints |
+| [organizations.md](./organizations.md) | Organization and presidency management | Admin and organization management flows |
+| [admin.md](./admin.md) | Admin analytics and management | Dashboard and governance endpoints |
+| [registration.md](./registration.md) | Registration and waitlist behavior | Hybrid registration architecture overview |
+| [attendance.md](./attendance.md) | Attendance and QR workflows | Window lifecycle and marking endpoints |
+
+## Integration and Client Guides
+
+| File | Audience | Purpose |
+|------|----------|---------|
+| [FLUTTER_INTEGRATION.md](./FLUTTER_INTEGRATION.md) | Flutter | General integration patterns |
+| [activities_api_flutter.md](./activities_api_flutter.md) | Flutter | Activity endpoints and role-specific usage |
+| [attendance_api_flutter.md](./attendance_api_flutter.md) | Flutter | Attendance and volunteer attendance integration |
+| [auth_api_flutter.md](./auth_api_flutter.md) | Flutter | Authentication integration history and migration notes |
+| [FLUTTER_REGISTRATION_OPTIMIZATION.md](./FLUTTER_REGISTRATION_OPTIMIZATION.md) | Flutter | Registration performance-oriented integration guidance |
+| [SESSION_MANAGEMENT_API.md](./SESSION_MANAGEMENT_API.md) | Web and mobile | Session CRUD details |
+
+## Proposals and Historical Notes
+
+| File | Type | Notes |
+|------|------|-------|
+| [waitlist_and_registration.md](./waitlist_and_registration.md) | Legacy doc | Historical registration reference |
+| [registration-status-fix-proposal.md](./registration-status-fix-proposal.md) | Proposal | Frontend-oriented status logic proposal |
+| [registration-status-backend-counter-proposal.md](./registration-status-backend-counter-proposal.md) | Counter-proposal | Backend response and alternative contract |
+| [volunteer_home_window_api.md](./volunteer_home_window_api.md) | Feature note | Volunteer quick-action API behavior |
+
+## Base URL
+
+- Development: http://localhost:8000/api
+- Production: https://api.cams.university.edu/api
+
+## Authentication Model
+
+- Scheme: JWT Bearer
+- Access token lifetime: 15 minutes
+- Refresh token lifetime: 7 days
+- Token type: bearer
+
+## Common HTTP Errors
 
 | Code | Meaning |
 |------|---------|
-| 400 | Validation error (bad request data) |
-| 401 | Authentication required |
+| 400 | Validation or state error |
+| 401 | Missing or invalid authentication |
 | 403 | Permission denied |
 | 404 | Resource not found |
-| 409 | Conflict (duplicate resource) |
-| 422 | Unprocessable entity |
-
-## 🔄 Regenerating Documentation
-
-Run the generator script to update API docs from code:
-
-```bash
-python scripts/generate_api_docs.py
-```
-
-This will update:
-- `docs/api/openapi.yaml`
-- `docs/api/API_QUICK_REFERENCE.md`
-
-## 📅 Date/Time Format
-
-All datetime fields use ISO 8601 format:
-- Datetime: `YYYY-MM-DDTHH:mm:ss` (e.g., `2025-01-20T09:00:00`)
-- Date: `YYYY-MM-DD` (e.g., `2025-01-20`)
-- Timezone: UTC
-
-## 📄 Pagination
-
-Use query parameters for pagination:
-- `skip`: Number of records to skip (default: 0)
-- `limit`: Max records to return (default: 20, max: 100)
-
-```
-GET /api/activities/?skip=0&limit=20&status=PUBLISHED
-```
-
-
-## HTTP Status Codes
-
-| Code | Meaning |
-|------|---------|
-| 200 | Success |
-| 201 | Created |
-| 400 | Validation Error |
-| 401 | Unauthorized |
-| 403 | Forbidden |
-| 404 | Not Found |
 | 409 | Conflict |
-| 500 | Server Error |
+| 422 | Request payload validation failure |
+
+## Update Process
+
+Run the generator script after endpoint changes:
+
+- python scripts/generate_api_docs.py
+
+Generated artifacts:
+
+- docs/api/openapi.yaml
+- docs/api/API_QUICK_REFERENCE.md
+| 400 | Validation Error |

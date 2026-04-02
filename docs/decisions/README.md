@@ -30,7 +30,6 @@ What are the trade-offs?
 
 | ADR | Title | Status | Date |
 |-----|-------|--------|------|
-| [0001](./0001-sync-registration-with-postgres-locking.md) | Sync Registration with PostgreSQL Locking | Accepted | - |
 | [0002](./0002-apscheduler-for-background-jobs.md) | APScheduler for Background Jobs | Accepted | 2025-11-30 |
 | [0003](./0003-mvp-attendance-anti-cheat-strategy.md) | MVP Attendance Anti-Cheat Strategy | Accepted | 2025-12-01 |
 | [0004](./0004-student-registration-status-calculation.md) | Student Registration Status Calculation | Accepted | 2025-12-10 |
@@ -42,6 +41,8 @@ What are the trade-offs?
 | [0010](./0010-admin-analytics-overview-query-strategy.md) | Admin Analytics Overview Query Strategy | Accepted | 2026-04-02 |
 | [0011](./0011-hybrid-activity-registration-architecture.md) | Hybrid Activity Registration Architecture | Accepted | 2026-04-02 |
 | [0012](./0012-registration-consistency-hardening-roadmap.md) | Registration Consistency Hardening Roadmap | Proposed | 2026-04-02 |
+
+Note: ADR numbering starts at 0002 in this repository snapshot.
 
 ## Adding a New ADR
 
