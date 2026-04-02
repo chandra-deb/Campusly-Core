@@ -4,6 +4,8 @@
 
 CAMS uses a relational database with 13 core tables. The schema supports user management, organization hierarchy, activity lifecycle, attendance tracking, and stamp/certificate issuance.
 
+> **Decision Record:** See [ADR-0009: Dual-Model Role-Based Access Control](../decisions/0009-dual-model-rbac-architecture.md) for details on why `User` and `OrganizationRole` are decoupled.
+
 ---
 
 ## Entity Relationship Diagram
@@ -324,7 +326,7 @@ Students register for activities; one registration per student per activity.
 
 ### OrganizationRoleType
 - `PRESIDENT` - Organization leader
-- `MEMBER` - Regular member (future)
+- `MEMBER` - Regular member
 
 ### StampRuleType
 - `SESSION_RANGE` - Attend X of Y sessions

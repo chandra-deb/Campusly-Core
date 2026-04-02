@@ -13,6 +13,9 @@
 | [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic (Legacy) | Mobile/Backend developers |
 | [registration.md](./registration.md) | Registration API (High Concurrency) | Mobile/Backend developers |
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
+| [users.md](./users.md) | Current student profile and `/me` isolation | Backend/Mobile developers |
+| [organizations.md](./organizations.md) | Organization creation and RBAC assignment | Backend/Mobile developers |
+| [admin.md](./admin.md) | Admin analytics, dashboard KPIs, and management endpoints | Backend/Mobile developers |
 
 ## 🔗 Base URL
 
@@ -71,6 +74,7 @@ See [auth.md](./auth.md) for the full authentication API.
 - `POST /auth/reset-password` - Reset password with code
 
 ### Admin (`/admin`)
+- `GET /admin/stats/overview` - Get platform KPI overview (Analytics)
 - `GET /admin/organizations` - List all organizations
 - `POST /admin/organizations` - Create organization
 - `POST /admin/organizations/{id}/president` - Assign president
@@ -94,6 +98,8 @@ See [auth.md](./auth.md) for the full authentication API.
 
 ### Student (`/me`)
 - `GET /me/registrations` - Get my registrations
+- `GET /me/volunteer-window` - Get my current volunteer scanning window
+- `GET /me/participation-history` - Get my overall participation history
 
 ## 📊 Response Format
 
