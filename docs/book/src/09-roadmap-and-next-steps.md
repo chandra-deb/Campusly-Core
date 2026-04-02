@@ -25,6 +25,7 @@ The roadmap is easiest to follow as a state progression, not a task list:
 1. Stabilize trust boundaries.
 2. Complete recognition outcomes.
 3. Scale policy richness and institutional reporting.
+4. Build a multi-university activity network.
 
 ### 1) Stabilize trust boundaries (near-term)
 
@@ -45,6 +46,16 @@ The roadmap is easiest to follow as a state progression, not a task list:
 - Performance and incentive frameworks can be introduced to evaluate organizations, activities, and participants using metrics-based scoring.
 - Incentive mechanisms (awards, recognition, rankings) can reinforce participation quality, not only participation volume.
 
+### 4) Multi-university activity network (long-term vision)
+
+- Universities can share successful activity ideas and operational playbooks.
+- Institutions can gain visibility into high-performing events and organizations.
+- Cross-university benchmarking can be introduced to compare outcomes and identify improvement opportunities.
+- Collaboration pathways can expand student engagement innovation beyond a single campus.
+
+This shifts isolated systems toward a connected ecosystem for student
+engagement and institutional learning.
+
 ## How CAMS solves it (feature and API behavior)
 
 Roadmap delivery is organized in user-impact horizons.
@@ -54,6 +65,7 @@ Roadmap delivery is organized in user-impact horizons.
 | Near-term hardening | Registration consistency boundaries are tightened and participation history is prioritized as an MVP-visible improvement. | Students see fewer ambiguous transitions; presidents and admins spend less time reconciling mismatches. |
 | Recognition completion | Stamps and certificates move from planned scope to explicit lifecycle behavior. | Students can understand completion outcomes; presidents can issue with less ambiguity. |
 | Post-MVP expansion | Approval modes, rotating attendance protections, and richer analytics/reporting are added in controlled phases. | User control increases without sacrificing fairness and auditability. |
+| Long-term ecosystem network | Cross-university sharing and benchmarking capabilities connect institutions beyond local activity operations. | Leaders get comparative insight and collaboration opportunities that improve engagement quality over time. |
 
 Behavior contract rule for this roadmap: feature docs define "what users should expect," architecture docs define "how it works," and ADRs define "why we chose this path."
 
@@ -79,6 +91,7 @@ Trade-off summary:
 3. Publish reliability SLOs for registration/attendance pathways so operational quality is measurable, not assumed.
 4. Tighten decision hygiene by keeping ADR status and roadmap references synchronized each iteration.
 5. Add a formal Performance and Incentive Framework that evaluates organizations, activities, and participants with metrics-based scoring plus incentive mechanisms (awards, recognition, rankings) to improve engagement and activity quality.
+6. Define a Multi-University Activity Network model for shared activity catalogs, benchmarking contracts, and collaboration governance between institutions.
 
 ## Read deeper
 
