@@ -46,14 +46,20 @@ docs/
 │   ├── registration.md          # Registration flow
 │   ├── stamps-certificates.md   # Stamps & certificates
 │   └── analytics.md             # Admin analytics
+├── designs/                     # Technical specifications, RFCs, and major system design plans
+│   └── VOLUNTEER_VERIFICATION_MODE.md
 ├── decisions/
 │   ├── README.md                # ADR index
 │   └── NNNN-title.md            # Architecture Decision Records (ADR)
 ├── guides/
-│   ├── setup.md                 # Project setup guide
-│   ├── development.md           # Development workflow
-│   ├── testing.md               # Testing guide
-│   └── deployment.md            # Deployment instructions
+│   ├── frontend/                # Generic client integration rules, state, and API handling
+│   ├── admin-cli/               # Admin terminal tools and CLI guides
+│   ├── deployment/              # Deployment instructions & workflows
+│   ├── testing/                 # Testing conventions and review guides
+│   └── jwt/                     # JWT implementation references
+├── roadmap/
+│   ├── FEATURE_IDEAS_BACKLOG.md # Backlog and future features
+│   └── MVP_FIXES_AND_SCOPE.md   # Current MVP scope
 └── changelog/
     └── CHANGELOG.md             # Version history & changes
 ```
@@ -65,8 +71,10 @@ docs/
 | `architecture/` | System design, database schema, API conventions |
 | `api/` | Endpoint documentation (one file per domain) |
 | `features/` | Feature explanations with user flows & business logic |
+| `designs/` | Deep-dive Technical Specifications, RFCs, and major architectural designs |
 | `decisions/` | Architecture Decision Records (ADRs) |
-| `guides/` | How-to guides for developers |
+| `guides/` | How-to guides grouped by category (frontend, admin-cli, testing, deployment, etc.) |
+| `roadmap/` | Backlogs, MVP scope fixes, and future development plans |
 | `changelog/` | Version history and release notes |
 
 ## File Naming Rules
@@ -134,6 +142,57 @@ json
 **Errors:**
 - `400` — Validation error
 - `404` — Resource not found
+```
+
+## For Technical Specifications (RFCs / Designs)
+```markdown
+# 🚀 [Feature Name] - Design Document
+
+> **Status:** Draft | Review | Design Locked ✅  
+> **Date:** [Date]  
+> **Author:** [Author/Team]  
+> **Priority:** [High/Medium/MVP/Post-MVP]
+
+---
+
+## 📋 Executive Summary
+Briefly explain what this feature is, why it's needed, and the core innovation or mechanism.
+
+## 🎯 Use Cases
+| Scenario | Why this matters? |
+|----------|-------------------|
+| [Case 1] | [Reason] |
+
+## ✅ Locked Design Decisions
+| Decision | Choice | Rationale |
+|----------|--------|-----------|
+| [Question]| [Answer]| [Why] |
+
+## 🏗️ Architecture Overview
+*Include system flow diagrams (Mermaid or ASCII text).*
+
+## 📊 Data Model
+*New tables, modified tables, column additions, and indexing strategies.*
+
+## ⚙️ Core Logic / Token Management (If applicable)
+*Algorithm logic, token generation schemas, or background job pseudo-code.*
+
+## 🛤️ API Endpoints
+*Example request/response payloads for crucial endpoints.*
+
+## 📱 Frontend UI Specifications
+*Brief layout requirements or ASCII mockups.*
+
+## 🔒 Security Considerations
+*Rate limiting, fraud prevention, key management.*
+
+## 🚦 Implementation Phases
+- [ ] Phase 1: Core DB and API
+- [ ] Phase 2: Client integrations
+- [ ] Phase 3: Polish and Analytics
+
+## 🔗 Dependencies & Notes
+*Existing integrations, required new libraries, backward compatibility rules.*
 ```
 
 ## For Architecture Decision Records (ADR)

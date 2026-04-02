@@ -1,82 +1,49 @@
-# Authentication
+# Authentication & Security Features
 
 ## Summary
-CAMS uses JWT-based authentication with role-aware profile loading.
-
-The authentication feature includes:
-- student registration
-- admin registration
-- login with access and refresh tokens
-- bearer-token authentication for protected APIs
-- email verification with 6-digit codes
-- password reset with 6-digit codes
+The CAMS system implements a highly secure, stateless JWT-based authentication system paired with an ephemeral Redis-backed email verification suite. It supports full Role-Based Access Control (RBAC) to differentiate between Admins, Organization Presidents, and standard Students.
 
 ## Problem
-The system needs to:
-- authenticate users securely
-- distinguish admins and students
-- support mobile clients cleanly
-- prevent unverified student accounts from logging in
-- allow users to recover access safely
+University systems require strict isolation between administrator panels and student portals. Furthermore, students can hold elevated permissions (e.g., Organization President) that grant them administrative rights *only within their organization*. Finally, fake registrations must be mitigated via university email verification.
 
 ## Solution
-The backend uses:
-- bcrypt password hashing
-- JWT access tokens for protected requests
-- JWT refresh tokens for session renewal
-- Redis-backed email verification codes
-- Redis-backed password reset codes
-- FastAPI dependencies for auth and role checks
+We utilize a multi-tiered architecture:
+1. **Base User Layer:** Handles pure authentication (Email/Password matching, Verification).
+2. **Profile Layer (Students):** Appends institutional data (Student ID, Department).
+3. **Contextual Role Layer (OrganizationRoles):** Grants granular operational access over specific organizations.
 
-## User Flow
+## User Flows
 
-### Login Flow
-1. User submits email and password
-2. Backend validates credentials
-3. Backend checks `is_active`
-4. Backend checks `email_verified` for student accounts
-5. Backend returns access and refresh tokens
-6. Client sends `Authorization: Bearer <access_token>` for protected endpoints
+### 1. Student Registration Flow
+1. User provides Name, Email, Password, and Student metadata.
+2. System hashes password using Bcrypt and saves an unverified `users` record.
+3. System generates a 6-digit code, stores it in Redis, and dispatches an email.
+4. User inputs the 6-digit code at `/auth/verify-email`.
+5. System toggles `email_verified = True`, unlocking login capabilities.
+*(Note: If a user abandons registration before verifying, attempting to register again will trigger a clean wipe of the dead account, allowing them to restart.)*
 
-### Refresh Flow
-1. Client sends refresh token
-2. Backend validates token
-3. Backend loads user
-4. Backend returns a new access token
+### 2. Standard Login Flow
+1. User provides Email and Password.
+2. System issues a short-lived **Access Token** and a long-lived **Refresh Token**.
+3. When the Access Token expires, the client silently queries `/auth/refresh` using the Refresh Token to continually extend the session without bothering the user.
 
-### Verification and Recovery Flows
-See [Authentication Email Flows](./authentication-email-flows.md) for the detailed email verification and password reset behavior.
+### 3. Password Reset Flow
+1. User requests a reset at `/auth/forgot-password`. (System gives generic success message to prevent email scraping).
+2. Code is sent to email and stored in Redis with a protective "hash fragment".
+3. User submits code + new password to `/auth/reset-password`.
+
+### 4. Application Routing (The `/auth/me` multiplexer)
+The frontend relies heavily on `/auth/me` to determine what UI to show upon application boot.
+- If `user_type == ADMIN` → Render Admin Dashboard.
+- If `user_type == STUDENT`:
+  - Iterates over `organization_roles`.
+  - If a `PRESIDENT` role is detected → Enables President Mode toggle.
+  - Otherwise → Defaults to standard Student UI.
 
 ## Technical Details
-
-### Token Model & Fast-Lane Authorization
-- **Access token expiry**: 15 minutes.
-- **Refresh token expiry**: 7 days.
-- **Fast-Lane**: Access tokens include the `sub` (User ID) and the `student_id`. This allows student-only endpoints to bypass an extra database lookup by loading the `student_id` directly from the token, improving performance significantly via the `get_current_student_id_from_token` dependency.
-- **Token Type Verification**: The JWT payload includes a `type` claim (`access` or `refresh`) which is explicitly checked to prevent refresh tokens from being used for generic API access.
-
-### Password Hashing
-- Uses `bcrypt` for secure storage.
-- Automatically handles bcrypt's maximum 72-byte password limit by gracefully truncating the encoded password bytes before hashing and checking, resolving potential crash vectors on overly long inputs.
-
-### Protected Endpoints
-Protected endpoints use FastAPI dependencies to:
-- Process `HTTPBearer` authorization securely.
-- Extract and verify the JWT signature.
-- Load the current user (`get_current_user`).
-- Conditionally load attached profiles (e.g., `get_current_user_with_student_profile`).
-- Enforce Role-Based Access Control (`require_admin` or `require_student`).
-
-### Stale Registration Cleanup
-If a user creates an account but fails to verify their email (e.g., they lose the 6-digit OTP code or it expires), the system gracefully allows re-registration. By checking if `email_verified` is `False`, the backend safely runs `_delete_unverified_user` to purge the old stalled row and regenerates a fresh account record.
-
-### Role Model
-- `ADMIN` users manage organizations and administration flows
-- `STUDENT` users access student features
-- presidents are students with organization-role assignments
+- All JWT generation targets RS256/HS256 compatible asymmetric verification via FastAPI dependencies.
+- Passwords dynamically truncate at 72 bytes to conform to Bcrypt hashing ceilings.
 
 ## Future Considerations
-- add refresh-token rotation if session-hardening becomes necessary
-- add device/session management
-- add rate limiting for login and code entry attempts
-- add audit logging for security-sensitive auth events
+- Implement OAuth2 integration (e.g., "Login with University SSO / Active Directory").
+- Add Rate Limiting to the `/auth/login` and `/auth/register` endpoints to thwart credential stuffing attacks.

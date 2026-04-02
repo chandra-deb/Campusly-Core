@@ -2,68 +2,58 @@
 
 **Campus Activity Management System** - Technical Documentation
 
-## Overview
-
-CAMS is a system to digitize university student activities, replacing paper-based processes with digital workflows for activity management, attendance tracking, and participation analytics.
+Welcome to the CAMS documentation! To help you find exactly what you need as quickly as possible, please select the path that best matches your role below.
 
 ---
 
-## Documentation Structure
+## 🧭 Start Here (Role-Based Navigation)
 
-| Folder | Description |
+### 📊 For Technical Representatives & Product Managers
+*Get a high-level understanding of the system, business logic, and database flow.*
+- **[System Architecture Overview](./architecture/overview.md)** - How the backend operates at a high level.
+- **[Database Design & ERD](./architecture/database.md)** - Core entities and relationships.
+- **[Feature Deep Dives](./features/)** - Detailed explanations of business logic (e.g., [Attendance & Anti-Cheat](./features/attendance.md), [Authentication](./features/authentication.md)).
+
+### 📱 For Frontend Developers
+*Everything related to integrating client applications (mobile, web, etc.) with the CAMS backend.*
+- **[API Reference](./api/README.md)** - Endpoints, expected payloads, and Swagger/OpenAPI details.
+- **[Frontend Integration Guides](./guides/frontend/)** - Generic state management, datetime handling rules, and API integration guides.
+- **[Authentication API](./api/auth.md)** - How to log in and handle JWTs.
+
+### ⚙️ For Backend (FastAPI) Developers
+*Guidelines, deployment, and structural rules for maintaining the Python backend.*
+- **[API Design Principles](./architecture/api-design.md)** - Rules for creating endpoints and returning responses.
+- **[Architecture Decision Records (ADR)](./decisions/)** - Why we chose certain patterns (e.g., async SQLModel, Background Jobs).
+- **[Admin CLI & Tools](./guides/admin-cli/)** - Using the terminal tools for database reset and admin creation.
+- **[Deployment Guides](./guides/deployment/)** - Instructions for DEV, Staging, and Production environments.
+
+---
+
+## 📁 Full Documentation Structure
+
+If you're looking for something specific, browse the directory map:
+
+| Folder | What's Inside |
 |--------|-------------|
-| [`architecture/`](./architecture/) | System design, database schema, API conventions |
-| [`api/`](./api/) | Endpoint documentation (one file per domain) |
-| [`features/`](./features/) | Feature explanations with user flows & business logic |
-| [`decisions/`](./decisions/) | Architecture Decision Records (ADRs) |
-| [`guides/`](./guides/) | How-to guides for developers |
-| [`changelog/`](./changelog/) | Version history and release notes |
+| [`architecture/`](./architecture/) | High-level system design, database schemas, and API conventions. |
+| [`api/`](./api/) | Technical endpoint documentation grouped by domain. |
+| [`features/`](./features/) | Explanations of business logic and user flows (e.g., QR attendance, waitlists). |
+| [`designs/`](./designs/) | Technical Specifications & RFCs (deep-dives into complex, cross-stack features). |
+| [`guides/`](./guides/) | How-to guides grouped by category (`frontend/`, `admin-cli/`, `deployment/`, `testing/`). |
+| [`decisions/`](./decisions/) | Architecture Decision Records (ADRs) explaining *why* technical choices were made. |
+| [`roadmap/`](./roadmap/) | Feature backlogs, scope fixes, and future plans. |
+| [`changelog/`](./changelog/) | Version history and release notes. |
 
 ---
 
-## Quick Links
-
-### Architecture
-- [System Overview](./architecture/overview.md)
-- [Database Design](./architecture/database.md)
-- [API Design Principles](./architecture/api-design.md)
-
-### Features
-- [Authentication](./features/authentication.md)
-- [Authentication Email Flows](./features/authentication-email-flows.md)
-- [Organizations](./features/organizations.md)
-- [Activities](./features/activities.md)
-- [Registration & Waitlist](./features/registration.md)
-- [Attendance & QR System](./features/attendance.md)
-- [Background Jobs](./features/background-jobs.md)
-
-### API
-- [Authentication API](./api/auth.md)
-
-### Guides
-- [Project Setup](./guides/setup.md)
-- [Development Workflow](./guides/development.md)
-
----
-
-## Tech Stack
+## 🛠️ Core Tech Stack
 
 | Component | Technology |
 |-----------|------------|
-| Backend | FastAPI (Python 3.11+) |
-| Database | PostgreSQL |
-| ORM | SQLModel (async) |
-| Migrations | Alembic |
-| Auth | JWT + Redis-backed verification/reset codes |
-| Background Jobs | APScheduler |
-| Timezone | UTC |
+| **Backend** | FastAPI (Python 3.11+) |
+| **Database** | PostgreSQL + SQLModel (async) |
+| **Auth** | JWT + Redis (for verification codes) |
+| **Migrations** | Alembic |
+| **Background Jobs**| Async APScheduler |
 
----
-
-## User Roles
-
-| Role | Description |
-|------|-------------|
-| **Student** | Register for activities, attend, earn stamps |
-| **President** | Manage organization activities, publish, configure attendance |
-| **Admin** | Manage organizations, assign presidents, access analytics |
+*Note: Some documents in the indexes may be marked as `[PLANNED]` if they are scheduled to be written in an upcoming phase.*
