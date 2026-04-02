@@ -10,7 +10,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.exceptions import ConflictError, NotFoundError, ValidationError
-from app.models.enums import OrgRole, UserType
+from app.models.enums import OrgRole
 from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
 from app.models.student import Student
@@ -149,21 +149,11 @@ async def _get_role_with_details(session: AsyncSession, role_id: int) -> Organiz
     return role
 
 
-async def _get_student_from_user_id(session: AsyncSession, student_user_id: str) -> Student:
-    """Resolve a student profile from a user_id and validate user type."""
-    user = await session.get(User, student_user_id)
-    if not user:
-        raise NotFoundError("User not found")
-
-    if user.user_type != UserType.STUDENT:
-        raise ValidationError("User is not a student")
-
-    statement = select(Student).where(Student.user_id == student_user_id)
-    result = await session.exec(statement)
-    student = result.first()
-
+async def _get_student_from_id(session: AsyncSession, student_id: int) -> Student:
+    """Resolve a student profile from the numeric Student primary key."""
+    student = await session.get(Student, student_id)
     if not student:
-        raise NotFoundError("Student profile not found")
+        raise NotFoundError("Student not found")
 
     return student
 
@@ -334,7 +324,8 @@ async def add_member_to_organization(
     assigned_by_user_id: str,
 ) -> OrganizationMemberResponse:
     """Add a member instantly or reactivate a previously deactivated member role."""
-    student = await _get_student_from_user_id(session=session, student_user_id=request.student_user_id)
+    student = await _get_student_from_id(session=session, student_id=request.student_id)
+
     assert student.id is not None, "Student ID should not be None for existing student"
 
     existing_statement = (
