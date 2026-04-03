@@ -6,7 +6,7 @@ Manages queue position and auto-promotion when spots open.
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
-from sqlalchemy import Integer, ForeignKey, DateTime
+from sqlalchemy import Integer, ForeignKey, DateTime, ForeignKeyConstraint
 from app.models.enums import WaitlistStatus
 
 if TYPE_CHECKING:
@@ -37,6 +37,12 @@ class RegistrationWaitlist(SQLModel, table=True):
     """
     __tablename__ = "registration_waitlist"  # type: ignore
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["activity_id", "track_id"],
+            ["registration_tracks.activity_id", "registration_tracks.id"],
+            name="fk_registration_waitlist_activity_track",
+            ondelete="RESTRICT",
+        ),
         # Composite unique constraint: One waitlist entry per student per activity
         Index("idx_waitlist_activity_student", "activity_id", "student_id", unique=True),
         # Query performance index for FIFO ordering
@@ -95,7 +101,10 @@ class RegistrationWaitlist(SQLModel, table=True):
     # Relationships
     activity: "Activity" = Relationship(back_populates="waitlist_entries")
     student: "Student" = Relationship(back_populates="waitlist_entries")
-    track: "RegistrationTrack" = Relationship(back_populates="waitlist_entries")
+    track: "RegistrationTrack" = Relationship(
+        back_populates="waitlist_entries",
+        sa_relationship_kwargs={"foreign_keys": "[RegistrationWaitlist.track_id]"},
+    )
     
     def __repr__(self) -> str:
         return f"<RegistrationWaitlist(id={self.id}, student_id={self.student_id}, activity_id={self.activity_id}, joined_at={self.joined_at}, status={self.status.value})>"
