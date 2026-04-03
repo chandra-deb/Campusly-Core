@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 from sqlmodel import SQLModel, Field, Relationship, Column, Index, UniqueConstraint, func
-from sqlalchemy import Integer, DateTime, String, ForeignKey
+from sqlalchemy import Integer, DateTime, String, ForeignKey, ForeignKeyConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.models.enums import TeamStatus, TeamMemberStatus
@@ -22,6 +22,12 @@ class Team(SQLModel, table=True):
 
     __tablename__ = "teams"  # type: ignore
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["activity_id", "track_id"],
+            ["registration_tracks.activity_id", "registration_tracks.id"],
+            name="fk_teams_activity_track",
+            ondelete="RESTRICT",
+        ),
         Index("idx_teams_activity_track_status", "activity_id", "track_id", "status"),
         Index("idx_teams_leader_status", "leader_student_id", "status"),
         UniqueConstraint("join_token", name="uq_teams_join_token"),
@@ -100,7 +106,10 @@ class Team(SQLModel, table=True):
     )
 
     activity: Optional["Activity"] = Relationship(back_populates="teams")
-    track: Optional["RegistrationTrack"] = Relationship(back_populates="teams")
+    track: Optional["RegistrationTrack"] = Relationship(
+        back_populates="teams",
+        sa_relationship_kwargs={"foreign_keys": "[Team.track_id]"},
+    )
     leader: Optional["Student"] = Relationship(
         back_populates="led_teams",
         sa_relationship_kwargs={
