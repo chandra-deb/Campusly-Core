@@ -6,7 +6,7 @@ Tracks who registered for which activity, their status, and timestamps.
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, UniqueConstraint, Index, Column, func
-from sqlalchemy import Integer, String, ForeignKey, DateTime
+from sqlalchemy import Integer, String, ForeignKey, DateTime, ForeignKeyConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from app.models.enums import RegistrationStatus
 
@@ -37,6 +37,12 @@ class ActivityRegistration(SQLModel, table=True):
     __table_args__ = (
         # Composite unique constraint: one student can only register once per activity
         UniqueConstraint("activity_id", "student_id", name="uq_activity_student"),
+        ForeignKeyConstraint(
+            ["activity_id", "track_id"],
+            ["registration_tracks.activity_id", "registration_tracks.id"],
+            name="fk_activity_registrations_activity_track",
+            ondelete="RESTRICT",
+        ),
         # Performance index for registration queries
         Index("idx_registrations_activity_student_status", "activity_id", "student_id", "status"),
         Index("idx_registrations_student_status", "student_id", "status"),
@@ -154,7 +160,10 @@ class ActivityRegistration(SQLModel, table=True):
     # Relationships
     student: Optional["Student"] = Relationship(back_populates="registrations")
     activity: Optional["Activity"] = Relationship(back_populates="registrations")
-    track: Optional["RegistrationTrack"] = Relationship(back_populates="registrations")
+    track: Optional["RegistrationTrack"] = Relationship(
+        back_populates="registrations",
+        sa_relationship_kwargs={"foreign_keys": "[ActivityRegistration.track_id]"},
+    )
     cancelled_by_user: Optional["User"] = Relationship(
         sa_relationship_kwargs={
             "foreign_keys": "[ActivityRegistration.cancelled_by]",
