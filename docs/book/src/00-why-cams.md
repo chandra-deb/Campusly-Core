@@ -78,10 +78,10 @@ CAMS provides a centralized activity lifecycle with role-aware behavior:
 Security and reliability are built into behavior, not added later:
 
 - Dynamic attendance token strategy for anti-cheat and scale support
-- Volunteer-assisted attendance operations for high-throughput events
+- Volunteer-assisted attendance operations for high-throughput events and anti-cheat control
 - Structured role and ownership boundaries for safer operations
-- Flexible registration modes (team-based and role-based)
-- Custom questionnaires per activity
+- Flexible registration modes (individual, team-based, and role-based participation)
+- Mode-aware questionnaires per activity and track for selection, evaluation, and filtering
 
 Implemented extensions in the current system include:
 
