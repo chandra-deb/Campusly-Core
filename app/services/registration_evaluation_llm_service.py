@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.orm import selectinload
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import settings
@@ -55,6 +56,13 @@ class RegistrationEvaluationLLMService:
         )
         result = await session.exec(stmt)
         registration = result.first()
+
+        # Defensive unwrap in case a Row-like object is returned by the driver stack.
+        if registration is not None and not isinstance(registration, ActivityRegistration):
+            try:
+                registration = registration[0]
+            except Exception:
+                pass
 
         if not registration:
             raise NotFoundError(f"Registration with id {registration_id} not found")
@@ -161,6 +169,10 @@ class RegistrationEvaluationLLMService:
             ) from exc
 
         model = model_name or settings.AI_EVALUATION_MODEL
+        if model.startswith("openai/") and not os.environ.get("OPENAI_API_KEY"):
+            if settings.OPENAI_API_KEY:
+                os.environ["OPENAI_API_KEY"] = settings.OPENAI_API_KEY
+
         messages = RegistrationEvaluationLLMService._build_messages(evaluation_input)
 
         completion = await acompletion(
