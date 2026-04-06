@@ -27,6 +27,7 @@ from app.services.member_invite_service import MemberInviteService
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
+    ActivityUpdateRequest,
     ActivitySessionCreateRequest,
     ActivitySessionUpdateRequest,
     RegistrationStatusActions,
@@ -150,6 +151,54 @@ async def create_activity(
         created_by_user_id=current_user.id
     )
     return activity
+
+
+@router.patch("/{activity_id}", response_model=ActivityDetailResponse, tags=[ACTIVITY_TAG])
+async def update_activity_profile(
+    activity_id: int,
+    request: ActivityUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """
+    Update editable activity profile fields.
+
+    **Permission**: President of the owning organization or Admin
+
+    **Validation**:
+    - Only DRAFT activities are editable
+    - Payload supports partial updates
+    - If `has_waitlist` is false, `waitlist_max` is forced to null
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+
+    await ActivityService.update_activity_profile(
+        session=session,
+        activity_id=activity_id,
+        request=request,
+        activity=activity,
+    )
+
+    # Keep Redis state consistent for activity detail/config readers.
+    await redis_client.delete(
+        f"activity:{activity_id}:config",
+        f"activity:{activity_id}:details",
+        f"activity:{activity_id}:count",
+        f"activity:{activity_id}:ticket_seq",
+        f"activity:{activity_id}:participants",
+        f"activity:{activity_id}:warmed",
+    )
+
+    updated_activity = await ActivityService.get_activity_with_details(
+        session=session,
+        activity_id=activity_id,
+    )
+    if not updated_activity:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+
+    return updated_activity
 
 
 @router.post("/{activity_id}/sessions", response_model=ActivitySessionResponse, status_code=status.HTTP_201_CREATED, tags=[ACTIVITY_TAG])
