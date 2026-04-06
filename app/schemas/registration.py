@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, model_validator
 from app.models.enums import (
     ActivityStatus,
     EvaluationJobStatus,
+    EvaluationRecommendation,
     RegistrationStatus,
     WaitlistStatus,
 )
@@ -489,6 +490,12 @@ class PendingRegistrationInfo(BaseModel):
     student_department: str
     submitted_at: datetime
     answers: dict[str, Any] = Field(default_factory=dict)
+    evaluation_status: Optional[EvaluationJobStatus] = None
+    evaluation_score: Optional[int] = Field(default=None, ge=0, le=100)
+    evaluation_recommendation: Optional[EvaluationRecommendation] = None
+    evaluation_confidence_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    evaluation_reasoning: Optional[str] = None
+    evaluation_updated_at: Optional[datetime] = None
 
 
 class PendingRegistrationsResponse(BaseModel):
@@ -529,6 +536,36 @@ class RetryFailedEvaluationResponse(BaseModel):
     message: str
     registration_id: int
     queued_message_id: str
+
+
+class EvaluatePendingRegistrationsRequest(BaseModel):
+    """Request body for queuing pending registrations for AI evaluation."""
+
+    track_id: int = Field(..., gt=0, description="Track ID to evaluate")
+    evaluation_instructions: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description="Optional custom instructions for the AI evaluator",
+    )
+    force_re_evaluate_completed: bool = Field(
+        default=False,
+        description="If true, completed evaluations are re-queued and overwritten",
+    )
+
+
+class EvaluatePendingRegistrationsResponse(BaseModel):
+    """Summary response for queued pending-registration evaluations."""
+
+    success: bool
+    message: str
+    activity_id: int
+    track_id: int
+    total_pending_found: int = 0
+    total_queued: int = 0
+    total_skipped: int = 0
+    total_failed: int = 0
+    queued_registration_ids: list[int] = Field(default_factory=list)
+    failed_registration_ids: list[int] = Field(default_factory=list)
 
 
 # =============================================================================
