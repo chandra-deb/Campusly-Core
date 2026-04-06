@@ -12,14 +12,25 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.core.config import settings
 from app.exceptions import NotFoundError, ValidationError
 from app.models.activity_registration import ActivityRegistration
-from app.models.enums import EvaluationJobStatus, EvaluationRecommendation
+from app.models.enums import (
+    EvaluationJobStatus,
+    EvaluationRecommendation,
+    RegistrationStatus,
+)
 from app.models.registration_evaluation import RegistrationEvaluation
+from app.models.registration_track import RegistrationTrack
 from app.schemas.registration import (
+    EvaluatePendingRegistrationsRequest,
+    EvaluatePendingRegistrationsResponse,
     FailedEvaluationInfo,
     FailedEvaluationsResponse,
     RetryFailedEvaluationResponse,
+)
+from app.services.registration_evaluation_llm_service import (
+    RegistrationEvaluationLLMService,
 )
 from app.services.registration_evaluation_queue_service import (
     RegistrationEvaluationQueueService,
@@ -28,6 +39,148 @@ from app.services.registration_evaluation_queue_service import (
 
 class RegistrationEvaluationService:
     """Service for creating/updating AI evaluation rows."""
+
+    @staticmethod
+    async def trigger_pending_track_evaluations(
+        session: AsyncSession,
+        redis_client: redis.Redis,
+        activity_id: int,
+        request: EvaluatePendingRegistrationsRequest,
+    ) -> EvaluatePendingRegistrationsResponse:
+        """Queue AI evaluations for pending registrations in a track."""
+
+        instructions = request.evaluation_instructions
+        if instructions is not None:
+            instructions = instructions.strip()
+            if not instructions:
+                raise ValidationError("evaluation_instructions cannot be blank")
+
+        track_stmt = select(RegistrationTrack.id).where(
+            RegistrationTrack.id == request.track_id,
+            RegistrationTrack.activity_id == activity_id,
+        )
+        track_result = await session.exec(track_stmt)
+        track_id = track_result.scalar_one_or_none()
+        if track_id is None:
+            raise NotFoundError(
+                f"Track {request.track_id} was not found for activity {activity_id}"
+            )
+
+        pending_stmt = (
+            select(ActivityRegistration.id)
+            .where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.track_id == request.track_id,
+                ActivityRegistration.status == RegistrationStatus.PENDING_APPROVAL,
+            )
+            .order_by(ActivityRegistration.registered_at.asc())
+        )
+        pending_result = await session.exec(pending_stmt)
+        pending_registration_ids = [
+            registration_id for registration_id in pending_result.scalars().all()
+            if registration_id is not None
+        ]
+
+        total_pending = len(pending_registration_ids)
+        if total_pending == 0:
+            return EvaluatePendingRegistrationsResponse(
+                success=True,
+                message="No pending registrations found for this track.",
+                activity_id=activity_id,
+                track_id=request.track_id,
+                total_pending_found=0,
+                total_queued=0,
+                total_skipped=0,
+                total_failed=0,
+                queued_registration_ids=[],
+                failed_registration_ids=[],
+            )
+
+        existing_eval_stmt = select(RegistrationEvaluation).where(
+            RegistrationEvaluation.registration_id.in_(pending_registration_ids)
+        )
+        existing_eval_result = await session.execute(existing_eval_stmt)
+        existing_by_registration = {
+            evaluation.registration_id: evaluation
+            for evaluation in existing_eval_result.scalars().all()
+        }
+
+        queued_registration_ids: list[int] = []
+        failed_registration_ids: list[int] = []
+        total_skipped = 0
+
+        for registration_id in pending_registration_ids:
+            existing_evaluation = existing_by_registration.get(registration_id)
+            if existing_evaluation is not None:
+                if existing_evaluation.job_status in {
+                    EvaluationJobStatus.PENDING,
+                    EvaluationJobStatus.PROCESSING,
+                }:
+                    total_skipped += 1
+                    continue
+
+                if (
+                    existing_evaluation.job_status == EvaluationJobStatus.COMPLETED
+                    and not request.force_re_evaluate_completed
+                ):
+                    total_skipped += 1
+                    continue
+
+            try:
+                evaluation_input = (
+                    await RegistrationEvaluationLLMService.build_evaluation_input_from_registration(
+                        session=session,
+                        registration_id=registration_id,
+                    )
+                )
+
+                await RegistrationEvaluationService.upsert_evaluation(
+                    session=session,
+                    registration_id=registration_id,
+                    evaluation_input=evaluation_input,
+                    job_status=EvaluationJobStatus.PENDING,
+                    score=None,
+                    recommendation=None,
+                    confidence_score=None,
+                    reasoning=None,
+                    model_name=settings.AI_EVALUATION_MODEL,
+                    prompt_version=settings.AI_EVALUATION_PROMPT_VERSION,
+                    evaluated_at=None,
+                    error_log=None,
+                )
+
+                await RegistrationEvaluationQueueService.enqueue_evaluation(
+                    redis_client=redis_client,
+                    registration_id=registration_id,
+                    evaluation_input=evaluation_input,
+                    model_name=settings.AI_EVALUATION_MODEL,
+                    prompt_version=settings.AI_EVALUATION_PROMPT_VERSION,
+                    evaluation_instructions=instructions,
+                )
+                queued_registration_ids.append(registration_id)
+            except Exception:
+                failed_registration_ids.append(registration_id)
+
+        total_failed = len(failed_registration_ids)
+        total_queued = len(queued_registration_ids)
+
+        message = (
+            f"Queued {total_queued} evaluation job(s), skipped {total_skipped}, "
+            f"failed {total_failed}."
+        )
+
+        return EvaluatePendingRegistrationsResponse(
+            success=total_failed == 0,
+            message=message,
+            activity_id=activity_id,
+            track_id=request.track_id,
+            total_pending_found=total_pending,
+            total_queued=total_queued,
+            total_skipped=total_skipped,
+            total_failed=total_failed,
+            queued_registration_ids=queued_registration_ids,
+            failed_registration_ids=failed_registration_ids,
+        )
 
     @staticmethod
     async def upsert_evaluation(
