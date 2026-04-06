@@ -155,6 +155,7 @@ class RegistrationEvaluationLLMService:
     async def evaluate_with_litellm(
         evaluation_input: dict[str, Any],
         model_name: Optional[str] = None,
+        evaluation_instructions: Optional[str] = None,
     ) -> LLMEvaluationResult:
         """
         Evaluate candidate answers with LiteLLM and return validated structured output.
@@ -173,7 +174,10 @@ class RegistrationEvaluationLLMService:
             if settings.OPENAI_API_KEY:
                 os.environ["OPENAI_API_KEY"] = settings.OPENAI_API_KEY
 
-        messages = RegistrationEvaluationLLMService._build_messages(evaluation_input)
+        messages = RegistrationEvaluationLLMService._build_messages(
+            evaluation_input=evaluation_input,
+            evaluation_instructions=evaluation_instructions,
+        )
 
         completion = await acompletion(
             model=model,
@@ -198,19 +202,31 @@ class RegistrationEvaluationLLMService:
             ) from exc
 
     @staticmethod
-    def _build_messages(evaluation_input: dict[str, Any]) -> list[dict[str, str]]:
+    def _build_messages(
+        evaluation_input: dict[str, Any],
+        evaluation_instructions: Optional[str] = None,
+    ) -> list[dict[str, str]]:
         criteria = (
-            "Scoring criteria: Motivation 0-40, Relevant Experience 0-35, "
-            "Commitment & Reliability 0-25."
+            "Scoring criteria: Evaluate the applicant on a scale of 0 to 100 "
+            "based on how strongly their answers align with the activity's "
+            "description, goals, and the specific questions asked. "
+            "Give higher points for thorough, highly-relevant answers, and penalize low-effort answers."
         )
         system_prompt = (
             "You are an admissions evaluator for campus activities. "
             "You must be strict, consistent, and return only valid JSON."
         )
+        
+        instructions_text = (
+            f"\nSpecial Instructions from Activity President:\n{evaluation_instructions}\n"
+            if evaluation_instructions
+            else ""
+        )
 
         user_prompt = (
             "Evaluate this registration application and return strict JSON.\n\n"
-            f"{criteria}\n\n"
+            f"{criteria}\n"
+            f"{instructions_text}\n"
             "Decision policy:\n"
             "- APPROVE if score >= 70\n"
             "- REJECT if score < 50\n"

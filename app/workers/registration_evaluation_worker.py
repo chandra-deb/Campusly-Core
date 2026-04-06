@@ -16,6 +16,7 @@ Payload contract (stream field "payload" JSON):
   "evaluation_input": {...},
   "model_name": "optional",
   "prompt_version": "optional",
+  "evaluation_instructions": "optional",
   "evaluation_result": {
       "score": 84,
       "recommendation": "APPROVE|REJECT|HOLD",
@@ -162,6 +163,7 @@ async def _evaluate(
     result = await RegistrationEvaluationLLMService.evaluate_with_litellm(
         evaluation_input=evaluation_input,
         model_name=model_name,
+        evaluation_instructions=payload.get("evaluation_instructions"),
     )
     return (
         result.score,
