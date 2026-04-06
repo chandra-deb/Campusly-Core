@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 from app.models.enums import AttendanceMode
+from app.utils.datetime_utils import ensure_timezone_aware
 
 
 # ==================== Request Schemas ====================
@@ -17,8 +18,8 @@ class AttendanceWindowCreateRequest(BaseModel):
     """
     
     # Mode 1: Scheduled
-    opens_at: Optional[datetime] = Field(None, description="Required for scheduled mode")
-    closes_at: Optional[datetime] = Field(None, description="Required for scheduled mode")
+    opens_at: Optional[datetime] = Field(None, description="Required for scheduled mode (UTC)")
+    closes_at: Optional[datetime] = Field(None, description="Required for scheduled mode (UTC)")
     
     # Mode 2: Live
     is_live: bool = Field(default=False, description="If True, ignores dates and uses server time")
@@ -29,6 +30,12 @@ class AttendanceWindowCreateRequest(BaseModel):
         default=AttendanceMode.STATIC_QR,
         description="How attendance is verified: STATIC_QR (projector) or VOLUNTEER (rotating QR on volunteer phones)"
     )
+
+    @field_validator('opens_at', 'closes_at')
+    @classmethod
+    def normalize_scheduled_datetimes(cls, v: Optional[datetime]) -> Optional[datetime]:
+        """Normalize scheduled datetimes so service-layer comparisons are safe."""
+        return ensure_timezone_aware(v)
 
     @model_validator(mode='after')
     def check_consistency(self) -> 'AttendanceWindowCreateRequest':
@@ -54,8 +61,8 @@ class AttendanceWindowCreateRequest(BaseModel):
         "json_schema_extra": {
             "examples": [
                 {
-                    "opens_at": "2026-01-20T09:00:00",
-                    "closes_at": "2026-01-20T09:30:00",
+                    "opens_at": "2026-01-20T09:00:00Z",
+                    "closes_at": "2026-01-20T09:30:00Z",
                     "is_live": False,
                     "attendance_mode": "STATIC_QR"
                 },
