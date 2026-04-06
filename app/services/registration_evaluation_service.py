@@ -7,6 +7,7 @@ This service enforces overwrite behavior by upserting on registration_id.
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+import redis.asyncio as redis
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -15,6 +16,14 @@ from app.exceptions import NotFoundError, ValidationError
 from app.models.activity_registration import ActivityRegistration
 from app.models.enums import EvaluationJobStatus, EvaluationRecommendation
 from app.models.registration_evaluation import RegistrationEvaluation
+from app.schemas.registration import (
+    FailedEvaluationInfo,
+    FailedEvaluationsResponse,
+    RetryFailedEvaluationResponse,
+)
+from app.services.registration_evaluation_queue_service import (
+    RegistrationEvaluationQueueService,
+)
 
 
 class RegistrationEvaluationService:
@@ -183,4 +192,124 @@ class RegistrationEvaluationService:
             prompt_version=prompt_version,
             evaluated_at=None,
             error_log=error_log,
+        )
+
+    @staticmethod
+    async def list_failed_evaluations(
+        session: AsyncSession,
+        activity_id: int,
+        track_id: Optional[int] = None,
+        limit: int = 100,
+    ) -> FailedEvaluationsResponse:
+        """List failed AI evaluations for an activity (optionally filtered by track)."""
+
+        stmt = (
+            select(RegistrationEvaluation, ActivityRegistration)
+            .join(
+                ActivityRegistration,
+                ActivityRegistration.id == RegistrationEvaluation.registration_id,
+            )
+            .where(
+                ActivityRegistration.activity_id == activity_id,
+                RegistrationEvaluation.job_status == EvaluationJobStatus.FAILED,
+            )
+            .order_by(RegistrationEvaluation.updated_at.desc())
+            .limit(limit)
+        )
+
+        if track_id is not None:
+            stmt = stmt.where(ActivityRegistration.track_id == track_id)
+
+        result = await session.execute(stmt)
+        rows = result.all()
+
+        items: list[FailedEvaluationInfo] = []
+        for evaluation, registration in rows:
+            assert registration.id is not None, "Registration ID should not be None for persisted rows"
+            items.append(
+                FailedEvaluationInfo(
+                    registration_id=registration.id,
+                    student_id=registration.student_id,
+                    track_id=registration.track_id,
+                    status=evaluation.job_status,
+                    error_log=evaluation.error_log,
+                    model_name=evaluation.model_name,
+                    prompt_version=evaluation.prompt_version,
+                    updated_at=evaluation.updated_at,
+                )
+            )
+
+        return FailedEvaluationsResponse(
+            activity_id=activity_id,
+            track_id=track_id,
+            total_failed=len(items),
+            items=items,
+        )
+
+    @staticmethod
+    async def retry_failed_evaluation(
+        session: AsyncSession,
+        redis_client: redis.Redis,
+        activity_id: int,
+        registration_id: int,
+    ) -> RetryFailedEvaluationResponse:
+        """
+        Requeue a failed evaluation for processing.
+
+        This endpoint is for manual organizer intervention after terminal failures.
+        """
+
+        stmt = (
+            select(RegistrationEvaluation, ActivityRegistration)
+            .join(
+                ActivityRegistration,
+                ActivityRegistration.id == RegistrationEvaluation.registration_id,
+            )
+            .where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.id == registration_id,
+            )
+            .limit(1)
+        )
+        result = await session.execute(stmt)
+        row = result.first()
+        if not row:
+            raise NotFoundError(
+                f"Registration evaluation for registration {registration_id} not found"
+            )
+
+        evaluation, _ = row
+        if evaluation.job_status != EvaluationJobStatus.FAILED:
+            raise ValidationError(
+                "Only FAILED evaluations can be manually retried."
+            )
+
+        message_id = await RegistrationEvaluationQueueService.enqueue_evaluation(
+            redis_client=redis_client,
+            registration_id=registration_id,
+            evaluation_input=evaluation.evaluation_input or {},
+            model_name=evaluation.model_name,
+            prompt_version=evaluation.prompt_version,
+        )
+
+        await RegistrationEvaluationService.upsert_evaluation(
+            session=session,
+            registration_id=registration_id,
+            evaluation_input=evaluation.evaluation_input or {},
+            job_status=EvaluationJobStatus.PENDING,
+            score=None,
+            recommendation=None,
+            confidence_score=None,
+            reasoning=None,
+            model_name=evaluation.model_name,
+            prompt_version=evaluation.prompt_version,
+            evaluated_at=None,
+            error_log=None,
+        )
+
+        return RetryFailedEvaluationResponse(
+            success=True,
+            message="Evaluation retry has been queued.",
+            registration_id=registration_id,
+            queued_message_id=message_id,
         )
