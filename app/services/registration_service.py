@@ -27,6 +27,7 @@ from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
 from app.models.registration_track import RegistrationTrack
 from app.models.activity_registration import ActivityRegistration
+from app.models.registration_evaluation import RegistrationEvaluation
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
 from app.utils.datetime_utils import ensure_timezone_aware
@@ -646,13 +647,6 @@ class RegistrationService:
             await session.commit()
             await session.refresh(registration)
 
-            if registration.id is not None:
-                await RegistrationService._enqueue_pending_evaluation(
-                    session=session,
-                    redis_client=redis_client,
-                    registration_id=registration.id,
-                )
-
             return RegistrationAtomicResponse(
                 status=RegistrationStatus.PENDING_APPROVAL.value,
                 ticket_number=registration.id or 0,
@@ -1023,11 +1017,16 @@ class RegistrationService:
             raise NotFoundError(f"Activity with id {activity_id} not found")
 
         stmt = (
-            select(ActivityRegistration)
+            select(ActivityRegistration, RegistrationEvaluation)
             .options(
                 selectinload(ActivityRegistration.student)  # type: ignore[arg-type]
                 .selectinload(Student.user),  # type: ignore[arg-type]
                 selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
+            )
+            .join(
+                RegistrationEvaluation,
+                RegistrationEvaluation.registration_id == ActivityRegistration.id,
+                isouter=True,
             )
             .where(
                 ActivityRegistration.activity_id == activity_id,
@@ -1039,7 +1038,7 @@ class RegistrationService:
             stmt = stmt.where(ActivityRegistration.track_id == track_id)
 
         result = await session.exec(stmt)
-        registrations = result.all()
+        rows = result.all()
 
         items = [
             PendingRegistrationInfo(
@@ -1053,8 +1052,14 @@ class RegistrationService:
                 student_department=reg.student.department if reg.student else "Unknown",
                 submitted_at=reg.questionnaire_submitted_at or reg.registered_at,
                 answers=reg.questionnaire_answers or {},
+                evaluation_status=evaluation.job_status if evaluation else None,
+                evaluation_score=evaluation.score if evaluation else None,
+                evaluation_recommendation=evaluation.recommendation if evaluation else None,
+                evaluation_confidence_score=evaluation.confidence_score if evaluation else None,
+                evaluation_reasoning=evaluation.reasoning if evaluation else None,
+                evaluation_updated_at=evaluation.updated_at if evaluation else None,
             )
-            for reg in registrations
+            for reg, evaluation in rows
         ]
 
         return PendingRegistrationsResponse(
