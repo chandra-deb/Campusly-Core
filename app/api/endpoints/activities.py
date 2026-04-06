@@ -860,6 +860,64 @@ async def list_activity_registrations(
     "/{activity_id}/registrations/pending",
     response_model=PendingRegistrationsResponse,
     summary="List pending registration applications",
+    response_description=(
+        "Pending applications for review. "
+        "Each object in items represents one student's pending registration."
+    ),
+    responses={
+        200: {
+            "description": (
+                "Pending registrations loaded successfully. "
+                "Use total_pending and items for rendering review queues."
+            ),
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "no_pending": {
+                            "summary": "No pending applications",
+                            "value": {
+                                "activity_id": 48,
+                                "track_id": None,
+                                "total_pending": 0,
+                                "items": []
+                            },
+                        },
+                        "with_pending": {
+                            "summary": "Pending applications found",
+                            "value": {
+                                "activity_id": 48,
+                                "track_id": 2,
+                                "total_pending": 2,
+                                "items": [
+                                    {
+                                        "registration_id": 912,
+                                        "activity_id": 48,
+                                        "track_id": 2,
+                                        "track_name": "Volunteer Team",
+                                        "student_id": 301,
+                                        "student_name": "Jane Doe",
+                                        "student_university_id": "2021-ENG-0045",
+                                        "student_department": "Computer Engineering",
+                                        "submitted_at": "2026-04-07T10:20:30Z",
+                                        "answers": {
+                                            "motivation": "I want to contribute to community service.",
+                                            "availability": ["Day 1", "Day 2"]
+                                        },
+                                        "evaluation_status": "COMPLETED",
+                                        "evaluation_score": 88,
+                                        "evaluation_recommendation": "APPROVE",
+                                        "evaluation_confidence_score": 0.93,
+                                        "evaluation_reasoning": "Strong motivation and complete availability.",
+                                        "evaluation_updated_at": "2026-04-07T10:23:11Z"
+                                    }
+                                ]
+                            },
+                        },
+                    }
+                }
+            },
+        }
+    },
     tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def list_pending_registrations(
@@ -869,11 +927,21 @@ async def list_pending_registrations(
     session: Annotated[AsyncSession, Depends(get_session)],
     track_id: Optional[int] = Query(
         None,
-        description="Optional track filter for pending applications",
+        description=(
+            "Optional track filter. "
+            "If omitted, pending applications from all tracks are returned."
+        ),
     ),
 ):
     """
     List pending approval registrations for review.
+
+    Frontend notes:
+    - items contains the review queue rows.
+    - Each item is one pending student application.
+    - total_pending is always the same as len(items).
+    - If nothing matches, response is total_pending = 0 and items = [].
+    - Use track_id query to scope results to one track.
 
     **Permission**: President or Admin (activity owner)
     """

@@ -59,7 +59,7 @@ class RegistrationEvaluationService:
             RegistrationTrack.id == request.track_id,
             RegistrationTrack.activity_id == activity_id,
         )
-        track_result = await session.exec(track_stmt)
+        track_result = await session.execute(track_stmt)
         track_id = track_result.scalar_one_or_none()
         if track_id is None:
             raise NotFoundError(
@@ -75,7 +75,7 @@ class RegistrationEvaluationService:
             )
             .order_by(ActivityRegistration.registered_at.asc())
         )
-        pending_result = await session.exec(pending_stmt)
+        pending_result = await session.execute(pending_stmt)
         pending_registration_ids = [
             registration_id for registration_id in pending_result.scalars().all()
             if registration_id is not None

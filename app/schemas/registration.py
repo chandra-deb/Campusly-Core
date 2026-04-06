@@ -480,31 +480,144 @@ class CancelRegistrationResponse(BaseModel):
 class PendingRegistrationInfo(BaseModel):
     """Pending registration view for presidents/admins."""
 
-    registration_id: int
-    activity_id: int
-    track_id: int
-    track_name: str
-    student_id: int
-    student_name: str
-    student_university_id: Optional[str] = None
-    student_department: str
-    submitted_at: datetime
-    answers: dict[str, Any] = Field(default_factory=dict)
-    evaluation_status: Optional[EvaluationJobStatus] = None
-    evaluation_score: Optional[int] = Field(default=None, ge=0, le=100)
-    evaluation_recommendation: Optional[EvaluationRecommendation] = None
-    evaluation_confidence_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
-    evaluation_reasoning: Optional[str] = None
-    evaluation_updated_at: Optional[datetime] = None
+    registration_id: int = Field(
+        ...,
+        description="Registration ID used when approving/rejecting this application",
+    )
+    activity_id: int = Field(..., description="Activity ID that this application belongs to")
+    track_id: int = Field(..., description="Track ID selected by the student")
+    track_name: str = Field(..., description="Track name for frontend display")
+    student_id: int = Field(..., description="Internal student record ID")
+    student_name: str = Field(..., description="Student full name")
+    student_university_id: Optional[str] = Field(
+        default=None,
+        description="University student identifier (if available)",
+    )
+    student_department: str = Field(..., description="Student department/major")
+    submitted_at: datetime = Field(
+        ...,
+        description="When the student submitted the registration application",
+    )
+    answers: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Questionnaire answers from the student (question_id -> answer)",
+    )
+    evaluation_status: Optional[EvaluationJobStatus] = Field(
+        default=None,
+        description="AI evaluation job status for this application",
+    )
+    evaluation_score: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description="AI evaluation score from 0 to 100 (null if not evaluated)",
+    )
+    evaluation_recommendation: Optional[EvaluationRecommendation] = Field(
+        default=None,
+        description="AI recommendation for reviewer decision support",
+    )
+    evaluation_confidence_score: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="AI confidence score from 0.0 to 1.0",
+    )
+    evaluation_reasoning: Optional[str] = Field(
+        default=None,
+        description="Short AI reasoning summary for reviewer context",
+    )
+    evaluation_updated_at: Optional[datetime] = Field(
+        default=None,
+        description="Last time AI evaluation data was updated",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "registration_id": 912,
+                "activity_id": 48,
+                "track_id": 2,
+                "track_name": "Volunteer Team",
+                "student_id": 301,
+                "student_name": "Jane Doe",
+                "student_university_id": "2021-ENG-0045",
+                "student_department": "Computer Engineering",
+                "submitted_at": "2026-04-07T10:20:30Z",
+                "answers": {
+                    "motivation": "I want to contribute to community service.",
+                    "availability": ["Day 1", "Day 2"]
+                },
+                "evaluation_status": "COMPLETED",
+                "evaluation_score": 88,
+                "evaluation_recommendation": "APPROVE",
+                "evaluation_confidence_score": 0.93,
+                "evaluation_reasoning": "Strong motivation and complete availability.",
+                "evaluation_updated_at": "2026-04-07T10:23:11Z"
+            }
+        }
+    }
 
 
 class PendingRegistrationsResponse(BaseModel):
     """List response for pending registrations in an activity/track."""
 
-    activity_id: int
-    track_id: Optional[int] = None
-    total_pending: int = 0
-    items: list[PendingRegistrationInfo] = Field(default_factory=list)
+    activity_id: int = Field(..., description="Activity ID requested by the client")
+    track_id: Optional[int] = Field(
+        default=None,
+        description="Track filter used for this query (null means all tracks)",
+    )
+    total_pending: int = Field(
+        default=0,
+        description="Total pending applications returned in items",
+    )
+    items: list[PendingRegistrationInfo] = Field(
+        default_factory=list,
+        description=(
+            "List of pending applications. "
+            "Each item is one student application awaiting review."
+        ),
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "activity_id": 48,
+                    "track_id": None,
+                    "total_pending": 0,
+                    "items": []
+                },
+                {
+                    "activity_id": 48,
+                    "track_id": 2,
+                    "total_pending": 1,
+                    "items": [
+                        {
+                            "registration_id": 912,
+                            "activity_id": 48,
+                            "track_id": 2,
+                            "track_name": "Volunteer Team",
+                            "student_id": 301,
+                            "student_name": "Jane Doe",
+                            "student_university_id": "2021-ENG-0045",
+                            "student_department": "Computer Engineering",
+                            "submitted_at": "2026-04-07T10:20:30Z",
+                            "answers": {
+                                "motivation": "I want to contribute to community service.",
+                                "availability": ["Day 1", "Day 2"]
+                            },
+                            "evaluation_status": "COMPLETED",
+                            "evaluation_score": 88,
+                            "evaluation_recommendation": "APPROVE",
+                            "evaluation_confidence_score": 0.93,
+                            "evaluation_reasoning": "Strong motivation and complete availability.",
+                            "evaluation_updated_at": "2026-04-07T10:23:11Z"
+                        }
+                    ]
+                }
+            ]
+        }
+    }
 
 
 class FailedEvaluationInfo(BaseModel):
