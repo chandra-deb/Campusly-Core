@@ -24,6 +24,8 @@ class RegistrationEvaluationQueueService:
         evaluation_input: dict[str, Any],
         model_name: Optional[str] = None,
         prompt_version: Optional[str] = None,
+        mock_mode: bool = False,
+        evaluation_result: Optional[dict[str, Any]] = None,
     ) -> str:
         """
         Publish a new evaluation job to the dedicated evaluation stream.
@@ -37,7 +39,11 @@ class RegistrationEvaluationQueueService:
             "prompt_version": prompt_version,
             "requested_at": datetime.now(timezone.utc).isoformat(),
             "retry_count": 0,
+            "mock_mode": mock_mode,
         }
+
+        if evaluation_result is not None:
+            payload["evaluation_result"] = evaluation_result
 
         message_id = await redis_client.xadd(
             settings.REDIS_EVALUATION_STREAM,
