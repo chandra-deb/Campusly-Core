@@ -729,6 +729,30 @@ async def list_registration_tracks(
     )
 
 
+@router.get(
+    "/{activity_id}/tracks/{track_id}",
+    response_model=RegistrationTrackResponse,
+    summary="Get a specific registration track",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def get_registration_track(
+    activity_id: int,
+    track_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get a specific registration track.
+
+    **Permission**: Any authenticated user
+    """
+    return await RegistrationService.get_track(
+        session=session,
+        activity_id=activity_id,
+        track_id=track_id,
+    )
+
+
 @router.post(
     "/{activity_id}/tracks",
     response_model=RegistrationTrackResponse,

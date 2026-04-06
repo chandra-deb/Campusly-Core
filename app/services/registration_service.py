@@ -720,6 +720,28 @@ class RegistrationService:
         return [RegistrationTrackResponse.model_validate(track) for track in tracks]
 
     @staticmethod
+    async def get_track(
+        session: AsyncSession,
+        activity_id: int,
+        track_id: int,
+    ) -> RegistrationTrackResponse:
+        """Get a specific registration track for an activity."""
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        stmt = select(RegistrationTrack).where(
+            RegistrationTrack.activity_id == activity_id,
+            RegistrationTrack.id == track_id,
+        )
+        result = await session.exec(stmt)
+        track = result.first()
+        if not track:
+            raise NotFoundError(f"Track with id {track_id} not found for activity {activity_id}")
+
+        return RegistrationTrackResponse.model_validate(track)
+
+    @staticmethod
     async def create_track(
         session: AsyncSession,
         activity_id: int,

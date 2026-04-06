@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 from sqlmodel import SQLModel, Field, Relationship, Column, Index, UniqueConstraint, func
-from sqlalchemy import Integer, DateTime, String, ForeignKey
+from sqlalchemy import Integer, DateTime, String, ForeignKey, CheckConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 
 
@@ -33,6 +33,25 @@ class RegistrationTrack(SQLModel, table=True):
     __tablename__ = "registration_tracks"  # type: ignore
     __table_args__ = (
         UniqueConstraint("activity_id", "name", name="uq_registration_tracks_activity_name"),
+        UniqueConstraint("activity_id", "id", name="uq_registration_tracks_activity_id_id"),
+        CheckConstraint(
+            "max_participants IS NULL OR max_participants >= 1",
+            name="ck_registration_tracks_max_participants_positive",
+        ),
+        CheckConstraint(
+            "waitlist_max IS NULL OR waitlist_max >= 1",
+            name="ck_registration_tracks_waitlist_max_positive",
+        ),
+        CheckConstraint(
+            "has_waitlist OR waitlist_max IS NULL",
+            name="ck_registration_tracks_waitlist_requires_flag",
+        ),
+        CheckConstraint(
+            "(team_mode_enabled = false AND team_size_min IS NULL AND team_size_max IS NULL) OR "
+            "(team_mode_enabled = true AND team_size_min IS NOT NULL AND team_size_max IS NOT NULL "
+            "AND team_size_min >= 2 AND team_size_max >= team_size_min)",
+            name="ck_registration_tracks_team_bounds",
+        ),
         Index("idx_registration_tracks_activity_order", "activity_id", "display_order"),
         Index("idx_registration_tracks_activity_active", "activity_id", "is_active"),
     )
@@ -89,9 +108,18 @@ class RegistrationTrack(SQLModel, table=True):
     )
 
     activity: Optional["Activity"] = Relationship(back_populates="registration_tracks")
-    registrations: list["ActivityRegistration"] = Relationship(back_populates="track")
-    waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="track")
-    teams: list["Team"] = Relationship(back_populates="track")
+    registrations: list["ActivityRegistration"] = Relationship(
+        back_populates="track",
+        sa_relationship_kwargs={"foreign_keys": "[ActivityRegistration.track_id]"},
+    )
+    waitlist_entries: list["RegistrationWaitlist"] = Relationship(
+        back_populates="track",
+        sa_relationship_kwargs={"foreign_keys": "[RegistrationWaitlist.track_id]"},
+    )
+    teams: list["Team"] = Relationship(
+        back_populates="track",
+        sa_relationship_kwargs={"foreign_keys": "[Team.track_id]"},
+    )
 
     def __repr__(self) -> str:
         return (
