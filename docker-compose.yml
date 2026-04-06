@@ -58,6 +58,23 @@ services:
     networks:
       - cams_network
 
+  # 5. The Registration Evaluation Worker
+  evaluation_worker:
+    image: ${BACKEND_IMAGE:-cams-backend:staging}
+    env_file: .env
+    command: python -m app.workers.registration_evaluation_worker
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:${POSTGRES_PORT}/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:${REDIS_PORT}/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - cams_network
+
 volumes:
   postgres_data:
     name: ${PROJECT_NAME:-cams}_postgres_data

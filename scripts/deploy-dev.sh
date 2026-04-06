@@ -172,9 +172,9 @@ login_if_needed() {
 }
 
 if [[ $SKIP_PULL -eq 0 ]]; then
-    echo "Pulling latest images for backend_dev and worker_dev"
+    echo "Pulling latest images for backend_dev, worker_dev, and evaluation_worker_dev"
 
-    if ! run_compose pull backend_dev worker_dev; then
+    if ! run_compose pull backend_dev worker_dev evaluation_worker_dev; then
         if [[ $NO_LOGIN -eq 1 ]]; then
             echo "Pull failed and --no-login is enabled."
             exit 1
@@ -183,7 +183,7 @@ if [[ $SKIP_PULL -eq 0 ]]; then
         echo "Initial pull failed, likely due to missing GHCR auth."
         login_if_needed
         echo "Retrying pull after login"
-        run_compose pull backend_dev worker_dev
+        run_compose pull backend_dev worker_dev evaluation_worker_dev
     fi
 fi
 

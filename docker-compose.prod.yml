@@ -43,7 +43,18 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 4. DB Logging Override
+  # 4. Evaluation Worker Logging Override
+  evaluation_worker:
+    env_file: .env.prod
+    environment:
+      - ENVIRONMENT=production
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 5. DB Logging Override
   db:
     env_file: .env.prod
     logging:
@@ -52,7 +63,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 5. Redis Logging Override
+  # 6. Redis Logging Override
   redis:
     env_file: .env.prod
     logging:

@@ -76,6 +76,24 @@ services:
     networks:
       - cams_network
 
+  evaluation_worker_staging:
+    image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:staging}}
+    env_file: .env.staging
+    profiles: ["staging"]
+    command: python -m app.workers.registration_evaluation_worker
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${STAGING_POSTGRES_USER:-${POSTGRES_USER}}:${STAGING_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD}}@postgres_staging:${POSTGRES_PORT}/${STAGING_POSTGRES_DB:-camps_staging}
+      - REDIS_URL=redis://redis_staging:${REDIS_PORT}/${STAGING_REDIS_DB:-0}
+      - ENVIRONMENT=staging
+    depends_on:
+      postgres_staging:
+        condition: service_healthy
+      redis_staging:
+        condition: service_started
+    networks:
+      - cams_network
+
 volumes:
   flutter_build_staging:
     name: ${PROJECT_NAME:-cams}_flutter_build_staging

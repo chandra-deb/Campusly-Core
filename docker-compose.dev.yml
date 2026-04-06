@@ -71,6 +71,25 @@ services:
     networks:
       - cams_network
 
+  evaluation_worker_dev:
+    image: ${DEV_BACKEND_IMAGE:-${BACKEND_IMAGE:-ghcr.io/chandra-deb/cams-backend:dev}}
+    env_file: .env.dev
+    profiles: ["dev"]
+    command: python -m app.workers.registration_evaluation_worker
+    restart: always
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${DEV_POSTGRES_USER:-chandra_dev}:${DEV_POSTGRES_PASSWORD:-change_me_dev}@postgres_dev:${POSTGRES_PORT:-5432}/${DEV_POSTGRES_DB:-camps_dev}
+      - REDIS_URL=redis://redis_dev:${REDIS_PORT:-6379}/${DEV_REDIS_DB:-0}
+      - ENVIRONMENT=local
+      - DEBUG=True
+    depends_on:
+      postgres_dev:
+        condition: service_healthy
+      redis_dev:
+        condition: service_started
+    networks:
+      - cams_network
+
 volumes:
   postgres_dev_data:
     name: ${PROJECT_NAME:-cams}_postgres_dev_data
