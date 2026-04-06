@@ -41,6 +41,8 @@ from app.schemas.activity import (
     ActivityDetailWithStatusResponse
 )
 from app.schemas.registration import (
+    EvaluatePendingRegistrationsRequest,
+    EvaluatePendingRegistrationsResponse,
     RegistrationResultResponse,
     RegistrationQueuedResponse,
     RegistrationAtomicResponse,
@@ -881,6 +883,36 @@ async def list_pending_registrations(
         session=session,
         activity_id=activity_id,
         track_id=track_id,
+    )
+
+
+@router.post(
+    "/{activity_id}/registrations/evaluate-pending",
+    response_model=EvaluatePendingRegistrationsResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue AI evaluation for pending registrations",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def evaluate_pending_registrations(
+    activity_id: int,
+    request: EvaluatePendingRegistrationsRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """
+    Queue AI evaluations for pending registrations in a selected track.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationEvaluationService.trigger_pending_track_evaluations(
+        session=session,
+        redis_client=redis_client,
+        activity_id=activity_id,
+        request=request,
     )
 
 
