@@ -176,7 +176,6 @@ class ActivityRegistration(SQLModel, table=True):
             "lazy": "joined",
         }
     )
-    
     def __repr__(self) -> str:
         return (
             f"<ActivityRegistration(id={self.id}, student_id={self.student_id}, "
