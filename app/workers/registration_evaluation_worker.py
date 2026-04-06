@@ -61,7 +61,6 @@ RETRY_BACKOFF_SECONDS = settings.REDIS_EVALUATION_RETRY_BACKOFF_SECONDS
 RETRY_BACKOFF_MAX_SECONDS = settings.REDIS_EVALUATION_RETRY_BACKOFF_MAX_SECONDS
 
 shutdown_requested = False
-retry_tasks: set[asyncio.Task[Any]] = set()
 
 
 def signal_handler(signum, frame):
@@ -205,193 +204,15 @@ async def _mark_failed_safely(
             )
 
 
-def _track_retry_task(task: asyncio.Task[Any]) -> None:
-    """Track background retry task and surface exceptions."""
-    retry_tasks.add(task)
-
-    def _on_done(done_task: asyncio.Task[Any]) -> None:
-        retry_tasks.discard(done_task)
-
-        if done_task.cancelled():
-            return
-
-        exc = done_task.exception()
-        if exc:
-            print(f"Background retry task failed: {exc}")
-
-    task.add_done_callback(_on_done)
-
-
-async def _schedule_retry(
-    redis_client: redis.Redis,
-    message_id: str,
-    payload: dict[str, Any],
-    registration_id: int | None,
-    next_retry_count: int,
-    backoff_seconds: int,
-) -> None:
-    """
-    Requeue failed message with backoff without blocking the main worker loop.
-
-    Ack is intentionally done only after enqueue succeeds, preserving at-least-once
-    behavior if enqueue fails.
-    """
-    if backoff_seconds > 0:
-        await asyncio.sleep(backoff_seconds)
-
-    await redis_client.xadd(
-        STREAM_KEY,
-        {"payload": json.dumps(payload, ensure_ascii=False)},
-    )
-    await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-
-    print(
-        "Retrying evaluation message "
-        f"{message_id} (attempt {next_retry_count}/{MAX_RETRIES}) "
-        f"for registration {registration_id}"
-    )
-
-
-async def _process_message(
-    redis_client: redis.Redis,
-    message_id: str,
-    fields: dict[str, str],
-) -> None:
-    """Process a single stream message."""
-    registration_id: int | None = None
-    evaluation_input: dict[str, Any] = {}
-    model_name: str | None = None
-    prompt_version: str | None = None
-    mock_mode = False
-    payload: dict[str, Any] = {}
-    retry_count = 0
-
+async def schedule_retry(redis_client: redis.Redis, payload: dict[str, Any], backoff: int, msg_id: str) -> None:
+    """Sleep in the background, then push the retry message to the stream."""
+    if backoff > 0:
+        await asyncio.sleep(backoff)
     try:
-        payload = _extract_payload(fields)
-
-        registration_id = int(payload["registration_id"])
-        mock_mode = bool(payload.get("mock_mode", False))
-        retry_count = int(payload.get("retry_count", 0))
-        evaluation_input = await _resolve_evaluation_input(
-            payload=payload,
-            registration_id=registration_id,
-        )
-
-        model_name = payload.get("model_name") or settings.AI_EVALUATION_MODEL
-        prompt_version = payload.get("prompt_version") or settings.AI_EVALUATION_PROMPT_VERSION
-
-        if mock_mode:
-            score, recommendation, confidence_score, reasoning = await _evaluate(
-                payload=payload,
-                evaluation_input=evaluation_input,
-                model_name=model_name,
-            )
-            await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-            print(
-                "Processed MOCK evaluation message "
-                f"{message_id} for registration {registration_id}: "
-                f"score={score}, recommendation={recommendation.value}, "
-                f"confidence={confidence_score:.2f}"
-            )
-            return
-
-        async with async_session_maker() as session:
-            await RegistrationEvaluationService.mark_processing(
-                session=session,
-                registration_id=registration_id,
-                evaluation_input=evaluation_input,
-                model_name=model_name,
-                prompt_version=prompt_version,
-            )
-
-        score, recommendation, confidence_score, reasoning = await _evaluate(
-            payload=payload,
-            evaluation_input=evaluation_input,
-            model_name=model_name,
-        )
-
-        async with async_session_maker() as session:
-            await RegistrationEvaluationService.mark_completed(
-                session=session,
-                registration_id=registration_id,
-                evaluation_input=evaluation_input,
-                score=score,
-                recommendation=recommendation,
-                confidence_score=confidence_score,
-                reasoning=reasoning,
-                model_name=model_name,
-                prompt_version=prompt_version,
-            )
-
-        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-        print(
-            f"Processed evaluation message {message_id} "
-            f"for registration {registration_id}"
-        )
-
+        await redis_client.xadd(STREAM_KEY, {"payload": json.dumps(payload, ensure_ascii=False)})
+        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, msg_id)
     except Exception as exc:
-        error_message = str(exc)
-
-        should_retry = not isinstance(exc, ValidationError) and retry_count < MAX_RETRIES
-        if should_retry:
-            next_retry_count = retry_count + 1
-            backoff_seconds = _compute_backoff_seconds(retry_count)
-
-            payload["retry_count"] = next_retry_count
-            payload["last_error"] = error_message
-            payload["last_failed_at"] = datetime.now(timezone.utc).isoformat()
-
-            retry_task = asyncio.create_task(
-                _schedule_retry(
-                    redis_client=redis_client,
-                    message_id=message_id,
-                    payload=payload,
-                    registration_id=registration_id,
-                    next_retry_count=next_retry_count,
-                    backoff_seconds=backoff_seconds,
-                )
-            )
-            _track_retry_task(retry_task)
-            return
-
-        if not mock_mode:
-            await _mark_failed_safely(
-                registration_id=registration_id,
-                evaluation_input=evaluation_input,
-                model_name=model_name,
-                prompt_version=prompt_version,
-                error_message=error_message,
-            )
-
-        failed_payload = {
-            "message_id": message_id,
-            "stream": STREAM_KEY,
-            "error": error_message,
-            "failed_at": datetime.now(timezone.utc).isoformat(),
-            "payload": fields.get("payload") or "",
-        }
-        await redis_client.xadd(DLQ_STREAM_KEY, failed_payload)
-        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-        print(f"Failed evaluation message {message_id}: {error_message}")
-
-
-async def _wait_for_retry_tasks(timeout_seconds: float) -> None:
-    """Wait briefly for retry tasks during shutdown, then cancel leftovers."""
-    if not retry_tasks:
-        return
-
-    print(f"Waiting for {len(retry_tasks)} retry task(s) to finish...")
-    done, pending = await asyncio.wait(retry_tasks, timeout=timeout_seconds)
-    del done
-
-    if not pending:
-        return
-
-    print(f"Cancelling {len(pending)} pending retry task(s) during shutdown")
-    for task in pending:
-        task.cancel()
-
-    await asyncio.gather(*pending, return_exceptions=True)
+        print(f"Failed to retry message {msg_id}: {exc}")
 
 
 async def run_worker() -> None:
@@ -421,11 +242,128 @@ async def run_worker() -> None:
                 continue
 
             for _, message_list in messages:
-                batch_tasks = [
-                    asyncio.create_task(_process_message(redis_client, message_id, fields))
-                    for message_id, fields in message_list
-                ]
-                await asyncio.gather(*batch_tasks)
+                for message_id, fields in message_list:
+                    registration_id: int | None = None
+                    evaluation_input: dict[str, Any] = {}
+                    model_name: str | None = None
+                    prompt_version: str | None = None
+                    mock_mode = False
+                    payload: dict[str, Any] = {}
+                    retry_count = 0
+
+                    try:
+                        payload = _extract_payload(fields)
+
+                        registration_id = int(payload["registration_id"])
+                        mock_mode = bool(payload.get("mock_mode", False))
+                        retry_count = int(payload.get("retry_count", 0))
+                        evaluation_input = await _resolve_evaluation_input(
+                            payload=payload,
+                            registration_id=registration_id,
+                        )
+
+                        model_name = payload.get("model_name") or settings.AI_EVALUATION_MODEL
+                        prompt_version = (
+                            payload.get("prompt_version")
+                            or settings.AI_EVALUATION_PROMPT_VERSION
+                        )
+
+                        if mock_mode:
+                            score, recommendation, confidence_score, reasoning = await _evaluate(
+                                payload=payload,
+                                evaluation_input=evaluation_input,
+                                model_name=model_name,
+                            )
+                            await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+                            print(
+                                "Processed MOCK evaluation message "
+                                f"{message_id} for registration {registration_id}: "
+                                f"score={score}, recommendation={recommendation.value}, "
+                                f"confidence={confidence_score:.2f}"
+                            )
+                            continue
+
+                        async with async_session_maker() as session:
+                            await RegistrationEvaluationService.mark_processing(
+                                session=session,
+                                registration_id=registration_id,
+                                evaluation_input=evaluation_input,
+                                model_name=model_name,
+                                prompt_version=prompt_version,
+                            )
+
+                        score, recommendation, confidence_score, reasoning = await _evaluate(
+                            payload=payload,
+                            evaluation_input=evaluation_input,
+                            model_name=model_name,
+                        )
+
+                        async with async_session_maker() as session:
+                            await RegistrationEvaluationService.mark_completed(
+                                session=session,
+                                registration_id=registration_id,
+                                evaluation_input=evaluation_input,
+                                score=score,
+                                recommendation=recommendation,
+                                confidence_score=confidence_score,
+                                reasoning=reasoning,
+                                model_name=model_name,
+                                prompt_version=prompt_version,
+                            )
+
+                        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+                        print(
+                            f"Processed evaluation message {message_id} "
+                            f"for registration {registration_id}"
+                        )
+
+                    except Exception as exc:
+                        error_message = str(exc)
+
+                        should_retry = not isinstance(exc, ValidationError) and retry_count < MAX_RETRIES
+                        if should_retry:
+                            next_retry_count = retry_count + 1
+                            backoff_seconds = _compute_backoff_seconds(retry_count)
+
+                            payload["retry_count"] = next_retry_count
+                            payload["last_error"] = error_message
+                            payload["last_failed_at"] = datetime.now(timezone.utc).isoformat()
+
+                            asyncio.create_task(
+                                schedule_retry(
+                                    redis_client=redis_client,
+                                    payload=payload,
+                                    backoff=backoff_seconds,
+                                    msg_id=message_id,
+                                )
+                            )
+
+                            print(
+                                "Event loop scheduled retry for evaluation message "
+                                f"{message_id} (attempt {next_retry_count}/{MAX_RETRIES}) "
+                                f"for registration {registration_id} in {backoff_seconds} seconds"
+                            )
+                            continue
+
+                        if not mock_mode:
+                            await _mark_failed_safely(
+                                registration_id=registration_id,
+                                evaluation_input=evaluation_input,
+                                model_name=model_name,
+                                prompt_version=prompt_version,
+                                error_message=error_message,
+                            )
+
+                        failed_payload = {
+                            "message_id": message_id,
+                            "stream": STREAM_KEY,
+                            "error": error_message,
+                            "failed_at": datetime.now(timezone.utc).isoformat(),
+                            "payload": fields.get("payload") or "",
+                        }
+                        await redis_client.xadd(DLQ_STREAM_KEY, failed_payload)
+                        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+                        print(f"Failed evaluation message {message_id}: {error_message}")
 
         except asyncio.CancelledError:
             break
@@ -433,7 +371,6 @@ async def run_worker() -> None:
             print(f"Unexpected worker loop error: {exc}")
             await asyncio.sleep(1)
 
-    await _wait_for_retry_tasks(timeout_seconds=3.0)
     await redis_client.aclose()
     print("Evaluation worker shutdown complete")
 
