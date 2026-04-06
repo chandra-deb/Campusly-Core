@@ -590,6 +590,7 @@ async def register_for_activity(
             student_id=student_id,
             request=request,
             invite_token=invite,
+            redis_client=redis_client,
         )
 
     return await RegistrationService.register_atomic(
