@@ -24,6 +24,7 @@ class RegistrationEvaluationQueueService:
         evaluation_input: dict[str, Any],
         model_name: Optional[str] = None,
         prompt_version: Optional[str] = None,
+        evaluation_instructions: Optional[str] = None,
         mock_mode: bool = False,
         evaluation_result: Optional[dict[str, Any]] = None,
     ) -> str:
@@ -41,6 +42,9 @@ class RegistrationEvaluationQueueService:
             "retry_count": 0,
             "mock_mode": mock_mode,
         }
+
+        if evaluation_instructions is not None:
+            payload["evaluation_instructions"] = evaluation_instructions
 
         if evaluation_result is not None:
             payload["evaluation_result"] = evaluation_result
