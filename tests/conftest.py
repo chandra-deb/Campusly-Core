@@ -37,6 +37,8 @@ from typing import AsyncGenerator
 
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncConnection
 from sqlalchemy.ext.asyncio.session import async_sessionmaker
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -49,6 +51,12 @@ from app.models.enums import (
     UserType, Department, ActivityStatus, ActivityType,
     OrgRole, RegistrationStatus, WaitlistStatus
 )
+
+
+@compiles(JSONB, "sqlite")
+def compile_jsonb_for_sqlite(_type, _compiler, **_kwargs):
+    """Test-only fallback: map PostgreSQL JSONB columns to SQLite JSON."""
+    return "JSON"
 
 
 # =============================================================================
