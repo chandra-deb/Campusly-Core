@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN: bool = False
     SEND_VERIFICATION_EMAIL_ON_REGISTER: bool = False
     PASSWORD_RESET_EXPIRE_HOURS: int = 1
+
+    OPENAI_API_KEY:str = ''
     
     @property
     def allowed_origins_list(self) -> List[str]:
