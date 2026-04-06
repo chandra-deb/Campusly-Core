@@ -30,6 +30,7 @@ from app.models.enums import (
 )
 from app.schemas.activity import (
     ActivityCreateRequest,
+    ActivityUpdateRequest,
     ActivitySessionCreateRequest,
     ActivitySessionUpdateRequest,
     StampRuleCreateRequest,
@@ -38,7 +39,7 @@ from app.schemas.activity import (
     RegistrationStatusDeadlines,
 )
 from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
-from app.exceptions import ValidationError, NotFoundError
+from app.exceptions import ValidationError, NotFoundError, ConflictError
 from app.services.scheduler_service import schedule_waitlist_expiration, schedule_priority_finalization
 
 
@@ -113,6 +114,71 @@ class ActivityService:
         await session.commit()
         await session.refresh(activity)
         
+        return activity
+
+    @staticmethod
+    async def update_activity_profile(
+        session: AsyncSession,
+        activity_id: int,
+        request: ActivityUpdateRequest,
+        activity: Activity | None = None,
+    ) -> Activity:
+        """Update editable profile fields for an existing activity (DRAFT only)."""
+        if not activity:
+            activity = await session.get(Activity, activity_id)
+            if not activity:
+                raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        if activity.status != ActivityStatus.DRAFT:
+            raise ConflictError(
+                f"Cannot modify activity with status '{activity.status.value}'. "
+                "Activity profile is editable only in DRAFT."
+            )
+
+        updated_fields = request.model_fields_set
+        if not updated_fields:
+            return activity
+
+        if "title" in updated_fields:
+            if request.title is None:
+                raise ValidationError("title cannot be null")
+            activity.title = request.title
+
+        if "description" in updated_fields:
+            activity.description = request.description
+
+        if "category" in updated_fields:
+            activity.category = request.category
+
+        if "type" in updated_fields:
+            if request.type is None:
+                raise ValidationError("type cannot be null")
+            activity.type = request.type
+
+        if "max_participants" in updated_fields:
+            activity.max_participants = request.max_participants
+
+        if "has_waitlist" in updated_fields:
+            if request.has_waitlist is None:
+                raise ValidationError("has_waitlist cannot be null")
+            activity.has_waitlist = request.has_waitlist
+
+        if "waitlist_max" in updated_fields:
+            activity.waitlist_max = request.waitlist_max
+
+        if "priority_departments" in updated_fields:
+            activity.priority_departments = request.priority_departments or []
+
+        # Keep waitlist state consistent: if waitlist is disabled, max is always NULL.
+        if not activity.has_waitlist:
+            activity.waitlist_max = None
+
+        activity.updated_at = datetime.now(timezone.utc)
+
+        session.add(activity)
+        await session.commit()
+        await session.refresh(activity)
+
         return activity
     
     @staticmethod
