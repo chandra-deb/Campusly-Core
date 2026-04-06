@@ -6,7 +6,12 @@ from datetime import datetime
 from typing import Optional, Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
-from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus
+from app.models.enums import (
+    ActivityStatus,
+    EvaluationJobStatus,
+    RegistrationStatus,
+    WaitlistStatus,
+)
 
 
 # =============================================================================
@@ -493,6 +498,37 @@ class PendingRegistrationsResponse(BaseModel):
     track_id: Optional[int] = None
     total_pending: int = 0
     items: list[PendingRegistrationInfo] = Field(default_factory=list)
+
+
+class FailedEvaluationInfo(BaseModel):
+    """Failed AI evaluation item for organizer review/retry."""
+
+    registration_id: int
+    student_id: int
+    track_id: int
+    status: EvaluationJobStatus
+    error_log: Optional[str] = None
+    model_name: Optional[str] = None
+    prompt_version: Optional[str] = None
+    updated_at: datetime
+
+
+class FailedEvaluationsResponse(BaseModel):
+    """Failed AI evaluation list for an activity."""
+
+    activity_id: int
+    track_id: Optional[int] = None
+    total_failed: int = 0
+    items: list[FailedEvaluationInfo] = Field(default_factory=list)
+
+
+class RetryFailedEvaluationResponse(BaseModel):
+    """Response after retrying a failed AI evaluation."""
+
+    success: bool = True
+    message: str
+    registration_id: int
+    queued_message_id: str
 
 
 # =============================================================================
