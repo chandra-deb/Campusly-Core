@@ -32,6 +32,7 @@ from app.models.student import Student
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
+    EvaluationJobStatus,
     RegistrationStatus,
     WaitlistStatus
 )
@@ -86,6 +87,66 @@ def is_student_priority(student_department: str, priority_departments: list[str]
 
 class RegistrationService:
     """Service for managing activity registrations."""
+
+    @staticmethod
+    async def _enqueue_pending_evaluation(
+        session: AsyncSession,
+        redis_client: Optional[redis.Redis],
+        registration_id: int,
+    ) -> None:
+        """
+        Queue AI evaluation for a pending registration.
+
+        This is best-effort: registration creation should not fail if queueing fails.
+        """
+        if redis_client is None:
+            return
+
+        try:
+            from app.services.registration_evaluation_llm_service import (
+                RegistrationEvaluationLLMService,
+            )
+            from app.services.registration_evaluation_queue_service import (
+                RegistrationEvaluationQueueService,
+            )
+            from app.services.registration_evaluation_service import (
+                RegistrationEvaluationService,
+            )
+
+            evaluation_input = (
+                await RegistrationEvaluationLLMService.build_evaluation_input_from_registration(
+                    session=session,
+                    registration_id=registration_id,
+                )
+            )
+
+            await RegistrationEvaluationService.upsert_evaluation(
+                session=session,
+                registration_id=registration_id,
+                evaluation_input=evaluation_input,
+                job_status=EvaluationJobStatus.PENDING,
+                score=None,
+                recommendation=None,
+                confidence_score=None,
+                reasoning=None,
+                model_name=settings.AI_EVALUATION_MODEL,
+                prompt_version=settings.AI_EVALUATION_PROMPT_VERSION,
+                evaluated_at=None,
+                error_log=None,
+            )
+
+            await RegistrationEvaluationQueueService.enqueue_evaluation(
+                redis_client=redis_client,
+                registration_id=registration_id,
+                evaluation_input=evaluation_input,
+                model_name=settings.AI_EVALUATION_MODEL,
+                prompt_version=settings.AI_EVALUATION_PROMPT_VERSION,
+            )
+        except Exception as exc:
+            print(
+                "AI evaluation queueing failed for pending registration "
+                f"{registration_id}: {exc}"
+            )
 
     @staticmethod
     async def _get_default_track_id(
@@ -462,6 +523,7 @@ class RegistrationService:
         student_id: int,
         request: RegisterForTrackRequest,
         invite_token: Optional[str] = None,
+        redis_client: Optional[redis.Redis] = None,
     ) -> RegistrationAtomicResponse:
         """
         Register a student for a specific track.
@@ -583,6 +645,13 @@ class RegistrationService:
             session.add(registration)
             await session.commit()
             await session.refresh(registration)
+
+            if registration.id is not None:
+                await RegistrationService._enqueue_pending_evaluation(
+                    session=session,
+                    redis_client=redis_client,
+                    registration_id=registration.id,
+                )
 
             return RegistrationAtomicResponse(
                 status=RegistrationStatus.PENDING_APPROVAL.value,
