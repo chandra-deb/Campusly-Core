@@ -27,11 +27,13 @@ from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
 from app.models.registration_track import RegistrationTrack
 from app.models.activity_registration import ActivityRegistration
+from app.models.registration_evaluation import RegistrationEvaluation
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
+    EvaluationJobStatus,
     RegistrationStatus,
     WaitlistStatus
 )
@@ -86,6 +88,66 @@ def is_student_priority(student_department: str, priority_departments: list[str]
 
 class RegistrationService:
     """Service for managing activity registrations."""
+
+    @staticmethod
+    async def _enqueue_pending_evaluation(
+        session: AsyncSession,
+        redis_client: Optional[redis.Redis],
+        registration_id: int,
+    ) -> None:
+        """
+        Queue AI evaluation for a pending registration.
+
+        This is best-effort: registration creation should not fail if queueing fails.
+        """
+        if redis_client is None:
+            return
+
+        try:
+            from app.services.registration_evaluation_llm_service import (
+                RegistrationEvaluationLLMService,
+            )
+            from app.services.registration_evaluation_queue_service import (
+                RegistrationEvaluationQueueService,
+            )
+            from app.services.registration_evaluation_service import (
+                RegistrationEvaluationService,
+            )
+
+            evaluation_input = (
+                await RegistrationEvaluationLLMService.build_evaluation_input_from_registration(
+                    session=session,
+                    registration_id=registration_id,
+                )
+            )
+
+            await RegistrationEvaluationService.upsert_evaluation(
+                session=session,
+                registration_id=registration_id,
+                evaluation_input=evaluation_input,
+                job_status=EvaluationJobStatus.PENDING,
+                score=None,
+                recommendation=None,
+                confidence_score=None,
+                reasoning=None,
+                model_name=settings.AI_EVALUATION_MODEL,
+                prompt_version=settings.AI_EVALUATION_PROMPT_VERSION,
+                evaluated_at=None,
+                error_log=None,
+            )
+
+            await RegistrationEvaluationQueueService.enqueue_evaluation(
+                redis_client=redis_client,
+                registration_id=registration_id,
+                evaluation_input=evaluation_input,
+                model_name=settings.AI_EVALUATION_MODEL,
+                prompt_version=settings.AI_EVALUATION_PROMPT_VERSION,
+            )
+        except Exception as exc:
+            print(
+                "AI evaluation queueing failed for pending registration "
+                f"{registration_id}: {exc}"
+            )
 
     @staticmethod
     async def _get_default_track_id(
@@ -462,6 +524,7 @@ class RegistrationService:
         student_id: int,
         request: RegisterForTrackRequest,
         invite_token: Optional[str] = None,
+        redis_client: Optional[redis.Redis] = None,
     ) -> RegistrationAtomicResponse:
         """
         Register a student for a specific track.
@@ -954,11 +1017,16 @@ class RegistrationService:
             raise NotFoundError(f"Activity with id {activity_id} not found")
 
         stmt = (
-            select(ActivityRegistration)
+            select(ActivityRegistration, RegistrationEvaluation)
             .options(
                 selectinload(ActivityRegistration.student)  # type: ignore[arg-type]
                 .selectinload(Student.user),  # type: ignore[arg-type]
                 selectinload(ActivityRegistration.track),  # type: ignore[arg-type]
+            )
+            .join(
+                RegistrationEvaluation,
+                RegistrationEvaluation.registration_id == ActivityRegistration.id,
+                isouter=True,
             )
             .where(
                 ActivityRegistration.activity_id == activity_id,
@@ -970,7 +1038,7 @@ class RegistrationService:
             stmt = stmt.where(ActivityRegistration.track_id == track_id)
 
         result = await session.exec(stmt)
-        registrations = result.all()
+        rows = result.all()
 
         items = [
             PendingRegistrationInfo(
@@ -984,8 +1052,14 @@ class RegistrationService:
                 student_department=reg.student.department if reg.student else "Unknown",
                 submitted_at=reg.questionnaire_submitted_at or reg.registered_at,
                 answers=reg.questionnaire_answers or {},
+                evaluation_status=evaluation.job_status if evaluation else None,
+                evaluation_score=evaluation.score if evaluation else None,
+                evaluation_recommendation=evaluation.recommendation if evaluation else None,
+                evaluation_confidence_score=evaluation.confidence_score if evaluation else None,
+                evaluation_reasoning=evaluation.reasoning if evaluation else None,
+                evaluation_updated_at=evaluation.updated_at if evaluation else None,
             )
-            for reg in registrations
+            for reg, evaluation in rows
         ]
 
         return PendingRegistrationsResponse(

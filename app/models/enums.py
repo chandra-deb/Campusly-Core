@@ -53,6 +53,21 @@ class RegistrationStatus(str, Enum):
     CANCELLED = "CANCELLED"      # Registration cancelled by admin/president
 
 
+class EvaluationJobStatus(str, Enum):
+    """Background processing status for AI evaluations."""
+    PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class EvaluationRecommendation(str, Enum):
+    """AI recommendation for reviewer decision support."""
+    APPROVE = "APPROVE"
+    REJECT = "REJECT"
+    HOLD = "HOLD"
+
+
 class WaitlistStatus(str, Enum):
     """Waitlist entry status."""
     WAITING = "WAITING"

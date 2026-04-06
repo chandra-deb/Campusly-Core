@@ -21,6 +21,14 @@ services:
     environment:
       - ENVIRONMENT=local
 
+  evaluation_worker:
+    # Tell Docker how to build the evaluation worker locally
+    build: .
+    volumes:
+      - .:/app
+    environment:
+      - ENVIRONMENT=local
+
   db:
     # Expose the DB port locally so you can connect with DBeaver/DataGrip
     ports:

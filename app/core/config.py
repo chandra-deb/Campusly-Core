@@ -43,6 +43,25 @@ class Settings(BaseSettings):
     REDIS_REGISTRATION_STREAM: str = "cams:registration:events"
     REDIS_PENDING_KEY_PREFIX: str = "cams:pending_reg"
     REDIS_PENDING_KEY_TTL: int = 120  # 2 minutes
+
+
+    # AI Evaluation Worker Queue (independent from registration worker pipeline)
+    REDIS_EVALUATION_STREAM: str = "cams:evaluation:events"
+    REDIS_EVALUATION_DLQ_STREAM: str = "cams:evaluation:dead_letter"
+    REDIS_EVALUATION_CONSUMER_GROUP: str = "evaluation_workers"
+    REDIS_EVALUATION_BATCH_SIZE: int = 10
+    REDIS_EVALUATION_BLOCK_MS: int = 5000
+    REDIS_EVALUATION_MAX_RETRIES: int = 3
+    REDIS_EVALUATION_RETRY_BACKOFF_SECONDS: int = 2
+    REDIS_EVALUATION_RETRY_BACKOFF_MAX_SECONDS: int = 30
+
+    # AI Evaluation (LiteLLM)
+    AI_EVALUATION_MODEL: str = "openai/gpt-5.4-nano"
+    AI_EVALUATION_TEMPERATURE: float = 0.1
+    AI_EVALUATION_MAX_TOKENS: int = 300
+    AI_EVALUATION_TIMEOUT_SECONDS: int = 30
+    AI_EVALUATION_PROMPT_VERSION: str = "v1"
+
     
     # JWT Configuration
     SECRET_KEY: str = "your-secret-key-change-in-production"
@@ -77,6 +96,8 @@ class Settings(BaseSettings):
     REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN: bool = False
     SEND_VERIFICATION_EMAIL_ON_REGISTER: bool = False
     PASSWORD_RESET_EXPIRE_HOURS: int = 1
+
+    OPENAI_API_KEY:str = ''
     
     @property
     def allowed_origins_list(self) -> List[str]:

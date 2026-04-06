@@ -22,6 +22,7 @@ from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistratio
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
+from app.services.registration_evaluation_service import RegistrationEvaluationService
 from app.services.attendance_service import AttendanceService
 from app.services.member_invite_service import MemberInviteService
 from app.utils.datetime_utils import ensure_timezone_aware
@@ -41,6 +42,8 @@ from app.schemas.activity import (
     ActivityDetailWithStatusResponse
 )
 from app.schemas.registration import (
+    EvaluatePendingRegistrationsRequest,
+    EvaluatePendingRegistrationsResponse,
     RegistrationResultResponse,
     RegistrationQueuedResponse,
     RegistrationAtomicResponse,
@@ -50,6 +53,8 @@ from app.schemas.registration import (
     RegistrationTrackUpdateRequest,
     RegistrationTrackResponse,
     PendingRegistrationsResponse,
+    FailedEvaluationsResponse,
+    RetryFailedEvaluationResponse,
     ApprovePendingRegistrationRequest,
     RejectPendingRegistrationRequest,
     RegistrationResponse,
@@ -636,6 +641,7 @@ async def register_for_activity(
             student_id=student_id,
             request=request,
             invite_token=invite,
+            redis_client=redis_client,
         )
 
     return await RegistrationService.register_atomic(
@@ -903,6 +909,64 @@ async def list_activity_registrations(
     "/{activity_id}/registrations/pending",
     response_model=PendingRegistrationsResponse,
     summary="List pending registration applications",
+    response_description=(
+        "Pending applications for review. "
+        "Each object in items represents one student's pending registration."
+    ),
+    responses={
+        200: {
+            "description": (
+                "Pending registrations loaded successfully. "
+                "Use total_pending and items for rendering review queues."
+            ),
+            "content": {
+                "application/json": {
+                    "examples": {
+                        "no_pending": {
+                            "summary": "No pending applications",
+                            "value": {
+                                "activity_id": 48,
+                                "track_id": None,
+                                "total_pending": 0,
+                                "items": []
+                            },
+                        },
+                        "with_pending": {
+                            "summary": "Pending applications found",
+                            "value": {
+                                "activity_id": 48,
+                                "track_id": 2,
+                                "total_pending": 2,
+                                "items": [
+                                    {
+                                        "registration_id": 912,
+                                        "activity_id": 48,
+                                        "track_id": 2,
+                                        "track_name": "Volunteer Team",
+                                        "student_id": 301,
+                                        "student_name": "Jane Doe",
+                                        "student_university_id": "2021-ENG-0045",
+                                        "student_department": "Computer Engineering",
+                                        "submitted_at": "2026-04-07T10:20:30Z",
+                                        "answers": {
+                                            "motivation": "I want to contribute to community service.",
+                                            "availability": ["Day 1", "Day 2"]
+                                        },
+                                        "evaluation_status": "COMPLETED",
+                                        "evaluation_score": 88,
+                                        "evaluation_recommendation": "APPROVE",
+                                        "evaluation_confidence_score": 0.93,
+                                        "evaluation_reasoning": "Strong motivation and complete availability.",
+                                        "evaluation_updated_at": "2026-04-07T10:23:11Z"
+                                    }
+                                ]
+                            },
+                        },
+                    }
+                }
+            },
+        }
+    },
     tags=[ACTIVITY_REGISTRATION_TAG],
 )
 async def list_pending_registrations(
@@ -912,11 +976,21 @@ async def list_pending_registrations(
     session: Annotated[AsyncSession, Depends(get_session)],
     track_id: Optional[int] = Query(
         None,
-        description="Optional track filter for pending applications",
+        description=(
+            "Optional track filter. "
+            "If omitted, pending applications from all tracks are returned."
+        ),
     ),
 ):
     """
     List pending approval registrations for review.
+
+    Frontend notes:
+    - items contains the review queue rows.
+    - Each item is one pending student application.
+    - total_pending is always the same as len(items).
+    - If nothing matches, response is total_pending = 0 and items = [].
+    - Use track_id query to scope results to one track.
 
     **Permission**: President or Admin (activity owner)
     """
@@ -926,6 +1000,102 @@ async def list_pending_registrations(
         session=session,
         activity_id=activity_id,
         track_id=track_id,
+    )
+
+
+@router.post(
+    "/{activity_id}/registrations/evaluate-pending",
+    response_model=EvaluatePendingRegistrationsResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue AI evaluation for pending registrations",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def evaluate_pending_registrations(
+    activity_id: int,
+    request: EvaluatePendingRegistrationsRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """
+    Queue AI evaluations for pending registrations in a selected track.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationEvaluationService.trigger_pending_track_evaluations(
+        session=session,
+        redis_client=redis_client,
+        activity_id=activity_id,
+        request=request,
+    )
+
+
+@router.get(
+    "/{activity_id}/registrations/evaluations/failed",
+    response_model=FailedEvaluationsResponse,
+    summary="List failed AI evaluations",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def list_failed_registration_evaluations(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    track_id: Optional[int] = Query(
+        None,
+        description="Optional track filter for failed evaluations",
+    ),
+    limit: int = Query(
+        100,
+        ge=1,
+        le=500,
+        description="Maximum number of failed evaluations to return",
+    ),
+):
+    """
+    List failed AI evaluations for organizer troubleshooting.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationEvaluationService.list_failed_evaluations(
+        session=session,
+        activity_id=activity_id,
+        track_id=track_id,
+        limit=limit,
+    )
+
+
+@router.post(
+    "/{activity_id}/registrations/{registration_id}/evaluations/retry-failed",
+    response_model=RetryFailedEvaluationResponse,
+    summary="Retry failed AI evaluation",
+    tags=[ACTIVITY_REGISTRATION_TAG],
+)
+async def retry_failed_registration_evaluation(
+    activity_id: int,
+    registration_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """
+    Manually requeue a FAILED evaluation.
+
+    **Permission**: President or Admin (activity owner)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationEvaluationService.retry_failed_evaluation(
+        session=session,
+        redis_client=redis_client,
+        activity_id=activity_id,
+        registration_id=registration_id,
     )
 
 

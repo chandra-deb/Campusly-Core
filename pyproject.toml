@@ -28,4 +28,5 @@ dependencies = [
     "factory-boy>=3.3.0",
     "pytest-mock>=3.12.0",
     "resend>=2.23.0",
+    "litellm>=1.83.0",
 ]
