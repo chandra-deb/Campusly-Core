@@ -90,6 +90,58 @@ class ActivityCreateRequest(BaseModel):
     }
 
 
+class ActivityUpdateRequest(BaseModel):
+    """Patch selected activity profile fields (DRAFT activities only)."""
+
+    title: Optional[str] = Field(None, min_length=3, max_length=255, description="Activity title")
+    description: Optional[str] = Field(None, description="Activity description")
+    category: Optional[str] = Field(None, max_length=100, description="Category (e.g., Technology, Business)")
+    type: Optional[ActivityType] = Field(None, description="Activity type")
+
+    # Capacity
+    max_participants: Optional[int] = Field(None, gt=0, description="Max participants (NULL = unlimited)")
+    has_waitlist: Optional[bool] = Field(None, description="Enable waitlist feature")
+    waitlist_max: Optional[int] = Field(None, gt=0, description="Max waitlist size (NULL = unlimited)")
+
+    # Priority Registration
+    priority_departments: Optional[list[str]] = Field(
+        None,
+        description="List of departments to prioritize (e.g., ['AI', 'CST']). Empty = normal FCFS."
+    )
+
+    @field_validator('priority_departments')
+    @classmethod
+    def validate_priority_departments(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        """Validate that all priority departments are valid Department enum values."""
+        if v is None or not v:
+            return v
+
+        valid_departments = {dept.value for dept in Department}
+        invalid = [dept for dept in v if dept not in valid_departments]
+
+        if invalid:
+            raise ValueError(
+                f"Invalid department(s): {invalid}. "
+                f"Valid options: {sorted(valid_departments)}"
+            )
+        return v
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "title": "Spring Innovation Workshop",
+                "description": "Updated activity description shown in president and student flows.",
+                "category": "Workshop",
+                "type": "WORKSHOP",
+                "max_participants": 120,
+                "has_waitlist": True,
+                "waitlist_max": 40,
+                "priority_departments": ["CST", "AI"]
+            }
+        }
+    }
+
+
 class ActivitySessionCreateRequest(BaseModel):
     """Add a session (specific date) to an activity."""
     
