@@ -460,6 +460,10 @@ async def get_activity_for_student(
                 # Build final response from cached data
                 # We skip ActivityDetailResponse.model_validate to avoid complex Relationship parsing
                 activity_data["registration_status"] = status_response
+                has_tracks = activity_data.get("has_tracks")
+                if has_tracks is None:
+                    has_tracks = await ActivityService.has_custom_tracks(session, activity_id)
+                activity_data["has_tracks"] = bool(has_tracks)
                 return activity_data
 
     # ---------------------------------------------------------
@@ -534,6 +538,8 @@ async def get_activity_for_student(
     # Build response
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
     activity_dict["registration_status"] = registration_status_response
+    has_tracks = await ActivityService.has_custom_tracks(session, activity_id)
+    activity_dict["has_tracks"] = has_tracks
     
     return activity_dict
 

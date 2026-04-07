@@ -440,3 +440,9 @@ class ActivityDetailWithStatusResponse(ActivityDetailResponse):
         None,
         description="Student's registration status (only included for authenticated students)"
     )
+    has_tracks: bool = Field(
+        default=False,
+        description=(
+            "True when the activity has active custom tracks beyond the default General track."
+        ),
+    )

@@ -853,6 +853,8 @@ class ActivityService:
                 "created_at": r.created_at.isoformat()
             })
 
+        has_tracks = await ActivityService.has_custom_tracks(session, activity_id)
+
         details = {
             "id": activity.id,
             "org_id": activity.org_id,
@@ -873,6 +875,7 @@ class ActivityService:
             "updated_at": activity.updated_at.isoformat(),
             "published_at": activity.published_at.isoformat() if activity.published_at else None,
             "priority_departments": activity.priority_departments,
+            "has_tracks": has_tracks,
             "sessions": sessions_data,
             "stamp_rules": rules_data
         }
@@ -927,7 +930,14 @@ class ActivityService:
         else:
             ttl = 60 * 60 * 24 * 30 # 30 days
         
-        keys = [config_key, details_key, participants_key, count_key, ticket_seq_key, warmed_key]
+        keys = [
+            config_key,
+            details_key,
+            participants_key,
+            count_key,
+            ticket_seq_key,
+            warmed_key,
+        ]
         for k in keys:
             await redis_client.expire(k, ttl)
 
@@ -1335,6 +1345,27 @@ class ActivityService:
         
         # Unlimited waitlist or has space
         return activity.waitlist_max is None or waitlist_count < activity.waitlist_max
+
+    @staticmethod
+    async def has_custom_tracks(
+        session: AsyncSession,
+        activity_id: int,
+    ) -> bool:
+        """
+        Return whether this activity has active custom tracks beyond the default General track.
+
+        Transition rule:
+        - default "General" track is ignored
+        - any other active track means frontend should use track-driven flow
+        """
+        stmt = select(func.count(RegistrationTrack.id)).where(
+            RegistrationTrack.activity_id == activity_id,
+            RegistrationTrack.is_active.is_(True),
+            func.lower(RegistrationTrack.name) != "general",
+        )
+        result = await session.exec(stmt)
+        custom_track_count = result.one() or 0
+        return custom_track_count > 0
     
     @staticmethod
     async def _get_student_registration(
