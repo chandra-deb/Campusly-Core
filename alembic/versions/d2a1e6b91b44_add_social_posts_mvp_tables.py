@@ -10,6 +10,7 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 
 
 # revision identifiers, used by Alembic.
@@ -19,15 +20,33 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-post_type_enum = sa.Enum("NOTICE", "RECAP", "BLOG", name="posttype")
-post_status_enum = sa.Enum("DRAFT", "PUBLISHED", "ARCHIVED", name="poststatus")
+post_type_enum = postgresql.ENUM("NOTICE", "RECAP", "BLOG", name="posttype", create_type=False)
+post_status_enum = postgresql.ENUM("DRAFT", "PUBLISHED", "ARCHIVED", name="poststatus", create_type=False)
 
 
 def upgrade() -> None:
     """Upgrade schema."""
-    bind = op.get_bind()
-    post_type_enum.create(bind, checkfirst=True)
-    post_status_enum.create(bind, checkfirst=True)
+    # Guard enum creation to handle partially-applied environments where the type already exists.
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            CREATE TYPE posttype AS ENUM ('NOTICE', 'RECAP', 'BLOG');
+        EXCEPTION
+            WHEN duplicate_object THEN NULL;
+        END $$;
+        """
+    )
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            CREATE TYPE poststatus AS ENUM ('DRAFT', 'PUBLISHED', 'ARCHIVED');
+        EXCEPTION
+            WHEN duplicate_object THEN NULL;
+        END $$;
+        """
+    )
 
     op.create_table(
         "posts",
@@ -115,6 +134,5 @@ def downgrade() -> None:
     op.drop_index(op.f("ix_posts_author_user_id"), table_name="posts")
     op.drop_table("posts")
 
-    bind = op.get_bind()
-    post_status_enum.drop(bind, checkfirst=True)
-    post_type_enum.drop(bind, checkfirst=True)
+    op.execute("DROP TYPE IF EXISTS poststatus")
+    op.execute("DROP TYPE IF EXISTS posttype")
