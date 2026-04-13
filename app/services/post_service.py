@@ -19,6 +19,7 @@ from app.models.user import User
 from app.schemas.post import (
     OrganizationPostCreateRequest,
     PostCreateRequest,
+    PostLinkedActivityInfo,
     PostLikeActionResponse,
     PostListFilters,
     PostListResponse,
@@ -39,7 +40,9 @@ class PostService:
             .options(
                 selectinload(Post.author).selectinload(User.student),
                 selectinload(Post.organization),
-                selectinload(Post.activity_tags),
+                selectinload(Post.activity_tags)
+                .selectinload(PostActivityTag.activity)
+                .selectinload(Activity.organization),
             )
             .where(Post.id == post_id)
         )
@@ -88,7 +91,29 @@ class PostService:
 
     @staticmethod
     def _to_post_response(post: Post, like_count: int, liked_by_me: bool) -> PostResponse:
-        linked_activity_ids = sorted({tag.activity_id for tag in post.activity_tags})
+        linked_activities_map: dict[int, PostLinkedActivityInfo] = {}
+        for tag in post.activity_tags:
+            activity = tag.activity
+            if not activity or activity.id is None:
+                continue
+
+            activity_org = None
+            if activity.organization and activity.organization.id is not None:
+                activity_org = PostOrganizationInfo(
+                    id=activity.organization.id,
+                    name=activity.organization.name,
+                    logo_url=activity.organization.logo_url,
+                )
+
+            linked_activities_map[activity.id] = PostLinkedActivityInfo(
+                id=activity.id,
+                title=activity.title,
+                start_date=activity.start_date,
+                end_date=activity.end_date,
+                organization=activity_org,
+            )
+
+        linked_activities = sorted(linked_activities_map.values(), key=lambda activity: activity.id)
 
         if not post.author:
             author = PostAuthorInfo(user_id=post.author_user_id, name="Unknown")
@@ -114,7 +139,7 @@ class PostService:
             status=post.status,
             organization=org,
             author=author,
-            linked_activity_ids=linked_activity_ids,
+            linked_activities=linked_activities,
             like_count=like_count,
             liked_by_me=liked_by_me,
             published_at=post.published_at,
@@ -234,7 +259,9 @@ class PostService:
             .options(
                 selectinload(Post.author),
                 selectinload(Post.organization),
-                selectinload(Post.activity_tags),
+                selectinload(Post.activity_tags)
+                .selectinload(PostActivityTag.activity)
+                .selectinload(Activity.organization),
             )
             .where(where_clause)
             .order_by(col(Post.published_at).desc(), col(Post.id).desc())
