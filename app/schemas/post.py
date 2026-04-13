@@ -14,7 +14,7 @@ class PostCreateRequest(BaseModel):
     post_type: PostType = Field(..., description="Post type")
     title: str = Field(..., min_length=3, max_length=255)
     summary: Optional[str] = Field(default=None, max_length=500)
-    content: str = Field(..., min_length=10)
+    content: str = Field(..., min_length=300)
     cover_image_url: Optional[HttpUrl] = Field(default=None)
 
     @field_validator("title")
@@ -50,7 +50,7 @@ class OrganizationPostCreateRequest(BaseModel):
     post_type: PostType = Field(..., description="Must be NOTICE or RECAP")
     title: str = Field(..., min_length=3, max_length=255)
     summary: Optional[str] = Field(default=None, max_length=500)
-    content: str = Field(..., min_length=10)
+    content: str = Field(..., min_length=300)
     cover_image_url: Optional[HttpUrl] = Field(default=None)
 
     @field_validator("title")
@@ -85,7 +85,7 @@ class PostUpdateRequest(BaseModel):
 
     title: Optional[str] = Field(default=None, min_length=3, max_length=255)
     summary: Optional[str] = Field(default=None, max_length=500)
-    content: Optional[str] = Field(default=None, min_length=10)
+    content: Optional[str] = Field(default=None, min_length=300)
     cover_image_url: Optional[HttpUrl] = Field(default=None)
 
     @field_validator("title")
