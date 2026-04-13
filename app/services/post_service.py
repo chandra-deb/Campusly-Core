@@ -1,6 +1,7 @@
 """Service layer for social posts MVP."""
 
 from datetime import datetime, timezone
+import re
 from typing import Optional
 
 from sqlalchemy import and_, func
@@ -32,6 +33,30 @@ from app.schemas.post import (
 
 class PostService:
     """Business logic for social post operations."""
+
+    SUMMARY_MAX_LENGTH = 220
+
+    @staticmethod
+    def _generate_summary(content: str) -> str:
+        """Generate a deterministic plain-text preview from Markdown/plain content."""
+        text = re.sub(r"```.*?```", " ", content, flags=re.DOTALL)
+        text = re.sub(r"`([^`]*)`", r"\1", text)
+        text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
+        text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+        text = re.sub(r"(^|\s)[#>*_~\-]+", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+
+        if not text:
+            text = content.strip()
+
+        if len(text) <= PostService.SUMMARY_MAX_LENGTH:
+            return text
+
+        clipped = text[: PostService.SUMMARY_MAX_LENGTH + 1]
+        if " " in clipped:
+            clipped = clipped.rsplit(" ", 1)[0]
+        clipped = clipped.rstrip(".,;:!? ")
+        return f"{clipped}..."
 
     @staticmethod
     async def _get_post_with_relations(session: AsyncSession, post_id: int) -> Post:
@@ -154,13 +179,14 @@ class PostService:
         request: PostCreateRequest,
     ) -> PostResponse:
         PostService._validate_content_length(request.post_type, request.content)
+        generated_summary = PostService._generate_summary(request.content)
 
         post = Post(
             author_user_id=user.id,
             updated_by_user_id=user.id,
             post_type=request.post_type,
             title=request.title,
-            summary=request.summary,
+            summary=generated_summary,
             content=request.content,
             cover_image_url=str(request.cover_image_url) if request.cover_image_url else None,
         )
@@ -183,6 +209,7 @@ class PostService:
             raise NotFoundError("Organization not found")
 
         PostService._validate_content_length(request.post_type, request.content)
+        generated_summary = PostService._generate_summary(request.content)
 
         post = Post(
             author_user_id=user.id,
@@ -190,7 +217,7 @@ class PostService:
             organization_id=org_id,
             post_type=request.post_type,
             title=request.title,
-            summary=request.summary,
+            summary=generated_summary,
             content=request.content,
             cover_image_url=str(request.cover_image_url) if request.cover_image_url else None,
         )
@@ -307,11 +334,10 @@ class PostService:
 
         if "title" in updates:
             post.title = updates["title"]
-        if "summary" in updates:
-            post.summary = updates["summary"]
         if "content" in updates and updates["content"] is not None:
             PostService._validate_content_length(post.post_type, updates["content"])
             post.content = updates["content"]
+            post.summary = PostService._generate_summary(updates["content"])
         if "cover_image_url" in updates:
             post.cover_image_url = str(updates["cover_image_url"]) if updates["cover_image_url"] else None
 
