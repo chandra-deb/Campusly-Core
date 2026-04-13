@@ -124,6 +124,16 @@ class PostOrganizationInfo(BaseModel):
     logo_url: Optional[str] = None
 
 
+class PostLinkedActivityInfo(BaseModel):
+    """Activity preview info attached to a post."""
+
+    id: int
+    title: str
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    organization: Optional[PostOrganizationInfo] = None
+
+
 class PostResponse(BaseModel):
     """Post response DTO."""
 
@@ -136,7 +146,7 @@ class PostResponse(BaseModel):
     status: PostStatus
     organization: Optional[PostOrganizationInfo]
     author: PostAuthorInfo
-    linked_activity_ids: list[int]
+    linked_activities: list[PostLinkedActivityInfo]
     like_count: int
     liked_by_me: bool
     published_at: Optional[datetime]
