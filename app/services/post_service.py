@@ -11,7 +11,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.exceptions import ConflictError, NotFoundError, ValidationError
 from app.models.activity import Activity
+from app.models.activity_registration import ActivityRegistration
 from app.models.enums import PostStatus, PostType
+from app.models.enums import RegistrationStatus
 from app.models.organization import Organization
 from app.models.post import Post
 from app.models.post_activity_tag import PostActivityTag
@@ -24,6 +26,7 @@ from app.schemas.post import (
     PostLikeActionResponse,
     PostListFilters,
     PostListResponse,
+    RecentRegisteredActivityResponse,
     PostOrganizationInfo,
     PostResponse,
     PostAuthorInfo,
@@ -227,6 +230,56 @@ class PostService:
 
         post = await PostService._get_post_with_relations(session, post.id if post.id else 0)
         return PostService._to_post_response(post, like_count=0, liked_by_me=False)
+
+    @staticmethod
+    async def list_recent_registered_activities(
+        session: AsyncSession,
+        student_id: int,
+        limit: int = 5,
+    ) -> list[RecentRegisteredActivityResponse]:
+        """Return latest REGISTERED activities for student tag picker."""
+
+        stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.activity).selectinload(Activity.organization),
+            )
+            .where(
+                ActivityRegistration.student_id == student_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED,
+            )
+            .order_by(col(ActivityRegistration.registered_at).desc())
+            .limit(limit)
+        )
+        result = await session.exec(stmt)
+        registrations = result.all()
+
+        items: list[RecentRegisteredActivityResponse] = []
+        for reg in registrations:
+            activity = reg.activity
+            if activity is None or activity.id is None:
+                continue
+
+            org = None
+            if activity.organization is not None and activity.organization.id is not None:
+                org = PostOrganizationInfo(
+                    id=activity.organization.id,
+                    name=activity.organization.name,
+                    logo_url=activity.organization.logo_url,
+                )
+
+            items.append(
+                RecentRegisteredActivityResponse(
+                    id=activity.id,
+                    title=activity.title,
+                    start_date=activity.start_date,
+                    end_date=activity.end_date,
+                    registered_at=reg.registered_at,
+                    organization=org,
+                )
+            )
+
+        return items
 
     @staticmethod
     async def get_post_detail(
