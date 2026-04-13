@@ -131,6 +131,17 @@ class PostLinkedActivityInfo(BaseModel):
     organization: Optional[PostOrganizationInfo] = None
 
 
+class RecentRegisteredActivityResponse(BaseModel):
+    """Minimal activity payload for student tag picker shortcuts."""
+
+    id: int
+    title: str
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    registered_at: datetime
+    organization: Optional[PostOrganizationInfo] = None
+
+
 class PostResponse(BaseModel):
     """Post response DTO."""
 
