@@ -6,13 +6,14 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, Query, status
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.api.dependencies.core import get_session
 from app.api.dependencies.social_posts import (
     SocialPostPermissionVerifier,
     get_social_post_verifier,
 )
 from app.models.enums import PostType
+from app.models.student import Student
 from app.models.user import User
 from app.schemas.post import (
     AddPostActivityTagRequest,
@@ -21,6 +22,7 @@ from app.schemas.post import (
     PostLikeActionResponse,
     PostListFilters,
     PostListResponse,
+    RecentRegisteredActivityResponse,
     PostResponse,
     PostUpdateRequest,
 )
@@ -151,6 +153,25 @@ async def list_activity_posts(
         skip=skip,
         limit=limit,
         filters=filters,
+    )
+
+
+@router.get(
+    "/posts/activity-tags/recent-registered-activities",
+    response_model=list[RecentRegisteredActivityResponse],
+    summary="Recent registered activities for tag picker",
+)
+async def list_recent_registered_activities_for_tagging(
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[RecentRegisteredActivityResponse]:
+    """Return latest five registered activities for student tagging UX."""
+
+    assert student.id is not None, "Student must have an ID"
+    return await PostService.list_recent_registered_activities(
+        session=session,
+        student_id=student.id,
+        limit=5,
     )
 
 
