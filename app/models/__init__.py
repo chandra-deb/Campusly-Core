@@ -22,6 +22,8 @@ from app.models.enums import (
     ActivityRegistrationState,
     AttendanceMode,
     VerificationMode,
+    PostType,
+    PostStatus,
 )
 
 # Base models (minimal dependencies)
@@ -51,6 +53,9 @@ from app.models.activity_registration import ActivityRegistration
 from app.models.registration_evaluation import RegistrationEvaluation
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.team import Team, TeamMember
+from app.models.post import Post
+from app.models.post_activity_tag import PostActivityTag
+from app.models.post_like import PostLike
 
 # Achievement models
 from app.models.stamp import Stamp
@@ -77,6 +82,8 @@ __all__ = [
     "ActivityRegistrationState",
     "AttendanceMode",
     "VerificationMode",
+    "PostType",
+    "PostStatus",
     # Base models
     "User",
     "Organization",
@@ -100,6 +107,9 @@ __all__ = [
     "RegistrationWaitlist",
     "Team",
     "TeamMember",
+    "Post",
+    "PostActivityTag",
+    "PostLike",
     # Achievement models
     "Stamp",
     "Certificate",

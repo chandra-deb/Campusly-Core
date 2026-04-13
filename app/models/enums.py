@@ -209,3 +209,17 @@ class Department(str, Enum):
     AI = "AI"
     EIE = "EIE"
     OTHERS = "OTHERS"
+
+
+class PostType(str, Enum):
+    """Social post types."""
+    NOTICE = "NOTICE"
+    RECAP = "RECAP"
+    BLOG = "BLOG"
+
+
+class PostStatus(str, Enum):
+    """Social post lifecycle status."""
+    DRAFT = "DRAFT"
+    PUBLISHED = "PUBLISHED"
+    ARCHIVED = "ARCHIVED"

@@ -80,6 +80,10 @@ openapi_tags = [
         "name": "Student (Me)",
         "description": "Current student self-service endpoints.",
     },
+    {
+        "name": "Social",
+        "description": "Social posts, feeds, likes, and activity tagging endpoints.",
+    },
 ]
 
 @asynccontextmanager
