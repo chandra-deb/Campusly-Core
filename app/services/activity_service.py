@@ -40,7 +40,11 @@ from app.schemas.activity import (
 )
 from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError, ConflictError
-from app.services.scheduler_service import schedule_waitlist_expiration, schedule_priority_finalization
+from app.services.scheduler_service import (
+    schedule_waitlist_expiration,
+    schedule_priority_finalization,
+)
+from app.services.chat_service import ChatService
 
 
 class ActivityService:
@@ -113,6 +117,14 @@ class ActivityService:
 
         await session.commit()
         await session.refresh(activity)
+
+        # Ensure a deterministic activity chat group is provisioned at publish time.
+        await ChatService.ensure_activity_group(
+            session=session,
+            activity_id=activity.id,
+            actor_user_id=activity.created_by,
+            display_name=activity.title,
+        )
         
         return activity
 
@@ -816,7 +828,7 @@ class ActivityService:
                 activity_id=activity.id,
                 registration_close=activity.registration_close
             )
-        
+
         # =========================================================
         # REDIS SYNC: Warm up the cache for high-concurrency (Phase 2)
         # =========================================================
