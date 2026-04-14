@@ -101,6 +101,7 @@ class Settings(BaseSettings):
 
     # Chat provider configuration
     CHAT_PROVIDER_MODE: Literal["mock", "tencent"] = "mock"
+    TENCENT_API_DOMAIN: str = "adminapisg.tim.qq.com"
     TENCENT_SDK_APP_ID: int = 0
     TENCENT_SECRET_KEY: str = ""
     TENCENT_USERSIG_EXPIRE_SECONDS: int = 3600
