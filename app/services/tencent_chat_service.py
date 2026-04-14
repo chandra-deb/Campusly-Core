@@ -78,11 +78,17 @@ class TencentChatService:
         usersig = TencentChatService.generate_user_sig(admin_id)
         sdkappid = getattr(settings, "TENCENT_SDK_APP_ID", 0)
         
-        # Build URL manually to prevent httpx from URL-encoding characters Tencent doesn't parse correctly
-        full_url = f"{url}?sdkappid={sdkappid}&identifier={admin_id}&usersig={usersig}&random={random_int}&contenttype=json"
+        # Build query parameters dict - httpx will correctly URL-encode them
+        params = {
+            "sdkappid": sdkappid,
+            "identifier": admin_id,
+            "usersig": usersig,
+            "random": random_int,
+            "contenttype": "json"
+        }
         
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            response = await client.post(full_url, json=payload)
+        async with httpx.AsyncClient(timeout=5.0, proxy=None, trust_env=False) as client:
+            response = await client.post(url, params=params, json=payload)
             response.raise_for_status()
             data = response.json()
             
