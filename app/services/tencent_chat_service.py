@@ -71,7 +71,8 @@ class TencentChatService:
             return {"ActionStatus": "OK", "ErrorCode": 0, "mocked": True}
             
         random_int = random.randint(0, 4294967295)
-        url = f"https://console.tim.qq.com/v4/{service_name}/{command}"
+        domain = getattr(settings, "TENCENT_API_DOMAIN", "adminapisg.tim.qq.com")
+        url = f"https://{domain}/v4/{service_name}/{command}"
         
         admin_id = getattr(settings, "TENCENT_ADMIN_ID", "administrator")
         usersig = TencentChatService.generate_user_sig(admin_id)
