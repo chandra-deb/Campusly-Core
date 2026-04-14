@@ -97,6 +97,39 @@ class TencentChatService:
             return data
 
     @staticmethod
+    async def create_group(external_group_id: str, group_name: str) -> None:
+        """Call TRTC to create a group if it doesn't exist."""
+        payload = {
+            "Type": "Public",
+            "GroupId": external_group_id,
+            "Name": group_name
+        }
+        try:
+            await TencentChatService._post_to_trtc("group_open_http_svc", "create_group", payload)
+        except Exception as e:
+            # Tencent returns ErrorCode 10021 or 10025 if group already exists, which is fine
+            if "already exists" in str(e) or "10021" in str(e) or "10025" in str(e):
+                pass
+            else:
+                raise
+
+    @staticmethod
+    async def add_group_member(external_group_id: str, provider_user_id: str) -> None:
+        """Call TRTC to add a user to a group."""
+        payload = {
+            "GroupId": external_group_id,
+            "MemberList": [{"Member_Account": provider_user_id}]
+        }
+        try:
+            await TencentChatService._post_to_trtc("group_open_http_svc", "add_group_member", payload)
+        except Exception as e:
+            # Error 10013 means user is already a member
+            if "already" in str(e) or "10013" in str(e):
+                pass
+            else:
+                raise
+
+    @staticmethod
     async def mute_member(external_group_id: str, provider_user_id: str) -> None:
         """Call TRTC to mute a user."""
         payload = {
