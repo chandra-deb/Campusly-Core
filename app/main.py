@@ -84,6 +84,10 @@ openapi_tags = [
         "name": "Social",
         "description": "Social posts, feeds, likes, and activity tagging endpoints.",
     },
+    {
+        "name": "Chat",
+        "description": "Tencent-backed group chat authorization and membership control endpoints.",
+    },
 ]
 
 @asynccontextmanager
