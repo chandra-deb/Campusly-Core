@@ -92,3 +92,4 @@ systemd-python==235
 typing_extensions==4.15.0
 urllib3==2.6.2
 xkbregistry==0.3
+tencentcloud-tls-sig-api-v2==1.0.2

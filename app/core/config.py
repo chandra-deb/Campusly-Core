@@ -98,6 +98,12 @@ class Settings(BaseSettings):
     PASSWORD_RESET_EXPIRE_HOURS: int = 1
 
     OPENAI_API_KEY:str = ''
+
+    # Chat provider configuration
+    CHAT_PROVIDER_MODE: Literal["mock", "tencent"] = "mock"
+    TENCENT_SDK_APP_ID: int = 0
+    TENCENT_SECRET_KEY: str = ""
+    TENCENT_USERSIG_EXPIRE_SECONDS: int = 3600
     
     @property
     def allowed_origins_list(self) -> List[str]:
@@ -141,6 +147,9 @@ class Settings(BaseSettings):
             assert self.DEBUG is False, "DEBUG must be False in production."
             assert self.SECRET_KEY != "your-secret-key-change-in-production", "Default SECRET_KEY usage in production."
             assert self.ALLOWED_ORIGINS != "*", "Wildcard ALLOWED_ORIGINS not allowed in production."
+            if self.CHAT_PROVIDER_MODE == "tencent":
+                assert self.TENCENT_SDK_APP_ID > 0, "TENCENT_SDK_APP_ID must be set in production Tencent mode."
+                assert self.TENCENT_SECRET_KEY, "TENCENT_SECRET_KEY must be set in production Tencent mode."
         return self
 
     model_config = SettingsConfigDict(
