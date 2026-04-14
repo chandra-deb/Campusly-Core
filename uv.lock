@@ -324,6 +324,7 @@ dependencies = [
     { name = "resend" },
     { name = "sqlmodel" },
     { name = "tencentcloud-sdk-python" },
+    { name = "tls-sig-api-v2" },
 ]
 
 [package.metadata]
@@ -353,6 +354,7 @@ requires-dist = [
     { name = "resend", specifier = ">=2.23.0" },
     { name = "sqlmodel", specifier = ">=0.0.27" },
     { name = "tencentcloud-sdk-python", specifier = ">=3.1.76" },
+    { name = "tls-sig-api-v2", specifier = ">=1.1" },
 ]
 
 [[package]]
@@ -2443,6 +2445,12 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ab/0d/c1ad6f4016a3968c048545f5d9b8ffebf577774b2ede3e2e352553b685fe/tiktoken-0.12.0-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:5edb8743b88d5be814b1a8a8854494719080c28faaa1ccbef02e87354fe71ef0", size = 1253706, upload-time = "2025-10-06T20:22:33.385Z" },
     { url = "https://files.pythonhosted.org/packages/af/df/c7891ef9d2712ad774777271d39fdef63941ffba0a9d59b7ad1fd2765e57/tiktoken-0.12.0-cp314-cp314t-win_amd64.whl", hash = "sha256:f61c0aea5565ac82e2ec50a05e02a6c44734e91b51c10510b084ea1b8e633a71", size = 920667, upload-time = "2025-10-06T20:22:34.444Z" },
 ]
+
+[[package]]
+name = "tls-sig-api-v2"
+version = "1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/53/a1/18028516d9e31d50c11b96323586b57906b08dddf0ec4a3fc3e2293531ac/tls-sig-api-v2-1.1.tar.gz", hash = "sha256:5b153a4e739d2fd0c931daf371292c97472f59b4308f3220a85950c3c90f4377", size = 2328, upload-time = "2019-06-20T07:17:33.962Z" }
 
 [[package]]
 name = "tokenizers"

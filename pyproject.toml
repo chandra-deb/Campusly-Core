@@ -30,4 +30,5 @@ dependencies = [
     "resend>=2.23.0",
     "litellm>=1.83.0",
     "tencentcloud-sdk-python>=3.1.76",
+    "tls-sig-api-v2>=1.1",
 ]
