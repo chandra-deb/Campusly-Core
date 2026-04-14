@@ -92,6 +92,8 @@ class TencentChatService:
             data = response.json()
             
             if data.get("ErrorCode") != 0 or data.get("ActionStatus") != "OK":
+                print(f"RAW TRTC RESPONSE: {data}")  # <-- Add this to see the real error
+
                 error_msg = data.get("ErrorInfo", "Unknown TRTC error")
                 raise CAMSException(f"TRTC Action Failed: {error_msg}")
                 
