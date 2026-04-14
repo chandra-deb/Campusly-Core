@@ -223,3 +223,28 @@ class PostStatus(str, Enum):
     DRAFT = "DRAFT"
     PUBLISHED = "PUBLISHED"
     ARCHIVED = "ARCHIVED"
+
+
+class ChatProviderType(str, Enum):
+    """Supported external chat providers."""
+    TENCENT = "TENCENT"
+
+
+class ChatIdentityStatus(str, Enum):
+    """Provider identity status for a CAMS user."""
+    ACTIVE = "ACTIVE"
+    DISABLED = "DISABLED"
+
+
+class ChatScopeType(str, Enum):
+    """Scope mapped to an external chat group."""
+    ACTIVITY = "ACTIVITY"
+    ORGANIZATION = "ORGANIZATION"
+
+
+class ChatMembershipStatus(str, Enum):
+    """Membership state synced for a CAMS user in a chat group."""
+    JOINED = "JOINED"
+    LEFT = "LEFT"
+    MUTED = "MUTED"
+    KICKED = "KICKED"
