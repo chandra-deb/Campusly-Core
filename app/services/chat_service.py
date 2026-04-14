@@ -93,11 +93,16 @@ class ChatService:
         if existing:
             return existing
 
+        # Actually create the group in Tencent
+        ext_group_id = TencentChatService.ensure_group(ChatScopeType.ACTIVITY, activity_id)
+        display = display_name or activity.title
+        await TencentChatService.create_group(ext_group_id, display)
+
         group = ChatGroupMap(
             scope_type=ChatScopeType.ACTIVITY,
             scope_id=activity_id,
-            external_chat_group_id=TencentChatService.ensure_group(ChatScopeType.ACTIVITY, activity_id),
-            display_name=display_name or activity.title,
+            external_chat_group_id=ext_group_id,
+            display_name=display,
             is_public=True,
             created_by_user_id=actor_user_id,
         )
@@ -121,11 +126,16 @@ class ChatService:
         if existing:
             return existing
 
+        # Actually create the group in Tencent
+        ext_group_id = TencentChatService.ensure_group(ChatScopeType.ORGANIZATION, org_id)
+        display = display_name or org.name
+        await TencentChatService.create_group(ext_group_id, display)
+
         group = ChatGroupMap(
             scope_type=ChatScopeType.ORGANIZATION,
             scope_id=org_id,
-            external_chat_group_id=TencentChatService.ensure_group(ChatScopeType.ORGANIZATION, org_id),
-            display_name=display_name or org.name,
+            external_chat_group_id=ext_group_id,
+            display_name=display,
             is_public=True,
             created_by_user_id=actor_user_id,
         )
@@ -220,6 +230,9 @@ class ChatService:
             activity_id=activity_id,
             actor_user_id=user.id,
         )
+        identity = await ChatService.ensure_identity_map(session=session, user_id=user.id)
+        await TencentChatService.add_group_member(group.external_chat_group_id, identity.provider_user_id)
+
         return await ChatService._set_membership_status(
             session=session,
             group_map=group,
