@@ -28,6 +28,14 @@ class ActivityStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class MediaStatus(str, Enum):
+    """Lifecycle status for uploaded media files via Cloudflare R2."""
+    PENDING = "PENDING"     # Pre-signed URL generated, waiting for frontend to upload
+    READY = "READY"         # Frontend confirmed upload, ready to be displayed/used
+    FAILED = "FAILED"       # Frontend reported an upload failure
+    ORPHANED = "ORPHANED"   # Safely deletable from storage (e.g. unused after 24h)
+
+
 class SessionStatus(str, Enum):
     """Activity session status."""
     SCHEDULED = "SCHEDULED"

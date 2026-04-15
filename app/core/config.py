@@ -106,6 +106,13 @@ class Settings(BaseSettings):
     TENCENT_SECRET_KEY: str = ""
     TENCENT_USERSIG_EXPIRE_SECONDS: int = 3600
     
+    # Cloudflare R2 / S3 Configuration
+    R2_ACCOUNT_ID: str = ""
+    R2_ACCESS_KEY: str = ""
+    R2_SECRET_KEY: str = ""
+    R2_BUCKET_NAME: str = "cams-media"
+    R2_PUBLIC_URL_PREFIX: str = "https://media.cams.edu" # Change in production
+    
     @property
     def allowed_origins_list(self) -> List[str]:
         """Parse comma-separated origins into a list."""
