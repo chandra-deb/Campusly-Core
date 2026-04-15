@@ -109,7 +109,7 @@ See [auth.md](./auth.md) for the full authentication API.
 - `POST /attendance/sessions/{id}/windows` - Create QR window
 - `GET /attendance/sessions/{id}/windows` - List windows
 - `POST /attendance/scan` - Scan QR code
-- `POST /attendance/windows/{id}/deactivate` - Deactivate window
+- `PATCH /attendance/windows/{id}/deactivate` - Deactivate window
 
 ### Volunteers (`/sessions`, `/students`, `/activities`)
 - `GET /students/search` - Search students for volunteer assignment

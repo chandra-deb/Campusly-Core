@@ -58,3 +58,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Added ADR-0002: APScheduler for Background Jobs
 - Added ADR-0006: AsyncIOScheduler for Database Operations
 - Added ATTENDANCE_SYSTEM_UPDATES.md with detailed change documentation
+- Added media upload documentation covering R2 architecture, API endpoints, and feature flow.

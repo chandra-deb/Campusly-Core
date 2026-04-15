@@ -19,6 +19,11 @@ Technical architecture and system design references for CAMS.
 | [background-jobs.md](./background-jobs.md) | Background jobs, waitlist lifecycle, worker persistence, and async side effects |
 | [team-registration.md](./team-registration.md) | Team registration architecture, lifecycle, and capacity/waitlist logic |
 | [IMPLEMENTATION_REFERENCE_EN.md](./IMPLEMENTATION_REFERENCE_EN.md) | English implementation reference notes |
+- [System Overview](./overview.md) - High-level system architecture
+- [Database Design](./database.md) - ERD, table schemas, relationships
+- [API Design Principles](./api-design.md) - API conventions and patterns
+- [Attendance System](./attendance.md) - Attendance data model and flows
+- [Media Storage](./media-storage.md) - Cloudflare R2 upload architecture and lifecycle
 
 ## Diagrams
 

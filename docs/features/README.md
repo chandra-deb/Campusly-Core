@@ -44,3 +44,15 @@ Feature-level documentation for user flows, business rules, and implementation r
 |------|-------|
 | [MEMBER_INVITE_LINK_IMPLEMENTATION_PLAN.md](./MEMBER_INVITE_LINK_IMPLEMENTATION_PLAN.md) | Historical implementation plan (superseded by member-invite-link.md) |
 | [PRIORITY_REGISTRATION_IMPLEMENTATION_PLAN.md](./PRIORITY_REGISTRATION_IMPLEMENTATION_PLAN.md) | Historical implementation plan (superseded by priority-registration-finalization.md) |
+| Feature | Description | Status |
+|---------|-------------|--------|
+| [Authentication](./authentication.md) | JWT auth, bearer tokens, role-based access control | ✅ Complete |
+| [Authentication Email Flows](./authentication-email-flows.md) | Email verification and password reset with Redis-backed codes | ✅ Complete |
+| [Organizations](./organizations.md) | Organization management, president assignment | ✅ Complete |
+| [Activities](./activities.md) | Activity lifecycle, publishing, sessions | ✅ Complete |
+| [Registration](./registration.md) | Student registration, waitlist system | ✅ Complete |
+| [Attendance](./attendance.md) | QR attendance, session tracking | ✅ Complete |
+| [Background Jobs](./background-jobs.md) | Scheduled tasks, waitlist expiration | ✅ Complete |
+| [Media Uploads](./media-uploads.md) | Decoupled image uploads with Cloudflare R2 | ✅ Complete |
+| [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, certificate issuance | 📝 Planned |
+| [Analytics](./analytics.md) | Admin dashboards, reports | 📝 Planned |
