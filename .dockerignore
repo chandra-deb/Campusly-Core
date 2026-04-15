@@ -22,3 +22,4 @@ plan-*.md
 *.md
 coverage.xml
 .pytest_cache
+.venv/
