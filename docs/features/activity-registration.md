@@ -1,173 +1,162 @@
-# Activity Registration System
+# Activity Registration
 
 ## Summary
-The Activity Registration System in CAMS handles student sign-ups for campus activities. Given the scale of university-wide events, the system is designed to seamlessly manage burst traffic during registration openings, custom enrollment tracks, complex workflows involving questionnaires, dynamic capacity constraints, waitlisting with auto-promotion, and team configurations.
+
+The Activity Registration feature lets students join activities through one consistent experience while still supporting different policies such as approval-required tracks, waitlists, and team-based participation.
+
+This document is intentionally behavior-focused. For implementation internals, see:
+- `docs/architecture/activity-registration.md`
+- `docs/decisions/0011-hybrid-activity-registration-architecture.md`
+- `docs/decisions/0012-registration-consistency-hardening-roadmap.md`
 
 ## Problem
-In a live university environment, high-demand activities (e.g., popular workshops or campus-level tournaments) often see thousands of concurrent registration attempts within seconds. 
-* **Race Conditions**: Relying solely on standard relational row locking can either bottleneck performance causing timeouts, or risk overselling capacity limit.
-* **Complex Data Requirements**: Activities require diverse data from students depending on their role (e.g., participants might just need a ticket, while volunteers must answer screening questions). 
-* **Waitlist Management**: Need an objective, first-come-first-served queue when caps are hit, and frictionless reallocation when users drop out to ensure maximum participation.
+
+Campus activities are not all the same:
+- Some activities need fast first-come-first-served registration.
+- Some need manual review before acceptance.
+- Some require team formation before submission.
+- All of them need clear status communication to students.
+
+Without one coherent flow, students and organizers get confused by inconsistent outcomes and unclear next steps.
 
 ## Solution
 
-To solve this, CAMS employs a dual-strategy for scaling registration:
+CAMS provides a single registration feature with policy-driven behavior:
+- Students register from one primary entry point.
+- Activity tracks define whether registration is direct, approval-based, or team-based.
+- Waitlist behavior is automatic when capacity is full.
+- Presidents/Admins can review, approve, reject, or cancel according to role permissions.
+- Students can always see a current registration state and allowed next actions.
 
-1. **High-Concurrency Atomic Path**: Relies on Redis caching and a Lua script token bucket for lightning-fast generic registrations.
-2. **Track-Based / Heavy Path**: Uses PostgreSQL pessimistic concurrency (`SELECT FOR UPDATE`) to manage specialized signups (teams, customized forms, explicit tracks).
+## User Flow
 
-The system delegates questionnaire configurability to **JSONB schemas**, ensuring relational constraints aren't bound by every new type of questionnaire form.
+### Student: Individual registration
 
----
+1. Student opens an activity and starts registration.
+2. Student selects a track when multiple tracks are available.
+3. Student submits required answers if the track has a questionnaire.
+4. System returns one of the visible outcomes:
+   - `REGISTERED`
+   - `WAITING`
+   - `PENDING_APPROVAL`
+5. Student can later:
+   - withdraw if policy allows,
+   - leave waitlist if still waiting,
+   - edit pending answers before review/closure window ends.
 
-## Architectural Flow
+### Student: Team registration
 
-### Sequence Diagram
+1. Team leader creates a team under a team-enabled track.
+2. Members join using the join token/link.
+3. Leader submits the team once team requirements are met.
+4. System places the team in one of the states:
+   - `PENDING_APPROVAL`
+   - `APPROVED`
+   - `WAITLISTED`
+5. Team members can track team status from the team endpoints.
 
-```mermaid
-sequenceDiagram
-    actor Student
-    participant API as Registration API
-    participant Redis as Redis Cache & Lua
-    participant DB as Postgres (SQLModel)
-    
-    rect rgba(128, 128, 128, 0.1)
-        note right of Student: 1. High-Concurrency Path (No-DB Fast Path)
-        Student->>API: POST /activities/{id}/register
-        API->>Redis: HGETALL activity:{id}:config
-        API->>Redis: Execute Lua Script (ATOMIC_REGISTRATION_SCRIPT)
-        Redis-->>API: Returns Status (REGISTERED/WAITLIST) & Ticket Seq
-        API-->>Student: 200 OK (Registered or Waitlisted)
-        Redis->>Redis: Push to Redis Stream (Worker Sync)
-    end
-    
-    rect rgba(0, 128, 255, 0.1)
-        note right of Student: 2. Track-Based / Specific Path
-        Student->>API: POST /activities/{id}/tracks/{id}/register
-        API->>DB: Validate Activity & Track State
-        API->>API: Validate JSON Questionnaire Answers
-        alt Needs Approval?
-            API->>DB: Insert ActivityRegistration (Status: PENDING_APPROVAL)
-            API-->>Student: 200 Application Submitted
-        else Direct Registration
-            API->>DB: SELECT FOR UPDATE (Lock Track)
-            API->>DB: Count existing registrations & waitlists
-            alt Capacity Reached
-                API->>DB: Insert RegistrationWaitlist (FIFO Joined At)
-                API-->>Student: 200 Added to Waitlist
-            else Capacity Available
-                API->>DB: Insert ActivityRegistration (Status: REGISTERED)
-                API-->>Student: 200 Successfully Registered
-            end
-        end
-    end
-    
-    rect rgba(255, 128, 128, 0.1)
-        note right of Student: 3. Withdrawal & Waitlist Auto-Promotion
-        Student->>API: DELETE /registration
-        API->>DB: Update Registration Status = WITHDRAWN
-        API->>DB: Call _promote_from_waitlist()
-        DB->>DB: Retrieve oldest WAITLIST entry (FIFO) limit 1
-        DB->>DB: Mark Waitlist Status = PROMOTED, Set promoted_at
-        DB->>DB: Insert ActivityRegistration for Promoted User
-        DB-->>Redis: Sync updated status state back to Redis Hash
-        API-->>Student: 200 Withdrawn
-    end
-```
+### President/Admin: Review and control
 
----
-
-## Registration Tracks & JSONB Configurations
-
-To prevent hard-coding columns for unique event needs, Registration is divided into **Tracks** (`RegistrationTrack` model). A single activity can have multiple tracks (e.g. "General Admission", "Volunteer", "Competitor").
-
-### JSONB Schema Engine
-Instead of mapping complex relational tables for questions, the `RegistrationTrack` introduces `questionnaire_schema` natively using Postgres `JSONB`. 
-
-**Example Schema stored in DB:**
-```json
-{
-  "questions": [
-    {
-      "id": "q1",
-      "type": "single_choice",
-      "required": true,
-      "options": ["T-Shirt Size M", "T-Shirt Size L"]
-    },
-    {
-      "id": "q2",
-      "type": "long_text",
-      "required": false
-    }
-  ]
-}
-```
-
-When a student registers, they post an `answers` JSON. The `RegistrationService._validate_questionnaire_answers` validates the structure, types, constraints, and pre-defined permutations *before* the application goes into the database.
-
-**Student Answer Stored (`ActivityRegistration.questionnaire_answers`):**
-```json
-{ "q1": "T-Shirt Size M", "q2": "I love tech." }
-```
-
-### Extending to Team Configs
-The JSONB schema approach elegantly scales to handling teams.
-`RegistrationTrack` configures:
-- `team_mode_enabled` (boolean)
-- `team_size_min` / `team_size_max`
-- `team_questions_schema` (JSONB - questions for the team identity)
-- `member_questions_schema` (JSONB - individual questions per team member)
-
----
-
-## Waitlist Queue Design
-
-When the cap limit via the track max participants (`max_participants`) is breached, students are safely downgraded to an entry in the `RegistrationWaitlist` model.
-
-### 1. FIFO Queue Structure
-Waitlist prioritization relies completely on `joined_at` timestamps to ensure fair First-In-First-Out (FIFO) queuing. The query uses an explicit compound index `idx_waitlist_activity_joined` for high-performance ranking computations.
-
-### 2. Auto-Promotion (`_promote_from_waitlist`)
-Promotion happens dynamically during specific lifecycle events reducing active participants, such as:
-- Student explicitly withdraws their registration (`WITHDRAWN`).
-- Organizer cancels a student's registration (`CANCELLED`).
-
-The system initiates an inline transaction that strictly limits to the single earliest `joined_at` record, upgrades their `WaitlistStatus` to `PROMOTED`, generates their official `ActivityRegistration` instance, and synchronizes their updated eligibility into Redis to ensure atomic tracking consistency.
-
-If no individual waitlist entries exist but teams are on standby, the system triggers `TeamRegistrationService.promote_waitlisted_team_if_possible` to promote the next eligible unified team, scaling capacity availability iteratively.
-
----
+1. Organizer manages track settings (capacity, waitlist, approval rule, questionnaire).
+2. Organizer reviews pending individual or team applications.
+3. Organizer approves or rejects applications.
+4. Organizer may cancel registrations when operationally required.
 
 ## Technical Details
 
-### Key Models
+### Role boundaries
 
-#### `ActivityRegistration`
-- Represents an actual student receipt/ticket.
-- **Constraints**: Uses a composite unique constraint per `activity_id` and `student_id`.
-- **Fields**: Tracks `status`, `withdrawn_at`, `cancelled_at` along with reviewing logs (`reviewed_by`, `review_note`).
-- **Data Access Check**: Prevents returning valid registrations once marked `WITHDRAWN` or `CANCELLED`. Re-registration strictly blocked.
+- Student:
+  - register,
+  - withdraw,
+  - leave waitlist,
+  - update pending answers,
+  - view personal status.
+- President/Admin:
+  - configure tracks,
+  - review pending applications,
+  - approve/reject,
+  - cancel registrations.
 
-#### `RegistrationTrack`
-- Orchestrates individual workflow limits and features.
-- Controls approval gating (`requires_approval=True`) deferring direct registration into `PENDING_APPROVAL` status. Admin/Presidents manually transition them to `REGISTERED` evaluating their `questionnaire_answers`.
+### Core business rules
 
-#### `RegistrationWaitlist`
-- Lifecycle Statuses: `WAITING` → `PROMOTED` → `CANCELLED` → `EXPIRED`.
-- Does not reserve capacity counts. Completely distinct from `ActivityRegistration` logic.
+- One student can have at most one active registration identity per activity.
+- Team-enabled tracks must use team endpoints, not individual registration endpoints.
+- Approval-required tracks do not immediately grant `REGISTERED`.
+- Waitlist behavior is FIFO for individual promotions.
+- In track-based flows, waitlist promotion is scoped to the same `track_id`.
+- MVP guardrail: do not combine `priority_departments` with multi-track activities.
+- Withdrawal and waitlist leave can be blocked near event start by lockdown policy.
+- Registration window and activity publication rules are always enforced.
 
-### Concurrency Integrity Mechanism
-The CAMS track-level signup directly intercepts race constraints natively.
-```python
-track_stmt = (
-    select(RegistrationTrack)
-    .where(RegistrationTrack.id == track.id)
-    .with_for_update() # Pessimistic PostgreSQL row-lock
-)
-```
-While Redis limits overall activity bulk flow, the `with_for_update()` lock completely seals exact capacity math for rigorous allocations inside tracks preventing over-commits entirely.
+### User-visible state model
+
+Individual states:
+- `PENDING_APPROVAL`
+- `REGISTERED`
+- `REJECTED`
+- `WITHDRAWN`
+- `CANCELLED`
+
+Waitlist states:
+- `WAITING`
+- `PROMOTED`
+- `EXPIRED`
+- `CANCELLED`
+
+Team states:
+- `FORMING`
+- `PENDING_APPROVAL`
+- `WAITLISTED`
+- `APPROVED`
+- `REJECTED`
+- `CANCELLED`
+
+### API surfaces (feature-level map)
+
+Student flows:
+- `POST /api/activities/{id}/register`
+- `POST /api/activities/{id}/withdraw`
+- `POST /api/activities/{id}/waitlist/leave`
+- `PATCH /api/activities/{id}/registrations/me/pending-answers`
+- `GET /api/activities/{id}/for-student`
+
+Organizer flows:
+- `GET /api/activities/{id}/tracks`
+- `POST /api/activities/{id}/tracks`
+- `PATCH /api/activities/{id}/tracks/{track_id}`
+- `GET /api/activities/{id}/registrations/pending`
+- `POST /api/activities/{id}/registrations/{registration_id}/approve`
+- `POST /api/activities/{id}/registrations/{registration_id}/reject`
+
+Team flows:
+- `POST /api/activities/{id}/teams`
+- `POST /api/activities/{id}/teams/join`
+- `POST /api/activities/{id}/teams/{team_id}/submit`
+- `GET /api/activities/{id}/teams/{team_id}/me`
+- `GET /api/activities/{id}/teams/pending`
+- `POST /api/activities/{id}/teams/{team_id}/approve`
+- `POST /api/activities/{id}/teams/{team_id}/reject`
+
+For complete request/response contracts, see `docs/api/activities.md` and `docs/api/registration.md`.
 
 ## Future Considerations
-1. **Dynamic Deadlines per Track**: Enable registration deadlines natively overriding broader Activity-level open/close limits at the track level.
-2. **Partial Waitlist Gaps**: If a team attempts promotion but capacity falls short (e.g. 2 spots left, team requires 3), skip-promote individual single users rather than gridblocking the waitlist pipeline.
-3. **Queue TTL Policies**: Extend waitlists with manual "Respond to Join" links containing a temporary Time-to-Live (TTL). Instead of auto-promoting silently, send a webhook asking end-users to manually confirm their spot within 24 hours.
+
+- Improve UX clarity for mixed outcomes across multiple tracks in one activity.
+- Expose clearer student timeline messaging for transitions such as waitlist promotion and approval decisions.
+- Add richer organizer analytics specific to conversion funnel:
+  - started registration,
+  - submitted registration,
+  - approved/rejected,
+  - waitlist promoted.
+- Continue reliability hardening based on ADR-0012 roadmap.
+
+## Related Documents
+
+- Architecture: `docs/architecture/activity-registration.md`
+- Design spec: `docs/designs/multitrack_activity_registration.md`
+- Member invite flow: `docs/features/member-invite-link.md`
+- ADR-0007: `docs/decisions/0007-atomic-registration-vending-machine.md`
+- ADR-0011: `docs/decisions/0011-hybrid-activity-registration-architecture.md`
+- ADR-0012: `docs/decisions/0012-registration-consistency-hardening-roadmap.md`
+- Priority finalization: `docs/features/priority-registration-finalization.md`

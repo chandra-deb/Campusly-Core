@@ -162,13 +162,15 @@ async def list_activities(
 
 ## Authentication
 
-### HTTP Basic Auth
+### JWT Bearer Token
 
-CAMS uses HTTP Basic Authentication:
+CAMS uses JSON Web Tokens (JWT) for authentication via the HTTP Bearer scheme:
 
 ```
-Authorization: Basic base64(email:password)
+Authorization: Bearer <your.jwt.token>
 ```
+
+Tokens are obtained by authenticating against the `/api/auth/login` endpoint.
 
 ### Dependencies
 
@@ -178,6 +180,10 @@ from app.api.dependencies.auth import (
     require_admin,         # Must be ADMIN
     require_student,       # Must be STUDENT
     get_student_profile,   # Get Student record
+)
+from app.api.dependencies.activities import (
+    get_org_for_president, # Verifies user is a president of the org
+    verify_activity_ownership, # Verifies ownership of activity before modifying
 )
 ```
 
@@ -446,3 +452,23 @@ async def get_activity(session, id) -> dict:
 - [System Overview](./overview.md)
 - [Database Design](./database.md)
 - [API Quick Reference](../api/API_QUICK_REFERENCE.md)
+
+---
+
+## Authorization & Dependency Injection (RBAC)
+
+The system uses highly granular Role-Based Access Control (RBAC). It avoids massive monolithic permission tables by combining global user types with domain-scoped relations. 
+
+We rely heavily on FastAPI's `Depends` system (`app/api/dependencies/auth.py`) to gatekeep endpoints:
+
+| Dependency | Purpose | Scope |
+|------------|---------|-------|
+| `get_current_user` | Bare authentication | A valid JWT |
+| `require_admin` | Global Admin access | `UserType.ADMIN` |
+| `get_student_profile` | Global Student access | `UserType.STUDENT` mapped to a Student profile |
+| `require_president` | At least 1 active presidency | Any `OrganizationRole.role == PRESIDENT` |
+| `require_president_of_org(org_id)` | Scoped President Access | Active `PRESIDENT` role for the specific `org_id` |
+
+### The Scope Rule (Zero Trust)
+A `STUDENT` cannot access another student's data. They are corralled into the `/me` namespace endpoints.
+A `PRESIDENT` is merely a student requesting elevation *for a specific resource*. They use identical endpoints to a student, but pass an `org_id` into endpoints protected by the `require_president_of_org` dependency.

@@ -705,7 +705,7 @@ try {
 
 ## Related Documentation
 
-- [Attendance System Updates](../ATTENDANCE_SYSTEM_UPDATES.md)
+- [Attendance System Updates](../features/ATTENDANCE_SYSTEM_UPDATES.md)
 - [Attendance API (General)](attendance.md)
 - [Activities API Flutter](activities_api_flutter.md)
 
