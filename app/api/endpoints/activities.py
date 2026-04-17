@@ -1268,8 +1268,8 @@ async def get_activity_stamp_eligibility(
     **Returns**:
     - All stamp rules configured
     - Per-student eligibility evaluation (which rules each student meets)
-    - Deduplication: students get max 1 general stamp (first created eligible rule)
-      + per-session stamps (one per session attended)
+        - General rules evaluated independently (students may qualify for multiple)
+        - Per-session stamp summary (one stamp per completed session)
     - Summary statistics (issued/pending counts)
     
     **Use Case**:
@@ -1317,7 +1317,6 @@ async def get_attendance_progress(
     )
     
     attendance_progress = AttendanceProgressResponse(**progress)
-    print(attendance_progress)
     return attendance_progress
 
 

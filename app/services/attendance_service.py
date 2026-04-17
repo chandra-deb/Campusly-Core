@@ -1285,7 +1285,7 @@ class AttendanceService:
         
         Evaluates all stamp rules and returns:
         - Per-rule eligibility with progress messages
-        - General stamp status (max 1 from ALL_SESSIONS, SESSION_RANGE, MANUAL)
+        - General stamp status across all non-PER_SESSION rules
         - Per-session stamp status
         - Already issued stamps
         
@@ -1329,7 +1329,9 @@ class AttendanceService:
         general_stamp_id = None
         general_stamp_rule_name = None
         general_stamp_earned_on = None
-        first_eligible_general_rule_id = None
+        general_eligible_rule_ids: list[int] = []
+        general_issued_rule_ids: list[int] = []
+        general_pending_rule_ids: list[int] = []
         
         per_session_stamps_eligible = 0
         per_session_stamps_issued = 0
@@ -1376,16 +1378,13 @@ class AttendanceService:
                 per_session_stamps_pending += rule_per_session_pending
             else:
                 # General rules (ALL_SESSIONS, SESSION_RANGE, MANUAL)
+                if is_eligible:
+                    general_eligible_rule_ids.append(rule.id)
+
                 if is_issued:
-                    general_stamp_issued = True
-                    general_stamp_id = stamp_id
-                    general_stamp_rule_name = rule.name
-                    general_stamp_earned_on = earned_on
-                elif is_eligible and not general_stamp_eligible:
-                    # First eligible general rule wins (deduplication)
-                    general_stamp_eligible = True
-                    first_eligible_general_rule_id = rule.id
-                    general_stamp_rule_name = rule.name
+                    general_issued_rule_ids.append(rule.id)
+                if is_eligible and not is_issued:
+                    general_pending_rule_ids.append(rule.id)
             
             rule_statuses.append({
                 "rule_id": rule.id,
@@ -1404,10 +1403,39 @@ class AttendanceService:
         
         # Calculate totals
         total_stamps_earned = len(issued_stamps)
-        total_stamps_pending = (
-            (1 if general_stamp_eligible and not general_stamp_issued else 0) +
-            per_session_stamps_pending
-        )
+
+        general_stamp_eligible = len(general_eligible_rule_ids) > 0
+        general_stamp_issued = len(general_issued_rule_ids) > 0
+        total_stamps_pending = len(general_pending_rule_ids) + per_session_stamps_pending
+
+        if general_issued_rule_ids:
+            first_issued_rule_id = general_issued_rule_ids[0]
+            first_issued_rule = next((r for r in rules if r.id == first_issued_rule_id), None)
+            first_issued_stamp = next((s for s in issued_stamps if s.stamp_rule_id == first_issued_rule_id), None)
+            if first_issued_rule is not None:
+                general_stamp_rule_name = first_issued_rule.name
+            if first_issued_stamp is not None:
+                general_stamp_id = first_issued_stamp.id
+                general_stamp_earned_on = first_issued_stamp.earned_on
+        elif general_pending_rule_ids:
+            first_pending_rule = next((r for r in rules if r.id == general_pending_rule_ids[0]), None)
+            if first_pending_rule is not None:
+                general_stamp_rule_name = first_pending_rule.name
+
+        rule_lookup = {r.id: r for r in rules if r.id is not None}
+        earned_stamps = []
+        for issued in sorted(issued_stamps, key=lambda s: s.earned_on):
+            matched_rule = rule_lookup.get(issued.stamp_rule_id)
+            if not matched_rule:
+                continue
+            earned_stamps.append({
+                "stamp_id": issued.id,
+                "rule_id": issued.stamp_rule_id,
+                "rule_name": matched_rule.name,
+                "rule_type": matched_rule.rule_type.value,
+                "earned_on": issued.earned_on,
+                "issue_type": issued.issue_type.value
+            })
         
         return {
             "has_rules": True,
@@ -1418,10 +1446,14 @@ class AttendanceService:
             "general_stamp_id": general_stamp_id,
             "general_stamp_rule_name": general_stamp_rule_name,
             "general_stamp_earned_on": general_stamp_earned_on,
+            "general_eligible_rule_ids": general_eligible_rule_ids,
+            "general_issued_rule_ids": general_issued_rule_ids,
+            "general_pending_rule_ids": general_pending_rule_ids,
             "per_session_stamps_eligible": per_session_stamps_eligible,
             "per_session_stamps_issued": per_session_stamps_issued,
             "per_session_stamps_pending": per_session_stamps_pending,
-            "rules": rule_statuses
+            "rules": rule_statuses,
+            "earned_stamps": earned_stamps
         }
     
     @staticmethod
@@ -1789,8 +1821,8 @@ class AttendanceService:
         Get comprehensive stamp eligibility data for all registered students in an activity.
         
         Evaluates all stamp rules and determines which students are eligible for stamps.
-        Handles deduplication: students get max 1 general stamp (from first created eligible rule)
-        + per-session stamps (one per session attended, from first created PER_SESSION rule).
+        General rules are evaluated independently (a student can be eligible for multiple).
+        PER_SESSION is evaluated as one stamp per completed session.
         
         Args:
             session: Database session
@@ -1890,7 +1922,7 @@ class AttendanceService:
         # Create session number lookup
         session_by_id = {s.id: s for s in activity.sessions if s.id is not None}
         
-        # Sort stamp rules by created_at (for deduplication priority)
+        # Keep a deterministic order for frontend display.
         stamp_rules = sorted(activity.stamp_rules, key=lambda r: r.created_at)
         
         # Separate general rules from PER_SESSION rules
@@ -1962,26 +1994,32 @@ class AttendanceService:
                     assert rule.id is not None
                     eligible_general_rules.append(rule.id)
             
-            # Deduplication: Pick first created eligible general rule
-            first_eligible_general_rule = next(
-                (r for r in general_rules if r.id in eligible_general_rules),
-                None
-            )
-            
-            # Check if general stamp already issued
-            general_stamp = next(
-                (s for s in student_stamps if s.stamp_rule_id in [r.id for r in general_rules]),
-                None
-            )
-            
-            if general_stamp:
+            general_rule_ids = [r.id for r in general_rules if r.id is not None]
+            issued_general_rule_ids = sorted({
+                s.stamp_rule_id for s in student_stamps if s.stamp_rule_id in general_rule_ids
+            })
+            pending_general_rule_ids = [
+                rid for rid in eligible_general_rules if rid not in issued_general_rule_ids
+            ]
+
+            if issued_general_rule_ids:
                 general_status = "issued"
-                general_stamps_issued_count += 1
-            elif first_eligible_general_rule:
+            elif pending_general_rule_ids:
                 general_status = "pending"
-                general_stamps_pending_count += 1
             else:
                 general_status = "not_eligible"
+
+            general_stamps_issued_count += len(issued_general_rule_ids)
+            general_stamps_pending_count += len(pending_general_rule_ids)
+
+            representative_general_stamp = next(
+                (s for s in student_stamps if s.stamp_rule_id in issued_general_rule_ids),
+                None
+            )
+            representative_general_rule_id = (
+                issued_general_rule_ids[0] if issued_general_rule_ids
+                else (pending_general_rule_ids[0] if pending_general_rule_ids else None)
+            )
             
             # Per-session stamps logic
             per_session_status = "not_eligible"
@@ -2016,9 +2054,11 @@ class AttendanceService:
                     registration_status=reg.status.value,
                     all_rules_evaluated=all_rule_evaluations,
                     general_stamp_status=general_status,
-                    general_stamp_id=general_stamp.id if general_stamp else None,
-                    general_stamp_rule_id=first_eligible_general_rule.id if first_eligible_general_rule else None,
+                    general_stamp_id=representative_general_stamp.id if representative_general_stamp else None,
+                    general_stamp_rule_id=representative_general_rule_id,
                     general_eligible_rules=eligible_general_rules,
+                    general_issued_rule_ids=issued_general_rule_ids,
+                    general_pending_rule_ids=pending_general_rule_ids,
                     per_session_stamp_status=per_session_status,
                     per_session_stamps_issued_count=per_session_issued,
                     per_session_stamps_pending_count=per_session_pending,
