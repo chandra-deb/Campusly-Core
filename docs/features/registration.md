@@ -78,10 +78,11 @@ When checking status (`GET /activities/{id}/for-student`), the system follows th
 
 ## Future Considerations
 *   **Dynamic TTL:** Shorten the 10-minute sync window if the worker reports low lag.
-*   **Priority Queuing:** Use Lua to prioritize students from specific departments if required.
+*   **Advanced Priority Policies:** Extend beyond the current close-time finalization model (for example weighted multi-factor ranking).
 *   **Dead Letter Queue:** Implement error-handling for messages that fail PostgreSQL insertion multiple times.
 
 ## Related Documentation
 *   [Registration API](../api/registration.md)
-*   [Flutter Migration Guide](../FLUTTER_REGISTRATION_MIGRATION_GUIDE.md)
+*   [Priority Registration Finalization](./priority-registration-finalization.md)
+*   [Flutter Migration Guide](../guides/frontend/FLUTTER_REGISTRATION_MIGRATION_GUIDE.md)
 *   [ADR-0007: Vending Machine Pattern](../decisions/0007-atomic-registration-vending-machine.md)

@@ -72,3 +72,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - docs/architecture/story-wall-schema-migration.md
   - docs/guides/story-wall-implementation-checklist.md
   - Updated docs indexes and Story Wall feature references
+- Added media upload documentation covering R2 architecture, API endpoints, and feature flow.

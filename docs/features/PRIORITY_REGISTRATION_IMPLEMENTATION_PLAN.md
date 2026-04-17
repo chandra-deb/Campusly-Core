@@ -1,5 +1,7 @@
 # Priority-Based Registration System — Implementation Plan
 
+> Status: Historical implementation plan. The finalized feature documentation now lives in `docs/features/priority-registration-finalization.md`.
+
 > **Feature Summary**: Allow presidents to prioritize certain departments (majors) when creating activities. At registration close, students from priority departments rank higher, even if they registered later.
 
 ---

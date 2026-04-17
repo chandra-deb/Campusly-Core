@@ -1,0 +1,12 @@
+[book]
+title = "CAMS Storybook"
+authors = ["Chandra Deb"]
+language = "en"
+multilingual = false
+src = "src"
+description = "User-journey-first storybook for CAMS features, architecture, and decisions"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/chandra-deb/CAMS"

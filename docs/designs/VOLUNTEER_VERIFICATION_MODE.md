@@ -162,7 +162,7 @@ Add new attendance mode:
 -- Add to existing AttendanceMode enum
 ALTER TYPE attendance_mode ADD VALUE 'VOLUNTEER';
 
--- Existing modes: STATIC_QR, ROTATING_QR
+-- Existing modes: STATIC_QR
 -- New mode: VOLUNTEER
 ```
 
@@ -369,6 +369,8 @@ Authorization: Bearer <president_token>
 Response: 200 OK
 {
     "session_id": 456,
+    "session_number": 1,
+    "activity_title": "Tech Conference 2026",
     "volunteers": [
         {
             "volunteer_id": 1,
@@ -461,7 +463,7 @@ Authorization: Bearer <volunteer_student_token>
 
 Response: 200 OK
 {
-    "volunteer_id": 1,
+    "assignment_id": 1,
     "student_id": 101,
     "secret_key": "xK9mN2pQrS3tU4vW5xY6zA7bC8dE9fG0hI1jK2lM3nO4pQ5rS6tU7vW8xY9zA0bC",
     "session_id": 456,
@@ -495,7 +497,7 @@ Response: 200 OK
 
 #### Get My Scans (Live Updates)
 ```
-GET /sessions/{session_id}/volunteer/scans?since=<timestamp>
+GET /sessions/{session_id}/volunteer/scans?window_id=<window_id>&since=<timestamp>
 Authorization: Bearer <volunteer_student_token>
 
 Response: 200 OK
@@ -503,7 +505,7 @@ Response: 200 OK
     "scans": [
         {
             "student_name": "John Doe",
-            "student_id": "STU-2023-0042",
+            "university_student_id": "STU-2023-0042",
             "scanned_at": "2026-02-01T14:02:33Z",
             "window_number": 1
         },
