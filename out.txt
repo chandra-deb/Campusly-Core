@@ -1,0 +1,4 @@
+Using User: fake_student_38030f66@example.com
+Using Activity ID: 1
+Status Code: 500
+Response: Internal Server Error

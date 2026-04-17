@@ -1,0 +1,841 @@
+openapi: 3.1.0
+info:
+  title: CAMS API - Activities & Stamps
+  version: 1.0.0
+  description: |
+    Frontend-focused API contract for activity stamp rule configuration and stamp progress.
+
+    ## Authentication
+    JWT Bearer token is required for all endpoints in this spec.
+    Header format: Authorization: Bearer <access_token>
+
+    ## Authorization Roles
+    - ADMIN: University admin users
+    - STUDENT: Student users
+    - PRESIDENT: Student with active president role in organization
+
+    ## Important Current Business Rules
+    - Multiple SESSION_RANGE rules are allowed per activity.
+    - Overlapping SESSION_RANGE rules are allowed.
+    - Only one PER_SESSION rule is allowed per activity.
+    - MANUAL stamp rule creation is temporarily disabled.
+    - Stamp rules can only be modified while activity is in DRAFT.
+
+servers:
+  - url: http://localhost:8000/api
+    description: Local development
+  - url: https://dev.nuistcams.me/api
+    description: Shared development
+
+tags:
+  - name: Activities
+    description: Activity details and stamp rule configuration
+  - name: Attendance
+    description: Student attendance progress and stamp eligibility
+
+security:
+  - bearerAuth: []
+
+paths:
+  /activities/{activity_id}/stamp-rules:
+    post:
+      tags:
+        - Activities
+      summary: Add stamp rule
+      description: |
+        **Permission**: President or Admin (activity owner)
+
+        Creates an activity-wide stamp rule.
+
+        **Validation rules**:
+        - Activity must be DRAFT.
+        - Activity must have at least one session.
+        - Rule name must be unique within activity.
+        - SESSION_RANGE requires `from_session_number`, `to_session_number`, and `required_sessions`.
+        - Only one PER_SESSION rule is allowed per activity.
+        - MANUAL is currently disabled and returns 400.
+      operationId: addActivityStampRule
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          description: Activity ID
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StampRuleCreateRequest'
+            examples:
+              sessionRangeRule:
+                summary: Range rule example
+                value:
+                  rule_type: SESSION_RANGE
+                  name: Weekend 1 Completion
+                  description: Attend at least 2 sessions from sessions 1-3
+                  required_sessions: 2
+                  from_session_number: 1
+                  to_session_number: 3
+              allSessionsRule:
+                summary: All sessions rule
+                value:
+                  rule_type: ALL_SESSIONS
+                  name: Perfect Attendance
+                  description: Attend all sessions
+              perSessionRule:
+                summary: Per-session rule
+                value:
+                  rule_type: PER_SESSION
+                  name: Session by Session
+                  description: One stamp per fully completed session
+      responses:
+        '201':
+          description: Stamp rule created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StampRuleResponse'
+        '400':
+          description: Validation error (invalid config, MANUAL disabled, duplicate PER_SESSION)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (not activity owner)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Activity not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Request payload validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FastAPIValidationError'
+
+  /activities/{activity_id}:
+    get:
+      tags:
+        - Activities
+      summary: Get activity details
+      description: |
+        **Permission**: Any authenticated user
+
+        Returns complete activity data including:
+        - sessions
+        - stamp_rules
+      operationId: getActivityDetails
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Activity details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityDetailResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Activity not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /activities/{activity_id}/for-student:
+    get:
+      tags:
+        - Activities
+      summary: Get activity details for student
+      description: |
+        **Permission**: Student only
+
+        Returns activity details with student's registration status attached.
+      operationId: getActivityDetailsForStudent
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Activity details with student registration status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityDetailWithStatusResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (non-student)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Activity not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /activities/{activity_id}/progress:
+    get:
+      tags:
+        - Attendance
+      summary: Get my attendance and stamp progress
+      description: |
+        **Permission**: Student registered for this activity
+
+        Returns:
+        - per-session attendance progress
+        - overall attendance summary
+        - `stamp_status` with all rule evaluations
+        - `earned_stamps` list for all non-revoked stamps in this activity
+      operationId: getStudentAttendanceProgress
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Attendance and stamp progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttendanceProgressResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (non-student or no permission)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Activity or student profile not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /activities/{activity_id}/stamp-eligibility:
+    get:
+      tags:
+        - Activities
+      summary: Get stamp eligibility overview (organizer)
+      description: |
+        **Permission**: President or Admin (activity owner)
+
+        Organizer view for all registered students.
+
+        Returns:
+        - all configured rules
+        - per-student eligibility for all rules
+        - general rule pending/issued counts
+        - per-session pending/issued counts
+
+        Notes:
+        - General rules are evaluated independently.
+        - Student can be eligible for multiple general rules.
+      operationId: getActivityStampEligibilityOverview
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Stamp eligibility overview
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActivityStampEligibilityResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Forbidden (not activity owner)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Activity not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT access token
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: Validation Error
+        message:
+          type: string
+          example: Only one PER_SESSION rule is allowed per activity.
+        details:
+          type: object
+          nullable: true
+      required:
+        - error
+        - message
+
+    FastAPIValidationError:
+      type: object
+      properties:
+        detail:
+          type: array
+          items:
+            type: object
+            properties:
+              loc:
+                type: array
+                items:
+                  oneOf:
+                    - type: string
+                    - type: integer
+              msg:
+                type: string
+              type:
+                type: string
+      required:
+        - detail
+
+    StampRuleType:
+      type: string
+      enum:
+        - SESSION_RANGE
+        - ALL_SESSIONS
+        - PER_SESSION
+        - MANUAL
+
+    StampRuleCreateRequest:
+      type: object
+      properties:
+        rule_type:
+          $ref: '#/components/schemas/StampRuleType'
+        name:
+          type: string
+          minLength: 3
+          maxLength: 255
+        description:
+          type: string
+          nullable: true
+        required_sessions:
+          type: integer
+          minimum: 1
+          nullable: true
+        from_session_number:
+          type: integer
+          minimum: 1
+          nullable: true
+        to_session_number:
+          type: integer
+          minimum: 1
+          nullable: true
+        dependent_on_rule_id:
+          type: integer
+          nullable: true
+      required:
+        - rule_type
+        - name
+
+    StampRuleResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+        activity_id:
+          type: integer
+        rule_type:
+          $ref: '#/components/schemas/StampRuleType'
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        required_sessions:
+          type: integer
+          nullable: true
+        from_session_number:
+          type: integer
+          nullable: true
+        to_session_number:
+          type: integer
+          nullable: true
+        dependent_on_rule_id:
+          type: integer
+          nullable: true
+        display_order:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - activity_id
+        - rule_type
+        - name
+        - display_order
+        - created_at
+
+    ActivitySessionResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+        activity_id:
+          type: integer
+        session_number:
+          type: integer
+        session_date:
+          type: string
+          format: date
+        location:
+          type: string
+          nullable: true
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - activity_id
+        - session_number
+        - session_date
+        - start_time
+        - end_time
+        - status
+        - created_at
+
+    ActivityDetailResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+        org_id:
+          type: integer
+        created_by:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+          nullable: true
+        type:
+          type: string
+        status:
+          type: string
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActivitySessionResponse'
+        stamp_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/StampRuleResponse'
+      required:
+        - id
+        - org_id
+        - created_by
+        - title
+        - type
+        - status
+        - sessions
+        - stamp_rules
+
+    ActivityDetailWithStatusResponse:
+      allOf:
+        - $ref: '#/components/schemas/ActivityDetailResponse'
+        - type: object
+          properties:
+            registration_status:
+              type: object
+              description: Student registration status object
+            has_tracks:
+              type: boolean
+
+    StudentRuleStatus:
+      type: object
+      properties:
+        rule_id:
+          type: integer
+        rule_name:
+          type: string
+        rule_type:
+          type: string
+        is_eligible:
+          type: boolean
+        is_issued:
+          type: boolean
+        stamp_id:
+          type: integer
+          nullable: true
+        earned_on:
+          type: string
+          format: date-time
+          nullable: true
+        reason:
+          type: string
+        progress_message:
+          type: string
+        eligible_session_numbers:
+          type: array
+          items:
+            type: integer
+          nullable: true
+        per_session_stamps_issued:
+          type: integer
+        per_session_stamps_pending:
+          type: integer
+      required:
+        - rule_id
+        - rule_name
+        - rule_type
+        - is_eligible
+        - is_issued
+        - reason
+        - progress_message
+        - per_session_stamps_issued
+        - per_session_stamps_pending
+
+    EarnedStampStatus:
+      type: object
+      properties:
+        stamp_id:
+          type: integer
+        rule_id:
+          type: integer
+        rule_name:
+          type: string
+        rule_type:
+          type: string
+        earned_on:
+          type: string
+          format: date-time
+        issue_type:
+          type: string
+      required:
+        - stamp_id
+        - rule_id
+        - rule_name
+        - rule_type
+        - earned_on
+        - issue_type
+
+    StudentStampStatus:
+      type: object
+      properties:
+        has_rules:
+          type: boolean
+        total_stamps_earned:
+          type: integer
+        total_stamps_pending:
+          type: integer
+        general_stamp_eligible:
+          type: boolean
+        general_stamp_issued:
+          type: boolean
+        general_stamp_id:
+          type: integer
+          nullable: true
+        general_stamp_rule_name:
+          type: string
+          nullable: true
+        general_stamp_earned_on:
+          type: string
+          format: date-time
+          nullable: true
+        general_eligible_rule_ids:
+          type: array
+          items:
+            type: integer
+        general_issued_rule_ids:
+          type: array
+          items:
+            type: integer
+        general_pending_rule_ids:
+          type: array
+          items:
+            type: integer
+        per_session_stamps_eligible:
+          type: integer
+        per_session_stamps_issued:
+          type: integer
+        per_session_stamps_pending:
+          type: integer
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/StudentRuleStatus'
+        earned_stamps:
+          type: array
+          items:
+            $ref: '#/components/schemas/EarnedStampStatus'
+      required:
+        - has_rules
+        - total_stamps_earned
+        - total_stamps_pending
+        - general_stamp_eligible
+        - general_stamp_issued
+        - general_eligible_rule_ids
+        - general_issued_rule_ids
+        - general_pending_rule_ids
+        - per_session_stamps_eligible
+        - per_session_stamps_issued
+        - per_session_stamps_pending
+        - rules
+        - earned_stamps
+
+    AttendanceSummary:
+      type: object
+      properties:
+        total_sessions:
+          type: integer
+        completed_sessions:
+          type: integer
+        total_windows:
+          type: integer
+        attended_windows:
+          type: integer
+      required:
+        - total_sessions
+        - completed_sessions
+        - total_windows
+        - attended_windows
+
+    SessionAttendanceDetail:
+      type: object
+      properties:
+        session_id:
+          type: integer
+        session_number:
+          type: integer
+        session_date:
+          type: string
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        total_windows:
+          type: integer
+        attended_windows:
+          type: integer
+        is_complete:
+          type: boolean
+      required:
+        - session_id
+        - session_number
+        - session_date
+        - start_time
+        - end_time
+        - total_windows
+        - attended_windows
+        - is_complete
+
+    AttendanceProgressResponse:
+      type: object
+      properties:
+        activity_id:
+          type: integer
+        activity_title:
+          type: string
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/SessionAttendanceDetail'
+        summary:
+          $ref: '#/components/schemas/AttendanceSummary'
+        stamp_status:
+          allOf:
+            - $ref: '#/components/schemas/StudentStampStatus'
+          nullable: true
+      required:
+        - activity_id
+        - activity_title
+        - sessions
+        - summary
+
+    StampRuleEligibility:
+      type: object
+      properties:
+        rule_id:
+          type: integer
+        rule_name:
+          type: string
+        rule_type:
+          type: string
+        rule_description:
+          type: string
+          nullable: true
+        is_eligible:
+          type: boolean
+        reason:
+          type: string
+        eligible_session_numbers:
+          type: array
+          items:
+            type: integer
+          nullable: true
+      required:
+        - rule_id
+        - rule_name
+        - rule_type
+        - is_eligible
+        - reason
+
+    StudentStampEligibility:
+      type: object
+      properties:
+        student_id:
+          type: integer
+        student_name:
+          type: string
+        registration_status:
+          type: string
+        all_rules_evaluated:
+          type: array
+          items:
+            $ref: '#/components/schemas/StampRuleEligibility'
+        general_stamp_status:
+          type: string
+        general_stamp_id:
+          type: integer
+          nullable: true
+        general_stamp_rule_id:
+          type: integer
+          nullable: true
+        general_eligible_rules:
+          type: array
+          items:
+            type: integer
+        general_issued_rule_ids:
+          type: array
+          items:
+            type: integer
+        general_pending_rule_ids:
+          type: array
+          items:
+            type: integer
+        per_session_stamp_status:
+          type: string
+        per_session_stamps_issued_count:
+          type: integer
+        per_session_stamps_pending_count:
+          type: integer
+        per_session_rule_id:
+          type: integer
+          nullable: true
+        per_session_eligible_sessions:
+          type: array
+          items:
+            type: integer
+      required:
+        - student_id
+        - student_name
+        - registration_status
+        - all_rules_evaluated
+        - general_stamp_status
+        - general_eligible_rules
+        - general_issued_rule_ids
+        - general_pending_rule_ids
+        - per_session_stamp_status
+        - per_session_stamps_issued_count
+        - per_session_stamps_pending_count
+        - per_session_eligible_sessions
+
+    ActivityStampEligibilityResponse:
+      type: object
+      properties:
+        activity_id:
+          type: integer
+        activity_name:
+          type: string
+        total_registered:
+          type: integer
+        stamp_rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/StampRuleEligibility'
+        students:
+          type: array
+          items:
+            $ref: '#/components/schemas/StudentStampEligibility'
+        general_stamps_issued:
+          type: integer
+        general_stamps_pending:
+          type: integer
+        per_session_stamps_issued:
+          type: integer
+        per_session_stamps_pending:
+          type: integer
+      required:
+        - activity_id
+        - activity_name
+        - total_registered
+        - stamp_rules
+        - students
+        - general_stamps_issued
+        - general_stamps_pending
+        - per_session_stamps_issued
+        - per_session_stamps_pending
