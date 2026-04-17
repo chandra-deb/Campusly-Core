@@ -486,17 +486,7 @@ class ActivityService:
                 "Only DRAFT activities can be modified."
             )
         
-        # =====================================================================
-        # Check Maximum Stamp Rules Limit (based on session count)
-        # =====================================================================
-        # Rule: max_rules = min(session_count, 4)
-        # - 1 session  → max 1 rule (only one thing to attend)
-        # - 2 sessions → max 2 rules (could have "attend 1" and "attend both")
-        # - 3 sessions → max 3 rules (tiered rules)
-        # - 4+ sessions → max 4 rules (e.g., 2 range rules + attendance + manual)
-        MAX_STAMP_RULES = 4
-        
-        # Count existing sessions
+        # Ensure activity has sessions before defining stamp rules.
         session_count_stmt = select(ActivitySession).where(
             ActivitySession.activity_id == activity_id
         )
@@ -507,20 +497,6 @@ class ActivityService:
             raise ValidationError(
                 "Cannot add stamp rules: activity has no sessions. "
                 "Add at least one session first."
-            )
-        
-        # Calculate max allowed rules based on session count
-        max_rules = min(session_count, MAX_STAMP_RULES)
-        
-        # Count existing rules
-        existing_rules_stmt = select(StampRule).where(StampRule.activity_id == activity_id)
-        existing_rules_result = await session.exec(existing_rules_stmt)
-        existing_rules_count = len(existing_rules_result.all())
-        
-        if existing_rules_count >= max_rules:
-            raise ValidationError(
-                f"Activity has {session_count} session(s) and already has {existing_rules_count} stamp rule(s). "
-                f"Maximum allowed for {session_count} session(s) is {max_rules} rule(s)."
             )
         
         # =====================================================================
@@ -672,13 +648,24 @@ class ActivityService:
             pass
         
         elif request.rule_type == StampRuleType.PER_SESSION:
-            # PER_SESSION: one stamp per attended session
-            # Session range params are optional (can limit to specific sessions)
-            pass
+            # PER_SESSION: one stamp per attended session.
+            # Keep this unique for now to avoid ambiguous issuance semantics.
+            per_session_stmt = select(StampRule).where(
+                StampRule.activity_id == activity_id,
+                StampRule.rule_type == StampRuleType.PER_SESSION
+            )
+            per_session_result = await session.exec(per_session_stmt)
+            if per_session_result.first():
+                raise ValidationError(
+                    "Only one PER_SESSION rule is allowed per activity."
+                )
         
         elif request.rule_type == StampRuleType.MANUAL:
-            # MANUAL: no validation needed, president issues manually
-            pass
+            # TODO(DB+Domain): Re-enable MANUAL rule after issuance and audit design is finalized.
+            raise ValidationError(
+                "MANUAL stamp rules are temporarily disabled. "
+                "TODO: finalize manual issuance flow and audit constraints before enabling."
+            )
     
     @staticmethod
     async def _check_circular_dependency(

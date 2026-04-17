@@ -388,10 +388,21 @@ class StudentRuleStatus(BaseModel):
     per_session_stamps_pending: int = Field(0, description="Number of per-session stamps pending")
 
 
+class EarnedStampStatus(BaseModel):
+    """A stamp already earned by the student for this activity."""
+
+    stamp_id: int = Field(..., description="Stamp ID")
+    rule_id: int = Field(..., description="Stamp rule ID")
+    rule_name: str = Field(..., description="Rule name that issued this stamp")
+    rule_type: str = Field(..., description="Rule type")
+    earned_on: datetime = Field(..., description="When the stamp was earned")
+    issue_type: str = Field(..., description="Issue type (AUTO or MANUAL)")
+
+
 class StudentStampStatus(BaseModel):
     """
     Complete stamp status for a student in an activity.
-    Summarizes eligibility across all rules with deduplication.
+    Summarizes eligibility across all activity-wide rules.
     """
     
     # Summary stats
@@ -399,12 +410,15 @@ class StudentStampStatus(BaseModel):
     total_stamps_earned: int = Field(0, description="Total stamps already earned")
     total_stamps_pending: int = Field(0, description="Total stamps eligible but not yet issued")
     
-    # General stamp (max 1 from ALL_SESSIONS, SESSION_RANGE, MANUAL rules)
+    # General stamp summary across non-PER_SESSION rules
     general_stamp_eligible: bool = Field(False, description="Eligible for a general stamp")
     general_stamp_issued: bool = Field(False, description="General stamp already issued")
     general_stamp_id: Optional[int] = Field(None, description="General stamp ID if issued")
     general_stamp_rule_name: Optional[str] = Field(None, description="Rule name for general stamp")
     general_stamp_earned_on: Optional[datetime] = Field(None, description="When general stamp was earned")
+    general_eligible_rule_ids: list[int] = Field(default_factory=list, description="General rule IDs the student is eligible for")
+    general_issued_rule_ids: list[int] = Field(default_factory=list, description="General rule IDs already issued")
+    general_pending_rule_ids: list[int] = Field(default_factory=list, description="General rule IDs eligible but not yet issued")
     
     # Per-session stamps
     per_session_stamps_eligible: int = Field(0, description="Sessions eligible for stamps")
@@ -415,6 +429,10 @@ class StudentStampStatus(BaseModel):
     rules: list[StudentRuleStatus] = Field(
         default_factory=list, 
         description="All stamp rules with eligibility status"
+    )
+    earned_stamps: list[EarnedStampStatus] = Field(
+        default_factory=list,
+        description="All non-revoked stamps earned for this activity"
     )
 
 
@@ -546,7 +564,7 @@ class StampRuleEligibility(BaseModel):
 class StudentStampEligibility(BaseModel):
     """
     Complete stamp eligibility data for one student.
-    Shows all rules, but deduplication ensures only one general stamp + per-session stamps.
+    Shows eligibility across all activity-wide rules.
     """
     
     # Student identity
@@ -557,11 +575,13 @@ class StudentStampEligibility(BaseModel):
     # All rules this student was evaluated against
     all_rules_evaluated: list[StampRuleEligibility] = Field(..., description="All rule evaluations")
     
-    # General stamp (SESSION_RANGE, ALL_SESSIONS, MANUAL) - max 1
+    # General stamp summary (SESSION_RANGE, ALL_SESSIONS, MANUAL)
     general_stamp_status: str = Field(..., description="'issued', 'pending', or 'not_eligible'")
     general_stamp_id: Optional[int] = Field(None, description="Stamp ID if already issued")
-    general_stamp_rule_id: Optional[int] = Field(None, description="Which rule will/did issue the stamp (first created eligible rule)")
+    general_stamp_rule_id: Optional[int] = Field(None, description="One representative eligible/issued general rule ID")
     general_eligible_rules: list[int] = Field(default_factory=list, description="All general rule IDs student is eligible for")
+    general_issued_rule_ids: list[int] = Field(default_factory=list, description="General rule IDs already issued")
+    general_pending_rule_ids: list[int] = Field(default_factory=list, description="General rule IDs eligible but not yet issued")
     
     # Per-session stamps - one per session attended
     per_session_stamp_status: str = Field(..., description="'issued', 'pending', or 'not_eligible'")
