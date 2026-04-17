@@ -8,7 +8,7 @@ wheels/
 *.egg-info
 .cursor/*
 data
-
+cams-react-native
 
 
 # Virtual environments
