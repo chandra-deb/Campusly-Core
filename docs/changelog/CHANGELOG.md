@@ -58,3 +58,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Added ADR-0002: APScheduler for Background Jobs
 - Added ADR-0006: AsyncIOScheduler for Database Operations
 - Added ATTENDANCE_SYSTEM_UPDATES.md with detailed change documentation
+- Added stamp-rule documentation set:
+  - docs/features/stamps-certificates.md
+  - docs/api/stamp-rules.md
+  - docs/architecture/stamp-rules.md
+  - Updated docs indexes to include stamp docs links
+- Added Story Wall documentation set:
+  - docs/features/story-wall.md
+  - docs/api/story-wall.md
+  - docs/decisions/0009-unified-story-wall-post-model-and-media-linking.md
+  - Updated docs indexes to include Story Wall links
+- Added Story Wall implementation layer docs:
+  - docs/architecture/story-wall-schema-migration.md
+  - docs/guides/story-wall-implementation-checklist.md
+  - Updated docs indexes and Story Wall feature references

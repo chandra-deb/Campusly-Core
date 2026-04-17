@@ -13,6 +13,8 @@
 | [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic (Legacy) | Mobile/Backend developers |
 | [registration.md](./registration.md) | Registration API (High Concurrency) | Mobile/Backend developers |
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
+| [stamp-rules.md](./stamp-rules.md) | Stamp rules setup and eligibility endpoints | Backend/Mobile developers |
+| [story-wall.md](./story-wall.md) | Story Wall APIs (moment posts, gallery projection, media flow) | Backend/Mobile developers |
 
 ## 🔗 Base URL
 

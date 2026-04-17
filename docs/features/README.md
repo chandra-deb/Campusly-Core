@@ -13,5 +13,6 @@ Detailed documentation of CAMS features, including user flows, business logic, a
 | [Registration](./registration.md) | Student registration, waitlist system | ✅ Complete |
 | [Attendance](./attendance.md) | QR attendance, session tracking | ✅ Complete |
 | [Background Jobs](./background-jobs.md) | Scheduled tasks, waitlist expiration | ✅ Complete |
-| [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, certificate issuance | 📝 Planned |
+| [Story Wall](./story-wall.md) | Activity-tagged moment posts with multi-image support | 📝 Planned |
+| [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, eligibility, earned stamp visibility | ✅ Complete |
 | [Analytics](./analytics.md) | Admin dashboards, reports | 📝 Planned |

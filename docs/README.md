@@ -27,6 +27,8 @@ CAMS is a system to digitize university student activities, replacing paper-base
 - [System Overview](./architecture/overview.md)
 - [Database Design](./architecture/database.md)
 - [API Design Principles](./architecture/api-design.md)
+- [Stamp Rules Architecture](./architecture/stamp-rules.md)
+- [Story Wall Schema Migration](./architecture/story-wall-schema-migration.md)
 
 ### Features
 - [Authentication](./features/authentication.md)
@@ -35,14 +37,19 @@ CAMS is a system to digitize university student activities, replacing paper-base
 - [Activities](./features/activities.md)
 - [Registration & Waitlist](./features/registration.md)
 - [Attendance & QR System](./features/attendance.md)
+- [Story Wall](./features/story-wall.md)
+- [Stamps & Certificates](./features/stamps-certificates.md)
 - [Background Jobs](./features/background-jobs.md)
 
 ### API
 - [Authentication API](./api/auth.md)
+- [Stamp Rules API](./api/stamp-rules.md)
+- [Story Wall API](./api/story-wall.md)
 
 ### Guides
 - [Project Setup](./guides/setup.md)
 - [Development Workflow](./guides/development.md)
+- [Story Wall Implementation Checklist](./guides/story-wall-implementation-checklist.md)
 
 ---
 
