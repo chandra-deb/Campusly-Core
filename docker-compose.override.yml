@@ -2,6 +2,9 @@ services:
   backend:
     # 1. Tell Docker how to build the image locally
     build: .
+    image: cams-backend:local
+    # Never pull backend image in local mode; always build from source.
+    pull_policy: never
     # 2. Map the port so you can access it on localhost
     ports:
       - "8000:8000"
@@ -16,6 +19,9 @@ services:
   worker:
     # Tell Docker how to build the worker locally
     build: .
+    image: cams-worker:local
+    # Keep local mode fully source-built for judge/demo reliability.
+    pull_policy: never
     volumes:
       - .:/app
     environment:
@@ -24,6 +30,9 @@ services:
   evaluation_worker:
     # Tell Docker how to build the evaluation worker locally
     build: .
+    image: cams-evaluation-worker:local
+    # Keep local mode fully source-built for judge/demo reliability.
+    pull_policy: never
     volumes:
       - .:/app
     environment:
