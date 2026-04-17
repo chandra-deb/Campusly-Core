@@ -53,6 +53,7 @@ Feature-level documentation for user flows, business rules, and implementation r
 | [Registration](./registration.md) | Student registration, waitlist system | ✅ Complete |
 | [Attendance](./attendance.md) | QR attendance, session tracking | ✅ Complete |
 | [Background Jobs](./background-jobs.md) | Scheduled tasks, waitlist expiration | ✅ Complete |
+| [Story Wall](./story-wall.md) | Activity-tagged moment posts with multi-image support | 📝 Planned |
 | [Media Uploads](./media-uploads.md) | Decoupled image uploads with Cloudflare R2 | ✅ Complete |
-| [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, certificate issuance | 📝 Planned |
+| [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, eligibility, earned stamp visibility | ✅ Complete |
 | [Analytics](./analytics.md) | Admin dashboards, reports | 📝 Planned |

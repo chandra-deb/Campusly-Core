@@ -14,6 +14,8 @@
 | [registration.md](./registration.md) | Registration API (High Concurrency) | Mobile/Backend developers |
 | [team-registration.md](./team-registration.md) | Team registration flow for team-enabled tracks | Mobile/Backend developers |
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
+| [stamp-rules.md](./stamp-rules.md) | Stamp rules setup and eligibility endpoints | Backend/Mobile developers |
+| [story-wall.md](./story-wall.md) | Story Wall APIs (moment posts, gallery projection, media flow) | Backend/Mobile developers |
 | [volunteer.md](./volunteer.md) | Volunteer assignment, shift, and scan polling endpoints | Backend/Mobile developers |
 | [users.md](./users.md) | Current student profile and `/me` isolation | Backend/Mobile developers |
 | [organizations.md](./organizations.md) | Organization creation and RBAC assignment | Backend/Mobile developers |

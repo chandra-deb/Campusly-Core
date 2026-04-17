@@ -10,6 +10,7 @@ Practical guides for development, deployment, testing, authentication, and front
 | [development.md](./development.md) | Day-to-day development workflow and conventions |
 | [deployment.md](./deployment.md) | Entry point to deployment guide category |
 | [testing.md](./testing.md) | Entry point to testing guide category |
+| [story-wall-implementation-checklist.md](./story-wall-implementation-checklist.md) | Execution checklist for Story Wall rollout |
 | [technical-representative-reading-guide.md](./technical-representative-reading-guide.md) | Guided reading flow for technical representatives across book, features, architecture, and ADR docs |
 | [CICD_SETUP.md](./CICD_SETUP.md) | CI and CD setup guidance |
 | [DEPLOYMENT_AND_WORKFLOW.md](./DEPLOYMENT_AND_WORKFLOW.md) | Deployment workflow overview |

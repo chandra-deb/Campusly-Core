@@ -21,6 +21,8 @@ Central documentation hub for the Campus Activity Management System (CAMS).
 
 ### Backend Contributors
 - [API Design Principles](./architecture/api-design.md)
+- [Stamp Rules Architecture](./architecture/stamp-rules.md)
+- [Story Wall Schema Migration](./architecture/story-wall-schema-migration.md)
 - [Feature Documentation](./features/README.md)
 - [Developer Guides](./guides/README.md)
 

@@ -48,6 +48,7 @@ What are the trade-offs?
 | [0018](./0018-volunteer-totp-verification-and-shift-key-lifecycle.md) | Volunteer TOTP Verification and Shift-Key Lifecycle | Accepted | 2026-04-03 |
 | [0019](./0019-redis-first-read-model-and-pending-state-overlay-for-student-activity-detail.md) | Redis-First Read Model and Pending-State Overlay for Student Activity Detail | Accepted | 2026-04-03 |
 | [0020](./0020-priority-finalization-ranking-policy-at-registration-close.md) | Priority Finalization Ranking Policy at Registration Close | Accepted | 2026-04-03 |
+| [0021](./0021-unified-story-wall-post-model-and-media-linking.md) | Unified Story Wall Post Model and Media Linking | Accepted | 2026-04-17 |
 
 Note: ADR numbering starts at 0002 in this repository snapshot. ADR-0015 is intentionally unused after duplicate cleanup to preserve stable references.
 
