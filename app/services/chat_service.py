@@ -1,4 +1,4 @@
-"""Chat control-plane service for Tencent group messaging MVP."""
+"""Chat control-plane service for Tencent messaging MVP."""
 
 import logging
 from datetime import datetime, timezone
@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.exceptions import NotFoundError, TencentProviderError
+from app.exceptions import NotFoundError, TencentProviderError, ValidationError
 from app.models.activity import Activity
 from app.models.chat_group_map import ChatGroupMap
 from app.models.chat_group_membership_state import ChatGroupMembershipState
@@ -19,14 +19,19 @@ from app.models.enums import (
 )
 from app.models.organization import Organization
 from app.models.user import User
-from app.schemas.chat import ChatGroupResponse, ChatMembershipActionResponse, TencentAuthResponse
+from app.schemas.chat import (
+    ChatGroupResponse,
+    ChatMembershipActionResponse,
+    DirectConversationResponse,
+    TencentAuthResponse,
+)
 from app.services.tencent_chat_service import TencentChatService
 
 logger = logging.getLogger(__name__)
 
 
 class ChatService:
-    """Business logic for chat auth, group mapping, and membership sync."""
+    """Business logic for chat auth, direct conversation bootstrap, and group sync."""
 
     @staticmethod
     async def _get_identity_map(session: AsyncSession, user_id: str) -> ChatProviderIdentityMap | None:
@@ -107,6 +112,31 @@ class ChatService:
         await session.commit()
 
         return TencentAuthResponse(**payload)
+
+    @staticmethod
+    async def ensure_direct_conversation(
+        session: AsyncSession,
+        user: User,
+        target_user_id: str,
+    ) -> DirectConversationResponse:
+        """Resolve a Tencent C2C conversation target for MVP direct messaging."""
+        if user.id == target_user_id:
+            raise ValidationError("Cannot create a direct conversation with yourself")
+
+        target_user = await session.get(User, target_user_id)
+        if not target_user or not target_user.is_active:
+            raise NotFoundError("Target user not found")
+
+        _ = await ChatService.ensure_tencent_profile_synced(session=session, user=user)
+        target_identity = await ChatService.ensure_tencent_profile_synced(session=session, user=target_user)
+
+        return DirectConversationResponse(
+            target_user_id=target_user.id,
+            target_provider_user_id=target_identity.provider_user_id,
+            conversation_id=f"C2C{target_identity.provider_user_id}",
+            target_display_name=target_user.name,
+            target_avatar_url=target_user.avatar_url,
+        )
 
     @staticmethod
     async def _get_group_map(

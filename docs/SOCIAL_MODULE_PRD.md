@@ -436,22 +436,26 @@ Chat is not a replacement for durable knowledge content. Official notices, recap
 3. For policy and auditability, official announcements should be posted in feed first; chat can optionally mirror summary alerts.
 
 ### 22.3 Scope (Chat V1.5)
-1. Group chat only:
+1. Group chat:
 - Organization chat groups.
 - Activity chat groups.
-2. Role-aware controls:
+2. One-to-one direct messaging:
+- Any authenticated CAMS user can start a direct Tencent C2C conversation with any other active CAMS user for MVP.
+- CAMS backend issues Tencent credentials and resolves target Tencent user identifiers; real-time messages are sent directly through Tencent Chat SDK.
+- No mutual friend approval, shared organization membership, or shared activity participation is required in MVP.
+3. Role-aware controls:
 - Presidents and admins can post announcements/pinned messages.
 - Students can participate according to membership and moderation policy.
-3. Basic moderation operations:
+4. Basic moderation operations:
 - mute user
 - remove member
 - report message
 - message recall where supported
-4. Read/unread and push notifications for activity-critical updates.
+5. Read/unread and push notifications for activity-critical updates.
 
 ### 22.4 Non-Goals (Chat V1.5)
 1. Campus-wide open public chat.
-2. Unrestricted one-to-one direct messaging.
+2. Friend-request or mutual-consent workflow for direct messaging.
 3. End-to-end encrypted custom protocol implementation.
 4. Rich social features (story, livestream, reactions pack marketplace, etc.).
 
@@ -460,6 +464,7 @@ Chat is not a replacement for durable knowledge content. Official notices, recap
 2. CAMS backend remains policy authority:
 - identity mapping
 - group authorization
+- direct-message identity resolution
 - role and ownership enforcement
 - moderation and audit ingestion
 3. Client does not call admin REST APIs directly.
@@ -471,7 +476,8 @@ Chat is not a replacement for durable knowledge content. Official notices, recap
 - activity registration/participation status
 2. Deterministic group mapping is required (org_id/activity_id to external_chat_group_id).
 3. Membership changes must be synchronized on key domain events (register, withdraw, role change, activity archive).
-4. Webhooks/events must be persisted for moderation traceability.
+4. Direct-message eligibility is intentionally open for MVP: any active authenticated CAMS user may message any other active CAMS user.
+5. Webhooks/events must be persisted for moderation traceability.
 
 ### 22.7 Safety and Moderation Baseline
 1. Campus code-of-conduct applies equally to feed/comments and chat.

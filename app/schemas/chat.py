@@ -16,6 +16,16 @@ class TencentAuthResponse(BaseModel):
     expires_in_seconds: int
 
 
+class DirectConversationResponse(BaseModel):
+    """Bootstrap payload for an MVP one-to-one Tencent conversation."""
+
+    target_user_id: str
+    target_provider_user_id: str
+    conversation_id: str
+    target_display_name: str
+    target_avatar_url: str | None = None
+
+
 class ChatGroupResponse(BaseModel):
     """Mapped chat group response."""
 
