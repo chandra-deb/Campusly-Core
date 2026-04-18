@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 import uuid
 
 from app.core.security import create_access_token
+from app.models.attendance_check import AttendanceCheck
+from app.models.attendance_window import AttendanceWindow
 from app.models.activity_session import ActivitySession
 from app.models.enums import ActivityStatus, MediaStatus, SessionStatus
 from app.models.media_asset import MediaAsset
@@ -11,6 +13,7 @@ from tests.factories import (
     create_admin,
     create_draft_activity,
     create_organization,
+    create_registration,
     create_student,
 )
 
@@ -410,3 +413,67 @@ async def test_activity_detail_and_warmed_cache_include_stamp_image_url(
     cached_rule = payload["stamp_rules"][0]
     assert cached_rule["stamp_image_asset_id"] == str(asset.id)
     assert cached_rule["stamp_image_url"] == asset.public_url
+
+
+async def test_progress_endpoint_includes_stamp_rule_image_url(
+    client,
+    db_session,
+):
+    org, president, president_token = await _create_president_context(db_session)
+    activity = await create_draft_activity(db_session, org=org, created_by=president.user.id)
+    session = await _add_session(db_session, activity.id)
+
+    student = await create_student(db_session, name="Progress Student")
+    student_token = create_access_token({"sub": student.user.id, "student_id": student.id})
+    await create_registration(db_session, student=student, activity=activity)
+
+    asset = _build_media_asset(
+        uploader_id=president.user.id,
+        organization_id=org.id,
+        activity_id=activity.id,
+    )
+    db_session.add(asset)
+    await db_session.commit()
+
+    create_response = await client.post(
+        f"/api/activities/{activity.id}/stamp-rules",
+        headers={"Authorization": f"Bearer {president_token}"},
+        json={
+            "rule_type": "ALL_SESSIONS",
+            "name": "Progress Rule",
+            "description": "Visible in progress payload",
+            "stamp_image_asset_id": str(asset.id),
+        },
+    )
+    assert create_response.status_code == 201, create_response.json()
+
+    window = AttendanceWindow(
+        session_id=session.id,
+        window_number=1,
+        qr_token="progress-window-token",
+        opens_at=session.start_time,
+        closes_at=session.start_time + timedelta(minutes=30),
+        is_active=True,
+    )
+    db_session.add(window)
+    await db_session.flush()
+
+    db_session.add(
+        AttendanceCheck(
+            window_id=window.id,
+            student_id=student.id,
+            scanned_at=session.start_time + timedelta(minutes=5),
+        )
+    )
+    await db_session.commit()
+
+    progress_response = await client.get(
+        f"/api/activities/{activity.id}/progress",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+
+    assert progress_response.status_code == 200, progress_response.json()
+    rules = progress_response.json()["stamp_status"]["rules"]
+    assert len(rules) == 1
+    assert rules[0]["stamp_image_asset_id"] == str(asset.id)
+    assert rules[0]["stamp_image_url"] == asset.public_url
