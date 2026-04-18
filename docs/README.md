@@ -23,6 +23,9 @@ Central documentation hub for the Campus Activity Management System (CAMS).
 - [API Design Principles](./architecture/api-design.md)
 - [Stamp Rules Architecture](./architecture/stamp-rules.md)
 - [Story Wall Schema Migration](./architecture/story-wall-schema-migration.md)
+- [Post Comments API Contract](./api/post-comments.md)
+- [Post Comments Feature Doc](./features/post-comments.md)
+- [Post Comments Design Doc](./designs/post-comments-v1.md)
 - [Feature Documentation](./features/README.md)
 - [Developer Guides](./guides/README.md)
 

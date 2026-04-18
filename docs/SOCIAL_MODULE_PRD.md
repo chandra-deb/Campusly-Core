@@ -160,8 +160,8 @@ Constraints:
 1. System shall allow authenticated users to comment on published posts.
 2. System shall allow users to delete own comments.
 3. System shall allow owners/admin to moderate comments.
-4. System shall support one reply level in V1.
-5. System shall paginate comments.
+4. System shall support top-level comments only in V1.
+5. System shall not paginate comments in V1.
 
 ### 8.7 Notifications (V1-lite)
 1. System shall notify users on:

@@ -20,6 +20,7 @@ Feature-level documentation for user flows, business rules, and implementation r
 | [volunteer-operations.md](./volunteer-operations.md) | Volunteer assignment, shift lifecycle, and verification operations | Complete |
 | [background-jobs.md](./background-jobs.md) | Scheduled jobs and operational behavior | Complete |
 | [analytics.md](./analytics.md) | Admin analytics behavior and KPI flow | Complete |
+| [post-comments.md](./post-comments.md) | One-level social post comments behavior | Complete |
 | [stamps-certificates.md](./stamps-certificates.md) | Stamp and certificate feature scope | Planned |
 
 ## MVP Guardrails
@@ -55,5 +56,6 @@ Feature-level documentation for user flows, business rules, and implementation r
 | [Background Jobs](./background-jobs.md) | Scheduled tasks, waitlist expiration | ✅ Complete |
 | [Story Wall](./story-wall.md) | Activity-tagged MOMENT posts with ordered multi-image support | ✅ Complete |
 | [Media Uploads](./media-uploads.md) | Decoupled image uploads with Cloudflare R2 | ✅ Complete |
+| [Post Comments](./post-comments.md) | One-level social post comments, feed counts, and detail discussion flow | ✅ Complete |
 | [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, eligibility, earned stamp visibility | ✅ Complete |
 | [Analytics](./analytics.md) | Admin dashboards, reports | 📝 Planned |

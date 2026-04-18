@@ -296,7 +296,8 @@ paths:
       description: |
         **Permission**: Authenticated user with read permission.
 
-        Returns full post payload including ordered media assets, activity tags, and like metadata.
+        Returns full post payload including ordered media assets, activity tags, like metadata,
+        and newest-first top-level comments.
       operationId: getPostDetail
       parameters:
         - name: post_id
@@ -311,7 +312,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PostResponse'
+                $ref: '#/components/schemas/PostDetailResponse'
         '401':
           description: Authentication required or token invalid
           content:
@@ -326,6 +327,206 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Post not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /posts/{post_id}/comments:
+    get:
+      tags:
+        - Story Wall
+      summary: List post comments
+      description: |
+        **Permission**: Authenticated user with read permission.
+
+        Returns all top-level comments newest-first. No pagination in V1.
+      operationId: listPostComments
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '200':
+          description: Comment list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PostCommentResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Read permission denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags:
+        - Story Wall
+      summary: Create post comment
+      description: |
+        **Permission**: Authenticated user with read permission.
+
+        Creates a top-level comment on a currently published post.
+      operationId: createPostComment
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostCommentCreateRequest'
+            example:
+              content: This recap was really helpful.
+      responses:
+        '201':
+          description: Comment created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostCommentResponse'
+        '400':
+          description: Validation error or target post not commentable in current state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Read permission denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Invalid request body
+
+  /posts/{post_id}/comments/{comment_id}:
+    patch:
+      tags:
+        - Story Wall
+      summary: Update post comment
+      description: |
+        **Permission**: Comment author or admin.
+      operationId: updatePostComment
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: comment_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostCommentUpdateRequest'
+            example:
+              content: This recap was really helpful. Thanks for posting it.
+      responses:
+        '200':
+          description: Updated comment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostCommentResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Not comment author or admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post or comment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Invalid request body
+    delete:
+      tags:
+        - Story Wall
+      summary: Delete post comment
+      description: |
+        **Permission**: Comment author or admin.
+      operationId: deletePostComment
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: comment_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '204':
+          description: Comment deleted
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Not comment author or admin
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post or comment not found
           content:
             application/json:
               schema:
@@ -802,6 +1003,8 @@ components:
             $ref: '#/components/schemas/PostLinkedActivityInfo'
         like_count:
           type: integer
+        comment_count:
+          type: integer
         liked_by_me:
           type: boolean
         published_at:
@@ -824,9 +1027,67 @@ components:
         - author
         - linked_activities
         - like_count
+        - comment_count
         - liked_by_me
         - created_at
         - updated_at
+
+    PostCommentCreateRequest:
+      type: object
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1000
+      required:
+        - content
+
+    PostCommentUpdateRequest:
+      type: object
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1000
+      required:
+        - content
+
+    PostCommentResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+        post_id:
+          type: integer
+        content:
+          type: string
+        author:
+          $ref: '#/components/schemas/PostAuthorInfo'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - post_id
+        - content
+        - author
+        - created_at
+        - updated_at
+
+    PostDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/PostResponse'
+        - type: object
+          properties:
+            comments:
+              type: array
+              items:
+                $ref: '#/components/schemas/PostCommentResponse'
+          required:
+            - comments
 
     PostListResponse:
       type: object

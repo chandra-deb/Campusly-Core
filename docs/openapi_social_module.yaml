@@ -15,9 +15,10 @@ info:
 
     Notes:
     - This contract reflects current implementation in app/api/endpoints/posts.py.
-    - Comments, reports, moderation endpoints are not implemented yet.
+    - One-level post comments are implemented with dedicated comment endpoints.
+    - Reports and broader moderation workflows are not implemented yet.
     - Post `content` accepts plain text or Markdown (`.md`) as raw string.
-    - Content length rules: min 300 chars; BLOG max 10000; NOTICE/RECAP max 5000.
+    - Content length rules: BLOG max 10000; NOTICE/RECAP max 5000; MOMENT max 1000.
 servers:
   - url: http://localhost:8000/api
     description: Local development
@@ -137,7 +138,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PostResponse'
+                $ref: '#/components/schemas/PostDetailResponse'
         '401':
           description: Authentication required
           content:
@@ -214,6 +215,182 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FastAPIValidationError'
+
+  /posts/{post_id}/comments:
+    get:
+      tags: [Social]
+      summary: List post comments
+      operationId: listPostComments
+      description: |
+        Permission: Authenticated user with read access to the target post.
+
+        Returns all comments ordered newest-first with no pagination in V1.
+      parameters:
+        - $ref: '#/components/parameters/PostId'
+      responses:
+        '200':
+          description: Comment list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PostCommentResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Authorization error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      tags: [Social]
+      summary: Create post comment
+      operationId: createPostComment
+      description: |
+        Permission: Authenticated user with read access to the target post.
+
+        Business rules:
+        - comments are top-level only,
+        - target post must currently be PUBLISHED.
+      parameters:
+        - $ref: '#/components/parameters/PostId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostCommentCreateRequest'
+            example:
+              content: This recap was really helpful.
+      responses:
+        '201':
+          description: Comment created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostCommentResponse'
+        '400':
+          description: Validation error or post not commentable in current state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Authorization error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Request schema validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FastAPIValidationError'
+
+  /posts/{post_id}/comments/{comment_id}:
+    patch:
+      tags: [Social]
+      summary: Update post comment
+      operationId: updatePostComment
+      description: |
+        Permission: Comment author or admin.
+      parameters:
+        - $ref: '#/components/parameters/PostId'
+        - $ref: '#/components/parameters/CommentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostCommentUpdateRequest'
+            example:
+              content: This recap was really helpful. Thanks for posting it.
+      responses:
+        '200':
+          description: Comment updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostCommentResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Authorization error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post or comment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Request schema validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FastAPIValidationError'
+    delete:
+      tags: [Social]
+      summary: Delete post comment
+      operationId: deletePostComment
+      description: |
+        Permission: Comment author or admin.
+      parameters:
+        - $ref: '#/components/parameters/PostId'
+        - $ref: '#/components/parameters/CommentId'
+      responses:
+        '204':
+          description: Comment deleted
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Authorization error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post or comment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /posts/{post_id}/publish:
     post:
@@ -577,6 +754,13 @@ components:
       schema:
         type: integer
         minimum: 1
+    CommentId:
+      name: comment_id
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
     Skip:
       name: skip
       in: query
@@ -682,6 +866,24 @@ components:
         name:
           type: string
 
+    PostCommentCreateRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1000
+
+    PostCommentUpdateRequest:
+      type: object
+      required: [content]
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1000
+
     PostOrganizationInfo:
       type: object
       required: [id, name]
@@ -705,6 +907,7 @@ components:
         - author
         - linked_activities
         - like_count
+        - comment_count
         - liked_by_me
         - created_at
         - updated_at
@@ -715,6 +918,7 @@ components:
           $ref: '#/components/schemas/PostType'
         title:
           type: string
+          nullable: true
         summary:
           type: string
           nullable: true
@@ -724,6 +928,14 @@ components:
         cover_image_url:
           type: string
           nullable: true
+        images:
+          type: array
+          items:
+            type: string
+        media_assets:
+          type: array
+          items:
+            $ref: '#/components/schemas/PostMediaAssetInfo'
         status:
           $ref: '#/components/schemas/PostStatus'
         organization:
@@ -737,6 +949,9 @@ components:
           items:
             $ref: '#/components/schemas/PostLinkedActivityInfo'
         like_count:
+          type: integer
+          minimum: 0
+        comment_count:
           type: integer
           minimum: 0
         liked_by_me:
@@ -772,6 +987,52 @@ components:
           allOf:
             - $ref: '#/components/schemas/PostOrganizationInfo'
           nullable: true
+
+    PostMediaAssetInfo:
+      type: object
+      required: [asset_id, public_url, content_type, file_size_bytes, order_index]
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+        public_url:
+          type: string
+        content_type:
+          type: string
+        file_size_bytes:
+          type: integer
+        order_index:
+          type: integer
+
+    PostCommentResponse:
+      type: object
+      required: [id, post_id, content, author, created_at, updated_at]
+      properties:
+        id:
+          type: integer
+        post_id:
+          type: integer
+        content:
+          type: string
+        author:
+          $ref: '#/components/schemas/PostAuthorInfo'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    PostDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/PostResponse'
+        - type: object
+          required: [comments]
+          properties:
+            comments:
+              type: array
+              items:
+                $ref: '#/components/schemas/PostCommentResponse'
 
     PostListResponse:
       type: object
