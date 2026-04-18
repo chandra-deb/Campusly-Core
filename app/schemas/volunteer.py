@@ -76,6 +76,7 @@ class VolunteerListResponse(BaseModel):
     
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number")
+    session_title: Optional[str] = Field(None, description="Session title")
     activity_title: str = Field(..., description="Activity title")
     volunteers: list[VolunteerDetailResponse] = Field(..., description="List of volunteers")
 
@@ -136,6 +137,7 @@ class StartShiftResponse(BaseModel):
     secret_key: str = Field(..., description="64-char secret key for HMAC token generation")
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number")
+    session_title: Optional[str] = Field(None, description="Session title")
     activity_title: str = Field(..., description="Activity title")
     active_windows: list[ActiveWindowInfo] = Field(..., description="Windows available for verification")
     
@@ -204,6 +206,7 @@ class VolunteerShiftStatusResponse(BaseModel):
     volunteer_id: int = Field(..., description="SessionVolunteer record ID")
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number within activity")
+    session_title: Optional[str] = Field(None, description="Session title")
     activity_title: str = Field(..., description="Activity title for display")
     
     # Shift state
@@ -243,6 +246,7 @@ class SessionVolunteerStatsResponse(BaseModel):
     
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number")
+    session_title: Optional[str] = Field(None, description="Session title")
     activity_title: str = Field(..., description="Activity title")
     total_volunteer_scans: int = Field(..., description="Total scans by all volunteers")
     volunteers: list[VolunteerStatsResponse] = Field(..., description="Per-volunteer stats")
@@ -255,6 +259,7 @@ class SessionVolunteerSummary(BaseModel):
     
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number")
+    session_title: Optional[str] = Field(None, description="Session title")
     volunteer_count: int = Field(..., description="Number of volunteers assigned")
     total_scans: int = Field(..., description="Total scans in this session")
 
@@ -314,6 +319,7 @@ class VolunteerHomeWindowResponse(BaseModel):
     activity_title: Optional[str] = Field(default=None, description="Activity title")
     org_name: Optional[str] = Field(default=None, description="Organization name")
     session_number: Optional[int] = Field(default=None, description="Session sequence number")
+    session_title: Optional[str] = Field(default=None, description="Session title")
     window: Optional[VolunteerWindowInfo] = Field(
         default=None, description="Active or upcoming window"
     )

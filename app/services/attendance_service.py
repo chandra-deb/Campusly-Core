@@ -1235,6 +1235,7 @@ class AttendanceService:
             sessions_data.append({
                 "session_id": activity_session.id,
                 "session_number": activity_session.session_number,
+                "session_title": activity_session.title,
                 "session_date": activity_session.session_date.isoformat(),
                 "start_time": activity_session.start_time.isoformat(),
                 "end_time": activity_session.end_time.isoformat(),
@@ -1711,6 +1712,7 @@ class AttendanceService:
             return SessionAttendanceStatsResponse(
                 session_id=activity_session.id,
                 session_number=activity_session.session_number,
+                session_title=activity_session.title,
                 session_date=activity_session.session_date.isoformat(),
                 location=activity_session.location,
                 start_time=activity_session.start_time,
@@ -1799,6 +1801,7 @@ class AttendanceService:
         return SessionAttendanceStatsResponse(
             session_id=activity_session.id,
             session_number=activity_session.session_number,
+            session_title=activity_session.title,
             session_date=activity_session.session_date.isoformat(),
             location=activity_session.location,
             start_time=activity_session.start_time,

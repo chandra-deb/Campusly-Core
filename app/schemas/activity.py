@@ -146,14 +146,27 @@ class ActivityUpdateRequest(BaseModel):
 class ActivitySessionCreateRequest(BaseModel):
     """Add a session (specific date) to an activity."""
     
+    title: Optional[str] = Field(None, max_length=255, description="Optional session title")
     session_date: date = Field(..., description="The date this session occurs")
     start_time: datetime = Field(..., description="When session starts (UTC)")
     end_time: datetime = Field(..., description="When session ends (UTC)")
     location: Optional[str] = Field(None, description="Location of this specific session", max_length=500)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def normalize_title(cls, value: object) -> Optional[str]:
+        """Trim whitespace and treat blank strings as null."""
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return value
+        title = value.strip()
+        return title or None
     
     model_config = {
         "json_schema_extra": {
             "example": {
+                "title": "Day 1: Orientation",
                 "session_date": "2025-01-20",
                 "start_time": "2025-01-20T09:00:00Z",
                 "end_time": "2025-01-20T17:00:00Z",
@@ -166,14 +179,27 @@ class ActivitySessionCreateRequest(BaseModel):
 class ActivitySessionUpdateRequest(BaseModel):
     """Update an existing session (only if session is in the future)."""
     
+    title: Optional[str] = Field(None, max_length=255, description="Optional session title")
     session_date: date = Field(..., description="The date this session occurs")
     start_time: datetime = Field(..., description="When session starts (UTC)")
     end_time: datetime = Field(..., description="When session ends (UTC)")
     location: Optional[str] = Field(None, description="Location of this specific session", max_length=500)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def normalize_title(cls, value: object) -> Optional[str]:
+        """Trim whitespace and treat blank strings as null."""
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return value
+        title = value.strip()
+        return title or None
     
     model_config = {
         "json_schema_extra": {
             "example": {
+                "title": "Day 1: Advanced Workshop",
                 "session_date": "2025-01-20",
                 "start_time": "2025-01-20T10:00:00Z",
                 "end_time": "2025-01-20T18:00:00Z"
@@ -304,6 +330,7 @@ class ActivitySessionResponse(BaseModel):
     id: int = Field(..., description="Session UUID")
     activity_id: int = Field(..., description="Parent activity ID")
     session_number: int = Field(..., description="Sequential session number")
+    title: Optional[str] = Field(None, description="Optional session title")
     session_date: date = Field(..., description="Date of this session")
     location: Optional[str] = Field(None, description="Session location")
     start_time: datetime = Field(..., description="When session starts (UTC)")

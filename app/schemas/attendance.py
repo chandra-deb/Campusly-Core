@@ -343,6 +343,7 @@ class SessionAttendanceDetail(BaseModel):
     
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number (1, 2, 3...)")
+    session_title: Optional[str] = Field(None, description="Session title")
     session_date: str = Field(..., description="Date of the session")
     start_time: datetime = Field(..., description="Session start time")
     end_time: datetime = Field(..., description="Session end time")
@@ -487,6 +488,7 @@ class WindowAttendanceStatsResponse(BaseModel):
     activity_id: int = Field(..., description="Activity ID")
     activity_name: str = Field(..., description="Activity name")
     session_number: int = Field(..., description="Session number")
+    session_title: Optional[str] = Field(None, description="Session title")
     
     # Statistics
     total_registered: int = Field(..., description="Total students registered for activity")
@@ -528,6 +530,7 @@ class SessionAttendanceStatsResponse(BaseModel):
     # Session info
     session_id: int = Field(..., description="Session ID")
     session_number: int = Field(..., description="Session number (1, 2, 3...)")
+    session_title: Optional[str] = Field(None, description="Session title")
     session_date: str = Field(..., description="Session date (ISO format)")
     location: Optional[str] = Field(None, description="Session location")
     start_time: datetime = Field(..., description="Session start time")

@@ -382,6 +382,7 @@ class ActivityService:
         activity_session = ActivitySession(
             activity_id=activity_id,
             session_number=next_session_number,
+            title=request.title,
             session_date=request.session_date,
             location=request.location,
             start_time=request.start_time,
@@ -486,6 +487,7 @@ class ActivityService:
                 )
         
         # Update session
+        activity_session.title = request.title
         activity_session.session_date = request.session_date
         activity_session.location = request.location
         activity_session.start_time = request.start_time
@@ -1083,6 +1085,7 @@ class ActivityService:
                 "id": s.id,
                 "activity_id": s.activity_id,
                 "session_number": s.session_number,
+                "title": s.title,
                 "session_date": s.session_date.isoformat(),
                 "start_time": s.start_time.isoformat(),
                 "end_time": s.end_time.isoformat(),

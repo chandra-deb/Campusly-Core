@@ -36,6 +36,7 @@ class ActivitySession(SQLModel, table=True):
     
     # Session Info
     session_number: int = Field(ge=1)  # 1, 2, 3, ... (sequential)
+    title: Optional[str] = Field(default=None, max_length=255)  # Optional per-session display name
     session_date: date = Field(index=True)
     location: Optional[str] = Field(default=None, max_length=500)  # Where this session takes place
     start_time: datetime = Field(
@@ -65,4 +66,7 @@ class ActivitySession(SQLModel, table=True):
     volunteers: list["SessionVolunteer"] = Relationship(back_populates="session")
     
     def __repr__(self) -> str:
-        return f"<ActivitySession(id={self.id}, activity_id={self.activity_id}, session_number={self.session_number}, date={self.session_date})>"
+        return (
+            f"<ActivitySession(id={self.id}, activity_id={self.activity_id}, "
+            f"session_number={self.session_number}, title={self.title!r}, date={self.session_date})>"
+        )
