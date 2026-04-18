@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import logger
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func
+from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -1134,7 +1135,6 @@ class AttendanceService:
             NotFoundError: If activity doesn't exist
         """
         from app.models.activity import Activity
-        from sqlalchemy.orm import selectinload
         
         # Get activity with sessions
         stmt = (
@@ -1296,6 +1296,7 @@ class AttendanceService:
             select(StampRule)
             .where(StampRule.activity_id == activity_id)
             .order_by(StampRule.display_order)  # type: ignore[arg-type]
+            .options(selectinload(StampRule.stamp_image_asset))
         )
         result = await session.exec(stmt)
         rules = list(result.all())
@@ -1396,6 +1397,8 @@ class AttendanceService:
                 "earned_on": earned_on,
                 "reason": reason,
                 "progress_message": progress_message,
+                "stamp_image_asset_id": str(rule.stamp_image_asset_id) if rule.stamp_image_asset_id else None,
+                "stamp_image_url": rule.stamp_image_asset.public_url if rule.stamp_image_asset else None,
                 "eligible_session_numbers": eligible_session_numbers,
                 "per_session_stamps_issued": rule_per_session_issued,
                 "per_session_stamps_pending": rule_per_session_pending
