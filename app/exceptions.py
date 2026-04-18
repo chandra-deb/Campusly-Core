@@ -61,3 +61,25 @@ class ConflictError(CAMSException):
         - Overlapping activity sessions
     """
     pass
+
+
+class TencentProviderError(CAMSException):
+    """Raised when Tencent returns a structured provider-side error."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: int | None = None,
+        action_status: str | None = None,
+        raw_response: Optional[Dict[str, Any]] = None,
+    ):
+        details = {
+            "error_code": error_code,
+            "action_status": action_status,
+            "raw_response": raw_response or {},
+        }
+        super().__init__(message, details=details)
+        self.error_code = error_code
+        self.action_status = action_status
+        self.raw_response = raw_response or {}

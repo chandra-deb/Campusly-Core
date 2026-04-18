@@ -24,6 +24,7 @@ async def main() -> None:
         identities = result.all()
 
         synced = 0
+        failed = 0
         skipped = 0
 
         for identity in identities:
@@ -36,10 +37,24 @@ async def main() -> None:
                 )
                 continue
 
-            await ChatService.ensure_tencent_profile_synced(session=session, user=user)
-            synced += 1
+            synced_identity = await ChatService.ensure_tencent_profile_synced(session=session, user=user)
+            if synced_identity.last_profile_sync_error:
+                failed += 1
+                logger.warning(
+                    "Tencent chat profile sync failed for cams_user_id=%s provider_user_id=%s error=%s",
+                    user.id,
+                    synced_identity.provider_user_id,
+                    synced_identity.last_profile_sync_error,
+                )
+            else:
+                synced += 1
 
-        logger.info("Tencent chat profile backfill complete: synced=%s skipped=%s", synced, skipped)
+        logger.info(
+            "Tencent chat profile backfill complete: synced=%s failed=%s skipped=%s",
+            synced,
+            failed,
+            skipped,
+        )
 
 
 if __name__ == "__main__":

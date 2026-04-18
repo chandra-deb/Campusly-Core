@@ -19,7 +19,7 @@ import httpx
 from TLSSigAPIv2 import TLSSigAPIv2
 
 from app.core.config import settings
-from app.exceptions import CAMSException, ValidationError
+from app.exceptions import TencentProviderError, ValidationError
 from app.models.enums import ChatScopeType
 
 
@@ -28,6 +28,8 @@ class TencentChatService:
 
     PROFILE_NICK_TAG = "Tag_Profile_IM_Nick"
     PROFILE_IMAGE_TAG = "Tag_Profile_IM_Image"
+    MEMBER_ALREADY_ABSENT_ERROR_CODES = frozenset({10007})
+    GROUP_ALREADY_DELETED_ERROR_CODES = frozenset({10010})
 
     @staticmethod
     def sanitize_user_id(cams_user_id: str) -> str:
@@ -106,10 +108,13 @@ class TencentChatService:
             data = response.json()
             
             if data.get("ErrorCode") != 0 or data.get("ActionStatus") != "OK":
-                print(f"RAW TRTC RESPONSE: {data}")  # <-- Add this to see the real error
-
                 error_msg = data.get("ErrorInfo", "Unknown TRTC error")
-                raise CAMSException(f"TRTC Action Failed: {error_msg}")
+                raise TencentProviderError(
+                    f"TRTC Action Failed: {error_msg}",
+                    error_code=data.get("ErrorCode"),
+                    action_status=data.get("ActionStatus"),
+                    raw_response=data,
+                )
                 
             return data
 
