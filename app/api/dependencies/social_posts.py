@@ -17,6 +17,7 @@ from app.models.attendance_window import AttendanceWindow
 from app.models.enums import OrgRole, RegistrationStatus, UserType
 from app.models.organization_role import OrganizationRole
 from app.models.post import Post
+from app.models.post_comment import PostComment
 from app.models.student import Student
 from app.models.user import User
 
@@ -95,6 +96,13 @@ class SocialPostPermissionVerifier:
 
         # Non-published posts require edit permission.
         await self.verify_post_edit_permission(post)
+
+    async def verify_comment_edit_permission(self, comment: PostComment) -> None:
+        if self.user.user_type == UserType.ADMIN:
+            return
+
+        if comment.author_user_id != self.user.id:
+            raise AuthorizationError("You can only edit or delete your own comments.")
 
     async def verify_student_can_create_moment(self, activity_id: int) -> Activity:
         activity = await self.session.get(Activity, activity_id)
