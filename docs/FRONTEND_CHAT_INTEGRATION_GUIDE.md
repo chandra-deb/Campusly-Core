@@ -8,6 +8,7 @@ Our chat system relies on **Tencent Chat Cloud** directly for real-time messagin
 
 **Backend's Role:**
 - acts as the **Authenticator**. It securely generates a dynamic signature (`UserSig`) that allows the frontend to log into the Tencent Chat network.
+- synchronizes each CAMS user's global Tencent chat profile from CAMS user data (`name`, `avatar_url`) as part of chat bootstrap and avatar updates.
 - handles administrative actions (like muting or removing users) via S2S (Server-to-Server) REST APIs.
 
 **Frontend's Role:**
@@ -22,6 +23,8 @@ Because CAMS uses its own authentication system, you must exchange a CAMS JWT to
 
 ### Step 1: Fetch Chat Credentials
 Call the CAMS backend endpoint (`POST /chat/tencent-auth`) to get your chat credentials.
+
+The auth payload shape stays the same. The backend now performs a best-effort Tencent profile sync before returning the credential so UIKit can resolve display name and avatar from Tencent instead of falling back to the raw `cams_...` ID.
 
 **Response Payload:**
 ```json
@@ -59,6 +62,13 @@ await TUILogin.login({
 
 ⚠️ **Important:** The `user_sig` is short-lived. If the SDK emits a token expiration event (e.g., `KICKED_OFF` or `SIG_EXPIRED`), your Zustand store must silently call the CAMS backend again, fetch a fresh `user_sig`, update Secure Storage, and re-login.
 
+### Profile Display Behavior
+The frontend should treat Tencent as the chat display source of truth for participant nicknames and avatars.
+
+- Do not try to rewrite `cams_...` IDs into display names locally as the primary solution.
+- If a legacy user still appears with `cams_...`, that usually means their Tencent profile has not been backfilled yet.
+- The backend includes a backfill path for existing users, so this should converge as users re-authenticate or after ops runs the backfill script.
+
 ---
 
 ## 🆔 3. Identity & Naming Conventions
@@ -69,6 +79,8 @@ The CAMS backend maps our internal database primary keys to deterministic extern
 A user's TRTC ID is a sanitized version of their CAMS User ID, truncated to 32 characters.
 - Format: `cams_{original_user_id}`
 - Example: `cams_uuid123ab`
+
+These IDs are provider identifiers, not display strings. UIKit should show Tencent nickname/avatar when Tencent profile sync has succeeded.
 
 ### Group IDs
 Groups are tied to specific CAMS models (Organizations or Activities). The backend automatically handles creating these. When the frontend needs to open a specific chat room, construct or expect the group ID as follows:
@@ -94,6 +106,8 @@ To join a group, the frontend **must** call the CAMS backend:
 - **`POST /api/chat/groups/activities/{activity_id}/join`**
 To leave a group:
 - **`POST /api/chat/groups/activities/{activity_id}/leave`**
+
+The backend now synchronizes Tencent membership on both join and leave. Do not call Tencent client group join/leave APIs directly from the frontend.
 
 **Response Format for Join/Leave:**
 ```json
@@ -131,6 +145,8 @@ If a President needs to kick off an activity or mute a user from an Activity cha
 1. The frontend hits the CAMS Backend Endpoint (e.g., `POST /api/chat/groups/cams_act_15/members/cams_student123/mute`).
 2. The CAMS Backend validates permissions (e.g., "Is the current user the President of this org?").
 3. The CAMS Backend calls the Tencent REST API to execute the mute.
+
+Deleting an activity chat group through CAMS now also destroys the mapped Tencent group before local cleanup.
 
 ---
 
