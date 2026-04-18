@@ -14,6 +14,7 @@ from app.models.student import Student
 from app.models.organization_role import OrganizationRole
 from app.models.enums import UserType
 from app.schemas.user import MeResponse, MeStudentProfile, MeOrganizationRole
+from app.services.chat_service import ChatService
 
 
 async def get_user_by_id(user_id: str, session: AsyncSession) -> User:
@@ -172,5 +173,6 @@ async def update_my_avatar(
     session.add(user)
     await session.commit()
     await session.refresh(user)
+    await ChatService.ensure_tencent_profile_synced(session=session, user=user)
 
     return await get_me_data(user, session)
