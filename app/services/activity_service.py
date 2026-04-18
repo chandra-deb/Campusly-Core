@@ -4,6 +4,7 @@ Handles draft creation, sessions, stamp rules, and publishing.
 """
 import json
 import redis.asyncio as redis
+import uuid
 from datetime import datetime, date, timezone, timedelta
 from typing import Optional
 from uuid import uuid4
@@ -18,6 +19,7 @@ from app.models.registration_track import RegistrationTrack
 from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
+from app.models.media_asset import MediaAsset
 from app.models.stamp_rule import StampRule
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
@@ -27,6 +29,7 @@ from app.models.enums import (
     WaitlistStatus,
     UserRegistrationState,
     ActivityRegistrationState,
+    MediaStatus,
 )
 from app.schemas.activity import (
     ActivityCreateRequest,
@@ -34,6 +37,7 @@ from app.schemas.activity import (
     ActivitySessionCreateRequest,
     ActivitySessionUpdateRequest,
     StampRuleCreateRequest,
+    StampRuleUpdateRequest,
     StudentRegistrationStatusResponse,
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
@@ -49,6 +53,74 @@ from app.services.chat_service import ChatService
 
 class ActivityService:
     """Service for managing activities."""
+
+    @staticmethod
+    def _serialize_stamp_rule(rule: StampRule) -> dict:
+        """Serialize a stamp rule with its derived image URL."""
+        return {
+            "id": rule.id,
+            "activity_id": rule.activity_id,
+            "rule_type": rule.rule_type.value,
+            "name": rule.name,
+            "description": rule.description,
+            "required_sessions": rule.required_sessions,
+            "from_session_number": rule.from_session_number,
+            "to_session_number": rule.to_session_number,
+            "dependent_on_rule_id": rule.dependent_on_rule_id,
+            "stamp_image_asset_id": str(rule.stamp_image_asset_id) if rule.stamp_image_asset_id else None,
+            "stamp_image_url": rule.stamp_image_asset.public_url if rule.stamp_image_asset else None,
+            "display_order": rule.display_order,
+            "created_at": rule.created_at.isoformat(),
+        }
+
+    @staticmethod
+    async def _validate_stamp_image_asset(
+        session: AsyncSession,
+        *,
+        activity: Activity,
+        stamp_image_asset_id: uuid.UUID | None,
+    ) -> MediaAsset | None:
+        """Ensure a requested stamp image asset is compatible with the activity."""
+        if stamp_image_asset_id is None:
+            return None
+
+        asset = await session.get(MediaAsset, stamp_image_asset_id)
+        if not asset:
+            raise NotFoundError("Stamp image asset not found")
+
+        if asset.status != MediaStatus.READY:
+            raise ValidationError("Stamp image asset must be READY before it can be attached")
+
+        if not asset.content_type.startswith("image/"):
+            raise ValidationError("Stamp image asset must be an image")
+
+        if asset.activity_id is not None and asset.activity_id != activity.id:
+            raise ValidationError(
+                "Stamp image asset tied to another activity cannot be attached to this stamp rule"
+            )
+
+        if asset.activity_id == activity.id or asset.organization_id == activity.org_id:
+            return asset
+
+        raise ValidationError(
+            "Stamp image asset must belong to the same organization or activity as the stamp rule"
+        )
+
+    @staticmethod
+    async def _get_stamp_rule_with_image(
+        session: AsyncSession,
+        stamp_rule_id: int,
+    ) -> StampRule:
+        stmt = (
+            select(StampRule)
+            .where(StampRule.id == stamp_rule_id)
+            .options(selectinload(StampRule.stamp_image_asset))
+        )
+        result = await session.exec(stmt)
+        stamp_rule = result.first()
+        if not stamp_rule:
+            raise NotFoundError(f"Stamp rule with id {stamp_rule_id} not found")
+        return stamp_rule
     
     @staticmethod
     async def create_activity(
@@ -522,6 +594,12 @@ class ActivityService:
             activity_id=activity_id,
             request=request
         )
+
+        stamp_image_asset = await ActivityService._validate_stamp_image_asset(
+            session=session,
+            activity=activity,
+            stamp_image_asset_id=request.stamp_image_asset_id,
+        )
         
         # If there's a dependency, validate it exists and check for circular dependencies
         if request.dependent_on_rule_id:
@@ -566,15 +644,68 @@ class ActivityService:
             from_session_number=request.from_session_number,
             to_session_number=request.to_session_number,
             dependent_on_rule_id=request.dependent_on_rule_id,
+            stamp_image_asset_id=stamp_image_asset.id if stamp_image_asset else None,
             display_order=next_display_order,
             created_at=datetime.now(timezone.utc)
         )
-        
+        stamp_rule.stamp_image_asset = stamp_image_asset
+
         session.add(stamp_rule)
         await session.commit()
-        await session.refresh(stamp_rule)
-        
-        return stamp_rule
+        return await ActivityService._get_stamp_rule_with_image(session, stamp_rule.id)
+
+    @staticmethod
+    async def update_stamp_rule(
+        session: AsyncSession,
+        activity_id: int,
+        stamp_rule_id: int,
+        request: StampRuleUpdateRequest,
+        activity: Activity | None = None,
+    ) -> StampRule:
+        """Update editable stamp rule fields while the activity remains in DRAFT."""
+        if not activity:
+            activity = await session.get(Activity, activity_id)
+            if not activity:
+                raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError(
+                f"Cannot update stamp rules for activity with status '{activity.status.value}'. "
+                "Only DRAFT activities can be modified."
+            )
+
+        stamp_rule = await session.get(StampRule, stamp_rule_id)
+        if not stamp_rule or stamp_rule.activity_id != activity_id:
+            raise NotFoundError(f"Stamp rule with id {stamp_rule_id} not found for activity {activity_id}")
+
+        if request.name is not None and request.name != stamp_rule.name:
+            duplicate_name_stmt = select(StampRule).where(
+                StampRule.activity_id == activity_id,
+                StampRule.name == request.name,
+                StampRule.id != stamp_rule_id,
+            )
+            duplicate_name_result = await session.exec(duplicate_name_stmt)
+            if duplicate_name_result.first():
+                raise ValidationError(
+                    f"A stamp rule with name '{request.name}' already exists for this activity. "
+                    "Each stamp rule must have a unique name."
+                )
+            stamp_rule.name = request.name
+
+        if "description" in request.model_fields_set:
+            stamp_rule.description = request.description
+
+        if "stamp_image_asset_id" in request.model_fields_set:
+            stamp_rule.stamp_image_asset_id = request.stamp_image_asset_id
+            stamp_rule.stamp_image_asset = await ActivityService._validate_stamp_image_asset(
+                session=session,
+                activity=activity,
+                stamp_image_asset_id=stamp_rule.stamp_image_asset_id,
+            )
+
+        session.add(stamp_rule)
+        await session.commit()
+        return await ActivityService._get_stamp_rule_with_image(session, stamp_rule.id)
     
     @staticmethod
     async def _validate_stamp_rule_by_type(
@@ -843,7 +974,7 @@ class ActivityService:
             .where(Activity.id == activity_id)
             .options(
                 selectinload(Activity.sessions),
-                selectinload(Activity.stamp_rules)
+                selectinload(Activity.stamp_rules).selectinload(StampRule.stamp_image_asset)
             )
         )
         result = await session.exec(stmt)
@@ -902,21 +1033,7 @@ class ActivityService:
             })
             
         # Serialize stamp rules
-        rules_data = []
-        for r in activity.stamp_rules:
-            rules_data.append({
-                "id": r.id,
-                "activity_id": r.activity_id,
-                "rule_type": r.rule_type.value,
-                "name": r.name,
-                "description": r.description,
-                "required_sessions": r.required_sessions,
-                "from_session_number": r.from_session_number,
-                "to_session_number": r.to_session_number,
-                "dependent_on_rule_id": r.dependent_on_rule_id,
-                "display_order": r.display_order,
-                "created_at": r.created_at.isoformat()
-            })
+        rules_data = [ActivityService._serialize_stamp_rule(r) for r in activity.stamp_rules]
 
         has_tracks = await ActivityService.has_custom_tracks(session, activity_id)
 
@@ -1028,7 +1145,7 @@ class ActivityService:
             .where(Activity.id == activity_id)
             .options(
                 selectinload(Activity.sessions),  # type: ignore[arg-type]
-                selectinload(Activity.stamp_rules)  # type: ignore[arg-type]
+                selectinload(Activity.stamp_rules).selectinload(StampRule.stamp_image_asset)  # type: ignore[arg-type]
             )
         )
 

@@ -6,6 +6,7 @@ The Media API provides a decoupled upload flow for post images using Cloudflare 
 - Frontend uploads files directly to R2 using a short-lived presigned URL.
 - Backend stores media ownership and context in the `media_assets` table.
 - Uploaded media can be tied to users, organizations, and activities.
+- The resulting asset can later be reused by other features, including custom stamp-rule images.
 
 ## Endpoints
 
@@ -84,6 +85,18 @@ The Media API provides a decoupled upload flow for post images using Cloudflare 
 3. Frontend uploads file bytes directly to R2 using `PUT upload_url`.
 4. Frontend calls `PATCH /media/{asset_id}/confirm`.
 5. Backend marks media as `READY`, and frontend can embed `public_url` in markdown.
+
+## Reuse in Stamp Rules
+Draft activity configuration can reuse this media pipeline:
+
+1. Upload and confirm a media asset through the standard flow.
+2. Pass the returned `asset_id` as `stamp_image_asset_id` in the stamp-rule create or update request.
+3. The stamp-rule API derives `stamp_image_url` from the linked asset's `public_url`.
+
+Additional stamp-rule validation:
+- Asset must already be `READY`
+- Asset must be an image MIME type
+- Asset must belong to the same organization or exact activity
 
 ## Storage Path Convention
 R2 object keys are generated for easy manual browsing in bucket explorer:

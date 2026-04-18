@@ -9,6 +9,7 @@ Stamp rules are activity-wide policy objects.
 Model-level shape:
 - stamp_rules.activity_id defines ownership scope.
 - Rules can reference other rules via dependent_on_rule_id.
+- Rules can optionally reference `media_assets.id` via `stamp_image_asset_id`.
 - Stamps reference student_id, activity_id, and stamp_rule_id.
 
 ## Rule Types and Current Constraints
@@ -31,6 +32,15 @@ Per-session eligibility is session-count based and currently summarized by the c
 - Student progress returns all earned stamps, not a single deduplicated general outcome.
 - Eligibility responses return issued and pending general rule ID lists.
 - Clients should display aggregate status plus per-rule detail.
+- Activity detail responses may include `stamp_image_asset_id` and derived `stamp_image_url` on each rule.
+- Custom stamp images are not stored as raw URLs on stamp rules; `MediaAsset.public_url` remains the source of truth.
+
+## Custom Image Attachment Rules
+- The asset must be `READY`.
+- The asset MIME type must start with `image/`.
+- The asset must belong to the same organization or exact activity scope as the rule's activity.
+- The linked image may be attached, changed, or cleared only while the activity is still `DRAFT`.
+- If the media asset is deleted later, `ON DELETE SET NULL` clears the rule reference and the API returns `stamp_image_url = null`.
 
 ## Deferred Database Hardening
 The following are intentionally deferred and tracked in project TODOs:

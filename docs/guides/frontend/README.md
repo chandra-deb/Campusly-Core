@@ -18,6 +18,7 @@ Flutter and mobile-facing integration and migration guides.
 | [FLUTTER_VOLUNTEER_SCANS_MIGRATION_GUIDE.md](./FLUTTER_VOLUNTEER_SCANS_MIGRATION_GUIDE.md) | Volunteer scan polling migration |
 | [FLUTTER_MEMBER_INVITE_LINK_GUIDE.md](./FLUTTER_MEMBER_INVITE_LINK_GUIDE.md) | Member invite link UX and API flow |
 | [FLUTTER_PROFILE_AVATAR_UPLOAD_GUIDE.md](./FLUTTER_PROFILE_AVATAR_UPLOAD_GUIDE.md) | Profile avatar upload flow using presigned media endpoints |
+| [REACT_NATIVE_STAMP_IMAGE_UPLOAD_GUIDE.md](./REACT_NATIVE_STAMP_IMAGE_UPLOAD_GUIDE.md) | React Native integration for custom stamp image upload and draft rule updates |
 | [FLUTTER_SESSION_STATS_GUIDE.md](./FLUTTER_SESSION_STATS_GUIDE.md) | Session attendance stats integration |
 | [FLUTTER_WINDOW_STATS_GUIDE.md](./FLUTTER_WINDOW_STATS_GUIDE.md) | Window-level attendance stats integration |
 | [FLUTTER_STAMP_ELIGIBILITY_GUIDE.md](./FLUTTER_STAMP_ELIGIBILITY_GUIDE.md) | Stamp eligibility dashboard integration |
@@ -29,3 +30,4 @@ Flutter and mobile-facing integration and migration guides.
 - [FLUTTER_REGISTRATION_MIGRATION_GUIDE.md](./FLUTTER_REGISTRATION_MIGRATION_GUIDE.md)
 - [FLUTTER_DATETIME_MIGRATION_GUIDE.md](./FLUTTER_DATETIME_MIGRATION_GUIDE.md)
 - [FLUTTER_PROFILE_AVATAR_UPLOAD_GUIDE.md](./FLUTTER_PROFILE_AVATAR_UPLOAD_GUIDE.md)
+- [REACT_NATIVE_STAMP_IMAGE_UPLOAD_GUIDE.md](./REACT_NATIVE_STAMP_IMAGE_UPLOAD_GUIDE.md)

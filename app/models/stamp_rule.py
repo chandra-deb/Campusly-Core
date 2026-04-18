@@ -4,6 +4,7 @@ Multiple rules per activity allow for flexible stamp systems.
 """
 
 from datetime import datetime, timezone
+import uuid
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import Integer, ForeignKey, DateTime
@@ -11,6 +12,7 @@ from app.models.enums import StampRuleType
 
 if TYPE_CHECKING:
     from app.models.activity import Activity
+    from app.models.media_asset import MediaAsset
     from app.models.stamp import Stamp
 
 
@@ -29,6 +31,7 @@ class StampRule(SQLModel, table=True):
     __table_args__ = (
         # Index for loading rules by activity
         Index("idx_stamp_rules_activity_order", "activity_id", "display_order"),
+        Index("idx_stamp_rules_image_asset", "stamp_image_asset_id"),
     )
     
     # Primary Key
@@ -78,6 +81,15 @@ class StampRule(SQLModel, table=True):
         foreign_key="stamp_rules.id",
         description="If set, this rule can ONLY be earned if the parent rule is also earned"
     )
+
+    stamp_image_asset_id: Optional[uuid.UUID] = Field(
+        default=None,
+        sa_column=Column(
+            ForeignKey("media_assets.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
+        description="Optional custom image shown for this stamp rule"
+    )
     
     # Display
     display_order: int = Field(
@@ -102,6 +114,18 @@ class StampRule(SQLModel, table=True):
             "lazy": "joined"
         }
     )
+    stamp_image_asset: Optional["MediaAsset"] = Relationship(
+        back_populates="stamp_rules",
+        sa_relationship_kwargs={
+            "foreign_keys": "[StampRule.stamp_image_asset_id]",
+            "lazy": "joined",
+        }
+    )
+
+    @property
+    def stamp_image_url(self) -> Optional[str]:
+        """Derived public URL for API responses; never stored on the rule."""
+        return self.stamp_image_asset.public_url if self.stamp_image_asset else None
     
     def __repr__(self) -> str:
         return f"<StampRule(id={self.id}, activity_id={self.activity_id}, type={self.rule_type.value}, name={self.name})>"
