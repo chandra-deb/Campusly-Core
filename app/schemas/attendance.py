@@ -3,8 +3,9 @@ Attendance schemas for QR window creation and scanning.
 Used by presidents to manage attendance and students to check in.
 """
 from datetime import datetime
+import uuid
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
 from app.models.enums import AttendanceMode
 from app.utils.datetime_utils import ensure_timezone_aware
 
@@ -378,7 +379,9 @@ class StudentRuleStatus(BaseModel):
     earned_on: Optional[datetime] = Field(None, description="When stamp was earned (if issued)")
     reason: str = Field(..., description="Eligibility explanation")
     progress_message: str = Field(..., description="Human-readable progress (e.g., 'Attended 2/4 sessions. Need 2 more')")
-    
+    stamp_image_asset_id: Optional[uuid.UUID] = Field(None, description="Custom image asset ID")
+    stamp_image_url: Optional[HttpUrl] = Field(None, description="Derived public URL of the custom stamp image")
+
     # For PER_SESSION rules
     eligible_session_numbers: Optional[list[int]] = Field(
         None, 
