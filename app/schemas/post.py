@@ -181,6 +181,34 @@ class PostMediaAssetInfo(BaseModel):
     order_index: int
 
 
+class PostCommentCreateRequest(BaseModel):
+    """Create a top-level comment on a post."""
+
+    content: str = Field(..., min_length=1, max_length=1000)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        content = value.strip()
+        if not content:
+            raise ValueError("Content cannot be empty")
+        return content
+
+
+class PostCommentUpdateRequest(BaseModel):
+    """Update a top-level comment on a post."""
+
+    content: str = Field(..., min_length=1, max_length=1000)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        content = value.strip()
+        if not content:
+            raise ValueError("Content cannot be empty")
+        return content
+
+
 class RecentRegisteredActivityResponse(BaseModel):
     """Minimal activity payload for student tag picker shortcuts."""
 
@@ -208,10 +236,28 @@ class PostResponse(BaseModel):
     author: PostAuthorInfo
     linked_activities: list[PostLinkedActivityInfo]
     like_count: int
+    comment_count: int
     liked_by_me: bool
     published_at: Optional[datetime]
     created_at: datetime
     updated_at: datetime
+
+
+class PostCommentResponse(BaseModel):
+    """Comment response DTO."""
+
+    id: int
+    post_id: int
+    content: str
+    author: PostAuthorInfo
+    created_at: datetime
+    updated_at: datetime
+
+
+class PostDetailResponse(PostResponse):
+    """Detailed post response including comments."""
+
+    comments: list[PostCommentResponse] = Field(default_factory=list)
 
 
 class PostListResponse(BaseModel):
