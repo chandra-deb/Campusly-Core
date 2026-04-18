@@ -15,7 +15,7 @@
 | [team-registration.md](./team-registration.md) | Team registration flow for team-enabled tracks | Mobile/Backend developers |
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
 | [stamp-rules.md](./stamp-rules.md) | Stamp rules setup and eligibility endpoints | Backend/Mobile developers |
-| [story-wall.md](./story-wall.md) | Story Wall APIs (moment posts, gallery projection, media flow) | Backend/Mobile developers |
+| [story-wall.md](./story-wall.md) | Story Wall APIs (MOMENT create, gallery/detail, media add/remove/reorder) | Backend/Mobile developers |
 | [volunteer.md](./volunteer.md) | Volunteer assignment, shift, and scan polling endpoints | Backend/Mobile developers |
 | [users.md](./users.md) | Current student profile and `/me` isolation | Backend/Mobile developers |
 | [organizations.md](./organizations.md) | Organization creation and RBAC assignment | Backend/Mobile developers |
@@ -140,6 +140,7 @@ This folder contains API contracts, integration guides, and historical proposal 
 | File | Scope | Notes |
 |------|-------|-------|
 | [openapi.yaml](./openapi.yaml) | Full API schema | Primary source for code generation and endpoint signatures |
+| [openapi_story_wall.yaml](./openapi_story_wall.yaml) | Story Wall module schema | MOMENT, media upload, gallery/detail, media lifecycle endpoints |
 | [API_QUICK_REFERENCE.md](./API_QUICK_REFERENCE.md) | Compact endpoint list | Human-friendly summary; validate with OpenAPI for latest contract |
 | [auth.md](./auth.md) | Authentication and token lifecycle | JWT, verification, password reset |
 | [users.md](./users.md) | Student self-service endpoints | All /me endpoints |

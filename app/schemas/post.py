@@ -1,6 +1,7 @@
 """Schemas for social posts MVP (posts, feed, likes, and activity tags)."""
 
 from datetime import datetime
+import uuid
 from typing import Optional
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
@@ -9,16 +10,20 @@ from app.models.enums import PostStatus, PostType
 
 
 class PostCreateRequest(BaseModel):
-    """Create a student blog post (global post route)."""
+    """Create a student post (BLOG or MOMENT)."""
 
     post_type: PostType = Field(..., description="Post type")
-    title: str = Field(..., min_length=3, max_length=255)
-    content: str = Field(..., min_length=300)
+    title: Optional[str] = Field(default=None, min_length=3, max_length=255)
+    content: Optional[str] = Field(default=None)
     cover_image_url: Optional[HttpUrl] = Field(default=None)
+    media_asset_ids: list[uuid.UUID] = Field(default_factory=list)
+    activity_id: Optional[int] = Field(default=None, gt=0)
 
     @field_validator("title")
     @classmethod
-    def validate_title(cls, value: str) -> str:
+    def validate_title(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
         title = value.strip()
         if not title:
             raise ValueError("Title cannot be empty")
@@ -26,21 +31,56 @@ class PostCreateRequest(BaseModel):
 
     @field_validator("content")
     @classmethod
-    def validate_content(cls, value: str) -> str:
+    def validate_content(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
         content = value.strip()
         if not content:
-            raise ValueError("Content cannot be empty")
+            return None
         return content
 
     @model_validator(mode="after")
     def validate_by_type(self) -> "PostCreateRequest":
-        if self.post_type != PostType.BLOG:
+        if self.post_type in (PostType.NOTICE, PostType.RECAP):
             raise ValueError("Use organization route for NOTICE and RECAP posts")
 
-        if len(self.content) > 10000:
-            raise ValueError("Blog content must be at most 10000 characters")
+        if self.post_type == PostType.BLOG:
+            if not self.title:
+                raise ValueError("Title is required for BLOG posts")
 
-        return self
+            if not self.content:
+                raise ValueError("Content is required for BLOG posts")
+
+            if len(self.content) > 10000:
+                raise ValueError("Blog content must be at most 10000 characters")
+
+            if self.activity_id is not None:
+                raise ValueError("activity_id is only allowed for MOMENT posts")
+
+            if len(self.media_asset_ids) > 10:
+                raise ValueError("A post can include at most 10 media assets")
+
+            return self
+
+        if self.post_type == PostType.MOMENT:
+            if self.content is not None and len(self.content) > 1000:
+                raise ValueError("Moment content must be at most 1000 characters")
+
+            if self.activity_id is None:
+                raise ValueError("activity_id is required for MOMENT posts")
+
+            if len(self.media_asset_ids) < 1:
+                raise ValueError("MOMENT posts require at least one media asset")
+
+            if len(self.media_asset_ids) > 10:
+                raise ValueError("MOMENT posts can include at most 10 media assets")
+
+            if len(set(self.media_asset_ids)) != len(self.media_asset_ids):
+                raise ValueError("Duplicate media_asset_ids are not allowed")
+
+            return self
+
+        raise ValueError("Unsupported post type")
 
 
 class OrganizationPostCreateRequest(BaseModel):
@@ -48,7 +88,7 @@ class OrganizationPostCreateRequest(BaseModel):
 
     post_type: PostType = Field(..., description="Must be NOTICE or RECAP")
     title: str = Field(..., min_length=3, max_length=255)
-    content: str = Field(..., min_length=300)
+    content: str = Field(..., min_length=1)
     cover_image_url: Optional[HttpUrl] = Field(default=None)
 
     @field_validator("title")
@@ -131,6 +171,16 @@ class PostLinkedActivityInfo(BaseModel):
     organization: Optional[PostOrganizationInfo] = None
 
 
+class PostMediaAssetInfo(BaseModel):
+    """Ordered media metadata attached to a post."""
+
+    asset_id: str
+    public_url: str
+    content_type: str
+    file_size_bytes: int
+    order_index: int
+
+
 class RecentRegisteredActivityResponse(BaseModel):
     """Minimal activity payload for student tag picker shortcuts."""
 
@@ -147,10 +197,12 @@ class PostResponse(BaseModel):
 
     id: int
     post_type: PostType
-    title: str
+    title: Optional[str]
     summary: Optional[str]
     content: str
     cover_image_url: Optional[str]
+    images: list[str] = Field(default_factory=list)
+    media_assets: list[PostMediaAssetInfo] = Field(default_factory=list)
     status: PostStatus
     organization: Optional[PostOrganizationInfo]
     author: PostAuthorInfo
@@ -178,6 +230,30 @@ class AddPostActivityTagRequest(BaseModel):
     activity_id: int = Field(..., gt=0)
 
 
+class AddPostMediaAssetsRequest(BaseModel):
+    """Request to append media assets to an existing post."""
+
+    media_asset_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def validate_unique_media_ids(self) -> "AddPostMediaAssetsRequest":
+        if len(set(self.media_asset_ids)) != len(self.media_asset_ids):
+            raise ValueError("Duplicate media_asset_ids are not allowed")
+        return self
+
+
+class ReorderPostMediaAssetsRequest(BaseModel):
+    """Request to reorder all media assets for a post."""
+
+    ordered_media_asset_ids: list[uuid.UUID] = Field(..., min_length=1, max_length=10)
+
+    @model_validator(mode="after")
+    def validate_unique_ordered_ids(self) -> "ReorderPostMediaAssetsRequest":
+        if len(set(self.ordered_media_asset_ids)) != len(self.ordered_media_asset_ids):
+            raise ValueError("ordered_media_asset_ids must not contain duplicates")
+        return self
+
+
 class PostLikeActionResponse(BaseModel):
     """Like/unlike action response."""
 
@@ -193,5 +269,6 @@ class PostListFilters(BaseModel):
     organization_id: Optional[int] = None
     activity_id: Optional[int] = None
     created_after: Optional[datetime] = None
+    include_moments: bool = False
 
     model_config = {"extra": "forbid"}

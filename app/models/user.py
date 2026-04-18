@@ -2,6 +2,7 @@
 """
 
 from datetime import datetime, timezone
+import uuid
 from typing import TYPE_CHECKING, Optional
 from pydantic import EmailStr
 from sqlmodel import Field, SQLModel, Relationship, Index, Column, func
@@ -13,6 +14,7 @@ if TYPE_CHECKING:
     from app.models.student import Student
     from app.models.organization import Organization
     from app.models.activity import Activity
+    from app.models.media_asset import MediaAsset
 
 
 
@@ -72,6 +74,17 @@ class User(SQLModel, table=True):
         default=False,
         description="Whether user has verified their email address"
     )
+    avatar_media_asset_id: Optional[uuid.UUID] = Field(
+        default=None,
+        foreign_key="media_assets.id",
+        index=True,
+        description="Linked media asset used as the user's profile avatar"
+    )
+    avatar_url: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Public avatar URL for quick profile rendering"
+    )
     
 
     # Relationships
@@ -85,6 +98,9 @@ class User(SQLModel, table=True):
         sa_relationship_kwargs={
             "foreign_keys": "[Activity.created_by]"
         }
+    )
+    avatar_media_asset: Optional["MediaAsset"] = Relationship(
+        sa_relationship_kwargs={"foreign_keys": "[User.avatar_media_asset_id]"}
     )
      
     def __repr__(self) -> str:

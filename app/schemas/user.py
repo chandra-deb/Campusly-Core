@@ -2,6 +2,7 @@
 User schemas for response validation.
 These represent how user data is returned to clients.
 """
+import uuid
 from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field
 from app.models.enums import UserType, OrgRole
@@ -69,6 +70,8 @@ class MeResponse(BaseModel):
     is_active: bool = Field(..., description="Account status")
     created_at: datetime = Field(..., description="Account creation timestamp")
     last_login: datetime | None = Field(None, description="Last login timestamp")
+    avatar_url: str | None = Field(None, description="Public profile avatar URL")
+    avatar_media_asset_id: uuid.UUID | None = Field(None, description="Media asset ID linked as avatar")
     
     # Student profile (only if user_type == STUDENT)
     student_profile: MeStudentProfile | None = Field(
@@ -93,6 +96,8 @@ class MeResponse(BaseModel):
                 "is_active": True,
                 "created_at": "2024-01-15T10:00:00",
                 "last_login": "2024-12-03T09:30:00",
+                "avatar_url": "https://cdn.example.edu/users/123/avatar.jpg",
+                "avatar_media_asset_id": "7be8f3ab-9b4c-40a2-b95a-497e983b8cd1",
                 "student_profile": {
                     "student_id": "STU2024002",
                     "department": "Business",
@@ -150,6 +155,8 @@ class UserResponse(BaseModel):
     is_active: bool = Field(..., description="Account status")
     created_at: datetime = Field(..., description="Account creation timestamp")
     last_login: datetime | None = Field(None, description="Last login timestamp")
+    avatar_url: str | None = Field(None, description="Public profile avatar URL")
+    avatar_media_asset_id: uuid.UUID | None = Field(None, description="Media asset ID linked as avatar")
     
     # Include student profile if user is a student
     student_profile: StudentProfileResponse | None = Field(None, description="Student profile (if user is STUDENT)")
@@ -165,6 +172,8 @@ class UserResponse(BaseModel):
                 "is_active": True,
                 "created_at": "2024-01-15T10:00:00",
                 "last_login": "2024-01-20T14:30:00",
+                "avatar_url": "https://cdn.example.edu/users/123/avatar.jpg",
+                "avatar_media_asset_id": "7be8f3ab-9b4c-40a2-b95a-497e983b8cd1",
                 "student_profile": {
                     "id": "660e8400-e29b-41d4-a716-446655440000",
                     "student_id": "STU2024001",
@@ -173,6 +182,20 @@ class UserResponse(BaseModel):
                     "phone": "+1234567890",
                     "created_at": "2024-01-15T10:30:00"
                 }
+            }
+        }
+    }
+
+
+class UpdateMyAvatarRequest(BaseModel):
+    """Request body for binding a READY media asset as current user's avatar."""
+
+    media_asset_id: uuid.UUID = Field(..., description="Confirmed READY media asset ID")
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "media_asset_id": "7be8f3ab-9b4c-40a2-b95a-497e983b8cd1"
             }
         }
     }

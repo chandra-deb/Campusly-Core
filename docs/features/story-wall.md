@@ -1,49 +1,47 @@
 # Story Wall
 
 ## Summary
-Story Wall is the activity-centric social feed where students share moments using photos and short text after joining campus activities.
+Story Wall is the activity-centric social feed where students share MOMENT posts with photos and short text after joining campus activities.
 
 ## Problem
-The current social model supports posts, but Story Wall needs a clear product behavior for:
+The original social post flow only handled single-image assumptions (`cover_image_url`) and did not define Story Wall-specific posting guardrails. This created risk for:
 
-- Activity-linked moments.
-- Multi-image posts in a single submission.
-- Feed rendering that shows images first, then full post detail on click.
-- Repeat uploads by the same student at different times in one activity.
-
-Without this definition, frontend and backend may diverge in implementation.
+- inconsistent frontend and backend behavior,
+- weak spam protection for activity galleries,
+- unclear media ordering for multi-image posts.
 
 ## Solution
-Adopt a unified content model:
+Use the existing social post domain with a dedicated `MOMENT` post type:
 
-- Story Wall content is implemented as regular posts (`Post`) with a dedicated `post_type` (for example `MOMENT`).
-- Each moment post is linked to one activity via activity tags.
-- A moment post supports multiple images.
-- Activity detail page renders a gallery from activity-tagged moment posts.
-- Clicking an image opens the underlying post detail.
+- MOMENT posts are created through `POST /posts`.
+- Each MOMENT post requires an `activity_id` and at least one uploaded media asset.
+- Media is linked via `post_media_assets` with deterministic `order_index`.
+- Gallery pages fetch `MOMENT` posts from `GET /activities/{activity_id}/posts`.
+- Detail pages fetch a full post from `GET /posts/{post_id}`.
 
-This avoids building a separate Story Wall table and keeps social capabilities (likes, moderation, ownership) reusable.
+This keeps likes, moderation, ownership, and visibility logic in one shared post model.
 
 ## User Flow
 1. Student opens an activity detail page.
 2. Student taps "Share a Moment".
 3. Student writes text and uploads one or more photos.
 4. Frontend uploads files directly to Cloudflare R2 using media presigned URLs.
-5. Frontend confirms uploads and submits post creation payload with activity tag.
-6. Backend creates a moment post and stores image references.
-7. Activity page gallery updates and displays the new photos.
-8. Clicking a gallery image opens the related post detail.
+5. Frontend confirms uploads and submits a MOMENT create payload with `activity_id` and `media_asset_ids`.
+6. Backend validates ownership, READY status, limits, and cooldown.
+7. Backend creates post, links activity tag, and links ordered media in one transaction.
+8. Activity page gallery updates and displays the new photos.
+9. Clicking a gallery image opens the related post detail.
 
 ## Technical Details
 ### Content model
-- Use `Post` as the core content entity.
-- Use `PostActivityTag` to link post and activity.
-- Extend post typing to include `MOMENT` for Story Wall content.
+- `Post.post_type` includes `MOMENT`.
+- `PostActivityTag` links the MOMENT post to the activity.
+- `PostMediaAsset` links post-to-media with ordered positions.
 
 ### Multi-image strategy
-- Story Wall posts support one or more images per post.
-- Store media as structured data (array relation or mapping table), not only inside free-form text.
-- Keep an explicit relation to uploaded assets so cleanup, moderation, and ownership checks remain reliable.
+- MOMENT posts require 1 to 10 images.
+- Image order is persisted using `order_index` in `post_media_assets`.
+- Response payload includes both `images` (URL list) and `media_assets` (full ordered metadata).
 
 ### Policy defaults (current phase)
 - Eligible creator is an authenticated student who passes activity eligibility checks.
@@ -51,6 +49,7 @@ This avoids building a separate Story Wall table and keeps social capabilities (
 - Allowed media types: image/jpeg, image/png, image/webp.
 - Image constraints: minimum 1 and maximum 10 images per MOMENT post, up to 10 MB each.
 - Guardrails: maximum 5 MOMENT posts per student per activity per 24h with 60s cooldown.
+- Only READY assets uploaded by the same user can be linked.
 
 ### Rendering pattern
 - Gallery view (activity page): show image-focused cards from moment posts.
@@ -61,7 +60,14 @@ Adopt a live-feed model:
 
 - If the same student uploads again later for the same activity, create a new moment post.
 - Do not auto-append into an old post by default.
-- Apply service-level guardrails (for example cooldown or per-activity posting cap) to prevent spam.
+- Apply service-level guardrails (cooldown and per-activity posting cap) to prevent spam.
+
+### Post-media mutation APIs
+Story Wall supports media maintenance after creation:
+
+- `POST /posts/{post_id}/media-assets`: append additional assets.
+- `DELETE /posts/{post_id}/media-assets/{media_asset_id}`: remove one asset.
+- `PATCH /posts/{post_id}/media-assets/reorder`: reorder full media list.
 
 ### Media ownership and lifecycle
 - Upload path remains decoupled via R2 presigned URLs.
@@ -70,10 +76,11 @@ Adopt a live-feed model:
 
 ## Future Considerations
 - Add carousel and mixed-media support (image + short video).
-- Add admin configuration for posting caps per activity.
+- Move posting caps/cooldown into runtime config instead of hardcoded constants.
 - Add moderation queue for Story Wall specific abuse reports.
 - Add ranking options for activity galleries (recent, trending, organizer picks).
 
 ## Implementation References
-- Schema migration spec: `docs/architecture/story-wall-schema-migration.md`
+- Schema migration details: `docs/architecture/story-wall-schema-migration.md`
+- API contract: `docs/api/story-wall.md`
 - Execution checklist: `docs/guides/story-wall-implementation-checklist.md`
