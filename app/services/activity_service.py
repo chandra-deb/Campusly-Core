@@ -55,6 +55,39 @@ class ActivityService:
     """Service for managing activities."""
 
     @staticmethod
+    def _build_effective_stamp_rule_request(
+        stamp_rule: StampRule,
+        request: StampRuleUpdateRequest,
+    ) -> StampRuleCreateRequest:
+        """Merge PATCH fields onto the current rule so update validation matches create rules."""
+        return StampRuleCreateRequest(
+            rule_type=request.rule_type if "rule_type" in request.model_fields_set else stamp_rule.rule_type,
+            name=request.name if "name" in request.model_fields_set else stamp_rule.name,
+            description=request.description if "description" in request.model_fields_set else stamp_rule.description,
+            required_sessions=(
+                request.required_sessions
+                if "required_sessions" in request.model_fields_set
+                else stamp_rule.required_sessions
+            ),
+            from_session_number=(
+                request.from_session_number
+                if "from_session_number" in request.model_fields_set
+                else stamp_rule.from_session_number
+            ),
+            to_session_number=(
+                request.to_session_number
+                if "to_session_number" in request.model_fields_set
+                else stamp_rule.to_session_number
+            ),
+            dependent_on_rule_id=stamp_rule.dependent_on_rule_id,
+            stamp_image_asset_id=(
+                request.stamp_image_asset_id
+                if "stamp_image_asset_id" in request.model_fields_set
+                else stamp_rule.stamp_image_asset_id
+            ),
+        )
+
+    @staticmethod
     def _serialize_stamp_rule(rule: StampRule) -> dict:
         """Serialize a stamp rule with its derived image URL."""
         return {
@@ -678,22 +711,45 @@ class ActivityService:
         if not stamp_rule or stamp_rule.activity_id != activity_id:
             raise NotFoundError(f"Stamp rule with id {stamp_rule_id} not found for activity {activity_id}")
 
-        if request.name is not None and request.name != stamp_rule.name:
+        effective_request = ActivityService._build_effective_stamp_rule_request(stamp_rule, request)
+
+        if effective_request.name != stamp_rule.name:
             duplicate_name_stmt = select(StampRule).where(
                 StampRule.activity_id == activity_id,
-                StampRule.name == request.name,
+                StampRule.name == effective_request.name,
                 StampRule.id != stamp_rule_id,
             )
             duplicate_name_result = await session.exec(duplicate_name_stmt)
             if duplicate_name_result.first():
                 raise ValidationError(
-                    f"A stamp rule with name '{request.name}' already exists for this activity. "
+                    f"A stamp rule with name '{effective_request.name}' already exists for this activity. "
                     "Each stamp rule must have a unique name."
                 )
-            stamp_rule.name = request.name
+
+        await ActivityService._validate_stamp_rule_by_type(
+            session=session,
+            activity_id=activity_id,
+            request=effective_request,
+            exclude_rule_id=stamp_rule_id,
+        )
+
+        if "rule_type" in request.model_fields_set:
+            stamp_rule.rule_type = effective_request.rule_type
+
+        if "name" in request.model_fields_set:
+            stamp_rule.name = effective_request.name
 
         if "description" in request.model_fields_set:
             stamp_rule.description = request.description
+
+        if "required_sessions" in request.model_fields_set or "rule_type" in request.model_fields_set:
+            stamp_rule.required_sessions = effective_request.required_sessions
+
+        if "from_session_number" in request.model_fields_set or "rule_type" in request.model_fields_set:
+            stamp_rule.from_session_number = effective_request.from_session_number
+
+        if "to_session_number" in request.model_fields_set or "rule_type" in request.model_fields_set:
+            stamp_rule.to_session_number = effective_request.to_session_number
 
         if "stamp_image_asset_id" in request.model_fields_set:
             stamp_rule.stamp_image_asset_id = request.stamp_image_asset_id
@@ -711,7 +767,8 @@ class ActivityService:
     async def _validate_stamp_rule_by_type(
         session: AsyncSession,
         activity_id: int,
-        request: StampRuleCreateRequest
+        request: StampRuleCreateRequest,
+        exclude_rule_id: int | None = None,
     ) -> None:
         """
         Validate stamp rule configuration based on rule type.
@@ -785,6 +842,8 @@ class ActivityService:
                 StampRule.activity_id == activity_id,
                 StampRule.rule_type == StampRuleType.PER_SESSION
             )
+            if exclude_rule_id is not None:
+                per_session_stmt = per_session_stmt.where(StampRule.id != exclude_rule_id)
             per_session_result = await session.exec(per_session_stmt)
             if per_session_result.first():
                 raise ValidationError(
