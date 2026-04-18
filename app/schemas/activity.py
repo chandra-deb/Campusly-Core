@@ -274,12 +274,26 @@ class StampRuleCreateRequest(BaseModel):
 class StampRuleUpdateRequest(BaseModel):
     """Update an existing stamp rule while the parent activity remains in DRAFT."""
 
+    rule_type: Optional[StampRuleType] = Field(None, description="Rule type")
     name: Optional[str] = Field(None, min_length=3, max_length=255, description="Rule name")
     description: Optional[str] = Field(None, description="Rule description")
+    required_sessions: Optional[int] = Field(None, ge=1, description="Number of sessions required (for SESSION_RANGE)")
+    from_session_number: Optional[int] = Field(None, ge=1, description="Start session (inclusive)")
+    to_session_number: Optional[int] = Field(None, ge=1, description="End session (inclusive)")
     stamp_image_asset_id: Optional[uuid.UUID] = Field(
         default=None,
         description="Optional READY image asset to display for this stamp rule; null clears it",
     )
+
+    @field_validator('to_session_number')
+    @classmethod
+    def validate_session_range(cls, v: Optional[int], info) -> Optional[int]:
+        """Ensure to_session_number is >= from_session_number when both are provided."""
+        if v is not None and 'from_session_number' in info.data:
+            from_num = info.data['from_session_number']
+            if from_num is not None and v < from_num:
+                raise ValueError("to_session_number must be >= from_session_number")
+        return v
 
 
 # ==================== Response Schemas ====================
