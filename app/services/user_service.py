@@ -1,11 +1,14 @@
 """
 User Service - Business logic for user management.
 """
+import uuid
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.exceptions import NotFoundError
+from app.exceptions import NotFoundError, ValidationError, AuthorizationError
+from app.models.enums import MediaStatus
+from app.models.media_asset import MediaAsset
 from app.models.user import User
 from app.models.student import Student
 from app.models.organization_role import OrganizationRole
@@ -136,6 +139,38 @@ async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
         is_active=user.is_active,
         created_at=user.created_at,
         last_login=user.last_login,
+        avatar_url=user.avatar_url,
+        avatar_media_asset_id=user.avatar_media_asset_id,
         student_profile=student_profile,
         organization_roles=organization_roles
     )
+
+
+async def update_my_avatar(
+    *,
+    session: AsyncSession,
+    user: User,
+    media_asset_id: uuid.UUID,
+) -> MeResponse:
+    """Bind a confirmed personal media asset as the current user's avatar."""
+    media_asset = await session.get(MediaAsset, media_asset_id)
+    if not media_asset:
+        raise NotFoundError("Media asset not found")
+
+    if media_asset.uploaded_by_user_id != user.id:
+        raise AuthorizationError("You can only use your own uploaded media asset")
+
+    if media_asset.organization_id is not None or media_asset.activity_id is not None:
+        raise ValidationError("Only personal uploads can be used as profile avatar")
+
+    if media_asset.status != MediaStatus.READY:
+        raise ValidationError("Media asset must be confirmed as READY before using it as avatar")
+
+    user.avatar_media_asset_id = media_asset.id
+    user.avatar_url = media_asset.public_url
+
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+
+    return await get_me_data(user, session)
