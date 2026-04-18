@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import DateTime, ForeignKey, String, Text
 from sqlmodel import Column, Field, Index, SQLModel, UniqueConstraint, func
 
 from app.models.enums import ChatIdentityStatus, ChatProviderType
@@ -42,6 +42,14 @@ class ChatProviderIdentityMap(SQLModel, table=True):
     last_auth_issued_at: Optional[datetime] = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    last_profile_synced_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    last_profile_sync_error: Optional[str] = Field(
+        default=None,
+        sa_column=Column(Text, nullable=True),
     )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now()),
