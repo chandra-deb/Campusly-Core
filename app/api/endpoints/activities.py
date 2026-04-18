@@ -34,6 +34,7 @@ from app.schemas.activity import (
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
     StampRuleCreateRequest,
+    StampRuleUpdateRequest,
     ActivityResponse,
     ActivitySessionResponse,
     StampRuleResponse,
@@ -337,6 +338,39 @@ async def add_stamp_rule(
         request=request,
         activity=activity
     )
+    return stamp_rule
+
+
+@router.patch("/{activity_id}/stamp-rules/{stamp_rule_id}", response_model=StampRuleResponse, tags=[ACTIVITY_TAG])
+async def update_stamp_rule(
+    activity_id: int,
+    stamp_rule_id: int,
+    request: StampRuleUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """
+    Update editable fields on a stamp rule while the activity is still in DRAFT.
+
+    **Permission**: President or Admin (creator of activity)
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+
+    stamp_rule = await ActivityService.update_stamp_rule(
+        session=session,
+        activity_id=activity_id,
+        stamp_rule_id=stamp_rule_id,
+        request=request,
+        activity=activity,
+    )
+
+    await redis_client.delete(
+        f"activity:{activity_id}:details",
+        f"activity:{activity_id}:warmed",
+    )
+
     return stamp_rule
 
 

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from app.models.activity import Activity
     from app.models.organization import Organization
     from app.models.post_media_asset import PostMediaAsset
+    from app.models.stamp_rule import StampRule
     from app.models.user import User
 
 
@@ -104,6 +105,10 @@ class MediaAsset(SQLModel, table=True):
         sa_relationship_kwargs={"foreign_keys": "[MediaAsset.activity_id]"}
     )
     post_links: list["PostMediaAsset"] = Relationship(back_populates="media_asset")
+    stamp_rules: list["StampRule"] = Relationship(
+        back_populates="stamp_image_asset",
+        sa_relationship_kwargs={"foreign_keys": "[StampRule.stamp_image_asset_id]"}
+    )
 
     def __repr__(self) -> str:
         return f"<MediaAsset(id={self.id}, status={self.status}, path={self.bucket_path})>"

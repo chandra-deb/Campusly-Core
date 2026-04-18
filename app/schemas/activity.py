@@ -3,8 +3,9 @@ Activity schemas for request validation and responses.
 Used by presidents to create and manage activities.
 """
 from datetime import datetime, date, timezone
+import uuid
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator, model_validator, computed_field
+from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator, computed_field
 from app.models.enums import (
     ActivityStatus,
     ActivityType,
@@ -203,6 +204,10 @@ class StampRuleCreateRequest(BaseModel):
     
     # Dependencies
     dependent_on_rule_id: Optional[int] = Field(None, description="Rule ID that must be earned first (prerequisite)")
+    stamp_image_asset_id: Optional[uuid.UUID] = Field(
+        None,
+        description="Optional READY image asset to display for this stamp rule",
+    )
     
     @field_validator('to_session_number')
     @classmethod
@@ -259,10 +264,22 @@ class StampRuleCreateRequest(BaseModel):
                 "required_sessions": 2,
                 "from_session_number": 1,
                 "to_session_number": 2,
-                "dependent_on_rule_id": None
+                "dependent_on_rule_id": None,
+                "stamp_image_asset_id": None
             }
         }
     }
+
+
+class StampRuleUpdateRequest(BaseModel):
+    """Update an existing stamp rule while the parent activity remains in DRAFT."""
+
+    name: Optional[str] = Field(None, min_length=3, max_length=255, description="Rule name")
+    description: Optional[str] = Field(None, description="Rule description")
+    stamp_image_asset_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="Optional READY image asset to display for this stamp rule; null clears it",
+    )
 
 
 # ==================== Response Schemas ====================
@@ -295,6 +312,8 @@ class StampRuleResponse(BaseModel):
     from_session_number: Optional[int] = Field(None, description="Start session")
     to_session_number: Optional[int] = Field(None, description="End session")
     dependent_on_rule_id: Optional[int] = Field(None, description="Prerequisite rule ID")
+    stamp_image_asset_id: Optional[uuid.UUID] = Field(None, description="Custom image asset ID")
+    stamp_image_url: Optional[HttpUrl] = Field(None, description="Derived public URL of the custom stamp image")
     display_order: int = Field(..., description="Display order")
     created_at: datetime = Field(..., description="Creation timestamp")
     
