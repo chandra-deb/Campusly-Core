@@ -20,9 +20,9 @@ from app.schemas.auth import (
     ResetPasswordRequest,
     ResendVerificationRequest,
 )
-from app.schemas.user import UserResponse, StudentProfileResponse, MeResponse
+from app.schemas.user import UserResponse, StudentProfileResponse, MeResponse, UpdateMyAvatarRequest
 from app.services.auth_service import register_student, register_admin
-from app.services.user_service import get_me_data
+from app.services.user_service import get_me_data, update_my_avatar
 from app.api.dependencies.auth import get_current_user, require_student
 from app.models.user import User
 from app.models.student import Student
@@ -55,6 +55,24 @@ async def get_me(
     - user_type == "STUDENT" without PRESIDENT role → Show Student Dashboard
     """
     return await get_me_data(current_user, session)
+
+
+@router.patch(
+    "/me/avatar",
+    response_model=MeResponse,
+    summary="Set current user's profile avatar"
+)
+async def set_my_avatar(
+    request: UpdateMyAvatarRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> MeResponse:
+    """Bind a confirmed personal media asset as the authenticated user's avatar."""
+    return await update_my_avatar(
+        session=session,
+        user=current_user,
+        media_asset_id=request.media_asset_id,
+    )
 
 
 @router.post(

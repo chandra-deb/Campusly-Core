@@ -96,6 +96,44 @@ class SocialPostPermissionVerifier:
         # Non-published posts require edit permission.
         await self.verify_post_edit_permission(post)
 
+    async def verify_student_can_create_moment(self, activity_id: int) -> Activity:
+        activity = await self.session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        if self.user.user_type == UserType.ADMIN:
+            return activity
+
+        student = await self._get_student()
+        if not student or student.id is None:
+            raise AuthorizationError("Student profile required for MOMENT posts.")
+
+        reg_stmt = select(ActivityRegistration).where(
+            ActivityRegistration.student_id == student.id,
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+        )
+        reg_result = await self.session.exec(reg_stmt)
+        if reg_result.first() is not None:
+            return activity
+
+        attendance_stmt = (
+            select(AttendanceCheck)
+            .join(AttendanceWindow, AttendanceCheck.window_id == AttendanceWindow.id)
+            .join(ActivitySession, AttendanceWindow.session_id == ActivitySession.id)
+            .where(
+                ActivitySession.activity_id == activity_id,
+                AttendanceCheck.student_id == student.id,
+            )
+        )
+        attendance_result = await self.session.exec(attendance_stmt)
+        if attendance_result.first() is not None:
+            return activity
+
+        raise AuthorizationError(
+            "You can only create MOMENT posts for activities where you are registered or attended."
+        )
+
     async def verify_student_can_tag_activity(self, activity_id: int, post: Post) -> Activity:
         activity = await self.session.get(Activity, activity_id)
         if not activity:

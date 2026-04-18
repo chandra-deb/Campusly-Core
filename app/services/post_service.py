@@ -1,7 +1,8 @@
 """Service layer for social posts MVP."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
+import uuid
 from typing import Optional
 
 from sqlalchemy import and_, func
@@ -9,15 +10,17 @@ from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.exceptions import ConflictError, NotFoundError, ValidationError
+from app.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
-from app.models.enums import PostStatus, PostType
+from app.models.enums import MediaStatus, PostStatus, PostType, UserType
 from app.models.enums import RegistrationStatus
+from app.models.media_asset import MediaAsset
 from app.models.organization import Organization
 from app.models.post import Post
 from app.models.post_activity_tag import PostActivityTag
 from app.models.post_like import PostLike
+from app.models.post_media_asset import PostMediaAsset
 from app.models.user import User
 from app.schemas.post import (
     OrganizationPostCreateRequest,
@@ -28,6 +31,7 @@ from app.schemas.post import (
     PostListResponse,
     RecentRegisteredActivityResponse,
     PostOrganizationInfo,
+    PostMediaAssetInfo,
     PostResponse,
     PostAuthorInfo,
     PostUpdateRequest,
@@ -38,6 +42,8 @@ class PostService:
     """Business logic for social post operations."""
 
     SUMMARY_MAX_LENGTH = 220
+    MOMENT_POST_LIMIT_PER_ACTIVITY_24H = 5
+    MOMENT_COOLDOWN_SECONDS = 60
 
     @staticmethod
     def _generate_summary(content: str) -> str:
@@ -71,6 +77,7 @@ class PostService:
                 selectinload(Post.activity_tags)
                 .selectinload(PostActivityTag.activity)
                 .selectinload(Activity.organization),
+                selectinload(Post.media_links).selectinload(PostMediaAsset.media_asset),
             )
             .where(Post.id == post_id)
         )
@@ -86,11 +93,127 @@ class PostService:
         return await PostService._get_post_with_relations(session, post_id)
 
     @staticmethod
-    def _validate_content_length(post_type: PostType, content: str) -> None:
+    def _validate_content_length(post_type: PostType, content: Optional[str]) -> None:
+        if content is None:
+            return
         if post_type == PostType.BLOG and len(content) > 10000:
             raise ValidationError("Blog content must be at most 10000 characters")
         if post_type in (PostType.NOTICE, PostType.RECAP) and len(content) > 5000:
             raise ValidationError("Notice/recap content must be at most 5000 characters")
+        if post_type == PostType.MOMENT and len(content) > 1000:
+            raise ValidationError("Moment content must be at most 1000 characters")
+
+    @staticmethod
+    def _validate_title_for_post_type(post_type: PostType, title: Optional[str]) -> None:
+        if post_type in (PostType.BLOG, PostType.NOTICE, PostType.RECAP):
+            if title is None or not title.strip():
+                raise ValidationError("Title is required for BLOG, NOTICE, and RECAP posts")
+
+    @staticmethod
+    def _to_post_media_assets(post: Post) -> list[PostMediaAssetInfo]:
+        ordered_links = sorted(post.media_links, key=lambda link: (link.order_index, link.id or 0))
+        media_assets: list[PostMediaAssetInfo] = []
+        for link in ordered_links:
+            if link.media_asset is None:
+                continue
+            media_assets.append(
+                PostMediaAssetInfo(
+                    asset_id=str(link.media_asset.id),
+                    public_url=link.media_asset.public_url,
+                    content_type=link.media_asset.content_type,
+                    file_size_bytes=link.media_asset.file_size_bytes,
+                    order_index=link.order_index,
+                )
+            )
+        return media_assets
+
+    @staticmethod
+    async def _validate_moment_guardrails(
+        session: AsyncSession,
+        user_id: str,
+        activity_id: int,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        last_24h = now - timedelta(hours=24)
+
+        count_stmt = (
+            select(func.count(Post.id))
+            .join(PostActivityTag, PostActivityTag.post_id == Post.id)
+            .where(
+                Post.author_user_id == user_id,
+                Post.post_type == PostType.MOMENT,
+                PostActivityTag.activity_id == activity_id,
+                Post.created_at >= last_24h,
+            )
+        )
+        count_result = await session.exec(count_stmt)
+        created_count = int(count_result.first() or 0)
+        if created_count >= PostService.MOMENT_POST_LIMIT_PER_ACTIVITY_24H:
+            raise ValidationError("Moment post limit reached for this activity in the last 24 hours")
+
+        latest_stmt = (
+            select(Post.created_at)
+            .join(PostActivityTag, PostActivityTag.post_id == Post.id)
+            .where(
+                Post.author_user_id == user_id,
+                Post.post_type == PostType.MOMENT,
+                PostActivityTag.activity_id == activity_id,
+            )
+            .order_by(col(Post.created_at).desc())
+            .limit(1)
+        )
+        latest_result = await session.exec(latest_stmt)
+        latest_created_at = latest_result.first()
+        if latest_created_at is not None:
+            cooldown_threshold = latest_created_at + timedelta(seconds=PostService.MOMENT_COOLDOWN_SECONDS)
+            if cooldown_threshold > now:
+                raise ValidationError("Please wait before posting another moment for this activity")
+
+    @staticmethod
+    async def _validate_and_fetch_media_assets(
+        session: AsyncSession,
+        user_id: str,
+        media_asset_ids: list[uuid.UUID],
+    ) -> list[MediaAsset]:
+        if not media_asset_ids:
+            return []
+
+        if len(media_asset_ids) > 10:
+            raise ValidationError("A post can include at most 10 media assets")
+        if len(set(media_asset_ids)) != len(media_asset_ids):
+            raise ValidationError("Duplicate media_asset_ids are not allowed")
+
+        stmt = select(MediaAsset).where(MediaAsset.id.in_(media_asset_ids))
+        result = await session.exec(stmt)
+        assets = list(result.all())
+        assets_by_id = {asset.id: asset for asset in assets}
+
+        if any(asset_id not in assets_by_id for asset_id in media_asset_ids):
+            raise NotFoundError("One or more media assets were not found")
+
+        ordered_assets = [assets_by_id[asset_id] for asset_id in media_asset_ids]
+        for asset in ordered_assets:
+            if asset.status != MediaStatus.READY:
+                raise ValidationError("Only READY media assets can be linked to a post")
+            if asset.uploaded_by_user_id != user_id:
+                raise AuthorizationError("You can only link media assets you uploaded")
+
+        return ordered_assets
+
+    @staticmethod
+    async def _link_media_assets_to_post(
+        session: AsyncSession,
+        post_id: int,
+        assets: list[MediaAsset],
+    ) -> None:
+        for index, asset in enumerate(assets):
+            session.add(
+                PostMediaAsset(
+                    post_id=post_id,
+                    media_asset_id=asset.id,
+                    order_index=index,
+                )
+            )
 
     @staticmethod
     async def _get_like_counts(session: AsyncSession, post_ids: list[int]) -> dict[int, int]:
@@ -157,6 +280,9 @@ class PostService:
                 logo_url=post.organization.logo_url,
             )
 
+        media_assets = PostService._to_post_media_assets(post)
+        images = [asset.public_url for asset in media_assets]
+
         return PostResponse(
             id=post.id if post.id is not None else 0,
             post_type=post.post_type,
@@ -164,6 +290,8 @@ class PostService:
             summary=post.summary,
             content=post.content,
             cover_image_url=post.cover_image_url,
+            images=images,
+            media_assets=media_assets,
             status=post.status,
             organization=org,
             author=author,
@@ -181,8 +309,26 @@ class PostService:
         user: User,
         request: PostCreateRequest,
     ) -> PostResponse:
+        if request.post_type == PostType.MOMENT and user.user_type != UserType.STUDENT:
+            raise AuthorizationError("Only students can create MOMENT posts")
+
+        PostService._validate_title_for_post_type(request.post_type, request.title)
         PostService._validate_content_length(request.post_type, request.content)
-        generated_summary = PostService._generate_summary(request.content)
+        generated_summary = PostService._generate_summary(request.content or "")
+        assets = await PostService._validate_and_fetch_media_assets(
+            session=session,
+            user_id=user.id,
+            media_asset_ids=request.media_asset_ids,
+        )
+
+        if request.post_type == PostType.MOMENT:
+            if request.activity_id is None:
+                raise ValidationError("activity_id is required for MOMENT posts")
+            await PostService._validate_moment_guardrails(
+                session=session,
+                user_id=user.id,
+                activity_id=request.activity_id,
+            )
 
         post = Post(
             author_user_id=user.id,
@@ -190,10 +336,20 @@ class PostService:
             post_type=request.post_type,
             title=request.title,
             summary=generated_summary,
-            content=request.content,
+            content=request.content or "",
             cover_image_url=str(request.cover_image_url) if request.cover_image_url else None,
+            status=PostStatus.PUBLISHED if request.post_type == PostType.MOMENT else PostStatus.DRAFT,
+            published_at=datetime.now(timezone.utc) if request.post_type == PostType.MOMENT else None,
         )
         session.add(post)
+        await session.flush()
+
+        assert post.id is not None, "Post must have an ID after flush"
+        if request.post_type == PostType.MOMENT:
+            assert request.activity_id is not None, "MOMENT activity_id must be present"
+            session.add(PostActivityTag(post_id=post.id, activity_id=request.activity_id))
+
+        await PostService._link_media_assets_to_post(session=session, post_id=post.id, assets=assets)
         await session.commit()
         await session.refresh(post)
 
@@ -211,6 +367,7 @@ class PostService:
         if not org:
             raise NotFoundError("Organization not found")
 
+        PostService._validate_title_for_post_type(request.post_type, request.title)
         PostService._validate_content_length(request.post_type, request.content)
         generated_summary = PostService._generate_summary(request.content)
 
@@ -314,6 +471,9 @@ class PostService:
 
         if filters.post_type:
             clauses.append(Post.post_type == filters.post_type)
+        elif not filters.include_moments:
+            clauses.append(Post.post_type != PostType.MOMENT)
+
         if filters.created_after:
             clauses.append(Post.created_at >= filters.created_after)
         if filters.organization_id:
@@ -342,6 +502,7 @@ class PostService:
                 selectinload(Post.activity_tags)
                 .selectinload(PostActivityTag.activity)
                 .selectinload(Activity.organization),
+                selectinload(Post.media_links).selectinload(PostMediaAsset.media_asset),
             )
             .where(where_clause)
             .order_by(col(Post.published_at).desc(), col(Post.id).desc())
@@ -482,6 +643,122 @@ class PostService:
 
         await session.delete(tag)
         await session.commit()
+
+    @staticmethod
+    async def add_media_assets_to_post(
+        session: AsyncSession,
+        user_id: str,
+        post_id: int,
+        media_asset_ids: list[uuid.UUID],
+    ) -> PostResponse:
+        post = await PostService._get_post_with_relations(session, post_id)
+        assets = await PostService._validate_and_fetch_media_assets(
+            session=session,
+            user_id=user_id,
+            media_asset_ids=media_asset_ids,
+        )
+
+        existing_ids = {link.media_asset_id for link in post.media_links}
+        duplicate_ids = [asset.id for asset in assets if asset.id in existing_ids]
+        if duplicate_ids:
+            raise ConflictError("One or more media assets are already linked to this post")
+
+        next_index = 0
+        if post.media_links:
+            next_index = max(link.order_index for link in post.media_links) + 1
+
+        for offset, asset in enumerate(assets):
+            session.add(
+                PostMediaAsset(
+                    post_id=post_id,
+                    media_asset_id=asset.id,
+                    order_index=next_index + offset,
+                )
+            )
+
+        await session.commit()
+        session.expire_all()
+
+        updated = await PostService._get_post_with_relations(session, post_id)
+        like_count_stmt = select(func.count(PostLike.id)).where(PostLike.post_id == post_id)
+        like_count_result = await session.exec(like_count_stmt)
+        like_count = int(like_count_result.first() or 0)
+        liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
+        return PostService._to_post_response(updated, like_count=like_count, liked_by_me=post_id in liked_ids)
+
+    @staticmethod
+    async def remove_media_asset_from_post(
+        session: AsyncSession,
+        user_id: str,
+        post_id: int,
+        media_asset_id: uuid.UUID,
+    ) -> PostResponse:
+        stmt = select(PostMediaAsset).where(
+            PostMediaAsset.post_id == post_id,
+            PostMediaAsset.media_asset_id == media_asset_id,
+        )
+        result = await session.exec(stmt)
+        link = result.first()
+        if not link:
+            raise NotFoundError("Media asset link not found for this post")
+
+        await session.delete(link)
+        await session.flush()
+
+        remaining_stmt = (
+            select(PostMediaAsset)
+            .where(PostMediaAsset.post_id == post_id)
+            .order_by(col(PostMediaAsset.order_index).asc(), col(PostMediaAsset.id).asc())
+        )
+        remaining_result = await session.exec(remaining_stmt)
+        remaining = list(remaining_result.all())
+        for idx, item in enumerate(remaining):
+            item.order_index = idx
+            session.add(item)
+
+        await session.commit()
+        session.expire_all()
+
+        updated = await PostService._get_post_with_relations(session, post_id)
+        like_count_stmt = select(func.count(PostLike.id)).where(PostLike.post_id == post_id)
+        like_count_result = await session.exec(like_count_stmt)
+        like_count = int(like_count_result.first() or 0)
+        liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
+        return PostService._to_post_response(updated, like_count=like_count, liked_by_me=post_id in liked_ids)
+
+    @staticmethod
+    async def reorder_post_media_assets(
+        session: AsyncSession,
+        user_id: str,
+        post_id: int,
+        ordered_media_asset_ids: list[uuid.UUID],
+    ) -> PostResponse:
+        stmt = select(PostMediaAsset).where(PostMediaAsset.post_id == post_id)
+        result = await session.exec(stmt)
+        links = list(result.all())
+        if not links:
+            raise ValidationError("Post has no media assets to reorder")
+
+        current_ids = {link.media_asset_id for link in links}
+        requested_ids = set(ordered_media_asset_ids)
+        if current_ids != requested_ids:
+            raise ValidationError("ordered_media_asset_ids must match exactly all current linked assets")
+
+        link_by_asset_id = {link.media_asset_id: link for link in links}
+        for idx, asset_id in enumerate(ordered_media_asset_ids):
+            link = link_by_asset_id[asset_id]
+            link.order_index = idx
+            session.add(link)
+
+        await session.commit()
+        session.expire_all()
+
+        updated = await PostService._get_post_with_relations(session, post_id)
+        like_count_stmt = select(func.count(PostLike.id)).where(PostLike.post_id == post_id)
+        like_count_result = await session.exec(like_count_stmt)
+        like_count = int(like_count_result.first() or 0)
+        liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
+        return PostService._to_post_response(updated, like_count=like_count, liked_by_me=post_id in liked_ids)
 
     @staticmethod
     async def like_post(session: AsyncSession, post_id: int, user_id: str) -> PostLikeActionResponse:

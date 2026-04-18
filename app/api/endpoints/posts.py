@@ -1,6 +1,7 @@
 """Endpoints for social module MVP (posts, feeds, tags, likes)."""
 
 from datetime import datetime
+import uuid
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Query, status
@@ -16,12 +17,14 @@ from app.models.enums import PostType
 from app.models.student import Student
 from app.models.user import User
 from app.schemas.post import (
+    AddPostMediaAssetsRequest,
     AddPostActivityTagRequest,
     OrganizationPostCreateRequest,
     PostCreateRequest,
     PostLikeActionResponse,
     PostListFilters,
     PostListResponse,
+    ReorderPostMediaAssetsRequest,
     RecentRegisteredActivityResponse,
     PostResponse,
     PostUpdateRequest,
@@ -40,9 +43,13 @@ router = APIRouter(prefix="", tags=["Social"])
 async def create_post(
     request: PostCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> PostResponse:
     """Create a student blog post in draft status."""
+
+    if request.post_type == PostType.MOMENT and request.activity_id is not None:
+        await verifier.verify_student_can_create_moment(request.activity_id)
 
     return await PostService.create_blog_post(session=session, user=current_user, request=request)
 
@@ -293,6 +300,78 @@ async def remove_activity_tag(
     post = await PostService.get_post_entity(session=session, post_id=post_id)
     await verifier.verify_post_edit_permission(post)
     await PostService.remove_activity_tag(session=session, post_id=post_id, activity_id=activity_id)
+
+
+@router.post(
+    "/posts/{post_id}/media-assets",
+    response_model=PostResponse,
+    summary="Add media assets to post",
+)
+async def add_post_media_assets(
+    post_id: int,
+    request: AddPostMediaAssetsRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> PostResponse:
+    """Append media assets to an existing post."""
+
+    post = await PostService.get_post_entity(session=session, post_id=post_id)
+    await verifier.verify_post_edit_permission(post)
+    return await PostService.add_media_assets_to_post(
+        session=session,
+        user_id=current_user.id,
+        post_id=post_id,
+        media_asset_ids=request.media_asset_ids,
+    )
+
+
+@router.delete(
+    "/posts/{post_id}/media-assets/{media_asset_id}",
+    response_model=PostResponse,
+    summary="Remove media asset from post",
+)
+async def remove_post_media_asset(
+    post_id: int,
+    media_asset_id: uuid.UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> PostResponse:
+    """Remove a linked media asset from a post."""
+
+    post = await PostService.get_post_entity(session=session, post_id=post_id)
+    await verifier.verify_post_edit_permission(post)
+    return await PostService.remove_media_asset_from_post(
+        session=session,
+        user_id=current_user.id,
+        post_id=post_id,
+        media_asset_id=media_asset_id,
+    )
+
+
+@router.patch(
+    "/posts/{post_id}/media-assets/reorder",
+    response_model=PostResponse,
+    summary="Reorder post media assets",
+)
+async def reorder_post_media_assets(
+    post_id: int,
+    request: ReorderPostMediaAssetsRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> PostResponse:
+    """Replace media order for a post using complete ordered list."""
+
+    post = await PostService.get_post_entity(session=session, post_id=post_id)
+    await verifier.verify_post_edit_permission(post)
+    return await PostService.reorder_post_media_assets(
+        session=session,
+        user_id=current_user.id,
+        post_id=post_id,
+        ordered_media_asset_ids=request.ordered_media_asset_ids,
+    )
 
 
 @router.post(
