@@ -82,6 +82,15 @@ A user's TRTC ID is a sanitized version of their CAMS User ID, truncated to 32 c
 
 These IDs are provider identifiers, not display strings. UIKit should show Tencent nickname/avatar when Tencent profile sync has succeeded.
 
+### Direct Conversation IDs
+One-to-one messaging uses Tencent **C2C** conversations, not groups.
+
+- **Target Provider User ID** (`target_provider_user_id`): the raw Tencent user id for the other participant (for example `cams_uuid123ab`)
+- **Conversation ID** (`conversation_id`): a Tencent SDK conversation identifier with a `C2C` prefix (for example `C2Ccams_uuid123ab`)
+
+Use the raw `target_provider_user_id` when a Tencent SDK API expects a peer `userID`.
+Use `conversation_id` when a Tencent SDK API or UIKit screen expects a conversation identifier.
+
 ### Group IDs
 Groups are tied to specific CAMS models (Organizations or Activities). The backend automatically handles creating these. When the frontend needs to open a specific chat room, construct or expect the group ID as follows:
 - **Activity Chat:** `cams_act_{activity_id}` (e.g., `cams_act_15`)
@@ -98,7 +107,98 @@ When opening conversations via the SDK's built-in tools, be aware that Tencent u
 
 ---
 
-## 🤝 4. Joining Groups & Synchronizing State
+## 💬 4. One-to-One Direct Messaging
+
+For MVP, CAMS allows any authenticated active user to start a one-to-one chat with any other active CAMS user.
+
+**Crucial Rule:** Do not try to derive the target Tencent `userID` entirely on the frontend.  
+The frontend **must** ask CAMS for the direct-conversation bootstrap payload first.
+
+### Step 1: Call the Direct Conversation Bootstrap Endpoint
+Call:
+- **`POST /api/chat/direct-conversations/{target_user_id}/ensure`**
+
+Where:
+- `target_user_id` is the CAMS user id of the person the current user wants to message
+
+**Response Format:**
+```json
+{
+  "target_user_id": "6a7d4c6e-1234-4567-8901-abcdef123456",
+  "target_provider_user_id": "cams_6a7d4c6e_1234_4567_8901_ab",
+  "conversation_id": "C2Ccams_6a7d4c6e_1234_4567_8901_ab",
+  "target_display_name": "Alice Chen",
+  "target_avatar_url": "https://cdn.example.com/avatar.png"
+}
+```
+
+What the backend is doing here:
+- verifies the target user exists and is active
+- rejects self-chat
+- ensures both users have Tencent identities and profile sync
+- returns the exact Tencent C2C identifiers the frontend should use
+
+### Step 2: Open the Tencent C2C Conversation
+After calling the CAMS endpoint, open the one-to-one chat in the Tencent SDK/UI Kit using the returned payload.
+
+Use:
+- `target_provider_user_id` when the SDK expects the peer `userID`
+- `conversation_id` when the SDK expects a `conversationID`
+
+**Important:** Direct chat uses `C2C`, not `GROUP`.
+
+Examples:
+- Correct direct conversation id: `C2Ccams_user_123`
+- Incorrect direct conversation id: `GROUPcams_user_123`
+
+### Step 3: Send and Receive Messages Normally Through Tencent SDK
+Once the C2C conversation is open:
+- message sending stays client-to-Tencent
+- message receiving stays client-to-Tencent
+- CAMS does not proxy the message body
+
+So the architecture is:
+1. CAMS resolves the target and returns the correct Tencent identifiers
+2. Tencent SDK handles real-time message transport
+
+### Direct Messaging UX Guidance
+- The frontend can show `target_display_name` and `target_avatar_url` immediately for faster screen paint.
+- Tencent profile data should still be treated as the long-term display source of truth once the conversation loads.
+- If the backend returns `400`, treat that as a user-action error. Example: trying to message yourself.
+- If the backend returns `404`, treat that as target unavailable or no longer valid.
+
+### Recommended Frontend Flow
+1. User taps a `Message` button on another user's profile/card.
+2. Frontend calls `POST /api/chat/direct-conversations/{target_user_id}/ensure`.
+3. Frontend stores the returned payload in local screen state.
+4. Frontend opens the Tencent C2C conversation screen using the returned identifiers.
+5. Frontend lets Tencent SDK handle normal message send/receive behavior.
+
+### Example Pseudocode
+```javascript
+const res = await api.post(`/api/chat/direct-conversations/${targetUserId}/ensure`);
+const dm = res.data;
+
+// Example idea only: exact API names depend on the Tencent UIKit wrapper being used.
+navigation.navigate("DirectChatScreen", {
+  conversationID: dm.conversation_id,
+  peerUserID: dm.target_provider_user_id,
+  title: dm.target_display_name,
+  avatarUrl: dm.target_avatar_url,
+});
+```
+
+### Error Cases the Frontend Should Handle
+- `400 Bad Request`
+  - Example meaning: user tried to start a conversation with themselves
+- `404 Not Found`
+  - Example meaning: target user no longer exists or is inactive
+- `401 Unauthorized`
+  - The CAMS JWT is missing/expired, or Tencent auth must be refreshed
+
+---
+
+## 🤝 5. Joining Groups & Synchronizing State
 
 **Crucial Rule:** Do not allow users to join groups directly via the Tencent SDK's built-in join methods on the frontend.
 
@@ -127,7 +227,7 @@ Currently, the `/join` API is open. Any authenticated student can join any activ
 
 ---
 
-## 👮 5. Group Administration & Permissions
+## 👮 6. Group Administration & Permissions
 
 **Do not try to administer groups (create, delete, add member, kick member) from the frontend.** 
 
@@ -150,13 +250,13 @@ Deleting an activity chat group through CAMS now also destroys the mapped Tencen
 
 ---
 
-## 📳 6. Background Handling & Offline Push Notifications
+## 📳 7. Background Handling & Offline Push Notifications
 
 *(Note: The frontend team has opted to ignore Push notification integration for the MVP phase. This section can be revisited later.)*
 
 ---
 
-## 📚 7. Recommended Resources
+## 📚 8. Recommended Resources
 - [TRTC Chat React Native UI Kit (`@tencentcloud/chat-uikit-react-native`) npm package](https://www.npmjs.com/package/@tencentcloud/chat-uikit-react-native)
 - [Tencent Chat React Native UI Kit Integration Docs](https://trtc.io/document/56573)
 - [Handling UserSig Expiration Events (React Native)](https://trtc.io/document/56573)
