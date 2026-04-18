@@ -1,7 +1,7 @@
 # Stamp Rules API
 
 ## Overview
-Stamp endpoints support rule configuration, student progress visibility, and president eligibility review.
+Stamp endpoints support rule configuration, custom stamp-image attachment, student progress visibility, and president eligibility review.
 
 ## Endpoints
 
@@ -21,6 +21,7 @@ Request Body:
 | from_session_number | int | Conditional | Required for SESSION_RANGE |
 | to_session_number | int | Conditional | Required for SESSION_RANGE |
 | dependent_on_rule_id | int | No | Optional prerequisite rule in same activity |
+| stamp_image_asset_id | UUID | No | Optional READY image asset used as the rule's custom stamp image |
 
 Key validation behavior:
 - Activity must have at least one session.
@@ -28,14 +29,47 @@ Key validation behavior:
 - ALL_SESSIONS rules are allowed.
 - Exactly one PER_SESSION rule is allowed per activity.
 - MANUAL rule creation is currently disabled and returns validation error.
+- If `stamp_image_asset_id` is provided, the asset must exist, be `READY`, have an `image/*` MIME type, and belong to the same organization or exact activity.
 
 Response: 201 Created
-Returns StampRuleResponse.
+Returns `StampRuleResponse`.
+
+Response highlights:
+- `stamp_image_asset_id`: linked media asset UUID or `null`
+- `stamp_image_url`: derived public URL from the linked `MediaAsset`, or `null`
 
 Errors:
 - 400 Validation error
 - 403 Authorization error
 - 404 Activity or dependency rule not found
+
+### PATCH /api/activities/{activity_id}/stamp-rules/{stamp_rule_id}
+Summary: Update editable stamp-rule fields while the activity is still in draft.
+
+Auth:
+- President or Admin with activity modification permission.
+
+Request Body:
+| Field | Type | Required | Description |
+|---|---|---|---|
+| name | string | No | New unique rule name within activity |
+| description | string or null | No | Update or clear the description |
+| stamp_image_asset_id | UUID or null | No | Attach, replace, or clear the custom stamp image |
+
+Key validation behavior:
+- Only `DRAFT` activities allow stamp-rule updates.
+- Rule names remain unique within the activity.
+- Omitting `stamp_image_asset_id` leaves the current image unchanged.
+- Sending `"stamp_image_asset_id": null` clears the linked image.
+- If an asset ID is provided, the same READY/image/scope validation from create applies.
+
+Response: 200 OK
+Returns `StampRuleResponse`.
+
+Errors:
+- 400 Validation error
+- 403 Authorization error
+- 404 Activity or stamp rule not found
 
 ### GET /api/activities/{activity_id}/progress
 Summary: Student attendance progress plus stamp status for one activity.
@@ -82,3 +116,5 @@ Both rules are valid if the referenced session numbers exist.
 - Do not assume only one general rule can be eligible.
 - Render all earned stamps from stamp_status.earned_stamps.
 - Handle MANUAL creation errors as intentional temporary behavior.
+- Prefer `stamp_image_url` when present and fall back to the default generic stamp icon when it is `null`.
+- Use the rule name as fallback alt text if no dedicated accessibility label exists.
