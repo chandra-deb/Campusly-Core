@@ -1,4 +1,4 @@
-"""Chat control-plane endpoints for Tencent group messaging MVP."""
+"""Chat control-plane endpoints for Tencent messaging MVP."""
 
 from typing import Annotated
 
@@ -14,6 +14,7 @@ from app.schemas.chat import (
     ChatGroupListResponse,
     ChatGroupResponse,
     ChatMembershipActionResponse,
+    DirectConversationResponse,
     TencentAuthResponse,
 )
 from app.services.chat_service import ChatService
@@ -49,6 +50,25 @@ async def list_my_groups(
 
     items = await ChatService.list_my_groups(session=session, user_id=current_user.id)
     return ChatGroupListResponse(items=items)
+
+
+@router.post(
+    "/direct-conversations/{target_user_id}/ensure",
+    response_model=DirectConversationResponse,
+    summary="Create or fetch direct conversation bootstrap payload",
+)
+async def ensure_direct_conversation(
+    target_user_id: str,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> DirectConversationResponse:
+    """Resolve the Tencent C2C conversation target for one-to-one messaging."""
+
+    return await ChatService.ensure_direct_conversation(
+        session=session,
+        user=current_user,
+        target_user_id=target_user_id,
+    )
 
 
 @router.post(
