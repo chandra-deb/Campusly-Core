@@ -1,5 +1,7 @@
 # Story Wall Schema Migration Spec
 
+> Status: Implemented
+
 ## Summary
 This document defines database-level changes required to support Story Wall as unified social posts with multi-image support.
 
@@ -36,7 +38,7 @@ Use unified post model with explicit media linking:
 - Multi-image support is implemented via new junction table post_media_assets
 - media_assets remains source of truth for ownership and upload lifecycle
 
-## Migration Plan
+## Implemented Migration Plan
 
 ### Migration 1: Extend Post Type
 Change:
@@ -48,6 +50,9 @@ Why:
 
 Validation impact:
 - existing NOTICE, RECAP, BLOG behavior unchanged
+
+Implementation:
+- Completed in Alembic migration `6f0b9c4a21d8_add_moment_post_type_and_post_media_assets.py`.
 
 ### Migration 2: Support Optional Title for MOMENT
 Change:
@@ -83,6 +88,9 @@ Suggested indexes:
 Why restrict delete on media_assets:
 - prevent accidental asset deletion while still linked to a post
 
+Implementation:
+- Completed as explicit SQLModel relation (`PostMediaAsset`) and exported in model package init.
+
 ### Migration 4: Add Read Performance Indexes
 Add or confirm indexes:
 - posts(post_type, status, created_at)
@@ -91,6 +99,10 @@ Add or confirm indexes:
 
 Why:
 - activity gallery query filters by post type/status/activity, then needs ordered images
+
+Implementation:
+- Story Wall migration adds the junction table indexes.
+- Existing feed and tag indexes remain in place for list query performance.
 
 ## Query Model After Migration
 
@@ -133,6 +145,14 @@ Expected contract changes:
 - post response includes ordered images array
 - title optional only for MOMENT
 
+Implemented endpoint surface:
+- `POST /posts` (MOMENT creation path)
+- `GET /activities/{activity_id}/posts` (activity feed projection)
+- `GET /posts/{post_id}` (detail)
+- `POST /posts/{post_id}/media-assets` (append)
+- `DELETE /posts/{post_id}/media-assets/{media_asset_id}` (remove)
+- `PATCH /posts/{post_id}/media-assets/reorder` (reorder)
+
 Service invariants:
 - only READY assets can be linked
 - uploader/ownership checks must pass before linking
@@ -167,3 +187,6 @@ Reason:
 - Clicking image opens full post detail with ordered image list
 - Existing BLOG/NOTICE/RECAP flows remain unaffected
 - No orphan-link integrity violations in post-media relations
+
+Validation status:
+- Integration tests for Story Wall media flow pass (`tests/test_social/test_posts_mvp.py`).

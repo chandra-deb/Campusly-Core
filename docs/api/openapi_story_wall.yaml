@@ -1,0 +1,851 @@
+openapi: 3.1.0
+info:
+  title: CAMS API - Story Wall
+  version: 1.0.0
+  description: |
+    Frontend-focused API contract for Story Wall (MOMENT) posting, activity gallery reads,
+    and post media management.
+
+    ## Authentication
+    All endpoints require JWT Bearer authentication.
+    Header format: `Authorization: Bearer <access_token>`
+
+    ## Authorization Roles
+    - **ADMIN**: Full access to read/edit social posts.
+    - **STUDENT**: Can create MOMENT posts and manage own social posts.
+    - **PRESIDENT**: Can manage official org posts and edit posts under org permissions.
+
+    ## Story Wall Rules (Current Implementation)
+    - Story Wall content uses `post_type = MOMENT`.
+    - MOMENT create requires `activity_id` and at least one `media_asset_id`.
+    - MOMENT content length: 1-1000 chars.
+    - Media per post: 1-10 images.
+    - Guardrails: max 5 MOMENT posts per student per activity per 24h, with 60s cooldown.
+    - Only `READY` media assets uploaded by the same user can be linked.
+    - Ordered media is returned in both `images` and `media_assets` response fields.
+
+servers:
+  - url: http://localhost:8000/api
+    description: Local development
+  - url: https://api.cams.university.edu/api
+    description: Production
+
+tags:
+  - name: Story Wall
+    description: MOMENT create/list/detail and post media lifecycle
+  - name: Media Upload
+    description: Presigned upload and upload confirmation
+
+security:
+  - bearerAuth: []
+
+paths:
+  /media/presigned-url:
+    post:
+      tags:
+        - Media Upload
+      summary: Get direct upload URL
+      description: |
+        **Permission**: Any authenticated user
+
+        Returns a short-lived presigned URL for direct image upload to Cloudflare R2.
+
+        **Authorization Check**:
+        - Requires valid JWT.
+
+        **Validation**:
+        - `file_size_bytes` must be <= 25 MB.
+        - `content_type` must start with `image/`.
+      operationId: requestMediaUploadUrl
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PresignedUrlRequest'
+            example:
+              filename: team-photo.jpg
+              content_type: image/jpeg
+              file_size_bytes: 1048576
+              organization_id: 2
+              activity_id: 101
+      responses:
+        '201':
+          description: Presigned URL generated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PresignedUrlResponse'
+        '400':
+          description: Validation error (invalid content type or file size)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Media upload service is disabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /media/{asset_id}/confirm:
+    patch:
+      tags:
+        - Media Upload
+      summary: Confirm uploaded media asset
+      description: |
+        **Permission**: Asset uploader
+
+        Marks an uploaded asset as `READY` after frontend PUT upload succeeds.
+
+        **Authorization Check**:
+        - Requires valid JWT.
+        - Caller must be the same user who created the asset.
+      operationId: confirmMediaUpload
+      parameters:
+        - name: asset_id
+          in: path
+          required: true
+          description: Media asset UUID
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Asset confirmed and ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaAssetResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller does not own this asset
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Asset not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /posts:
+    post:
+      tags:
+        - Story Wall
+      summary: Create post (use MOMENT for Story Wall)
+      description: |
+        **Permission**: Authenticated user
+
+        Story Wall creation path requires:
+        - `post_type = MOMENT`
+        - `activity_id` present
+        - `media_asset_ids` length >= 1
+
+        **Authorization Check for MOMENT**:
+        - Admin allowed.
+        - Student must be registered in or attended the activity.
+
+        **Business Guardrails for MOMENT**:
+        - Max 5 MOMENT posts per activity per student in 24 hours.
+        - 60-second cooldown between MOMENT posts for same activity.
+      operationId: createPost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostCreateRequest'
+            examples:
+              momentCreate:
+                summary: Story Wall MOMENT post
+                value:
+                  post_type: MOMENT
+                  content: Great event and great team energy!
+                  activity_id: 101
+                  media_asset_ids:
+                    - 49a3e8b9-d5ef-4bc2-9e4e-d3705f0a1156
+              blogCreate:
+                summary: Blog post (non-story-wall)
+                value:
+                  post_type: BLOG
+                  title: Reflection after hackathon
+                  content: This is a long-form post about my experience.
+      responses:
+        '201':
+          description: Post created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostResponse'
+        '400':
+          description: Validation error or MOMENT guardrail violation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Not allowed to create MOMENT for this activity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Referenced activity or media not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Conflict (duplicate media link or data conflict)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Request payload validation failure
+
+  /activities/{activity_id}/posts:
+    get:
+      tags:
+        - Story Wall
+      summary: List activity posts (gallery/feed)
+      description: |
+        **Permission**: Any authenticated user
+
+        Fetches posts linked to the target activity. Use `post_type=MOMENT` for Story Wall gallery.
+
+        **Ordering**:
+        - Newest first by publication timestamp.
+      operationId: listActivityPosts
+      parameters:
+        - name: activity_id
+          in: path
+          required: true
+          description: Activity ID
+          schema:
+            type: integer
+            minimum: 1
+        - name: skip
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: post_type
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/PostType'
+        - name: created_after
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Activity feed page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostListResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Invalid query parameters
+
+  /posts/{post_id}:
+    get:
+      tags:
+        - Story Wall
+      summary: Get post detail
+      description: |
+        **Permission**: Authenticated user with read permission.
+
+        Returns full post payload including ordered media assets, activity tags, and like metadata.
+      operationId: getPostDetail
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '200':
+          description: Post detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Read permission denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /posts/{post_id}/media-assets:
+    post:
+      tags:
+        - Story Wall
+      summary: Append media assets to post
+      description: |
+        **Permission**: Post owner, org president with scope, or admin.
+
+        Appends media assets while preserving existing order.
+      operationId: addPostMediaAssets
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddPostMediaAssetsRequest'
+            example:
+              media_asset_ids:
+                - 2ce8f071-3c40-4b8c-99a4-aa39c9cf136d
+                - 8cc4f45f-6947-4266-a406-b2b6a9108a39
+      responses:
+        '200':
+          description: Updated post with appended media
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostResponse'
+        '400':
+          description: Validation error (duplicates, max media exceeded, non-ready asset)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Edit permission denied or asset ownership mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post or media asset not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: One or more assets already linked to post
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /posts/{post_id}/media-assets/{media_asset_id}:
+    delete:
+      tags:
+        - Story Wall
+      summary: Remove media asset from post
+      description: |
+        **Permission**: Post owner, org president with scope, or admin.
+
+        Removes one linked media asset and compacts order indexes.
+      operationId: removePostMediaAsset
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: media_asset_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Updated post after removal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Edit permission denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post or media link not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /posts/{post_id}/media-assets/reorder:
+    patch:
+      tags:
+        - Story Wall
+      summary: Reorder all media assets for post
+      description: |
+        **Permission**: Post owner, org president with scope, or admin.
+
+        Replaces the full media ordering. Request must include exactly all currently linked asset IDs.
+      operationId: reorderPostMediaAssets
+      parameters:
+        - name: post_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReorderPostMediaAssetsRequest'
+            example:
+              ordered_media_asset_ids:
+                - 8cc4f45f-6947-4266-a406-b2b6a9108a39
+                - 2ce8f071-3c40-4b8c-99a4-aa39c9cf136d
+      responses:
+        '200':
+          description: Updated post with new media order
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostResponse'
+        '400':
+          description: Validation error (mismatched IDs, duplicates, no media to reorder)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required or token invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Edit permission denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Post not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT Bearer Token authentication.
+        Format: `Authorization: Bearer <access_token>`
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Error category
+          example: Validation Error
+        message:
+          type: string
+          description: Human-readable error message
+          example: Moment content must be at most 1000 characters
+        details:
+          description: Optional additional details
+          nullable: true
+      required:
+        - error
+        - message
+
+    PostType:
+      type: string
+      enum:
+        - NOTICE
+        - RECAP
+        - BLOG
+        - MOMENT
+
+    PostStatus:
+      type: string
+      enum:
+        - DRAFT
+        - PUBLISHED
+        - ARCHIVED
+
+    MediaStatus:
+      type: string
+      enum:
+        - PENDING
+        - READY
+        - FAILED
+        - DELETED
+
+    PresignedUrlRequest:
+      type: object
+      properties:
+        filename:
+          type: string
+          maxLength: 255
+        content_type:
+          type: string
+          maxLength: 100
+          description: Must start with image/
+          example: image/jpeg
+        file_size_bytes:
+          type: integer
+          minimum: 1
+          description: Max 26214400 (25 MB)
+        organization_id:
+          type: integer
+          nullable: true
+        activity_id:
+          type: integer
+          nullable: true
+      required:
+        - filename
+        - content_type
+        - file_size_bytes
+
+    PresignedUrlResponse:
+      type: object
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+        upload_url:
+          type: string
+        public_url:
+          type: string
+        expires_in:
+          type: integer
+          default: 300
+      required:
+        - asset_id
+        - upload_url
+        - public_url
+        - expires_in
+
+    MediaAssetResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        original_filename:
+          type: string
+        content_type:
+          type: string
+        file_size_bytes:
+          type: integer
+        public_url:
+          type: string
+        status:
+          $ref: '#/components/schemas/MediaStatus'
+        uploaded_by_user_id:
+          type: string
+          nullable: true
+        organization_id:
+          type: integer
+          nullable: true
+        activity_id:
+          type: integer
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - original_filename
+        - content_type
+        - file_size_bytes
+        - public_url
+        - status
+        - created_at
+
+    PostCreateRequest:
+      type: object
+      properties:
+        post_type:
+          $ref: '#/components/schemas/PostType'
+        title:
+          type: string
+          minLength: 3
+          maxLength: 255
+          nullable: true
+        content:
+          type: string
+          minLength: 1
+        cover_image_url:
+          type: string
+          format: uri
+          nullable: true
+        media_asset_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 10
+        activity_id:
+          type: integer
+          minimum: 1
+          nullable: true
+      required:
+        - post_type
+        - content
+
+    AddPostMediaAssetsRequest:
+      type: object
+      properties:
+        media_asset_ids:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: string
+            format: uuid
+      required:
+        - media_asset_ids
+
+    ReorderPostMediaAssetsRequest:
+      type: object
+      properties:
+        ordered_media_asset_ids:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            type: string
+            format: uuid
+      required:
+        - ordered_media_asset_ids
+
+    PostAuthorInfo:
+      type: object
+      properties:
+        user_id:
+          type: string
+        name:
+          type: string
+      required:
+        - user_id
+        - name
+
+    PostOrganizationInfo:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        logo_url:
+          type: string
+          nullable: true
+      required:
+        - id
+        - name
+
+    PostLinkedActivityInfo:
+      type: object
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        start_date:
+          type: string
+          format: date-time
+          nullable: true
+        end_date:
+          type: string
+          format: date-time
+          nullable: true
+        organization:
+          $ref: '#/components/schemas/PostOrganizationInfo'
+          nullable: true
+      required:
+        - id
+        - title
+
+    PostMediaAssetInfo:
+      type: object
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+        public_url:
+          type: string
+        content_type:
+          type: string
+        file_size_bytes:
+          type: integer
+        order_index:
+          type: integer
+      required:
+        - asset_id
+        - public_url
+        - content_type
+        - file_size_bytes
+        - order_index
+
+    PostResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+        post_type:
+          $ref: '#/components/schemas/PostType'
+        title:
+          type: string
+          nullable: true
+        summary:
+          type: string
+          nullable: true
+        content:
+          type: string
+        cover_image_url:
+          type: string
+          nullable: true
+        images:
+          type: array
+          items:
+            type: string
+        media_assets:
+          type: array
+          items:
+            $ref: '#/components/schemas/PostMediaAssetInfo'
+        status:
+          $ref: '#/components/schemas/PostStatus'
+        organization:
+          $ref: '#/components/schemas/PostOrganizationInfo'
+          nullable: true
+        author:
+          $ref: '#/components/schemas/PostAuthorInfo'
+        linked_activities:
+          type: array
+          items:
+            $ref: '#/components/schemas/PostLinkedActivityInfo'
+        like_count:
+          type: integer
+        liked_by_me:
+          type: boolean
+        published_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - post_type
+        - content
+        - images
+        - media_assets
+        - status
+        - author
+        - linked_activities
+        - like_count
+        - liked_by_me
+        - created_at
+        - updated_at
+
+    PostListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PostResponse'
+        total:
+          type: integer
+        skip:
+          type: integer
+        limit:
+          type: integer
+        has_next:
+          type: boolean
+      required:
+        - items
+        - total
+        - skip
+        - limit
+        - has_next

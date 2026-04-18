@@ -73,3 +73,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - docs/guides/story-wall-implementation-checklist.md
   - Updated docs indexes and Story Wall feature references
 - Added media upload documentation covering R2 architecture, API endpoints, and feature flow.
+- Updated Story Wall documentation to match implemented backend behavior:
+  - docs/features/story-wall.md
+  - docs/api/story-wall.md
+  - docs/architecture/story-wall-schema-migration.md
+  - Updated docs/features/README.md and docs/api/README.md index entries.

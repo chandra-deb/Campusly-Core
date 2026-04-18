@@ -3,6 +3,8 @@
 ## Overview
 Story Wall reuses the existing social post APIs with activity tagging and media uploads. A Story Wall entry is a post of type `MOMENT` linked to an activity.
 
+OpenAPI spec: `docs/api/openapi_story_wall.yaml`
+
 ## Design Contract
 - Single backend model: posts + activity tags + media assets.
 - Frontend renders two views from same data:
@@ -20,6 +22,8 @@ Story Wall reuses the existing social post APIs with activity tagging and media 
 - Ordering: list responses are newest-first by `created_at`.
 - Idempotency: `PATCH /media/{asset_id}/confirm` must be safe to retry.
 - Atomicity: MOMENT post creation and media linking must commit in one transaction.
+- Ownership: only the uploading user can link a media asset to a post.
+- Asset state: only `READY` assets can be attached.
 
 ## Endpoints
 
@@ -37,7 +41,7 @@ Story Wall reuses the existing social post APIs with activity tagging and media 
 | organization_id | integer | No | Org context |
 | activity_id | integer | No | Activity context |
 
-**Response:** `200 OK`
+**Response:** `201 Created`
 ```json
 {
   "asset_id": "uuid",
@@ -67,7 +71,7 @@ Story Wall reuses the existing social post APIs with activity tagging and media 
 - `409` - Invalid asset status transition.
 
 ### POST /posts
-**Summary:** Create a story wall post (`post_type=MOMENT`).
+**Summary:** Create a post. For Story Wall usage, set `post_type=MOMENT`.
 
 **Auth:** Authenticated student eligible to post for the target activity.
 
@@ -100,8 +104,53 @@ Story Wall reuses the existing social post APIs with activity tagging and media 
 **Errors:**
 - `400` - Validation error.
 - `403` - Student not eligible to tag activity.
-- `429` - Guardrail triggered (cooldown or per-activity limit).
+- `400` - Guardrail triggered (cooldown or per-activity limit).
 - `409` - Duplicate/invalid media linkage.
+
+### POST /posts/{post_id}/media-assets
+**Summary:** Append additional media assets to an existing post.
+
+**Auth:** Post owner, org president (with scope), or admin.
+
+**Request Body:**
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| media_asset_ids | array[string] | Yes | Assets to append; 1 to 10 items |
+
+**Response:** `200 OK` with updated post payload.
+
+**Errors:**
+- `400` - Invalid payload, duplicate IDs, or max media exceeded.
+- `403` - Caller cannot edit post or does not own media assets.
+- `404` - Post or media asset not found.
+
+### DELETE /posts/{post_id}/media-assets/{media_asset_id}
+**Summary:** Remove one linked media asset from a post.
+
+**Auth:** Post owner, org president (with scope), or admin.
+
+**Response:** `200 OK` with updated post payload.
+
+**Errors:**
+- `403` - Caller cannot edit post.
+- `404` - Post or media link not found.
+
+### PATCH /posts/{post_id}/media-assets/reorder
+**Summary:** Replace media order for the post.
+
+**Auth:** Post owner, org president (with scope), or admin.
+
+**Request Body:**
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| ordered_media_asset_ids | array[string] | Yes | Full ordered set of linked media IDs |
+
+**Response:** `200 OK` with updated post payload.
+
+**Errors:**
+- `400` - Missing IDs, duplicates, or mismatched set.
+- `403` - Caller cannot edit post.
+- `404` - Post not found.
 
 ### GET /activities/{activity_id}/posts
 **Summary:** Fetch activity-tagged posts for gallery and feed.
@@ -153,3 +202,4 @@ Story Wall reuses the existing social post APIs with activity tagging and media 
 - Enforce 1 to 10 images per MOMENT post.
 - Enforce per-activity post limits and cooldown (5 posts/24h, 60s cooldown).
 - Enforce media ownership and READY-state checks before linking.
+- Return ordered media metadata in post responses.
