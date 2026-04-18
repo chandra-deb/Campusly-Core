@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlmodel import select
 
-from app.exceptions import TencentProviderError
+from app.exceptions import NotFoundError, TencentProviderError, ValidationError
 from app.models.chat_group_map import ChatGroupMap
 from app.models.chat_provider_identity_map import ChatProviderIdentityMap
 from app.models.enums import ChatMembershipStatus, ChatProviderType, MediaStatus
@@ -85,6 +85,60 @@ async def test_issue_tencent_auth_continues_when_profile_sync_fails(db_session, 
     assert identity is not None
     assert identity.last_profile_synced_at is None
     assert "sync unavailable" in (identity.last_profile_sync_error or "")
+
+
+@pytest.mark.asyncio
+async def test_ensure_direct_conversation_returns_target_bootstrap_payload(db_session, monkeypatch) -> None:
+    source = await create_student(db_session, name="Source Student")
+    target = await create_student(db_session, name="Target Student")
+    target.user.avatar_url = "https://cdn.test/target.png"
+    db_session.add(target.user)
+    await db_session.commit()
+
+    import_mock = AsyncMock()
+    set_profile_mock = AsyncMock()
+    monkeypatch.setattr(TencentChatService, "import_account", import_mock)
+    monkeypatch.setattr(TencentChatService, "set_profile", set_profile_mock)
+
+    payload = await ChatService.ensure_direct_conversation(
+        db_session,
+        source.user,
+        target.user.id,
+    )
+
+    target_identity = await ChatService.ensure_identity_map(db_session, target.user.id)
+
+    assert payload.target_user_id == target.user.id
+    assert payload.target_provider_user_id == target_identity.provider_user_id
+    assert payload.conversation_id == f"C2C{target_identity.provider_user_id}"
+    assert payload.target_display_name == target.user.name
+    assert payload.target_avatar_url == target.user.avatar_url
+    assert import_mock.await_count == 2
+    assert set_profile_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_ensure_direct_conversation_rejects_self_chat(db_session) -> None:
+    student = await create_student(db_session, name="Solo Student")
+
+    with pytest.raises(ValidationError, match="yourself"):
+        await ChatService.ensure_direct_conversation(db_session, student.user, student.user.id)
+
+
+@pytest.mark.asyncio
+async def test_ensure_direct_conversation_requires_existing_active_target(db_session) -> None:
+    source = await create_student(db_session, name="Source Student")
+
+    with pytest.raises(NotFoundError, match="Target user not found"):
+        await ChatService.ensure_direct_conversation(db_session, source.user, "missing-user-id")
+
+    inactive = await create_student(db_session, name="Inactive Student")
+    inactive.user.is_active = False
+    db_session.add(inactive.user)
+    await db_session.commit()
+
+    with pytest.raises(NotFoundError, match="Target user not found"):
+        await ChatService.ensure_direct_conversation(db_session, source.user, inactive.user.id)
 
 
 @pytest.mark.asyncio
