@@ -375,6 +375,8 @@ async def test_post_comments_flow_and_detail_shape(
     second_payload = second_comment.json()
     assert first_payload["content"] == "First comment on the post."
     assert second_payload["content"] == "Second comment on the post."
+    assert first_payload["author"]["avatar_url"] is None
+    assert second_payload["author"]["avatar_url"] is None
 
     feed_response = await client.get(
         "/api/posts",
@@ -396,6 +398,8 @@ async def test_post_comments_flow_and_detail_shape(
         second_payload["id"],
         first_payload["id"],
     ]
+    assert detail_payload["comments"][0]["author"]["avatar_url"] is None
+    assert detail_payload["comments"][1]["author"]["avatar_url"] is None
 
     list_response = await client.get(
         f"/api/posts/{post_id}/comments",
@@ -406,6 +410,8 @@ async def test_post_comments_flow_and_detail_shape(
         second_payload["id"],
         first_payload["id"],
     ]
+    assert list_response.json()[0]["author"]["avatar_url"] is None
+    assert list_response.json()[1]["author"]["avatar_url"] is None
 
 
 async def test_post_comment_validation_and_publish_state_guards(

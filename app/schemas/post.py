@@ -151,6 +151,7 @@ class PostAuthorInfo(BaseModel):
 
     user_id: str
     name: str
+    avatar_url: str | None = None
 
 
 class PostOrganizationInfo(BaseModel):

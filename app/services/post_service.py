@@ -111,8 +111,8 @@ class PostService:
     @staticmethod
     def _to_post_author_info(user: Optional[User], fallback_user_id: str) -> PostAuthorInfo:
         if not user:
-            return PostAuthorInfo(user_id=fallback_user_id, name="Unknown")
-        return PostAuthorInfo(user_id=user.id, name=user.name)
+            return PostAuthorInfo(user_id=fallback_user_id, name="Unknown", avatar_url=None)
+        return PostAuthorInfo(user_id=user.id, name=user.name, avatar_url=user.avatar_url)
 
     @staticmethod
     async def get_post_entity(session: AsyncSession, post_id: int) -> Post:
