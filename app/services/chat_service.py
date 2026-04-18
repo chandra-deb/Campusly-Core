@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.exceptions import NotFoundError
+from app.exceptions import NotFoundError, TencentProviderError
 from app.models.activity import Activity
 from app.models.chat_group_map import ChatGroupMap
 from app.models.chat_group_membership_state import ChatGroupMembershipState
@@ -300,21 +300,23 @@ class ChatService:
                 group.external_chat_group_id,
                 identity.provider_user_id,
             )
-        except Exception as exc:
-            if "10007" in str(exc) or "not a member" in str(exc).lower():
+        except TencentProviderError as exc:
+            if exc.error_code in TencentChatService.MEMBER_ALREADY_ABSENT_ERROR_CODES:
                 logger.warning(
-                    "tencent_group_member_already_absent cams_user_id=%s provider_user_id=%s group_id=%s error=%s",
+                    "tencent_group_member_already_absent cams_user_id=%s provider_user_id=%s group_id=%s error_code=%s error=%s",
                     user.id,
                     identity.provider_user_id,
                     group.external_chat_group_id,
+                    exc.error_code,
                     exc,
                 )
             else:
                 logger.warning(
-                    "tencent_group_leave_failed cams_user_id=%s provider_user_id=%s group_id=%s error=%s",
+                    "tencent_group_leave_failed cams_user_id=%s provider_user_id=%s group_id=%s error_code=%s error=%s",
                     user.id,
                     identity.provider_user_id,
                     group.external_chat_group_id,
+                    exc.error_code,
                     exc,
                 )
                 raise
@@ -377,17 +379,19 @@ class ChatService:
 
         try:
             await TencentChatService.destroy_group(group.external_chat_group_id)
-        except Exception as exc:
-            if "10010" in str(exc) or "not found" in str(exc).lower() or "does not exist" in str(exc).lower():
+        except TencentProviderError as exc:
+            if exc.error_code in TencentChatService.GROUP_ALREADY_DELETED_ERROR_CODES:
                 logger.warning(
-                    "tencent_group_already_deleted group_id=%s error=%s",
+                    "tencent_group_already_deleted group_id=%s error_code=%s error=%s",
                     group.external_chat_group_id,
+                    exc.error_code,
                     exc,
                 )
             else:
                 logger.warning(
-                    "tencent_group_delete_failed group_id=%s error=%s",
+                    "tencent_group_delete_failed group_id=%s error_code=%s error=%s",
                     group.external_chat_group_id,
+                    exc.error_code,
                     exc,
                 )
                 raise
