@@ -1396,6 +1396,8 @@ class AttendanceService:
                 "earned_on": earned_on,
                 "reason": reason,
                 "progress_message": progress_message,
+                "stamp_image_asset_id": rule.stamp_image_asset_id,
+                "stamp_image_url": rule.stamp_image_url,
                 "eligible_session_numbers": eligible_session_numbers,
                 "per_session_stamps_issued": rule_per_session_issued,
                 "per_session_stamps_pending": rule_per_session_pending
