@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlmodel import select
 
+from app.exceptions import TencentProviderError
 from app.models.chat_group_map import ChatGroupMap
 from app.models.chat_provider_identity_map import ChatProviderIdentityMap
 from app.models.enums import ChatMembershipStatus, ChatProviderType, MediaStatus
@@ -142,6 +143,34 @@ async def test_leave_activity_group_removes_member_then_marks_left(db_session, m
 
 
 @pytest.mark.asyncio
+async def test_leave_activity_group_treats_member_absent_error_code_as_success(db_session, monkeypatch) -> None:
+    student = await create_student(db_session, name="Leave Student")
+    organization = await create_organization(db_session)
+    activity = await create_activity(
+        db_session,
+        org=organization,
+        created_by=student.user.id,
+    )
+    monkeypatch.setattr(TencentChatService, "create_group", AsyncMock())
+
+    await ChatService.ensure_activity_group(db_session, activity.id, student.user.id)
+
+    async def fake_remove_group_member(*_args, **_kwargs):
+        raise TencentProviderError(
+            "TRTC Action Failed: member missing",
+            error_code=10007,
+            action_status="FAIL",
+            raw_response={"ErrorCode": 10007, "ErrorInfo": "member missing"},
+        )
+
+    monkeypatch.setattr(TencentChatService, "remove_group_member", fake_remove_group_member)
+
+    response = await ChatService.leave_activity_group(db_session, student.user, activity.id)
+
+    assert response.membership_status == ChatMembershipStatus.LEFT
+
+
+@pytest.mark.asyncio
 async def test_delete_activity_group_destroys_provider_group_then_deletes_mapping(db_session, monkeypatch) -> None:
     student = await create_student(db_session, name="Delete Student")
     organization = await create_organization(db_session)
@@ -165,7 +194,7 @@ async def test_delete_activity_group_destroys_provider_group_then_deletes_mappin
 
 
 @pytest.mark.asyncio
-async def test_delete_activity_group_treats_missing_provider_group_as_success(db_session, monkeypatch) -> None:
+async def test_delete_activity_group_treats_missing_provider_group_error_code_as_success(db_session, monkeypatch) -> None:
     student = await create_student(db_session, name="Delete Student")
     organization = await create_organization(db_session)
     activity = await create_activity(
@@ -178,7 +207,12 @@ async def test_delete_activity_group_treats_missing_provider_group_as_success(db
     group = await ChatService.ensure_activity_group(db_session, activity.id, student.user.id)
 
     async def fake_destroy_group(*_args, **_kwargs):
-        raise RuntimeError("TRTC Action Failed: group does not exist")
+        raise TencentProviderError(
+            "TRTC Action Failed: group missing",
+            error_code=10010,
+            action_status="FAIL",
+            raw_response={"ErrorCode": 10010, "ErrorInfo": "group missing"},
+        )
 
     monkeypatch.setattr(TencentChatService, "destroy_group", fake_destroy_group)
 
