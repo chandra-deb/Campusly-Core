@@ -1,5 +1,6 @@
 """Chat control-plane service for Tencent group messaging MVP."""
 
+import logging
 from datetime import datetime, timezone
 
 from sqlmodel import select
@@ -20,6 +21,8 @@ from app.models.organization import Organization
 from app.models.user import User
 from app.schemas.chat import ChatGroupResponse, ChatMembershipActionResponse, TencentAuthResponse
 from app.services.tencent_chat_service import TencentChatService
+
+logger = logging.getLogger(__name__)
 
 
 class ChatService:
@@ -53,8 +56,48 @@ class ChatService:
         return identity
 
     @staticmethod
-    async def issue_tencent_auth(session: AsyncSession, user: User) -> TencentAuthResponse:
+    async def ensure_tencent_profile_synced(
+        session: AsyncSession,
+        user: User,
+    ) -> ChatProviderIdentityMap:
+        """Best-effort sync of CAMS user profile into Tencent global profile."""
         identity = await ChatService.ensure_identity_map(session=session, user_id=user.id)
+
+        try:
+            await TencentChatService.import_account(
+                identity.provider_user_id,
+                user.name,
+                user.avatar_url,
+            )
+            await TencentChatService.set_profile(
+                identity.provider_user_id,
+                user.name,
+                user.avatar_url,
+            )
+        except Exception as exc:
+            identity.last_profile_sync_error = str(exc)
+            identity.updated_at = datetime.now(timezone.utc)
+            session.add(identity)
+            await session.commit()
+            logger.warning(
+                "tencent_profile_sync_failed cams_user_id=%s provider_user_id=%s error=%s",
+                user.id,
+                identity.provider_user_id,
+                exc,
+            )
+            return identity
+
+        identity.last_profile_synced_at = datetime.now(timezone.utc)
+        identity.last_profile_sync_error = None
+        identity.updated_at = datetime.now(timezone.utc)
+        session.add(identity)
+        await session.commit()
+        await session.refresh(identity)
+        return identity
+
+    @staticmethod
+    async def issue_tencent_auth(session: AsyncSession, user: User) -> TencentAuthResponse:
+        identity = await ChatService.ensure_tencent_profile_synced(session=session, user=user)
 
         payload = TencentChatService.get_auth_payload(identity.provider_user_id)
         identity.last_auth_issued_at = datetime.now(timezone.utc)
@@ -230,7 +273,7 @@ class ChatService:
             activity_id=activity_id,
             actor_user_id=user.id,
         )
-        identity = await ChatService.ensure_identity_map(session=session, user_id=user.id)
+        identity = await ChatService.ensure_tencent_profile_synced(session=session, user=user)
         await TencentChatService.add_group_member(group.external_chat_group_id, identity.provider_user_id)
 
         return await ChatService._set_membership_status(
@@ -251,6 +294,30 @@ class ChatService:
             activity_id=activity_id,
             actor_user_id=user.id,
         )
+        identity = await ChatService.ensure_identity_map(session=session, user_id=user.id)
+        try:
+            await TencentChatService.remove_group_member(
+                group.external_chat_group_id,
+                identity.provider_user_id,
+            )
+        except Exception as exc:
+            if "10007" in str(exc) or "not a member" in str(exc).lower():
+                logger.warning(
+                    "tencent_group_member_already_absent cams_user_id=%s provider_user_id=%s group_id=%s error=%s",
+                    user.id,
+                    identity.provider_user_id,
+                    group.external_chat_group_id,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "tencent_group_leave_failed cams_user_id=%s provider_user_id=%s group_id=%s error=%s",
+                    user.id,
+                    identity.provider_user_id,
+                    group.external_chat_group_id,
+                    exc,
+                )
+                raise
         return await ChatService._set_membership_status(
             session=session,
             group_map=group,
@@ -307,6 +374,23 @@ class ChatService:
         group = await ChatService._get_group_map(session, ChatScopeType.ACTIVITY, activity_id)
         if not group:
             raise NotFoundError("Activity chat group not found")
+
+        try:
+            await TencentChatService.destroy_group(group.external_chat_group_id)
+        except Exception as exc:
+            if "10010" in str(exc) or "not found" in str(exc).lower() or "does not exist" in str(exc).lower():
+                logger.warning(
+                    "tencent_group_already_deleted group_id=%s error=%s",
+                    group.external_chat_group_id,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "tencent_group_delete_failed group_id=%s error=%s",
+                    group.external_chat_group_id,
+                    exc,
+                )
+                raise
 
         await session.delete(group)
         await session.commit()
