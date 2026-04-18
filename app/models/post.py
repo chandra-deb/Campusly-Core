@@ -10,6 +10,7 @@ from app.models.enums import PostStatus, PostType
 
 if TYPE_CHECKING:
     from app.models.activity import Activity
+    from app.models.post_media_asset import PostMediaAsset
     from app.models.organization import Organization
     from app.models.post_activity_tag import PostActivityTag
     from app.models.post_like import PostLike
@@ -25,6 +26,7 @@ class Post(SQLModel, table=True):
         Index("idx_posts_status_published", "status", "published_at"),
         Index("idx_posts_org_status_created", "organization_id", "status", "created_at"),
         Index("idx_posts_post_type", "post_type"),
+        Index("idx_posts_type_status_created", "post_type", "status", "created_at"),
     )
 
     id: int | None = Field(default=None, primary_key=True)
@@ -56,7 +58,7 @@ class Post(SQLModel, table=True):
     )
 
     post_type: PostType = Field(sa_column_kwargs={"nullable": False}, index=True)
-    title: str = Field(max_length=255)
+    title: Optional[str] = Field(default=None, max_length=255)
     summary: Optional[str] = Field(default=None, max_length=500)
     content: str = Field()
     cover_image_url: Optional[str] = Field(default=None, max_length=500)
@@ -89,6 +91,7 @@ class Post(SQLModel, table=True):
     organization: Optional["Organization"] = Relationship()
     activity_tags: list["PostActivityTag"] = Relationship(back_populates="post")
     likes: list["PostLike"] = Relationship(back_populates="post")
+    media_links: list["PostMediaAsset"] = Relationship(back_populates="post")
 
     def __repr__(self) -> str:
         return f"<Post(id={self.id}, type={self.post_type}, status={self.status})>"

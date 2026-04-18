@@ -224,6 +224,7 @@ class PostType(str, Enum):
     NOTICE = "NOTICE"
     RECAP = "RECAP"
     BLOG = "BLOG"
+    MOMENT = "MOMENT"
 
 
 class PostStatus(str, Enum):

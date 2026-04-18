@@ -60,6 +60,7 @@ from app.models.team import Team, TeamMember
 from app.models.post import Post
 from app.models.post_activity_tag import PostActivityTag
 from app.models.post_like import PostLike
+from app.models.post_media_asset import PostMediaAsset
 from app.models.media_asset import MediaAsset
 from app.models.chat_provider_identity_map import ChatProviderIdentityMap
 from app.models.chat_group_map import ChatGroupMap
@@ -123,6 +124,7 @@ __all__ = [
     "MediaAsset",
     "PostActivityTag",
     "PostLike",
+    "PostMediaAsset",
     "ChatProviderIdentityMap",
     "ChatGroupMap",
     "ChatGroupMembershipState",
