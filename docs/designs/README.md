@@ -10,3 +10,4 @@ Technical specifications and design documents for major cross-domain features.
 | [VOLUNTEER_VERIFICATION_MODE.md](./VOLUNTEER_VERIFICATION_MODE.md) | Volunteer-based verification mode design | Design Locked |
 | [admin-analytics.md](./admin-analytics.md) | Admin analytics overview architecture | Design Locked |
 | [multitrack_activity_registration.md](./multitrack_activity_registration.md) | Multi-track registration architecture and behavior | Design Locked |
+| [post-comments-v1.md](./post-comments-v1.md) | One-level social post comments design and rollout contract | Design Locked |

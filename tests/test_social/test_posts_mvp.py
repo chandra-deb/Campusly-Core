@@ -9,6 +9,8 @@ from app.core.security import create_access_token
 from app.models.activity_registration import ActivityRegistration
 from app.models.enums import ActivityStatus, MediaStatus, PostStatus, PostType, RegistrationStatus
 from app.models.media_asset import MediaAsset
+from app.models.post_comment import PostComment
+from app.models.post import Post
 from app.models.registration_track import RegistrationTrack
 from tests.factories import create_activity, create_student
 
@@ -329,3 +331,248 @@ async def test_post_media_management_endpoints(
         str(third_asset_id),
         str(first_asset_id),
     ]
+
+
+async def test_post_comments_flow_and_detail_shape(
+    client,
+    db_session,
+    student_token,
+):
+    create_response = await client.post(
+        "/api/posts",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={
+            "post_type": "BLOG",
+            "title": "Comment Target",
+            "content": "This post is used to validate one-level comments on post detail.",
+        },
+    )
+    assert create_response.status_code == 201, create_response.json()
+    post_id = create_response.json()["id"]
+
+    publish_response = await client.post(
+        f"/api/posts/{post_id}/publish",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert publish_response.status_code == 200, publish_response.json()
+    assert publish_response.json()["comment_count"] == 0
+
+    first_comment = await client.post(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={"content": " First comment on the post. "},
+    )
+    assert first_comment.status_code == 201, first_comment.json()
+
+    second_comment = await client.post(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={"content": "Second comment on the post."},
+    )
+    assert second_comment.status_code == 201, second_comment.json()
+
+    first_payload = first_comment.json()
+    second_payload = second_comment.json()
+    assert first_payload["content"] == "First comment on the post."
+    assert second_payload["content"] == "Second comment on the post."
+
+    feed_response = await client.get(
+        "/api/posts",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert feed_response.status_code == 200, feed_response.json()
+    feed_item = next(item for item in feed_response.json()["items"] if item["id"] == post_id)
+    assert feed_item["comment_count"] == 2
+    assert "comments" not in feed_item
+
+    detail_response = await client.get(
+        f"/api/posts/{post_id}",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert detail_response.status_code == 200, detail_response.json()
+    detail_payload = detail_response.json()
+    assert detail_payload["comment_count"] == 2
+    assert [comment["id"] for comment in detail_payload["comments"]] == [
+        second_payload["id"],
+        first_payload["id"],
+    ]
+
+    list_response = await client.get(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert list_response.status_code == 200, list_response.json()
+    assert [comment["id"] for comment in list_response.json()] == [
+        second_payload["id"],
+        first_payload["id"],
+    ]
+
+
+async def test_post_comment_validation_and_publish_state_guards(
+    client,
+    student_token,
+):
+    create_response = await client.post(
+        "/api/posts",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={
+            "post_type": "BLOG",
+            "title": "Draft Comment Guard",
+            "content": "This post stays draft to validate comment creation restrictions.",
+        },
+    )
+    assert create_response.status_code == 201, create_response.json()
+    post_id = create_response.json()["id"]
+
+    draft_comment = await client.post(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={"content": "Should not be allowed on drafts."},
+    )
+    assert draft_comment.status_code == 400, draft_comment.json()
+
+    publish_response = await client.post(
+        f"/api/posts/{post_id}/publish",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert publish_response.status_code == 200, publish_response.json()
+
+    blank_comment = await client.post(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={"content": "   "},
+    )
+    assert blank_comment.status_code == 422, blank_comment.json()
+
+    long_comment = await client.post(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={"content": "x" * 1001},
+    )
+    assert long_comment.status_code == 422, long_comment.json()
+
+    archive_response = await client.post(
+        f"/api/posts/{post_id}/archive",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert archive_response.status_code == 200, archive_response.json()
+
+    archived_comment = await client.post(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={"content": "Should not be allowed on archived posts."},
+    )
+    assert archived_comment.status_code == 400, archived_comment.json()
+
+
+async def test_comment_permissions_and_admin_override(
+    client,
+    db_session,
+    student_user,
+    student_token,
+    admin_token,
+):
+    create_response = await client.post(
+        "/api/posts",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={
+            "post_type": "BLOG",
+            "title": "Moderation Target",
+            "content": "This post is used to validate comment ownership and admin moderation.",
+        },
+    )
+    assert create_response.status_code == 201, create_response.json()
+    post_id = create_response.json()["id"]
+
+    publish_response = await client.post(
+        f"/api/posts/{post_id}/publish",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert publish_response.status_code == 200, publish_response.json()
+
+    another_student = await create_student(
+        db_session,
+        email="commenter@test.com",
+        name="Commenter Student",
+    )
+    second_token = create_access_token(
+        {
+            "sub": another_student.user_id,
+            "student_id": another_student.id,
+        }
+    )
+
+    comment_response = await client.post(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {second_token}"},
+        json={"content": "Original comment from another student."},
+    )
+    assert comment_response.status_code == 201, comment_response.json()
+    comment_id = comment_response.json()["id"]
+
+    forbidden_update = await client.patch(
+        f"/api/posts/{post_id}/comments/{comment_id}",
+        headers={"Authorization": f"Bearer {student_token}"},
+        json={"content": "Attempted owner moderation should fail."},
+    )
+    assert forbidden_update.status_code == 403, forbidden_update.json()
+
+    forbidden_delete = await client.delete(
+        f"/api/posts/{post_id}/comments/{comment_id}",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert forbidden_delete.status_code == 403, forbidden_delete.json()
+
+    admin_update = await client.patch(
+        f"/api/posts/{post_id}/comments/{comment_id}",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"content": "Admin updated this comment."},
+    )
+    assert admin_update.status_code == 200, admin_update.json()
+    assert admin_update.json()["content"] == "Admin updated this comment."
+
+    admin_delete = await client.delete(
+        f"/api/posts/{post_id}/comments/{comment_id}",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert admin_delete.status_code == 204
+
+    list_response = await client.get(
+        f"/api/posts/{post_id}/comments",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert list_response.status_code == 200, list_response.json()
+    assert list_response.json() == []
+
+
+async def test_deleting_post_cascades_comments(
+    db_session,
+    student_user,
+):
+    post = Post(
+        author_user_id=student_user.id,
+        updated_by_user_id=student_user.id,
+        post_type=PostType.BLOG,
+        title="Cascade Target",
+        summary="Cascade Target",
+        content="This post validates DB cascade behavior for comments.",
+        status=PostStatus.PUBLISHED,
+        published_at=datetime.now(timezone.utc),
+    )
+    db_session.add(post)
+    await db_session.flush()
+
+    assert post.id is not None
+    comment = PostComment(
+        post_id=post.id,
+        author_user_id=student_user.id,
+        content="Cascade me.",
+    )
+    db_session.add(comment)
+    await db_session.commit()
+
+    await db_session.delete(post)
+    await db_session.commit()
+
+    remaining = await db_session.get(PostComment, comment.id)
+    assert remaining is None

@@ -16,6 +16,7 @@
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
 | [stamp-rules.md](./stamp-rules.md) | Stamp rules setup and eligibility endpoints | Backend/Mobile developers |
 | [story-wall.md](./story-wall.md) | Story Wall APIs (MOMENT create, gallery/detail, media add/remove/reorder) | Backend/Mobile developers |
+| [post-comments.md](./post-comments.md) | One-level social post comment contract | Backend/Mobile developers |
 | [volunteer.md](./volunteer.md) | Volunteer assignment, shift, and scan polling endpoints | Backend/Mobile developers |
 | [users.md](./users.md) | Current student profile and `/me` isolation | Backend/Mobile developers |
 | [organizations.md](./organizations.md) | Organization creation and RBAC assignment | Backend/Mobile developers |
@@ -148,6 +149,7 @@ This folder contains API contracts, integration guides, and historical proposal 
 | [admin.md](./admin.md) | Admin analytics and management | Dashboard and governance endpoints |
 | [registration.md](./registration.md) | Registration and waitlist behavior | Hybrid registration architecture overview |
 | [attendance.md](./attendance.md) | Attendance and QR workflows | Window lifecycle and marking endpoints |
+| [post-comments.md](./post-comments.md) | Social post comment contract | Feed/detail split and dedicated comment endpoints |
 
 ## Integration and Client Guides
 

@@ -182,39 +182,39 @@ Success response: 204 No Content
 2. Campus feed, organization feed, activity feed with pagination and filters.
 3. Like and unlike with uniqueness semantics.
 4. Activity tagging add/remove with permission guardrails.
-
-### Not implemented yet (from PRD)
-1. Comments APIs:
+5. One-level comments APIs:
 - POST /posts/{post_id}/comments
 - GET /posts/{post_id}/comments
-- PATCH /comments/{comment_id}
-- DELETE /comments/{comment_id}
+- PATCH /posts/{post_id}/comments/{comment_id}
+- DELETE /posts/{post_id}/comments/{comment_id}
 
-2. Reports and moderation APIs:
+### Not implemented yet (from PRD)
+1. Reports and moderation APIs:
 - POST /reports
 - GET /admin/moderation/reports
 - POST /admin/moderation/actions
 
-3. Visibility field support in social post contract:
+2. Visibility field support in social post contract:
 - PRD requires visibility (campus, org_only)
 - Current request/response models do not expose visibility.
 
-4. Post pinning behavior for organization notice feed is not present.
+3. Post pinning behavior for organization notice feed is not present.
 
-5. Student profile specific blog-list endpoint is not present in social endpoints.
+4. Student profile specific blog-list endpoint is not present in social endpoints.
 
-6. Notification endpoints/event contract for social actions is not defined in this module.
+5. Notification endpoints/event contract for social actions is not defined in this module.
 
 ## 7. Frontend Integration Notes
 
 1. Treat this document and openapi_social_module.yaml as the implementation contract for current sprint.
-2. Build comments, reports, and moderation UI behind feature flags or placeholders until backend endpoints are delivered.
-3. For create flows:
+2. Build reports and moderation UI behind feature flags or placeholders until backend endpoints are delivered.
+3. For one-level comments, use `docs/api/post-comments.md` as the current contract for feed/detail response changes and comment endpoint shapes.
+4. For create flows:
 - Student composer should lock post type to BLOG on /api/posts.
 - Org composer should lock post type to NOTICE/RECAP on /api/organizations/{org_id}/posts.
-4. For feed filters, use:
+5. For feed filters, use:
 - skip
 - limit
 - post_type
 - created_after (ISO date-time)
-5. Use optimistic UI for likes; rollback only if request fails.
+6. Use optimistic UI for likes; rollback only if request fails.

@@ -19,12 +19,17 @@ from app.models.media_asset import MediaAsset
 from app.models.organization import Organization
 from app.models.post import Post
 from app.models.post_activity_tag import PostActivityTag
+from app.models.post_comment import PostComment
 from app.models.post_like import PostLike
 from app.models.post_media_asset import PostMediaAsset
 from app.models.user import User
 from app.schemas.post import (
     OrganizationPostCreateRequest,
+    PostCommentCreateRequest,
+    PostCommentResponse,
+    PostCommentUpdateRequest,
     PostCreateRequest,
+    PostDetailResponse,
     PostLinkedActivityInfo,
     PostLikeActionResponse,
     PostListFilters,
@@ -32,8 +37,8 @@ from app.schemas.post import (
     RecentRegisteredActivityResponse,
     PostOrganizationInfo,
     PostMediaAssetInfo,
-    PostResponse,
     PostAuthorInfo,
+    PostResponse,
     PostUpdateRequest,
 )
 
@@ -88,9 +93,36 @@ class PostService:
         return post
 
     @staticmethod
+    async def _get_post_comment_entity(session: AsyncSession, post_id: int, comment_id: int) -> PostComment:
+        stmt = (
+            select(PostComment)
+            .options(selectinload(PostComment.author))
+            .where(
+                PostComment.id == comment_id,
+                PostComment.post_id == post_id,
+            )
+        )
+        result = await session.exec(stmt)
+        comment = result.first()
+        if not comment:
+            raise NotFoundError("Comment not found for this post")
+        return comment
+
+    @staticmethod
+    def _to_post_author_info(user: Optional[User], fallback_user_id: str) -> PostAuthorInfo:
+        if not user:
+            return PostAuthorInfo(user_id=fallback_user_id, name="Unknown")
+        return PostAuthorInfo(user_id=user.id, name=user.name)
+
+    @staticmethod
     async def get_post_entity(session: AsyncSession, post_id: int) -> Post:
         """Fetch a post ORM entity with relationships for permission checks."""
         return await PostService._get_post_with_relations(session, post_id)
+
+    @staticmethod
+    async def get_post_comment_entity(session: AsyncSession, post_id: int, comment_id: int) -> PostComment:
+        """Fetch a comment ORM entity for permission checks."""
+        return await PostService._get_post_comment_entity(session, post_id, comment_id)
 
     @staticmethod
     def _validate_content_length(post_type: PostType, content: Optional[str]) -> None:
@@ -229,6 +261,19 @@ class PostService:
         return {post_id: int(count) for post_id, count in result.all()}
 
     @staticmethod
+    async def _get_comment_counts(session: AsyncSession, post_ids: list[int]) -> dict[int, int]:
+        if not post_ids:
+            return {}
+
+        stmt = (
+            select(PostComment.post_id, func.count(PostComment.id))
+            .where(PostComment.post_id.in_(post_ids))
+            .group_by(PostComment.post_id)
+        )
+        result = await session.exec(stmt)
+        return {post_id: int(count) for post_id, count in result.all()}
+
+    @staticmethod
     async def _get_liked_post_ids(session: AsyncSession, post_ids: list[int], user_id: str) -> set[int]:
         if not post_ids:
             return set()
@@ -241,7 +286,29 @@ class PostService:
         return set(result.all())
 
     @staticmethod
-    def _to_post_response(post: Post, like_count: int, liked_by_me: bool) -> PostResponse:
+    async def _list_post_comments(session: AsyncSession, post_id: int) -> list[PostComment]:
+        stmt = (
+            select(PostComment)
+            .options(selectinload(PostComment.author))
+            .where(PostComment.post_id == post_id)
+            .order_by(col(PostComment.created_at).desc(), col(PostComment.id).desc())
+        )
+        result = await session.exec(stmt)
+        return list(result.all())
+
+    @staticmethod
+    def _to_post_comment_response(comment: PostComment) -> PostCommentResponse:
+        return PostCommentResponse(
+            id=comment.id if comment.id is not None else 0,
+            post_id=comment.post_id,
+            content=comment.content,
+            author=PostService._to_post_author_info(comment.author, comment.author_user_id),
+            created_at=comment.created_at,
+            updated_at=comment.updated_at,
+        )
+
+    @staticmethod
+    def _to_post_response(post: Post, like_count: int, liked_by_me: bool, comment_count: int) -> PostResponse:
         linked_activities_map: dict[int, PostLinkedActivityInfo] = {}
         for tag in post.activity_tags:
             activity = tag.activity
@@ -266,10 +333,7 @@ class PostService:
 
         linked_activities = sorted(linked_activities_map.values(), key=lambda activity: activity.id)
 
-        if not post.author:
-            author = PostAuthorInfo(user_id=post.author_user_id, name="Unknown")
-        else:
-            author = PostAuthorInfo(user_id=post.author.id, name=post.author.name)
+        author = PostService._to_post_author_info(post.author, post.author_user_id)
 
         org = None
         if post.organization:
@@ -297,10 +361,30 @@ class PostService:
             author=author,
             linked_activities=linked_activities,
             like_count=like_count,
+            comment_count=comment_count,
             liked_by_me=liked_by_me,
             published_at=post.published_at,
             created_at=post.created_at,
             updated_at=post.updated_at,
+        )
+
+    @staticmethod
+    def _to_post_detail_response(
+        post: Post,
+        like_count: int,
+        liked_by_me: bool,
+        comment_count: int,
+        comments: list[PostComment],
+    ) -> PostDetailResponse:
+        base = PostService._to_post_response(
+            post=post,
+            like_count=like_count,
+            liked_by_me=liked_by_me,
+            comment_count=comment_count,
+        )
+        return PostDetailResponse(
+            **base.model_dump(),
+            comments=[PostService._to_post_comment_response(comment) for comment in comments],
         )
 
     @staticmethod
@@ -354,7 +438,7 @@ class PostService:
         await session.refresh(post)
 
         post = await PostService._get_post_with_relations(session, post.id if post.id else 0)
-        return PostService._to_post_response(post, like_count=0, liked_by_me=False)
+        return PostService._to_post_response(post, like_count=0, liked_by_me=False, comment_count=0)
 
     @staticmethod
     async def create_org_post(
@@ -386,7 +470,7 @@ class PostService:
         await session.refresh(post)
 
         post = await PostService._get_post_with_relations(session, post.id if post.id else 0)
-        return PostService._to_post_response(post, like_count=0, liked_by_me=False)
+        return PostService._to_post_response(post, like_count=0, liked_by_me=False, comment_count=0)
 
     @staticmethod
     async def list_recent_registered_activities(
@@ -443,8 +527,9 @@ class PostService:
         session: AsyncSession,
         post_id: int,
         current_user_id: str,
-    ) -> PostResponse:
+    ) -> PostDetailResponse:
         post = await PostService._get_post_with_relations(session, post_id)
+        comments = await PostService._list_post_comments(session, post_id)
 
         like_count_stmt = select(func.count(PostLike.id)).where(PostLike.post_id == post_id)
         like_count_result = await session.exec(like_count_stmt)
@@ -457,7 +542,13 @@ class PostService:
         liked_result = await session.exec(liked_stmt)
         liked_by_me = liked_result.first() is not None
 
-        return PostService._to_post_response(post, like_count=like_count, liked_by_me=liked_by_me)
+        return PostService._to_post_detail_response(
+            post=post,
+            like_count=like_count,
+            liked_by_me=liked_by_me,
+            comment_count=len(comments),
+            comments=comments,
+        )
 
     @staticmethod
     async def list_posts(
@@ -514,12 +605,14 @@ class PostService:
 
         post_ids = [p.id for p in posts if p.id is not None]
         like_count_map = await PostService._get_like_counts(session, post_ids)
+        comment_count_map = await PostService._get_comment_counts(session, post_ids)
         liked_post_ids = await PostService._get_liked_post_ids(session, post_ids, user.id)
 
         items = [
             PostService._to_post_response(
                 post,
                 like_count=like_count_map.get(post.id or 0, 0),
+                comment_count=comment_count_map.get(post.id or 0, 0),
                 liked_by_me=(post.id or 0) in liked_post_ids,
             )
             for post in posts
@@ -567,7 +660,11 @@ class PostService:
         like_count = int(like_count_result.first() or 0)
         liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
 
-        return PostService._to_post_response(updated, like_count, post_id in liked_ids)
+        comment_count_stmt = select(func.count(PostComment.id)).where(PostComment.post_id == post_id)
+        comment_count_result = await session.exec(comment_count_stmt)
+        comment_count = int(comment_count_result.first() or 0)
+
+        return PostService._to_post_response(updated, like_count, post_id in liked_ids, comment_count)
 
     @staticmethod
     async def publish_post(session: AsyncSession, post_id: int, user_id: str) -> PostResponse:
@@ -586,7 +683,15 @@ class PostService:
 
         published = await PostService._get_post_with_relations(session, post_id)
         liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
-        return PostService._to_post_response(published, like_count=0, liked_by_me=post_id in liked_ids)
+        comment_count_stmt = select(func.count(PostComment.id)).where(PostComment.post_id == post_id)
+        comment_count_result = await session.exec(comment_count_stmt)
+        comment_count = int(comment_count_result.first() or 0)
+        return PostService._to_post_response(
+            published,
+            like_count=0,
+            liked_by_me=post_id in liked_ids,
+            comment_count=comment_count,
+        )
 
     @staticmethod
     async def archive_post(session: AsyncSession, post_id: int, user_id: str) -> PostResponse:
@@ -606,7 +711,15 @@ class PostService:
         like_count_result = await session.exec(like_count_stmt)
         like_count = int(like_count_result.first() or 0)
         liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
-        return PostService._to_post_response(archived, like_count=like_count, liked_by_me=post_id in liked_ids)
+        comment_count_stmt = select(func.count(PostComment.id)).where(PostComment.post_id == post_id)
+        comment_count_result = await session.exec(comment_count_stmt)
+        comment_count = int(comment_count_result.first() or 0)
+        return PostService._to_post_response(
+            archived,
+            like_count=like_count,
+            liked_by_me=post_id in liked_ids,
+            comment_count=comment_count,
+        )
 
     @staticmethod
     async def add_activity_tag(session: AsyncSession, post_id: int, activity_id: int) -> None:
@@ -684,7 +797,15 @@ class PostService:
         like_count_result = await session.exec(like_count_stmt)
         like_count = int(like_count_result.first() or 0)
         liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
-        return PostService._to_post_response(updated, like_count=like_count, liked_by_me=post_id in liked_ids)
+        comment_count_stmt = select(func.count(PostComment.id)).where(PostComment.post_id == post_id)
+        comment_count_result = await session.exec(comment_count_stmt)
+        comment_count = int(comment_count_result.first() or 0)
+        return PostService._to_post_response(
+            updated,
+            like_count=like_count,
+            liked_by_me=post_id in liked_ids,
+            comment_count=comment_count,
+        )
 
     @staticmethod
     async def remove_media_asset_from_post(
@@ -724,7 +845,15 @@ class PostService:
         like_count_result = await session.exec(like_count_stmt)
         like_count = int(like_count_result.first() or 0)
         liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
-        return PostService._to_post_response(updated, like_count=like_count, liked_by_me=post_id in liked_ids)
+        comment_count_stmt = select(func.count(PostComment.id)).where(PostComment.post_id == post_id)
+        comment_count_result = await session.exec(comment_count_stmt)
+        comment_count = int(comment_count_result.first() or 0)
+        return PostService._to_post_response(
+            updated,
+            like_count=like_count,
+            liked_by_me=post_id in liked_ids,
+            comment_count=comment_count,
+        )
 
     @staticmethod
     async def reorder_post_media_assets(
@@ -758,7 +887,71 @@ class PostService:
         like_count_result = await session.exec(like_count_stmt)
         like_count = int(like_count_result.first() or 0)
         liked_ids = await PostService._get_liked_post_ids(session, [post_id], user_id)
-        return PostService._to_post_response(updated, like_count=like_count, liked_by_me=post_id in liked_ids)
+        comment_count_stmt = select(func.count(PostComment.id)).where(PostComment.post_id == post_id)
+        comment_count_result = await session.exec(comment_count_stmt)
+        comment_count = int(comment_count_result.first() or 0)
+        return PostService._to_post_response(
+            updated,
+            like_count=like_count,
+            liked_by_me=post_id in liked_ids,
+            comment_count=comment_count,
+        )
+
+    @staticmethod
+    async def list_post_comments(session: AsyncSession, post_id: int) -> list[PostCommentResponse]:
+        comments = await PostService._list_post_comments(session, post_id)
+        return [PostService._to_post_comment_response(comment) for comment in comments]
+
+    @staticmethod
+    async def create_post_comment(
+        session: AsyncSession,
+        post_id: int,
+        user: User,
+        request: PostCommentCreateRequest,
+    ) -> PostCommentResponse:
+        post = await session.get(Post, post_id)
+        if not post:
+            raise NotFoundError(f"Post with id {post_id} not found")
+        if post.status != PostStatus.PUBLISHED:
+            raise ValidationError("Comments can only be added to published posts")
+
+        comment = PostComment(
+            post_id=post_id,
+            author_user_id=user.id,
+            content=request.content,
+        )
+        session.add(comment)
+        await session.commit()
+
+        created = await PostService._get_post_comment_entity(
+            session=session,
+            post_id=post_id,
+            comment_id=comment.id if comment.id is not None else 0,
+        )
+        return PostService._to_post_comment_response(created)
+
+    @staticmethod
+    async def update_post_comment(
+        session: AsyncSession,
+        post_id: int,
+        comment_id: int,
+        request: PostCommentUpdateRequest,
+    ) -> PostCommentResponse:
+        comment = await PostService._get_post_comment_entity(session, post_id, comment_id)
+        comment.content = request.content
+        comment.updated_at = datetime.now(timezone.utc)
+
+        session.add(comment)
+        await session.commit()
+
+        updated = await PostService._get_post_comment_entity(session, post_id, comment_id)
+        return PostService._to_post_comment_response(updated)
+
+    @staticmethod
+    async def delete_post_comment(session: AsyncSession, post_id: int, comment_id: int) -> None:
+        comment = await PostService._get_post_comment_entity(session, post_id, comment_id)
+        await session.delete(comment)
+        await session.commit()
 
     @staticmethod
     async def like_post(session: AsyncSession, post_id: int, user_id: str) -> PostLikeActionResponse:

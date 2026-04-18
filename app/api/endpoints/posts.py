@@ -17,17 +17,21 @@ from app.models.enums import PostType
 from app.models.student import Student
 from app.models.user import User
 from app.schemas.post import (
-    AddPostMediaAssetsRequest,
     AddPostActivityTagRequest,
+    AddPostMediaAssetsRequest,
     OrganizationPostCreateRequest,
+    PostCommentCreateRequest,
+    PostCommentResponse,
+    PostCommentUpdateRequest,
     PostCreateRequest,
+    PostDetailResponse,
     PostLikeActionResponse,
     PostListFilters,
     PostListResponse,
-    ReorderPostMediaAssetsRequest,
-    RecentRegisteredActivityResponse,
     PostResponse,
     PostUpdateRequest,
+    RecentRegisteredActivityResponse,
+    ReorderPostMediaAssetsRequest,
 )
 from app.services.post_service import PostService
 
@@ -184,7 +188,7 @@ async def list_recent_registered_activities_for_tagging(
 
 @router.get(
     "/posts/{post_id}",
-    response_model=PostResponse,
+    response_model=PostDetailResponse,
     summary="Get post detail",
 )
 async def get_post(
@@ -192,12 +196,97 @@ async def get_post(
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
-) -> PostResponse:
+) -> PostDetailResponse:
     """Get post detail if user has read access."""
 
     post = await PostService.get_post_entity(session=session, post_id=post_id)
     await verifier.verify_post_read_permission(post)
     return await PostService.get_post_detail(session=session, post_id=post_id, current_user_id=current_user.id)
+
+
+@router.get(
+    "/posts/{post_id}/comments",
+    response_model=list[PostCommentResponse],
+    summary="List post comments",
+)
+async def list_post_comments(
+    post_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[PostCommentResponse]:
+    """List comments for a post if user has read access."""
+
+    post = await PostService.get_post_entity(session=session, post_id=post_id)
+    await verifier.verify_post_read_permission(post)
+    return await PostService.list_post_comments(session=session, post_id=post_id)
+
+
+@router.post(
+    "/posts/{post_id}/comments",
+    response_model=PostCommentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create post comment",
+)
+async def create_post_comment(
+    post_id: int,
+    request: PostCommentCreateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> PostCommentResponse:
+    """Create a top-level comment on a published post."""
+
+    post = await PostService.get_post_entity(session=session, post_id=post_id)
+    await verifier.verify_post_read_permission(post)
+    return await PostService.create_post_comment(
+        session=session,
+        post_id=post_id,
+        user=current_user,
+        request=request,
+    )
+
+
+@router.patch(
+    "/posts/{post_id}/comments/{comment_id}",
+    response_model=PostCommentResponse,
+    summary="Update post comment",
+)
+async def update_post_comment(
+    post_id: int,
+    comment_id: int,
+    request: PostCommentUpdateRequest,
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> PostCommentResponse:
+    """Update a comment owned by the current user or by admin override."""
+
+    comment = await PostService.get_post_comment_entity(session=session, post_id=post_id, comment_id=comment_id)
+    await verifier.verify_comment_edit_permission(comment)
+    return await PostService.update_post_comment(
+        session=session,
+        post_id=post_id,
+        comment_id=comment_id,
+        request=request,
+    )
+
+
+@router.delete(
+    "/posts/{post_id}/comments/{comment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete post comment",
+)
+async def delete_post_comment(
+    post_id: int,
+    comment_id: int,
+    verifier: Annotated[SocialPostPermissionVerifier, Depends(get_social_post_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    """Delete a comment owned by the current user or by admin override."""
+
+    comment = await PostService.get_post_comment_entity(session=session, post_id=post_id, comment_id=comment_id)
+    await verifier.verify_comment_edit_permission(comment)
+    await PostService.delete_post_comment(session=session, post_id=post_id, comment_id=comment_id)
 
 
 @router.patch(
