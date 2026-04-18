@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from app.models.post_media_asset import PostMediaAsset
     from app.models.organization import Organization
     from app.models.post_activity_tag import PostActivityTag
+    from app.models.post_comment import PostComment
     from app.models.post_like import PostLike
     from app.models.user import User
 
@@ -90,6 +91,10 @@ class Post(SQLModel, table=True):
     )
     organization: Optional["Organization"] = Relationship()
     activity_tags: list["PostActivityTag"] = Relationship(back_populates="post")
+    comments: list["PostComment"] = Relationship(
+        back_populates="post",
+        sa_relationship_kwargs={"cascade": "all, delete-orphan"},
+    )
     likes: list["PostLike"] = Relationship(back_populates="post")
     media_links: list["PostMediaAsset"] = Relationship(back_populates="post")
 
