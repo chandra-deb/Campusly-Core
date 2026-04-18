@@ -215,6 +215,7 @@ class VolunteerService:
         return VolunteerListResponse(
             session_id=session_id,
             session_number=activity_session.session_number,
+            session_title=activity_session.title,
             activity_title=activity_session.activity.title,
             volunteers=volunteer_details,
         )
@@ -344,6 +345,7 @@ class VolunteerService:
             secret_key=secret_key,
             session_id=session_id,
             session_number=volunteer.session.session_number,
+            session_title=volunteer.session.title,
             activity_title=volunteer.session.activity.title,
             active_windows=active_windows,
             server_time=server_time,
@@ -621,6 +623,7 @@ class VolunteerService:
             volunteer_id=volunteer.id,
             session_id=session_id,
             session_number=volunteer.session.session_number,
+            session_title=volunteer.session.title,
             activity_title=volunteer.session.activity.title,
             is_on_shift=volunteer.is_on_shift,
             shift_started_at=volunteer.shift_started_at,
@@ -737,6 +740,7 @@ class VolunteerService:
                 activity_title=activity.title,
                 org_name=org.name,
                 session_number=activity_session.session_number,
+                session_title=activity_session.title,
                 window=VolunteerWindowInfo(
                     id=best_live_window.id,
                     starts_at=best_live_window.opens_at,
@@ -761,6 +765,7 @@ class VolunteerService:
                 activity_title=activity.title,
                 org_name=org.name,
                 session_number=activity_session.session_number,
+                session_title=activity_session.title,
                 window=VolunteerWindowInfo(
                     id=best_upcoming_window.id,
                     starts_at=best_upcoming_window.opens_at,
@@ -913,6 +918,7 @@ class VolunteerService:
             return SessionVolunteerStatsResponse(
                 session_id=session_id,
                 session_number=activity_session.session_number,
+                session_title=activity_session.title,
                 activity_title=activity_session.activity.title,
                 total_volunteer_scans=0,
                 volunteers=[],
@@ -984,6 +990,7 @@ class VolunteerService:
         return SessionVolunteerStatsResponse(
             session_id=session_id,
             session_number=activity_session.session_number,
+            session_title=activity_session.title,
             activity_title=activity_session.activity.title,
             total_volunteer_scans=total_scans,
             volunteers=volunteer_stats,
@@ -1074,6 +1081,7 @@ class VolunteerService:
                 SessionVolunteerSummary(
                     session_id=activity_session.id,
                     session_number=activity_session.session_number,
+                    session_title=activity_session.title,
                     volunteer_count=vol_counts_map.get(activity_session.id, 0),
                     total_scans=scan_count,
                 )
