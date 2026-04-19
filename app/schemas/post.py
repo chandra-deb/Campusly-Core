@@ -265,9 +265,10 @@ class PostListResponse(BaseModel):
     """Paginated envelope for post feed endpoints."""
 
     items: list[PostResponse]
-    total: int
-    skip: int
+    total: Optional[int] = None
+    skip: int = 0
     limit: int
+    next_cursor: Optional[str] = None
     has_next: bool
 
 

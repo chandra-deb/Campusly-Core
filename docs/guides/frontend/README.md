@@ -23,6 +23,7 @@ Flutter and mobile-facing integration and migration guides.
 | [FLUTTER_WINDOW_STATS_GUIDE.md](./FLUTTER_WINDOW_STATS_GUIDE.md) | Window-level attendance stats integration |
 | [FLUTTER_STAMP_ELIGIBILITY_GUIDE.md](./FLUTTER_STAMP_ELIGIBILITY_GUIDE.md) | Stamp eligibility dashboard integration |
 | [FLUTTER_STUDENT_PROGRESS_STAMP_GUIDE.md](./FLUTTER_STUDENT_PROGRESS_STAMP_GUIDE.md) | Student progress and stamp status UI integration |
+| [FLUTTER_STUDENT_HOME_BOOTSTRAP_GUIDE.md](./FLUTTER_STUDENT_HOME_BOOTSTRAP_GUIDE.md) | Student home bootstrap endpoint and campus feed pagination migration |
 
 ## Start Here
 
@@ -31,3 +32,4 @@ Flutter and mobile-facing integration and migration guides.
 - [FLUTTER_DATETIME_MIGRATION_GUIDE.md](./FLUTTER_DATETIME_MIGRATION_GUIDE.md)
 - [FLUTTER_PROFILE_AVATAR_UPLOAD_GUIDE.md](./FLUTTER_PROFILE_AVATAR_UPLOAD_GUIDE.md)
 - [REACT_NATIVE_STAMP_IMAGE_UPLOAD_GUIDE.md](./REACT_NATIVE_STAMP_IMAGE_UPLOAD_GUIDE.md)
+- [FLUTTER_STUDENT_HOME_BOOTSTRAP_GUIDE.md](./FLUTTER_STUDENT_HOME_BOOTSTRAP_GUIDE.md)

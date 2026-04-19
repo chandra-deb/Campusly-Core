@@ -9,13 +9,14 @@ from fastapi import APIRouter, Depends, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.core import get_session
-from app.api.dependencies.auth import get_student_profile
+from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.models.student import Student
+from app.models.user import User
 from app.services.registration_service import RegistrationService
 from app.services.student_service import StudentService
 from app.services.volunteer_service import VolunteerService
 from app.schemas.registration import MyRegistrationsResponse
-from app.schemas.student import ParticipationHistoryResponse
+from app.schemas.student import ParticipationHistoryResponse, StudentHomeResponse
 from app.schemas.volunteer import VolunteerHomeWindowResponse
 
 
@@ -59,6 +60,30 @@ async def get_my_registrations(
 
 
 @router.get(
+    "/home",
+    response_model=StudentHomeResponse,
+    summary="Get bootstrap payload for the student home screen",
+)
+async def get_my_home(
+    student: Annotated[Student, Depends(get_student_profile)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get the first-render student home payload in one request.
+
+    **Permission**: Student only
+    """
+    assert student.id is not None, "Student must have an ID"
+
+    return await StudentService.get_home(
+        session=session,
+        student_id=student.id,
+        user=current_user,
+    )
+
+
+@router.get(
     "/volunteer-window",
     response_model=VolunteerHomeWindowResponse,
     summary="Get my volunteer window for quick access",
@@ -78,7 +103,6 @@ async def get_my_volunteer_window(
         session=session,
         student_id=student.id,
     )
-    print(response)
 
     return response
 

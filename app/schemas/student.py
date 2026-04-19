@@ -2,11 +2,13 @@
 Student schemas - Request/Response schemas for student-facing features.
 Handles participation history and student-specific views.
 """
-from datetime import datetime
+from datetime import date, datetime, time
 from typing import Optional
 from pydantic import BaseModel, Field
 
-from app.models.enums import ActivityStatus, RegistrationStatus
+from app.models.enums import ActivityStatus, ActivityType, RegistrationStatus
+from app.schemas.post import PostListResponse
+from app.schemas.volunteer import VolunteerHomeWindowResponse
 
 
 # =============================================================================
@@ -53,3 +55,50 @@ class ParticipationHistoryResponse(BaseModel):
     """
     total_activities: int
     activities: list[ParticipationSummary]
+
+
+class HomeBannerOrganization(BaseModel):
+    """Organization branding used by the student home banner."""
+
+    id: int
+    name: str
+    logo_url: Optional[str] = None
+
+
+class HomeBannerSession(BaseModel):
+    """Selected live or upcoming session summary for the home banner."""
+
+    id: int
+    session_date: date
+    start_time: time
+    end_time: time
+    location: Optional[str] = None
+
+
+class HomeBannerParticipantSummary(BaseModel):
+    """Compact participant stats for the home banner."""
+
+    participant_count: int
+
+
+class StudentHomeBannerResponse(BaseModel):
+    """Top red-banner payload for the student home screen."""
+
+    activity_id: int
+    registration_id: int
+    registration_status: RegistrationStatus
+    title: str
+    type: ActivityType
+    status: ActivityStatus
+    organization: HomeBannerOrganization
+    session: HomeBannerSession
+    participant_summary: HomeBannerParticipantSummary
+
+
+class StudentHomeResponse(BaseModel):
+    """Bootstrap payload for the student home first render."""
+
+    generated_at: datetime
+    banner: Optional[StudentHomeBannerResponse] = None
+    volunteer_window: VolunteerHomeWindowResponse
+    feed_preview: PostListResponse

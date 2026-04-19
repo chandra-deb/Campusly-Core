@@ -90,6 +90,7 @@ async def create_organization_post(
 async def list_posts(
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    cursor: Optional[str] = Query(None),
     post_type: Optional[PostType] = Query(None),
     created_after: Optional[datetime] = Query(None),
     current_user: Annotated[User, Depends(get_current_user)] = None,
@@ -103,6 +104,7 @@ async def list_posts(
         user=current_user,
         skip=skip,
         limit=limit,
+        cursor=cursor,
         filters=filters,
     )
 
@@ -116,6 +118,7 @@ async def list_organization_posts(
     org_id: int,
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    cursor: Optional[str] = Query(None),
     post_type: Optional[PostType] = Query(None),
     created_after: Optional[datetime] = Query(None),
     current_user: Annotated[User, Depends(get_current_user)] = None,
@@ -133,6 +136,7 @@ async def list_organization_posts(
         user=current_user,
         skip=skip,
         limit=limit,
+        cursor=cursor,
         filters=filters,
     )
 
@@ -146,6 +150,7 @@ async def list_activity_posts(
     activity_id: int,
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    cursor: Optional[str] = Query(None),
     post_type: Optional[PostType] = Query(None),
     created_after: Optional[datetime] = Query(None),
     current_user: Annotated[User, Depends(get_current_user)] = None,
@@ -163,6 +168,7 @@ async def list_activity_posts(
         user=current_user,
         skip=skip,
         limit=limit,
+        cursor=cursor,
         filters=filters,
     )
 

@@ -4,8 +4,9 @@ Handles participation history and student-specific data views.
 """
 import logging
 from collections import defaultdict
+from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -14,18 +15,204 @@ from app.models.activity_registration import ActivityRegistration
 from app.models.activity_session import ActivitySession
 from app.models.attendance_check import AttendanceCheck
 from app.models.attendance_window import AttendanceWindow
-from app.models.enums import RegistrationStatus
+from app.models.enums import ActivityStatus, RegistrationStatus, SessionStatus
+from app.models.user import User
+from app.schemas.post import PostListFilters
 from app.schemas.student import (
+    HomeBannerOrganization,
+    HomeBannerParticipantSummary,
+    HomeBannerSession,
     ParticipationHistoryResponse,
     ParticipationSummary,
+    StudentHomeBannerResponse,
+    StudentHomeResponse,
 )
 from app.services.attendance_service import AttendanceService
+from app.services.post_service import PostService
+from app.services.volunteer_service import VolunteerService
 
 logger = logging.getLogger(__name__)
 
 
 class StudentService:
     """Service for student-facing features."""
+
+    HOME_FEED_LIMIT = 10
+
+    @staticmethod
+    async def get_home(
+        session: AsyncSession,
+        student_id: int,
+        user: User,
+    ) -> StudentHomeResponse:
+        """Compose the first-render payload for the student home screen."""
+
+        banner = await StudentService.get_home_banner(
+            session=session,
+            student_id=student_id,
+        )
+        volunteer_window = await VolunteerService.get_volunteer_home_window(
+            session=session,
+            student_id=student_id,
+        )
+        feed_preview = await PostService.list_posts(
+            session=session,
+            user=user,
+            skip=0,
+            limit=StudentService.HOME_FEED_LIMIT,
+            cursor=None,
+            filters=PostListFilters(),
+        )
+
+        return StudentHomeResponse(
+            generated_at=datetime.now(timezone.utc),
+            banner=banner,
+            volunteer_window=volunteer_window,
+            feed_preview=feed_preview,
+        )
+
+    @staticmethod
+    async def get_home_banner(
+        session: AsyncSession,
+        student_id: int,
+    ) -> StudentHomeBannerResponse | None:
+        """Resolve the student's live or nearest upcoming registered activity banner."""
+
+        now = datetime.now(timezone.utc)
+        reg_stmt = (
+            select(ActivityRegistration)
+            .options(
+                selectinload(ActivityRegistration.activity).selectinload(Activity.organization),
+                selectinload(ActivityRegistration.activity).selectinload(Activity.sessions),
+            )
+            .where(
+                ActivityRegistration.student_id == student_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED,
+            )
+        )
+        reg_result = await session.execute(reg_stmt)
+        registrations = reg_result.scalars().all()
+
+        live_candidate: tuple[ActivityRegistration, ActivitySession] | None = None
+        upcoming_candidate: tuple[ActivityRegistration, ActivitySession] | None = None
+
+        valid_activity_statuses = {
+            ActivityStatus.PUBLISHED,
+            ActivityStatus.ACTIVE,
+            ActivityStatus.COMPLETED,
+        }
+
+        for registration in registrations:
+            activity = registration.activity
+            if activity is None or activity.id is None:
+                continue
+            if activity.status not in valid_activity_statuses:
+                continue
+
+            sessions = [
+                activity_session
+                for activity_session in activity.sessions
+                if activity_session.status != SessionStatus.CANCELLED
+            ]
+
+            live_sessions = [
+                activity_session
+                for activity_session in sessions
+                if StudentService._ensure_utc(activity_session.start_time) <= now
+                <= StudentService._ensure_utc(activity_session.end_time)
+            ]
+            if live_sessions:
+                live_session = min(
+                    live_sessions,
+                    key=lambda item: StudentService._ensure_utc(item.start_time),
+                )
+                if (
+                    live_candidate is None
+                    or StudentService._ensure_utc(live_session.start_time)
+                    < StudentService._ensure_utc(live_candidate[1].start_time)
+                ):
+                    live_candidate = (registration, live_session)
+                continue
+
+            upcoming_sessions = [
+                activity_session
+                for activity_session in sessions
+                if StudentService._ensure_utc(activity_session.start_time) > now
+            ]
+            if upcoming_sessions:
+                upcoming_session = min(
+                    upcoming_sessions,
+                    key=lambda item: StudentService._ensure_utc(item.start_time),
+                )
+                if (
+                    upcoming_candidate is None
+                    or StudentService._ensure_utc(upcoming_session.start_time)
+                    < StudentService._ensure_utc(upcoming_candidate[1].start_time)
+                ):
+                    upcoming_candidate = (registration, upcoming_session)
+
+        selected = live_candidate or upcoming_candidate
+        if selected is None:
+            return None
+
+        registration, selected_session = selected
+        activity = registration.activity
+        assert activity is not None
+        assert activity.id is not None
+        assert registration.id is not None
+        assert selected_session.id is not None
+
+        organization = activity.organization
+        participant_count = await StudentService._count_registered_participants(
+            session=session,
+            activity_id=activity.id,
+        )
+
+        return StudentHomeBannerResponse(
+            activity_id=activity.id,
+            registration_id=registration.id,
+            registration_status=registration.status,
+            title=activity.title,
+            type=activity.type,
+            status=activity.status,
+            organization=HomeBannerOrganization(
+                id=organization.id if organization and organization.id is not None else activity.org_id,
+                name=organization.name if organization else "Unknown",
+                logo_url=organization.logo_url if organization else None,
+            ),
+            session=HomeBannerSession(
+                id=selected_session.id,
+                session_date=selected_session.session_date,
+                start_time=selected_session.start_time.time(),
+                end_time=selected_session.end_time.time(),
+                location=selected_session.location,
+            ),
+            participant_summary=HomeBannerParticipantSummary(
+                participant_count=participant_count,
+            ),
+        )
+
+    @staticmethod
+    async def _count_registered_participants(
+        session: AsyncSession,
+        activity_id: int,
+    ) -> int:
+        """Count active registrations without fetching participant rows."""
+
+        count_stmt = select(func.count(ActivityRegistration.id)).where(
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+        )
+        count_result = await session.execute(count_stmt)
+        return int(count_result.scalar_one() or 0)
+
+    @staticmethod
+    def _ensure_utc(value: datetime) -> datetime:
+        """Normalize DB timestamps to timezone-aware UTC datetimes."""
+
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
 
     @staticmethod
     async def get_participation_history(
