@@ -1,11 +1,13 @@
 """Service layer for social posts MVP."""
 
+import base64
 from datetime import datetime, timedelta, timezone
+import json
 import re
 import uuid
 from typing import Optional
 
-from sqlalchemy import and_, func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -49,6 +51,7 @@ class PostService:
     SUMMARY_MAX_LENGTH = 220
     MOMENT_POST_LIMIT_PER_ACTIVITY_24H = 5
     MOMENT_COOLDOWN_SECONDS = 60
+    CURSOR_VERSION = 1
 
     @staticmethod
     def _generate_summary(content: str) -> str:
@@ -71,6 +74,33 @@ class PostService:
             clipped = clipped.rsplit(" ", 1)[0]
         clipped = clipped.rstrip(".,;:!? ")
         return f"{clipped}..."
+
+    @staticmethod
+    def _encode_cursor(published_at: datetime, post_id: int) -> str:
+        payload = {
+            "v": PostService.CURSOR_VERSION,
+            "published_at": published_at.isoformat(),
+            "id": post_id,
+        }
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    @staticmethod
+    def _decode_cursor(cursor: str) -> tuple[datetime, int]:
+        try:
+            raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+            payload = json.loads(raw.decode("utf-8"))
+            if payload.get("v") != PostService.CURSOR_VERSION:
+                raise ValueError
+            published_at = datetime.fromisoformat(payload["published_at"])
+            post_id = int(payload["id"])
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            raise ValidationError("Invalid post feed cursor")
+
+        if published_at.tzinfo is None:
+            published_at = published_at.replace(tzinfo=timezone.utc)
+
+        return published_at, post_id
 
     @staticmethod
     async def _get_post_with_relations(session: AsyncSession, post_id: int) -> Post:
@@ -556,6 +586,7 @@ class PostService:
         user: User,
         skip: int,
         limit: int,
+        cursor: Optional[str],
         filters: PostListFilters,
     ) -> PostListResponse:
         clauses = [Post.status == PostStatus.PUBLISHED]
@@ -579,11 +610,26 @@ class PostService:
                 )
             )
 
+        total = None
+
+        if cursor:
+            cursor_published_at, cursor_id = PostService._decode_cursor(cursor)
+            clauses.append(
+                or_(
+                    Post.published_at < cursor_published_at,
+                    and_(
+                        Post.published_at == cursor_published_at,
+                        Post.id < cursor_id,
+                    ),
+                )
+            )
+
         where_clause = and_(*clauses)
 
-        total_stmt = select(func.count(Post.id)).where(where_clause)
-        total_result = await session.exec(total_stmt)
-        total = int(total_result.first() or 0)
+        if not cursor:
+            total_stmt = select(func.count(Post.id)).where(where_clause)
+            total_result = await session.exec(total_stmt)
+            total = int(total_result.one() or 0)
 
         stmt = (
             select(Post)
@@ -597,11 +643,18 @@ class PostService:
             )
             .where(where_clause)
             .order_by(col(Post.published_at).desc(), col(Post.id).desc())
-            .offset(skip)
-            .limit(limit)
         )
+
+        if cursor:
+            stmt = stmt.limit(limit + 1)
+        else:
+            stmt = stmt.offset(skip).limit(limit + 1)
+
         result = await session.exec(stmt)
         posts = list(result.all())
+        has_next = len(posts) > limit
+        if has_next:
+            posts = posts[:limit]
 
         post_ids = [p.id for p in posts if p.id is not None]
         like_count_map = await PostService._get_like_counts(session, post_ids)
@@ -618,12 +671,19 @@ class PostService:
             for post in posts
         ]
 
+        next_cursor = None
+        if has_next and posts:
+            last_post = posts[-1]
+            if last_post.published_at is not None and last_post.id is not None:
+                next_cursor = PostService._encode_cursor(last_post.published_at, last_post.id)
+
         return PostListResponse(
             items=items,
             total=total,
             skip=skip,
             limit=limit,
-            has_next=(skip + len(items)) < total,
+            next_cursor=next_cursor,
+            has_next=has_next,
         )
 
     @staticmethod

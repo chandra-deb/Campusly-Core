@@ -53,6 +53,14 @@ from app.utils.volunteer_token import generate_secret_key, validate_token
 class VolunteerService:
     """Service for volunteer management operations."""
 
+    @staticmethod
+    def _ensure_utc(value: datetime) -> datetime:
+        """Normalize DB timestamps to timezone-aware UTC datetimes."""
+
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
     # ==================== President Operations ====================
 
     @staticmethod
@@ -704,11 +712,14 @@ class VolunteerService:
             if not windows:
                 continue
 
-            windows.sort(key=lambda w: w.opens_at)
+            windows.sort(key=lambda w: VolunteerService._ensure_utc(w.opens_at))
 
             # Check for live window
             for window in windows:
-                if window.opens_at <= now <= window.closes_at:
+                if (
+                    VolunteerService._ensure_utc(window.opens_at) <= now
+                    <= VolunteerService._ensure_utc(window.closes_at)
+                ):
                     # Found a live window - take the first one found
                     if not best_live_window:
                         best_live_window = window
@@ -717,9 +728,13 @@ class VolunteerService:
 
             # Check for upcoming window (find the soonest one across all assignments)
             for window in windows:
-                if now < window.opens_at:
+                if now < VolunteerService._ensure_utc(window.opens_at):
                     # Found an upcoming window - keep if it's sooner than current best
-                    if not best_upcoming_window or window.opens_at < best_upcoming_window.opens_at:
+                    if (
+                        not best_upcoming_window
+                        or VolunteerService._ensure_utc(window.opens_at)
+                        < VolunteerService._ensure_utc(best_upcoming_window.opens_at)
+                    ):
                         best_upcoming_window = window
                         best_upcoming_context = (volunteer, activity_session, activity, activity.organization)
                     break

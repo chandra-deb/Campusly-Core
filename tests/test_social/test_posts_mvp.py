@@ -55,8 +55,58 @@ async def test_student_blog_lifecycle_and_feed(
     assert feed["total"] >= 1
     assert feed["skip"] == 0
     assert feed["limit"] == 20
+    assert "next_cursor" in feed
     assert isinstance(feed["has_next"], bool)
     assert any(item["id"] == post_id for item in feed["items"])
+
+
+async def test_campus_feed_uses_cursor_pagination(
+    client,
+    db_session,
+    student_user,
+    student_token,
+):
+    older_post = Post(
+        author_user_id=student_user.id,
+        updated_by_user_id=student_user.id,
+        post_type=PostType.BLOG,
+        title="Older Cursor Post",
+        summary="Older Cursor Post",
+        content="Older post for cursor pagination.",
+        status=PostStatus.PUBLISHED,
+        published_at=datetime(2026, 4, 19, 9, 0, tzinfo=timezone.utc),
+    )
+    newer_post = Post(
+        author_user_id=student_user.id,
+        updated_by_user_id=student_user.id,
+        post_type=PostType.BLOG,
+        title="Newer Cursor Post",
+        summary="Newer Cursor Post",
+        content="Newer post for cursor pagination.",
+        status=PostStatus.PUBLISHED,
+        published_at=datetime(2026, 4, 19, 10, 0, tzinfo=timezone.utc),
+    )
+    db_session.add(older_post)
+    db_session.add(newer_post)
+    await db_session.commit()
+
+    first_page = await client.get(
+        "/api/posts?limit=1",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert first_page.status_code == 200, first_page.json()
+    first_payload = first_page.json()
+    assert first_payload["has_next"] is True
+    assert first_payload["next_cursor"] is not None
+    assert [item["id"] for item in first_payload["items"]] == [newer_post.id]
+
+    second_page = await client.get(
+        f"/api/posts?limit=1&cursor={first_payload['next_cursor']}",
+        headers={"Authorization": f"Bearer {student_token}"},
+    )
+    assert second_page.status_code == 200, second_page.json()
+    second_payload = second_page.json()
+    assert [item["id"] for item in second_payload["items"]] == [older_post.id]
 
 
 async def test_org_post_requires_president_or_admin(
