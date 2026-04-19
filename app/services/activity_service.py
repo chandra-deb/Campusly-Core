@@ -41,6 +41,10 @@ from app.schemas.activity import (
     StudentRegistrationStatusResponse,
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
+    ActivityResponse,
+    StudentDiscoverActivitiesResponse,
+    StudentDiscoverActivityItem,
+    StudentDiscoverOrganizationInfo,
 )
 from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError, ConflictError
@@ -53,6 +57,156 @@ from app.services.chat_service import ChatService
 
 class ActivityService:
     """Service for managing activities."""
+
+    @staticmethod
+    async def list_student_discover_activities(
+        session: AsyncSession,
+        student_id: int,
+        skip: int = 0,
+        limit: int = 20,
+        org_id: Optional[int] = None,
+    ) -> StudentDiscoverActivitiesResponse:
+        """
+        Return the student discover feed with embedded organization info and
+        the current student's registration status for each activity.
+        """
+        base_stmt = (
+            select(Activity, Organization)
+            .join(Organization, Activity.org_id == Organization.id)
+            .where(
+                Activity.status == ActivityStatus.PUBLISHED,
+                Organization.is_active == True,
+            )
+        )
+
+        if org_id is not None:
+            base_stmt = base_stmt.where(Activity.org_id == org_id)
+
+        total_stmt = (
+            select(func.count())
+            .select_from(Activity)
+            .join(Organization, Activity.org_id == Organization.id)
+            .where(
+                Activity.status == ActivityStatus.PUBLISHED,
+                Organization.is_active == True,
+            )
+        )
+        if org_id is not None:
+            total_stmt = total_stmt.where(Activity.org_id == org_id)
+
+        activity_stmt = (
+            base_stmt
+            .order_by(col(Activity.start_date).desc())
+            .offset(skip)
+            .limit(limit)
+        )
+
+        total_result = await session.exec(total_stmt)
+        total = total_result.one() or 0
+
+        activity_result = await session.exec(activity_stmt)
+        activity_rows = list(activity_result.all())
+
+        if not activity_rows:
+            return StudentDiscoverActivitiesResponse(
+                items=[],
+                skip=skip,
+                limit=limit,
+                total=total,
+            )
+
+        activities = [row[0] for row in activity_rows]
+        organizations_by_id = {
+            row[1].id: row[1]
+            for row in activity_rows
+            if row[1].id is not None
+        }
+        activity_ids = [activity.id for activity in activities if activity.id is not None]
+
+        registrations_stmt = select(ActivityRegistration).where(
+            ActivityRegistration.student_id == student_id,
+            ActivityRegistration.activity_id.in_(activity_ids),
+        )
+        waitlist_stmt = select(RegistrationWaitlist).where(
+            RegistrationWaitlist.student_id == student_id,
+            RegistrationWaitlist.activity_id.in_(activity_ids),
+        )
+        participant_counts_stmt = (
+            select(
+                ActivityRegistration.activity_id,
+                func.count(literal_column("*")),
+            )
+            .where(
+                ActivityRegistration.activity_id.in_(activity_ids),
+                ActivityRegistration.status == RegistrationStatus.REGISTERED,
+            )
+            .group_by(ActivityRegistration.activity_id)
+        )
+
+        registrations_result = await session.exec(registrations_stmt)
+        waitlist_result = await session.exec(waitlist_stmt)
+        participant_counts_result = await session.exec(participant_counts_stmt)
+
+        registrations_by_activity = {
+            registration.activity_id: registration
+            for registration in registrations_result.all()
+        }
+        waitlist_by_activity = {
+            entry.activity_id: entry
+            for entry in waitlist_result.all()
+        }
+        participant_counts = {
+            activity_id: count
+            for activity_id, count in participant_counts_result.all()
+        }
+
+        waiting_activity_ids = [
+            entry.activity_id
+            for entry in waitlist_by_activity.values()
+            if entry.activity_id is not None and entry.status == WaitlistStatus.WAITING
+        ]
+        waitlist_positions = await ActivityService._get_waitlist_positions_for_student_activities(
+            session=session,
+            student_id=student_id,
+            activity_ids=waiting_activity_ids,
+        )
+
+        items: list[StudentDiscoverActivityItem] = []
+        for activity in activities:
+            assert activity.id is not None, "Persisted activity must have an ID"
+            organization = organizations_by_id.get(activity.org_id)
+            if organization is None or organization.id is None:
+                continue
+
+            status_response = await ActivityService._build_discover_registration_status(
+                session=session,
+                activity=activity,
+                student_id=student_id,
+                participant_count=participant_counts.get(activity.id, 0),
+                registration=registrations_by_activity.get(activity.id),
+                waitlist_entry=waitlist_by_activity.get(activity.id),
+                waitlist_position=waitlist_positions.get(activity.id),
+            )
+
+            items.append(
+                StudentDiscoverActivityItem(
+                    **ActivityResponse.model_validate(activity).model_dump(),
+                    current_participants=participant_counts.get(activity.id, 0),
+                    organization=StudentDiscoverOrganizationInfo(
+                        id=organization.id,
+                        name=organization.name,
+                        logo_url=organization.logo_url,
+                    ),
+                    my_registration_status=status_response,
+                )
+            )
+
+        return StudentDiscoverActivitiesResponse(
+            items=items,
+            skip=skip,
+            limit=limit,
+            total=total,
+        )
 
     @staticmethod
     def _build_effective_stamp_rule_request(
@@ -1454,7 +1608,7 @@ class ActivityService:
         # =====================================================================
         # Step 6 & 7: Build response with calculated actions and deadlines
         # =====================================================================
-        return ActivityService._build_status_response(
+        status_response = ActivityService._build_status_response(
             user_state=user_state,
             activity_state=activity_state,
             activity=activity,
@@ -1462,6 +1616,12 @@ class ActivityService:
             waitlist_position=waitlist_position,
             is_student_priority=is_student_priority
         )
+        if existing_registration is not None:
+            status_response.registration_id = existing_registration.id
+            status_response.track_id = existing_registration.track_id
+        elif waitlist_entry is not None:
+            status_response.track_id = waitlist_entry.track_id
+        return status_response
     
     # =========================================================================
     # Private Helper Methods
@@ -1544,6 +1704,8 @@ class ActivityService:
             user_state=user_state,
             activity_state=activity_state,
             waitlist_position=waitlist_position,
+            registration_id=None,
+            track_id=None,
             actions=actions,
             deadlines=deadlines,
             is_pending=False,
@@ -1551,6 +1713,150 @@ class ActivityService:
             is_student_priority=is_student_priority,
             final_position_at=final_position_at
         )
+
+    @staticmethod
+    async def _build_discover_registration_status(
+        session: AsyncSession,
+        activity: Activity,
+        student_id: int,
+        participant_count: int,
+        registration: Optional[ActivityRegistration],
+        waitlist_entry: Optional[RegistrationWaitlist],
+        waitlist_position: Optional[int],
+    ) -> Optional[StudentRegistrationStatusResponse]:
+        """Build discover-list status payload from batched records."""
+        if registration is None and waitlist_entry is None:
+            return None
+
+        user_state: UserRegistrationState
+        registration_id: Optional[int] = None
+        track_id: Optional[int] = None
+        resolved_waitlist_position: Optional[int] = None
+
+        if registration is not None:
+            registration_id = registration.id
+            track_id = registration.track_id
+            if registration.status == RegistrationStatus.WITHDRAWN:
+                user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+            elif registration.status == RegistrationStatus.PENDING_APPROVAL:
+                user_state = UserRegistrationState.PENDING_APPROVAL
+            elif registration.status == RegistrationStatus.REGISTERED:
+                user_state = UserRegistrationState.REGISTERED
+            elif registration.status == RegistrationStatus.REJECTED:
+                user_state = UserRegistrationState.REJECTED
+            else:
+                user_state = UserRegistrationState.NOT_REGISTERED
+        else:
+            assert waitlist_entry is not None
+            track_id = waitlist_entry.track_id
+            if waitlist_entry.status == WaitlistStatus.WAITING:
+                user_state = UserRegistrationState.WAITLISTED
+                resolved_waitlist_position = waitlist_position
+            elif waitlist_entry.status == WaitlistStatus.CANCELLED:
+                user_state = UserRegistrationState.PREVIOUSLY_LEFT_WAITLIST
+            else:
+                user_state = UserRegistrationState.NOT_REGISTERED
+
+        now = datetime.now(timezone.utc)
+        activity_state = await ActivityService._determine_activity_state_for_discover(
+            session=session,
+            activity=activity,
+            participant_count=participant_count,
+            now=now,
+        )
+
+        is_student_priority = False
+        if activity.priority_departments:
+            from app.services.registration_service import is_student_priority as check_priority
+            from app.models.student import Student
+
+            student = await session.get(Student, student_id)
+            if student and student.department:
+                is_student_priority = check_priority(
+                    student.department,
+                    activity.priority_departments,
+                )
+
+        status_response = ActivityService._build_status_response(
+            user_state=user_state,
+            activity_state=activity_state,
+            activity=activity,
+            now=now,
+            waitlist_position=resolved_waitlist_position,
+            is_student_priority=is_student_priority,
+        )
+        status_response.registration_id = registration_id
+        status_response.track_id = track_id
+        return status_response
+
+    @staticmethod
+    async def _determine_activity_state_for_discover(
+        session: AsyncSession,
+        activity: Activity,
+        participant_count: int,
+        now: datetime,
+    ) -> ActivityRegistrationState:
+        """Determine activity registration state using batched participant counts."""
+        activity_ended = (
+            activity.end_date is not None and
+            ensure_timezone_aware(activity.end_date) < now
+        )
+        registration_not_started = (
+            activity.registration_open and
+            now < ensure_timezone_aware(activity.registration_open)
+        )
+        registration_closed = (
+            activity.registration_close and
+            ensure_timezone_aware(activity.registration_close) < now
+        )
+
+        if activity_ended:
+            return ActivityRegistrationState.ACTIVITY_ENDED
+        if registration_not_started:
+            return ActivityRegistrationState.REGISTRATION_NOT_STARTED
+        if registration_closed:
+            return ActivityRegistrationState.REGISTRATION_CLOSED
+
+        is_full = (
+            activity.max_participants is not None and
+            participant_count >= activity.max_participants
+        )
+        if not is_full:
+            return ActivityRegistrationState.REGISTRATION_OPEN
+
+        has_waitlist_space = await ActivityService._has_waitlist_space(
+            session=session,
+            activity=activity,
+        )
+        if has_waitlist_space:
+            return ActivityRegistrationState.CAPACITY_FULL
+        return ActivityRegistrationState.WAITLIST_FULL
+
+    @staticmethod
+    async def _get_waitlist_positions_for_student_activities(
+        session: AsyncSession,
+        student_id: int,
+        activity_ids: list[int],
+    ) -> dict[int, int]:
+        """Return waitlist positions for WAITING entries keyed by activity_id."""
+        if not activity_ids:
+            return {}
+
+        positions: dict[int, int] = {}
+        for activity_id in activity_ids:
+            stmt = select(func.count(literal_column("*"))).select_from(RegistrationWaitlist).where(
+                RegistrationWaitlist.activity_id == activity_id,
+                RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                RegistrationWaitlist.joined_at <= select(RegistrationWaitlist.joined_at)
+                .where(
+                    RegistrationWaitlist.activity_id == activity_id,
+                    RegistrationWaitlist.student_id == student_id,
+                )
+                .scalar_subquery(),
+            )
+            result = await session.exec(stmt)
+            positions[activity_id] = result.one() or 0
+        return positions
     
     @staticmethod
     def _calculate_withdrawal_deadline(activity: Activity) -> Optional[datetime]:

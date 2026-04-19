@@ -40,7 +40,8 @@ from app.schemas.activity import (
     StampRuleResponse,
     ActivityDetailResponse,
     StudentRegistrationStatusResponse,
-    ActivityDetailWithStatusResponse
+    ActivityDetailWithStatusResponse,
+    StudentDiscoverActivitiesResponse,
 )
 from app.schemas.registration import (
     EvaluatePendingRegistrationsRequest,
@@ -114,6 +115,44 @@ async def list_activities(
         require_active_organization=current_user.user_type == UserType.STUDENT,
     )
     return activities
+
+
+@router.get(
+    "/discover/student",
+    response_model=StudentDiscoverActivitiesResponse,
+    summary="Student Discover: list published activities with org info and my status",
+    tags=[ACTIVITY_TAG],
+)
+async def list_student_discover_activities(
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    skip: int = Query(0, ge=0, description="Number of records to skip"),
+    limit: int = Query(20, ge=1, le=100, description="Max number of records to return"),
+    status: ActivityStatus = Query(
+        ActivityStatus.PUBLISHED,
+        description="Student Discover supports published activities only.",
+    ),
+    org_id: Optional[int] = Query(None, description="Filter by organization ID"),
+):
+    """
+    Student Discover collection endpoint for the student activities feed.
+
+    Returns published, student-visible activities together with compact
+    organization branding and the authenticated student's current
+    registration or waitlist state for each activity.
+    """
+    if status != ActivityStatus.PUBLISHED:
+        raise ValidationError("Student Discover only supports status=PUBLISHED")
+
+    assert student.id is not None, "Student must have an ID"
+
+    return await ActivityService.list_student_discover_activities(
+        session=session,
+        student_id=student.id,
+        skip=skip,
+        limit=limit,
+        org_id=org_id,
+    )
 
 
 @router.get(
