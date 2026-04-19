@@ -461,6 +461,14 @@ class StudentRegistrationStatusResponse(BaseModel):
     waitlist_position: Optional[int] = Field(
         None, description="Position in waitlist (1 = next to be promoted). Only set when user_state is WAITLISTED."
     )
+    registration_id: Optional[int] = Field(
+        None,
+        description="Registration row ID when the student has a registration relationship for this activity.",
+    )
+    track_id: Optional[int] = Field(
+        None,
+        description="Track ID tied to the student's registration or waitlist entry for this activity.",
+    )
     actions: RegistrationStatusActions = Field(
         ..., description="What actions the user can take right now"
     )
@@ -558,3 +566,35 @@ class ActivityDetailWithStatusResponse(ActivityDetailResponse):
             "True when the activity has active custom tracks beyond the default General track."
         ),
     )
+
+
+class StudentDiscoverOrganizationInfo(BaseModel):
+    """Compact organization info for student discover/list screens."""
+
+    id: int
+    name: str
+    logo_url: Optional[str] = None
+
+
+class StudentDiscoverActivityItem(ActivityResponse):
+    """Student Discover activity row with embedded organization and viewer status."""
+
+    current_participants: int = Field(
+        ..., description="Number of currently registered participants for the activity."
+    )
+    organization: StudentDiscoverOrganizationInfo = Field(
+        ..., description="Compact organization display info for the owning organization."
+    )
+    my_registration_status: Optional[StudentRegistrationStatusResponse] = Field(
+        None,
+        description="Authenticated student's current registration or waitlist status for this activity.",
+    )
+
+
+class StudentDiscoverActivitiesResponse(BaseModel):
+    """Paginated student discover collection response."""
+
+    items: list[StudentDiscoverActivityItem] = Field(default_factory=list)
+    skip: int
+    limit: int
+    total: int
