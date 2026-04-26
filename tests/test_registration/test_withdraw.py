@@ -23,7 +23,8 @@ import pytest
 from datetime import datetime, timezone, timedelta
 
 from app.core.security import create_access_token
-from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus
+from app.utils.datetime_utils import ensure_timezone_aware
+from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus, Department
 from tests.factories import (
     create_student,
     create_activity,
@@ -180,6 +181,10 @@ async def test_withdraw_promotes_earliest_waitlisted_student(
     result_reg = await db_session.exec(stmt)
     reg_a = result_reg.first()
     assert reg_a is not None, "StudentA should have a new REGISTERED record after promotion"
+    assert ensure_timezone_aware(reg_a.registered_at) == ensure_timezone_aware(waitlist_a.joined_at), (
+        "Promoted registrations must preserve the original waitlist joined_at "
+        "timestamp so later priority finalization keeps FIFO order."
+    )
     
     # Check StudentB is still WAITING
     stmt = select(RegistrationWaitlist).where(
@@ -191,6 +196,107 @@ async def test_withdraw_promotes_earliest_waitlisted_student(
     assert waitlist_b is not None
     assert waitlist_b.status == WaitlistStatus.WAITING, (
         f"StudentB should still be WAITING but is {waitlist_b.status}"
+    )
+
+
+async def test_priority_activity_withdraw_promotes_priority_department_before_earlier_non_priority(
+    db_session,
+    fake_redis,
+):
+    """
+    GIVEN: A priority activity where CST/EIE/AI should outrank OTHERS
+      AND: An OTHERS student has an earlier waitlist timestamp
+      AND: A CST student has a later waitlist timestamp
+     WHEN: A registered student withdraws and one seat opens
+     THEN: The CST student is promoted first
+
+    This protects the post-finalization case where non-priority students were
+    demoted to waitlist with early timestamps, then later withdrawals could
+    otherwise promote them ahead of priority-department students.
+    """
+    from app.services.registration_service import RegistrationService
+    from sqlmodel import select
+    from app.models.registration_waitlist import RegistrationWaitlist
+    from app.models.activity_registration import ActivityRegistration
+
+    now = datetime.now(timezone.utc)
+    activity = await create_activity(
+        db_session,
+        max_participants=1,
+        priority_departments=[Department.CST.value, Department.EIE.value, Department.AI.value],
+    )
+
+    registered_student = await create_student(
+        db_session,
+        name="Registered Priority Student",
+        department=Department.CST,
+    )
+    await create_registration(db_session, student=registered_student, activity=activity)
+
+    non_priority_waiter = await create_student(
+        db_session,
+        name="Maria-like Non Priority",
+        department=Department.OTHERS,
+    )
+    priority_waiter = await create_student(
+        db_session,
+        name="Priority Waiter",
+        department=Department.CST,
+    )
+
+    non_priority_entry = await create_waitlist_entry(
+        db_session,
+        student=non_priority_waiter,
+        activity=activity,
+        joined_at=now - timedelta(minutes=10),
+    )
+    priority_entry = await create_waitlist_entry(
+        db_session,
+        student=priority_waiter,
+        activity=activity,
+        joined_at=now - timedelta(minutes=5),
+    )
+
+    await warm_activity_cache(fake_redis, activity, current_count=3)
+
+    result = await RegistrationService.withdraw_registration(
+        session=db_session,
+        redis_client=fake_redis,
+        activity_id=activity.id,
+        student_id=registered_student.id,
+    )
+
+    assert result.success is True
+
+    stmt = select(ActivityRegistration).where(
+        ActivityRegistration.student_id == priority_waiter.id,
+        ActivityRegistration.activity_id == activity.id,
+        ActivityRegistration.status == RegistrationStatus.REGISTERED,
+    )
+    priority_reg = (await db_session.exec(stmt)).first()
+    assert priority_reg is not None, "Priority-department waiter should be promoted first"
+    assert ensure_timezone_aware(priority_reg.registered_at) == ensure_timezone_aware(
+        priority_entry.joined_at
+    )
+    assert priority_reg.is_priority is True
+
+    stmt = select(RegistrationWaitlist).where(
+        RegistrationWaitlist.student_id == priority_waiter.id,
+        RegistrationWaitlist.activity_id == activity.id,
+    )
+    priority_waitlist = (await db_session.exec(stmt)).first()
+    assert priority_waitlist is not None
+    assert priority_waitlist.status == WaitlistStatus.PROMOTED
+
+    stmt = select(RegistrationWaitlist).where(
+        RegistrationWaitlist.student_id == non_priority_waiter.id,
+        RegistrationWaitlist.activity_id == activity.id,
+    )
+    non_priority_waitlist = (await db_session.exec(stmt)).first()
+    assert non_priority_waitlist is not None
+    assert non_priority_waitlist.status == WaitlistStatus.WAITING
+    assert ensure_timezone_aware(non_priority_waitlist.joined_at) == ensure_timezone_aware(
+        non_priority_entry.joined_at
     )
 
 
