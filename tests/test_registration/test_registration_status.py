@@ -26,6 +26,7 @@ This endpoint has TWO paths:
 Tests here validate the DB Authority Path (most tests) and the Redis Fast Path
 (when student has no registration).
 """
+import json
 import pytest
 from datetime import datetime, timezone, timedelta
 
@@ -276,6 +277,57 @@ async def test_status_registration_closed(
     assert status["user_state"] == UserRegistrationState.NOT_REGISTERED.value
     assert status["activity_state"] == ActivityRegistrationState.REGISTRATION_CLOSED.value
     assert status["actions"]["can_register"] is False
+
+
+async def test_status_priority_activity_closed_uses_db_authority(
+    client,
+    db_session,
+    fake_redis,
+    student_with_token,
+):
+    """
+    GIVEN: A priority activity whose registration_close is in the past
+      AND: the student is REGISTERED in the DB
+      AND: Redis still has a stale WAITLIST receipt for that student
+     WHEN: GET /api/activities/{id}/for-student
+     THEN: the endpoint returns the DB-derived REGISTERED status
+      AND: is_pending is False
+    """
+    student, token = student_with_token
+    now = datetime.now(timezone.utc)
+
+    activity = await create_activity(
+        db_session,
+        registration_open=now - timedelta(days=14),
+        registration_close=now - timedelta(hours=1),
+        priority_departments=["AI", "CST"],
+    )
+    await warm_activity_cache(fake_redis, activity)
+    await create_registration(db_session, student=student, activity=activity)
+
+    await fake_redis.hset(
+        f"activity:{activity.id}:participants",
+        mapping={
+            str(student.id): json.dumps({
+                "status": "WAITLIST",
+                "ticket_number": 1,
+                "ts": int(now.timestamp()),
+            })
+        },
+    )
+
+    response = await client.get(
+        f"/api/activities/{activity.id}/for-student",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    status = data["registration_status"]
+
+    assert status["user_state"] == UserRegistrationState.REGISTERED.value
+    assert status["activity_state"] == ActivityRegistrationState.REGISTRATION_CLOSED.value
+    assert status["is_pending"] is False
 
 
 # =============================================================================
