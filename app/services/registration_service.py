@@ -1021,25 +1021,53 @@ class RegistrationService:
             return None
         
         
-        # Get first waiting entry (FIFO by joined_at)
-        stmt = (
-            select(RegistrationWaitlist)
+        # Get next waiting entry.
+        #
+        # Normal activities are FIFO. Priority activities must keep department
+        # priority when backfilling seats after finalization; otherwise a
+        # demoted non-priority student with an early timestamp can leapfrog
+        # priority-department students still waiting.
+        priority_departments = activity.priority_departments or []
+        waitlist_stmt = (
+            select(RegistrationWaitlist, Student.department)
+            .join(Student, RegistrationWaitlist.student_id == Student.id)
             .where(
                 RegistrationWaitlist.activity_id == activity_id,
                 RegistrationWaitlist.status == WaitlistStatus.WAITING
             )
             .order_by(col(RegistrationWaitlist.joined_at).asc())
-            .limit(1)
         )
-        result = await session.exec(stmt)
-        next_in_queue = result.first()
-        
-        if not next_in_queue:
+        result = await session.exec(waitlist_stmt)
+        waiting_rows = result.all()
+
+        if not waiting_rows:
             return None  # Waitlist is empty
+
+        if priority_departments:
+            next_in_queue, next_department = min(
+                waiting_rows,
+                key=lambda row: (
+                    not is_student_priority(row[1], priority_departments),
+                    ensure_timezone_aware(row[0].joined_at)
+                    or datetime.max.replace(tzinfo=timezone.utc),
+                ),
+            )
+        else:
+            next_in_queue, next_department = waiting_rows[0]
+        
+        effective_registered_at = (
+            ensure_timezone_aware(next_in_queue.joined_at)
+            or datetime.now(timezone.utc)
+        )
+        promoted_at = datetime.now(timezone.utc)
+        is_priority_registration = bool(
+            priority_departments
+            and is_student_priority(next_department, priority_departments)
+        )
         
         # Update waitlist entry
         next_in_queue.status = WaitlistStatus.PROMOTED
-        next_in_queue.promoted_at = datetime.now(timezone.utc)
+        next_in_queue.promoted_at = promoted_at
         session.add(next_in_queue)
         
         # Create registration for promoted student
@@ -1047,7 +1075,8 @@ class RegistrationService:
             activity_id=activity_id,
             student_id=next_in_queue.student_id,
             status=RegistrationStatus.REGISTERED,
-            registered_at=datetime.now(timezone.utc)
+            registered_at=effective_registered_at,
+            is_priority=is_priority_registration
         )
         session.add(registration)
         
@@ -1066,8 +1095,8 @@ class RegistrationService:
         receipt_data = {
             "status": "REGISTERED",
             "ticket_number": 0,  # Promoted users don't have a ticket from burst
-            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
-            "registered_at_micro": 0,
+            "registered_at_sec": int(effective_registered_at.timestamp()),
+            "registered_at_micro": effective_registered_at.microsecond,
             "activity_id": activity_id,
             "student_id": next_in_queue.student_id
         }
