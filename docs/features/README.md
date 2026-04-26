@@ -11,6 +11,7 @@ Detailed documentation of CAMS features, including user flows, business logic, a
 | [Organizations](./organizations.md) | Organization management, president assignment | ✅ Complete |
 | [Activities](./activities.md) | Activity lifecycle, publishing, sessions | ✅ Complete |
 | [Registration](./registration.md) | Student registration, waitlist system | ✅ Complete |
+| [Priority Registration Bugfix Notes](./PRIORITY_REGISTRATION_BUGFIXES.md) | Root cause and fix notes for priority finalization and promotion ordering bugs | ✅ Complete |
 | [Attendance](./attendance.md) | QR attendance, session tracking | ✅ Complete |
 | [Background Jobs](./background-jobs.md) | Scheduled tasks, waitlist expiration | ✅ Complete |
 | [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, certificate issuance | 📝 Planned |

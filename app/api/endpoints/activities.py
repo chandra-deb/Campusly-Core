@@ -437,35 +437,45 @@ async def get_activity_for_student(
         activity=activity
     )
     
-    # Check for Redis Receipt (Override DB if Redis is more recent)
-    receipt_json = await redis_client.hget(f"activity:{activity_id}:participants", str(student_id))
+    # Decide whether to honor Redis receipts.
+    # For priority activities after registration close, the DB is the authority.
+    is_priority_activity = len(activity.priority_departments) > 0
+    registration_closed = (
+        activity.registration_close is not None and
+        ensure_timezone_aware(activity.registration_close) < now
+    )
+    skip_redis_override = is_priority_activity and registration_closed
     
-    if receipt_json:
-        receipt = json.loads(receipt_json)
-        status = receipt["status"]
+    if not skip_redis_override:
+        # Check for Redis Receipt (Override DB if Redis is more recent)
+        receipt_json = await redis_client.hget(f"activity:{activity_id}:participants", str(student_id))
         
-        # 1. Map Redis Status to User State
-        redis_user_state = UserRegistrationState.NOT_REGISTERED
-        if status == "REGISTERED":
-            redis_user_state = UserRegistrationState.REGISTERED
-        elif status == "WAITLIST":
-            redis_user_state = UserRegistrationState.WAITLISTED
-        elif status == "WITHDRAWN" or status == "CANCELLED":
-            redis_user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
-        elif status == "LEFT_WAITLIST":
-            redis_user_state = UserRegistrationState.PREVIOUSLY_LEFT_WAITLIST
+        if receipt_json:
+            receipt = json.loads(receipt_json)
+            status = receipt["status"]
             
-        # 2. Determine if truly PENDING (Redis truth != DB truth)
-        is_truly_pending = redis_user_state != registration_status_response.user_state
-        
-        # 3. Apply Overrides
-        if is_truly_pending:
-            registration_status_response.user_state = redis_user_state
-            registration_status_response.is_pending = True
+            # 1. Map Redis Status to User State
+            redis_user_state = UserRegistrationState.NOT_REGISTERED
+            if status == "REGISTERED":
+                redis_user_state = UserRegistrationState.REGISTERED
+            elif status == "WAITLIST":
+                redis_user_state = UserRegistrationState.WAITLISTED
+            elif status == "WITHDRAWN" or status == "CANCELLED":
+                redis_user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
+            elif status == "LEFT_WAITLIST":
+                redis_user_state = UserRegistrationState.PREVIOUSLY_LEFT_WAITLIST
+                
+            # 2. Determine if truly PENDING (Redis truth != DB truth)
+            is_truly_pending = redis_user_state != registration_status_response.user_state
             
-            # Map waitlist position from ticket number during burst
-            if status == "WAITLIST" and activity.max_participants is not None:
-                registration_status_response.waitlist_position = receipt["ticket_number"] - activity.max_participants
+            # 3. Apply Overrides
+            if is_truly_pending:
+                registration_status_response.user_state = redis_user_state
+                registration_status_response.is_pending = True
+                
+                # Map waitlist position from ticket number during burst
+                if status == "WAITLIST" and activity.max_participants is not None:
+                    registration_status_response.waitlist_position = receipt["ticket_number"] - activity.max_participants
         
         # 4. Enable Fast Path Actions (with deadline check)
         # If the state (either from DB or Redis override) is REGISTERED/WAITLISTED,
