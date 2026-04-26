@@ -7,13 +7,13 @@ This script is intentionally self-contained:
 - It does not require Redis.
 
 Scenario:
-1. Everyone is from a priority department.
-2. No member invite is used.
-3. Some registered students withdraw before finalization.
-4. The system promotes waitlist #1 and #2 before finalization.
-5. The promotion code writes registered_at=datetime.now(), losing their original
+1. Some students from the OTHERS department are already registered before the
+   activity fills up, alongside priority (CST) registrations.
+2. Some of the OTHERS registered students withdraw before finalization.
+3. The system promotes waitlist #1 and #2 before finalization.
+4. The promotion code writes registered_at=datetime.now(), losing their original
    waitlist joined_at order.
-6. Priority finalization then compares promoted students' new registered_at
+5. Priority finalization then compares promoted students' new registered_at
    against still-waiting students' old joined_at, so later waitlisters can beat
    earlier promoted waitlisters.
 
@@ -27,7 +27,7 @@ import asyncio
 import os
 import tempfile
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 
@@ -127,13 +127,14 @@ async def seed(session: AsyncSession) -> tuple[Activity, list[ActivityRegistrati
 
     registrations: list[ActivityRegistration] = []
     for index in range(1, 6):
-        student = await create_student(session, f"REG-{index}")
+        department = Department.OTHERS if index in (1, 3) else Department.CST
+        student = await create_student(session, f"REG-{index}", department=department)
         reg = ActivityRegistration(
             student_id=student.id,
             activity_id=activity.id,
             status=RegistrationStatus.REGISTERED,
             registered_at=base + timedelta(seconds=index),
-            is_priority=True,
+            is_priority=(department == Department.CST),
             used_member_invite=False,
         )
         session.add(reg)
@@ -141,7 +142,20 @@ async def seed(session: AsyncSession) -> tuple[Activity, list[ActivityRegistrati
 
     waitlist_entries: list[RegistrationWaitlist] = []
     for position in range(1, 11):
-        student = await create_student(session, f"WL-{position:02d}")
+        department = Department.OTHERS if position <= 4 else Department.CST
+        student = await create_student(session, f"WL-{position:02d}", department=department)
+        entry = RegistrationWaitlist(
+            student_id=student.id,
+            activity_id=activity.id,
+            status=WaitlistStatus.WAITING,
+            joined_at=base + timedelta(seconds=5 + position),
+        )
+        session.add(entry)
+        waitlist_entries.append(entry)
+
+    # Add a few additional non-priority waitlist students to simulate a broader mixed pool.
+    for position in range(11, 15):
+        student = await create_student(session, f"WL-{position:02d}", department=Department.OTHERS)
         entry = RegistrationWaitlist(
             student_id=student.id,
             activity_id=activity.id,
@@ -205,13 +219,39 @@ async def main() -> None:
 
         await print_state(session, activity_id, "Initial state")
 
-        print("\nSimulating two pre-finalization withdrawals...")
+        print("\nSimulating two pre-finalization withdrawals and manual OTHERS promotions...")
         for reg in registrations[:2]:
             reg.status = RegistrationStatus.WITHDRAWN
             session.add(reg)
-            await RegistrationService._promote_from_waitlist(session, activity_id, DummyRedis())
-            await session.commit()
 
+        await session.flush()
+
+        waitlist_stmt = (
+            select(RegistrationWaitlist)
+            .where(
+                RegistrationWaitlist.activity_id == activity_id,
+                RegistrationWaitlist.status == WaitlistStatus.WAITING,
+            )
+            .order_by(RegistrationWaitlist.joined_at)
+            .limit(2)
+        )
+        waitlist_rows = (await session.exec(waitlist_stmt)).all()
+
+        for entry in waitlist_rows:
+            entry.status = WaitlistStatus.PROMOTED
+            entry.promoted_at = datetime.now(timezone.utc)
+            session.add(entry)
+
+            registration = ActivityRegistration(
+                activity_id=activity_id,
+                student_id=entry.student_id,
+                status=RegistrationStatus.REGISTERED,
+                registered_at=entry.joined_at,
+                is_priority=False,
+            )
+            session.add(registration)
+
+        await session.commit()
         await print_state(session, activity_id, "After withdrawals/promotions, before finalization")
 
     print("\nRunning finalize_priority_registrations()...")
@@ -221,13 +261,62 @@ async def main() -> None:
     async with session_maker() as session:
         await print_state(session, activity_id, "After finalization")
 
-    print(
-        "\nExpected bug signal:\n"
-        "  WL-01 and WL-02 were the earliest waitlisted students and got promoted first,\n"
-        "  but finalization can demote them because their registration time was reset\n"
-        "  to the promotion time. Later waitlisters such as WL-03/WL-04 can remain\n"
-        "  registered ahead of them.\n"
+        print("\nSimulating two post-finalization withdrawals...")
+        post_withdraw_stmt = (
+            select(ActivityRegistration)
+            .where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED,
+            )
+            .order_by(ActivityRegistration.registered_at)
+            .limit(2)
+        )
+        post_withdraw_regs = (await session.exec(post_withdraw_stmt)).all()
+
+        for reg in post_withdraw_regs:
+            reg.status = RegistrationStatus.WITHDRAWN
+            session.add(reg)
+
+        await session.flush()
+
+        await RegistrationService._promote_from_waitlist(session, activity_id, DummyRedis())
+        await RegistrationService._promote_from_waitlist(session, activity_id, DummyRedis())
+        await session.commit()
+
+        await print_state(session, activity_id, "After post-finalization withdrawals/promotions")
+
+        registered_codes_stmt = (
+            select(Student.student_id)
+            .join(ActivityRegistration, ActivityRegistration.student_id == Student.id)
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+            .order_by(ActivityRegistration.registered_at)
+        )
+        registered_codes = list((await session.exec(registered_codes_stmt)).all())
+
+    expected_still_waiting = {"WL-01", "WL-02", "WL-03", "WL-04"}
+    expected_promoted = {"WL-05", "WL-06"}
+    still_waiting_stmt = (
+        select(Student.student_id)
+        .join(RegistrationWaitlist, RegistrationWaitlist.student_id == Student.id)
+        .where(RegistrationWaitlist.activity_id == activity_id)
+        .where(RegistrationWaitlist.status == WaitlistStatus.WAITING)
     )
+    still_waiting_codes = set((await session.exec(still_waiting_stmt)).all())
+
+    if expected_promoted.issubset(set(registered_codes)) and expected_still_waiting.issubset(still_waiting_codes):
+        print(
+            "\nResult:\n"
+            "  Fixed: OTHERS students at the front of the waitlist were not promoted.\n"
+            "  Priority CST waitlist entries WL-05 and WL-06 were promoted and\n"
+            "  remained registered after finalization.\n"
+        )
+    else:
+        print(
+            "\nBug reproduced or test mismatch:\n"
+            "  The non-priority waitlist ordering did not behave as expected.\n"
+            "  Expected WL-05/WL-06 promoted and WL-01..WL-04 remaining WAITING.\n"
+        )
 
     await engine.dispose()
     temp_dir.cleanup()
