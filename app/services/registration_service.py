@@ -1537,8 +1537,48 @@ class RegistrationService:
         
         if not entry:
             return None
-        
-        # Count how many WAITING entries have an earlier joined_at timestamp
+
+        # If the activity is a priority activity after registration close,
+        # compute waitlist position according to priority ordering rather than
+        # plain FIFO joined_at order. This keeps DB-derived position aligned
+        # with finalization semantics.
+        activity = await session.get(Activity, activity_id)
+        if (
+            activity is not None
+            and activity.priority_departments
+            and activity.registration_close
+            and ensure_timezone_aware(activity.registration_close) < datetime.now(timezone.utc)
+        ):
+            priority_departments = activity.priority_departments
+            stmt = (
+                select(RegistrationWaitlist, Student.department)
+                .join(Student, RegistrationWaitlist.student_id == Student.id)
+                .where(
+                    RegistrationWaitlist.activity_id == activity_id,
+                    RegistrationWaitlist.status == WaitlistStatus.WAITING
+                )
+            )
+            result = await session.exec(stmt)
+            waitlist_rows = result.all()
+            if not waitlist_rows:
+                return None
+
+            sorted_rows = sorted(
+                waitlist_rows,
+                key=lambda row: (
+                    not is_student_priority(row[1], priority_departments),
+                    ensure_timezone_aware(row[0].joined_at)
+                    or datetime.max.replace(tzinfo=timezone.utc),
+                ),
+            )
+
+            for index, (waitlist_entry, _) in enumerate(sorted_rows, start=1):
+                if waitlist_entry.id == entry.id:
+                    return index
+            return None
+
+        # Default FIFO ordering for normal activities and for priority activities
+        # before registration has closed.
         count_stmt = select(func.count(RegistrationWaitlist.id)).where(  # type: ignore[arg-type]
             RegistrationWaitlist.activity_id == activity_id,
             RegistrationWaitlist.status == WaitlistStatus.WAITING,
