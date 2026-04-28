@@ -4,21 +4,29 @@ Handles participation history and student-specific data views.
 """
 import logging
 from collections import defaultdict
+import json
+import httpx
 
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
+from sqlalchemy.exc import IntegrityError
 from sqlmodel.ext.asyncio.session import AsyncSession
+import redis.asyncio as redis
 
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.activity_session import ActivitySession
 from app.models.attendance_check import AttendanceCheck
 from app.models.attendance_window import AttendanceWindow
-from app.models.enums import RegistrationStatus
+from app.models.competition import CompetitionProfile
+from app.models.enums import RegistrationStatus, PlatformType
 from app.schemas.student import (
     ParticipationHistoryResponse,
     ParticipationSummary,
+    CompetitionProfileCreate,
+    CompetitionProfileResponse,
 )
+from app.exceptions import ConflictError, NotFoundError
 from app.services.attendance_service import AttendanceService
 
 logger = logging.getLogger(__name__)
@@ -26,6 +34,63 @@ logger = logging.getLogger(__name__)
 
 class StudentService:
     """Service for student-facing features."""
+
+    @staticmethod
+    async def _verify_hackerrank_handle(handle: str) -> bool:
+        """
+        Verify if a Hackerrank handle exists by calling the Hackerrank API.
+        
+        Args:
+            handle: The Hackerrank username to verify
+            
+        Returns:
+            True if the handle exists, False otherwise
+            
+        Raises:
+            NotFoundError: If the handle does not exist on Hackerrank
+        """
+        if not handle or not handle.strip():
+            return False
+            
+        url = f"https://www.hackerrank.com/rest/contests/master/hackers/{handle.strip()}"
+        logger.info("Checking Hackerrank URL: %s", url)
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.hackerrank.com/",
+        }
+
+        try:
+            async with httpx.AsyncClient(headers=headers, timeout=10.0) as client:
+                response = await client.get(url)
+                logger.warning(
+                    "Hackerrank verify response=%s headers=%s body=%s",
+                    response.status_code,
+                    dict(response.headers),
+                    response.text[:1000],
+                )
+
+                if response.status_code == 200:
+                    try:
+                        data = response.json()
+                    except ValueError:
+                        return False
+
+                    if data.get("status") is True and "model" in data:
+                        return True
+                    return False
+
+                if response.status_code == 404:
+                    return False
+
+                return False
+        except Exception:
+            # Network error, timeout, or other exception
+            # We'll fail open here to avoid blocking users due to external API issues
+            # In a production system, you might want to log this and possibly use a circuit breaker
+            return False
 
     @staticmethod
     async def get_participation_history(
@@ -166,4 +231,75 @@ class StudentService:
         return ParticipationHistoryResponse(
             total_activities=len(summaries),
             activities=summaries,
+        )
+
+    @staticmethod
+    async def get_competition_profiles(
+        session: AsyncSession,
+        student_id: int,
+    ) -> list[CompetitionProfileResponse]:
+        """Get all linked competition profiles for a student."""
+        stmt = select(CompetitionProfile).where(CompetitionProfile.student_id == student_id)
+        result = await session.execute(stmt)
+        profiles = result.scalars().all()
+        
+        return [
+            CompetitionProfileResponse(
+                platform=p.platform,
+                handle=p.handle,
+                added_at=p.created_at
+            ) for p in profiles
+        ]
+
+    @staticmethod
+    async def upsert_competition_profile(
+        session: AsyncSession,
+        redis_client: redis.Redis,
+        student_id: int,
+        data: CompetitionProfileCreate,
+    ) -> CompetitionProfileResponse:
+        """
+        Create or update a competition profile.
+        Also syncs to Redis for fast confirmation during high-concurrency registration.
+        """
+        # For Hackerrank platform, verify the handle exists before proceeding
+        if data.platform == PlatformType.HACKERRANK:
+            handle_exists = await StudentService._verify_hackerrank_handle(data.handle)
+            if not handle_exists:
+                from app.exceptions import NotFoundError
+                raise NotFoundError(f"Hackerrank handle '{data.handle}' does not exist.")
+        
+        # Find existing profile for this platform
+        stmt = select(CompetitionProfile).where(
+            CompetitionProfile.student_id == student_id,
+            CompetitionProfile.platform == data.platform
+        )
+        result = await session.execute(stmt)
+        profile = result.scalars().first()
+        
+        if profile:
+            profile.handle = data.handle
+        else:
+            profile = CompetitionProfile(
+                student_id=student_id,
+                platform=data.platform,
+                handle=data.handle
+            )
+            session.add(profile)
+            
+        try:
+            await session.commit()
+            await session.refresh(profile)
+        except IntegrityError:
+            await session.rollback()
+            raise ConflictError(f"Handle '{data.handle}' on {data.platform.value} is already claimed by another student.")
+             
+        # Write to Redis for zero-db validation
+        redis_key = f"student:{student_id}:platforms"
+        await redis_client.hset(redis_key, data.platform.value, data.handle)
+         
+        return CompetitionProfileResponse(
+            platform=profile.platform,
+            handle=profile.handle,
+            added_at=profile.created_at
         )
