@@ -25,12 +25,13 @@ router = APIRouter(prefix="/competitions", tags=["Competitions"])
 )
 async def import_competition_results(
     payload: CompetitionResultImportRequest,
-    admin: Annotated[User, Depends(require_admin)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)]
 ):
     """
-    Import competition results. Only accessible by admins.
+    Import competition results. Accessible by organization presidents or system admins.
     """
+    await verifier.verify_modification_permission(payload.activity_id)
     return await CompetitionService.import_results(session, payload)
 
 @router.get(
