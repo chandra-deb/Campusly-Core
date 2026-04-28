@@ -9,8 +9,9 @@ from app.api.dependencies.core import get_session
 from app.api.dependencies.auth import require_admin
 from app.models.user import User
 from app.models.activity import Activity
+from app.models.activity_registration import ActivityRegistration
 from app.models.competition import CompetitionProfile, CompetitionResult
-from app.models.enums import PlatformType
+from app.models.enums import PlatformType, RegistrationStatus
 from app.exceptions import NotFoundError, ValidationError
 
 router = APIRouter(prefix="/competitions", tags=["Competitions"])
@@ -61,10 +62,19 @@ async def import_competition_results(
 
     handles = [item.hacker for item in payload.results]
 
-    # 2. Get all competition profiles for this platform matching the uploaded handles
-    stmt = select(CompetitionProfile).where(
-        CompetitionProfile.platform == payload.platform,
-        CompetitionProfile.handle.in_(handles)
+    # 2. Map handles only for students registered in this activity.
+    stmt = (
+        select(CompetitionProfile)
+        .join(
+            ActivityRegistration,
+            ActivityRegistration.student_id == CompetitionProfile.student_id
+        )
+        .where(
+            ActivityRegistration.activity_id == payload.activity_id,
+            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+            CompetitionProfile.platform == payload.platform,
+            CompetitionProfile.handle.in_(handles)
+        )
     )
     db_profiles = await session.exec(stmt)
     handle_to_student = {p.handle: p.student_id for p in db_profiles}
