@@ -18,6 +18,7 @@ from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.stamp_rule import StampRule
+from app.models.competition import CompetitionProfile
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
@@ -82,6 +83,7 @@ class ActivityService:
             start_date=request.start_date,
             end_date=request.end_date,
             priority_departments=request.priority_departments,
+            required_platform_for_competition=request.required_platform_for_competition,
             status=ActivityStatus.DRAFT,
             created_at=datetime.now(timezone.utc),
             updated_at=datetime.now(timezone.utc)
@@ -776,14 +778,31 @@ class ActivityService:
         reg_close = ensure_timezone_aware(activity.registration_close).isoformat() if activity.registration_close else ""
         reg_open = ensure_timezone_aware(activity.registration_open).isoformat() if activity.registration_open else ""
 
+        req_platform = activity.required_platform_for_competition if activity.required_platform_for_competition else ""
+
         await redis_client.hset(config_key, mapping={
             "max_participants": max_p,
             "waitlist_max": wl_max,
             "has_waitlist": 1 if activity.has_waitlist else 0,
             "registration_close": reg_close,
             "registration_open": reg_open,
-            "priority_departments": json.dumps(activity.priority_departments)
+            "priority_departments": json.dumps(activity.priority_departments),
+            "required_platform_for_competition": req_platform
         })
+
+        # Keep competition registration zero-DB by preparing student platform hashes
+        # outside the hot register_atomic path.
+        if req_platform:
+            profiles_stmt = select(CompetitionProfile).where(
+                CompetitionProfile.platform == req_platform
+            )
+            profiles_result = await session.exec(profiles_stmt)
+            for profile in profiles_result.all():
+                await redis_client.hset(
+                    f"student:{profile.student_id}:platforms",
+                    req_platform,
+                    profile.handle,
+                )
 
         # 3. Populate Activity Details (JSON for get_activity_for_student)
         details_key = f"activity:{activity_id}:details"
@@ -833,6 +852,7 @@ class ActivityService:
             "waitlist_max": activity.waitlist_max,
             "registration_open": activity.registration_open.isoformat() if activity.registration_open else None,
             "registration_close": activity.registration_close.isoformat() if activity.registration_close else None,
+            "required_platform_for_competition": req_platform if req_platform != "" else None,
             "start_date": activity.start_date.isoformat() if activity.start_date else None,
             "end_date": activity.end_date.isoformat() if activity.end_date else None,
             "status": activity.status.value,
