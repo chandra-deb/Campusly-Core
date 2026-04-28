@@ -528,6 +528,9 @@ async def register_for_activity(
     
     **Permission**: Student only (Valid JWT with student_id required)
     
+    This endpoint relies on pre-configured competition profiles if the activity 
+    requires a specific platform handle. Set profiles via /me/competition-profiles.
+    
     **Mechanism**:
     1. **Identity (0ms):** Extracts student_id from JWT (CPU only).
     2. **Config (1ms):** Fetches activity limits from Redis.
