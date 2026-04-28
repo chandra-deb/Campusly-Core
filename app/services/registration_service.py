@@ -199,6 +199,27 @@ class RegistrationService:
                 )
                 used_member_invite = True
 
+        # =================================================================
+        # COMPETITION PLATFORM VALIDATION (Zero-DB)
+        # =================================================================
+        # Redis hget might return bytes. Standardize to str.
+        req_platform = config.get("required_platform_for_competition")
+        if isinstance(req_platform, bytes):
+            req_platform = req_platform.decode("utf-8")
+            
+        if req_platform and req_platform.strip():
+            platform_name = req_platform.strip()
+            
+            # Check student platforms in Redis (no DB hit)
+            student_platforms_key = f"student:{student_id}:platforms"
+            has_platform = await redis_client.hexists(student_platforms_key, platform_name)
+            
+            if not has_platform:
+                raise ValidationError(
+                    f"This activity requires a {platform_name} profile. "
+                    "Please link your account in your profile settings before registering."
+                )
+
         # 2. Prepare keys and arguments
         count_key = f"activity:{activity_id}:count"
         participants_key = f"activity:{activity_id}:participants"
