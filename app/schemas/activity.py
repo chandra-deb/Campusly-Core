@@ -12,6 +12,7 @@ from app.models.enums import (
     UserRegistrationState,
     ActivityRegistrationState,
     Department,
+    PlatformType,
 )
 
 
@@ -43,6 +44,17 @@ class ActivityCreateRequest(BaseModel):
     priority_departments: list[str] = Field(
         default_factory=list,
         description="List of departments to prioritize (e.g., ['AI', 'CST']). Empty = normal FCFS."
+    )
+    
+    # Competition Rules
+    required_platform_for_competition: Optional[PlatformType] = Field(
+        default=None,
+        description=(
+            "Optional coding platform required before students can register for a competition "
+            "activity. Use null for activities that do not require a linked platform profile. "
+            "Allowed values: HACKERRANK, LEETCODE, CODEFORCES, CODECHEF, CUSTOM."
+        ),
+        examples=["HACKERRANK"],
     )
     
     @field_validator('priority_departments')
@@ -84,7 +96,8 @@ class ActivityCreateRequest(BaseModel):
                 "waitlist_max": 20,
                 "registration_open": "2025-01-01T00:00:00",
                 "registration_close": "2025-01-15T23:59:59",
-                "priority_departments": []
+                "priority_departments": [],
+                "required_platform_for_competition": "HACKERRANK"
             }
         }
     }
@@ -263,6 +276,10 @@ class ActivityResponse(BaseModel):
     max_participants: Optional[int] = Field(None, description="Max participants")
     has_waitlist: bool = Field(..., description="Waitlist enabled")
     waitlist_max: Optional[int] = Field(None, description="Max waitlist size")
+    
+    required_platform_for_competition: Optional[PlatformType] = Field(
+        None, description="If set, users must have a linked profile for this platform to register."
+    )
     
     registration_open: Optional[datetime] = Field(None, description="Registration opens at")
     registration_close: Optional[datetime] = Field(None, description="Registration closes at")

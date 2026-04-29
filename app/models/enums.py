@@ -174,3 +174,14 @@ class Department(str, Enum):
     AI = "AI"
     EIE = "EIE"
     OTHERS = "OTHERS"
+
+class PlatformType(str, Enum):
+    """
+    Supported platforms for competition activities.
+    """
+    HACKERRANK = "HACKERRANK"
+    LEETCODE = "LEETCODE"
+    CODEFORCES = "CODEFORCES"
+    CODECHEF = "CODECHEF"
+    CUSTOM = "CUSTOM"
+

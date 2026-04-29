@@ -5,9 +5,9 @@ Activity model - Main entity for events/activities organized by student organiza
 from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
-from sqlalchemy import Integer, String, ForeignKey, DateTime
+from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSON
-from app.models.enums import ActivityStatus, ActivityType
+from app.models.enums import ActivityStatus, ActivityType, PlatformType
 
 if TYPE_CHECKING:
     from app.models.organization import Organization
@@ -110,6 +110,14 @@ class Activity(SQLModel, table=True):
     # JSON array of department strings that get priority in registration
     # Empty list = normal FCFS (first-come-first-served)
     # Example: ["AI", "CST", "IT"] - these departments rank higher at registration close
+    # Competition Rules
+    # If set, students must have a linked profile for this platform to register.
+    required_platform_for_competition: Optional[PlatformType] = Field(
+        default=None,
+        sa_column=Column(SAEnum(PlatformType), nullable=True),
+        description="Optional required platform (e.g., HACKERRANK) for competition activities"
+    )
+
     priority_departments: list[str] = Field(
         default_factory=list,
         sa_column=Column(JSON, nullable=False, server_default="[]")

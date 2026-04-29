@@ -7,15 +7,20 @@ import logging
 from typing import Annotated
 from fastapi import APIRouter, Depends, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
+import redis.asyncio as redis
 
-from app.api.dependencies.core import get_session
+from app.api.dependencies.core import get_session, get_redis
 from app.api.dependencies.auth import get_student_profile
 from app.models.student import Student
 from app.services.registration_service import RegistrationService
 from app.services.student_service import StudentService
 from app.services.volunteer_service import VolunteerService
 from app.schemas.registration import MyRegistrationsResponse
-from app.schemas.student import ParticipationHistoryResponse
+from app.schemas.student import (
+    ParticipationHistoryResponse,
+    CompetitionProfileResponse,
+    CompetitionProfileCreate
+)
 from app.schemas.volunteer import VolunteerHomeWindowResponse
 
 
@@ -113,3 +118,39 @@ async def get_my_participation_history(
         session=session,
         student_id=student.id,
     )
+
+@router.get(
+    "/competition-profiles",
+    response_model=list[CompetitionProfileResponse],
+    summary="Get my competition platform profiles"
+)
+async def get_competition_profiles(
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get all platforms this student has linked to their profile.
+    """
+    assert student.id is not None, "Student must have an ID"
+    return await StudentService.get_competition_profiles(session, student.id)
+
+@router.post(
+    "/competition-profiles",
+    response_model=CompetitionProfileResponse,
+    summary="Add or update a competition platform handle"
+)
+async def upsert_competition_profile(
+    data: CompetitionProfileCreate,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+):
+    """
+    Add a platform handle to your profile.
+    If the platform is already linked, it updates the handle.
+    Required before registering for platform-restricted competition activities.
+    
+    Fails with 409 Conflict if another student already claimed this handle on this platform.
+    """
+    assert student.id is not None, "Student must have an ID"
+    return await StudentService.upsert_competition_profile(session, redis_client, student.id, data)

@@ -6,7 +6,23 @@ from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field
 
-from app.models.enums import ActivityStatus, RegistrationStatus
+from app.models.enums import ActivityStatus, RegistrationStatus, PlatformType
+
+
+# =============================================================================
+# COMPETITION PROFILES (GET/POST /me/competition-profiles)
+# =============================================================================
+
+class CompetitionProfileCreate(BaseModel):
+    """Payload to link a new competition platform handle."""
+    platform: PlatformType = Field(..., description="The platform being linked")
+    handle: str = Field(..., min_length=1, max_length=255, description="User's handle on this platform")
+
+class CompetitionProfileResponse(BaseModel):
+    """Response representing a student's linked platform handle."""
+    platform: PlatformType
+    handle: str
+    added_at: datetime
 
 
 # =============================================================================

@@ -42,6 +42,8 @@ from app.models.session_volunteer import SessionVolunteer
 from app.models.volunteer_scan_log import VolunteerScanLog
 
 # Registration models
+from app.models.competition import CompetitionProfile, CompetitionResult
+
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 
