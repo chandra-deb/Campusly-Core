@@ -207,12 +207,17 @@ Content-Type: application/json
   "type": "GENERAL",
   "max_participants": 50,
   "has_waitlist": true,
+  "required_platform_for_competition": null,
   "registration_open": "2024-02-01T00:00:00Z",
   "registration_close": "2024-02-10T23:59:59Z",
   "start_date": "2024-02-15T09:00:00Z",
   "end_date": "2024-02-17T17:00:00Z"
 }
 ```
+
+For coding competitions, set `required_platform_for_competition` to one of
+`HACKERRANK`, `LEETCODE`, `CODEFORCES`, `CODECHEF`, or `CUSTOM`. Students must
+have a matching linked competition profile before registering.
 
 **Response**: `201 Created`
 ```json

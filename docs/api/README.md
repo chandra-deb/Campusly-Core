@@ -13,6 +13,9 @@
 | [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic (Legacy) | Mobile/Backend developers |
 | [registration.md](./registration.md) | Registration API (High Concurrency) | Mobile/Backend developers |
 | [attendance.md](./attendance.md) | Attendance system endpoints | Backend/Mobile developers |
+| [competition_profiles.md](./competition_profiles.md) | Competition handle setup and result import guide | Frontend/Admin developers |
+| [competition_result_import_frontend_guide.md](./competition_result_import_frontend_guide.md) | Competition result import mapping flow and participant-with-handles API proposal | Frontend/Backend developers |
+| [competition_result_import_implementation.md](./competition_result_import_implementation.md) | Participant-aware competition result import implementation | Backend developers |
 
 ## 🔗 Base URL
 
