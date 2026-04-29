@@ -23,7 +23,7 @@ from typing import Optional
 ROTATION_INTERVAL_SECONDS = 5
 
 # Accept 1 previous interval for grace period (backward clock drift only)
-GRACE_INTERVALS = 1
+GRACE_INTERVALS = 2
 
 
 def generate_secret_key() -> str:
