@@ -534,6 +534,8 @@ Create a new activity in `DRAFT` status.
 | `registration_close` | `DateTime` | No | ISO 8601 string |
 | `start_date` | `DateTime` | Yes | Activity start |
 | `end_date` | `DateTime` | Yes | Activity end |
+| `priority_departments` | `List<String>` | No | Departments prioritized during registration. Empty list = normal FCFS |
+| `required_platform_for_competition` | `String` | No | Coding platform students must link before registering. Use `null`/omit for no requirement. Values: `HACKERRANK`, `LEETCODE`, `CODEFORCES`, `CODECHEF`, `CUSTOM` |
 
 **Example Request:**
 ```json
@@ -547,10 +549,16 @@ Create a new activity in `DRAFT` status.
   "max_participants": 100,
   "has_waitlist": true,
   "waitlist_max": 50,
+  "registration_open": "2025-03-01T09:00:00Z",
+  "registration_close": "2025-03-09T18:00:00Z",
   "start_date": "2025-03-10T09:00:00",
-  "end_date": "2025-03-12T18:00:00"
+  "end_date": "2025-03-12T18:00:00",
+  "priority_departments": [],
+  "required_platform_for_competition": "HACKERRANK"
 }
 ```
+
+For non-competition activities, omit `required_platform_for_competition` or send `null`.
 
 **Response:** `ActivityResponse` (Same as in List Activities)
 

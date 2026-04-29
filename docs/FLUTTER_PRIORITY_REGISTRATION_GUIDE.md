@@ -191,6 +191,11 @@ class ActivityCreateRequest {
   /// List of departments to prioritize (e.g., ["AI", "CST", "IT"])
   /// Empty list = normal FCFS activity
   final List<String> priorityDepartments;
+
+  /// Optional coding platform students must link before registering.
+  /// Use null for activities with no platform requirement.
+  /// Values: HACKERRANK, LEETCODE, CODEFORCES, CODECHEF, CUSTOM
+  final String? requiredPlatformForCompetition;
 }
 ```
 
@@ -208,7 +213,8 @@ class ActivityCreateRequest {
   "registration_close": "2026-02-15T18:00:00Z",
   "start_date": "2026-02-20T09:00:00Z",
   "end_date": "2026-02-20T17:00:00Z",
-  "priority_departments": ["AI", "CST", "IT"]
+  "priority_departments": ["AI", "CST", "IT"],
+  "required_platform_for_competition": "HACKERRANK"
 }
 ```
 
