@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
 import json
+from pydantic import BaseModel, Field
 
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
@@ -904,3 +905,73 @@ async def revoke_member_invite(
         session=session,
         activity=activity
     )
+
+
+class RegistrationCloseUpdateRequest(BaseModel):
+    """
+    Request to update the registration close time.
+
+    !! CAVEATS !!
+    - Does NOT reschedule the APScheduler priority finalization job.
+      If finalization hasn't run yet, it will fire at the OLD time.
+    - Does NOT trigger finalize_priority_registrations() for registrations
+      made after the old close time — late registrants won't be priority-ordered
+      unless finalization is manually re-run.
+    - If finalization already ran, the existing roster order stays locked.
+      A new time extension requires manual re-finalization to reorder late entries.
+    """
+    registration_close: datetime = Field(
+        ...,
+        description="New registration close time (UTC)"
+    )
+
+
+@router.patch(
+    "/{activity_id}/registration-close",
+    summary="Update registration close time"
+)
+async def update_registration_close(
+    activity_id: int,
+    request: RegistrationCloseUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+):
+    """
+    Update the registration close time for a published activity.
+
+    **Permission**: President or Admin (activity owner)
+
+    **What this does**:
+    - Updates registration_close in the database
+    - Rebuilds all Redis cache (config, details, participants) with the new time
+
+    !! CAVEATS — READ BEFORE USE !!
+    1. Does NOT reschedule the APScheduler priority finalization job.
+       If finalization hasn't run yet, it will still fire at the OLD time.
+    2. Does NOT trigger finalize_priority_registrations() for late registrations.
+       Students who registered after the old close time will NOT be priority-ordered
+       unless you manually re-run finalization.
+    3. If finalization already ran, the roster order is locked. Extending the
+       window requires manual re-finalization to correctly reorder new registrants.
+    4. Does NOT cancel registrations that now fall outside the new window.
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+
+    old_time = activity.registration_close
+    activity.registration_close = ensure_timezone_aware(request.registration_close)
+    session.add(activity)
+    await session.commit()
+
+    await ActivityService.warm_activity_cache(
+        session=session,
+        redis_client=redis_client,
+        activity_id=activity_id
+    )
+
+    return {
+        "activity_id": activity_id,
+        "old_registration_close": old_time.isoformat() if old_time else None,
+        "new_registration_close": activity.registration_close.isoformat()
+    }
