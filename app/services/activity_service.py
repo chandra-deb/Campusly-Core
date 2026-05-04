@@ -888,14 +888,14 @@ class ActivityService:
         for sid in registered_ids:
             p_mapping[str(sid)] = json.dumps({
                 "status": "REGISTERED", 
-                "ticket": 0, 
+                "ticket_number": 0, 
                 "ts": int(datetime.now(timezone.utc).timestamp())
             })
         
         for sid in waiting_ids:
             p_mapping[str(sid)] = json.dumps({
                 "status": "WAITLIST", 
-                "ticket": 0, 
+                "ticket_number": 0, 
                 "ts": int(datetime.now(timezone.utc).timestamp())
             })
             
