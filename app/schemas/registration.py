@@ -280,6 +280,7 @@ class PublicWaitlistEntry(BaseModel):
     student_name: str = Field(..., description="Student's name")
     student_department: Optional[str] = Field(None, description="Department (optional)")
     joined_at: datetime = Field(..., description="High-precision join time (for transparency)")
+    status: str = Field(default="WAITING", description="Status (WAITING or EXPIRED)")
 
     model_config = {"from_attributes": True}
         

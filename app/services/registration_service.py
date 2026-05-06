@@ -1415,8 +1415,8 @@ class RegistrationService:
             for reg in registrations
         ]
         
-        # Fetch waitlist if enabled (WAITING status only)
-        # Order by joined_at for true FIFO ordering (position can have gaps after promotions)
+        # Fetch waitlist if enabled (WAITING and EXPIRED statuses)
+        # Order by joined_at for true FIFO ordering
         waitlist_entries: list[PublicWaitlistEntry] = []
         if activity.has_waitlist:
             wait_stmt = (
@@ -1427,20 +1427,21 @@ class RegistrationService:
                 )
                 .where(
                     RegistrationWaitlist.activity_id == activity_id,
-                    RegistrationWaitlist.status == WaitlistStatus.WAITING
+                    RegistrationWaitlist.status.in_([WaitlistStatus.WAITING, WaitlistStatus.EXPIRED])
                 )
                 .order_by(col(RegistrationWaitlist.joined_at).asc())
             )
             wait_result = await session.exec(wait_stmt)
             waitlist_data = wait_result.all()
             
-            # Generate sequential positions based on FIFO order (joined_at)
+            # Generate sequential positions based on chronological FIFO order (joined_at) for everyone
             waitlist_entries = [
                 PublicWaitlistEntry(
-                    position=idx + 1,  # 1-based position from FIFO order
+                    position=idx + 1,
                     student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
                     student_department=entry.student.department if entry.student else None,
-                    joined_at=entry.joined_at
+                    joined_at=entry.joined_at,
+                    status=entry.status.value
                 )
                 for idx, entry in enumerate(waitlist_data)
             ]
