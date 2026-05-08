@@ -134,15 +134,17 @@ async def login(
     description="""
     Generate a new access token using a refresh token.
     
-    When the access token expires (after 15 minutes), use this endpoint
-    to get a new access token without requiring the user to login again.
-    
-    The refresh token remains valid for 7 days.
+    This endpoint:
+    - Validates the refresh token
+    - Creates a new access token
+    - Generates a new refresh token (token rotation for better security)
+    - Invalidates the old refresh token so it cannot be reused
     """
 )
 async def refresh_token(
     refresh_request: RefreshRequest,
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ) -> TokenResponse:
     """Refresh access token using refresh token."""
     from app.services.auth_service import refresh_user_tokens
@@ -150,7 +152,8 @@ async def refresh_token(
     # Validate refresh token and create new access token
     access_token, refresh_token = await refresh_user_tokens(
         refresh_request.refresh_token,
-        session
+        session,
+        redis_client
     )
     
     return TokenResponse(

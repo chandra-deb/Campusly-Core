@@ -301,7 +301,8 @@ async def authenticate_and_create_tokens(
 
 async def refresh_user_tokens(
     refresh_token: str,
-    session: AsyncSession
+    session: AsyncSession,
+    redis_client: redis.Redis
 ) -> tuple[str, str]:
     """
     Validate refresh token and issue new access token.
@@ -309,15 +310,27 @@ async def refresh_user_tokens(
     Args:
         refresh_token: JWT refresh token
         session: Database session
+        redis_client: Redis client for token blacklisting
     
     Returns:
-        Tuple of (new_access_token, same_refresh_token)
+        Tuple of (new_access_token, new_refresh_token)
     
     Raises:
         AuthenticationError: If refresh token is invalid or user not found
     """
     # Verify refresh token
     payload = verify_token(refresh_token, expected_type="refresh")
+    
+    import hashlib
+    import time
+    
+    # Check if the token has been blacklisted (revoked)
+    token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+    blacklist_key = f"cams:blacklist:refresh:{token_hash}"
+    
+    is_revoked = await redis_client.get(blacklist_key)
+    if is_revoked:
+        raise AuthenticationError("Refresh token has been revoked or already used")
     
     # Extract user ID
     user_id: str | None = payload.get("sub")
@@ -341,10 +354,17 @@ async def refresh_user_tokens(
         )
         student_id = result.first()
     
-    # Create new access token (keep same refresh token)
-    access_token, _ = create_tokens_for_user(user.id, student_id)
+    # Create new access token and new refresh token (token rotation)
+    access_token, new_refresh_token = create_tokens_for_user(user.id, student_id)
     
-    return access_token, refresh_token
+    # Blocklist the old refresh token
+    exp_timestamp = payload.get("exp")
+    if exp_timestamp:
+        ttl = int(exp_timestamp) - int(time.time())
+        if ttl > 0:
+            await redis_client.setex(blacklist_key, ttl, "1")
+    
+    return access_token, new_refresh_token
 
 
 # --- Email Verification ---
