@@ -5,7 +5,7 @@ Used by presidents to manage attendance and students to check in.
 from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
-from app.models.enums import AttendanceMode
+from app.models.enums import AttendanceMode, PlatformType
 
 
 # ==================== Request Schemas ====================
@@ -419,6 +419,8 @@ class AttendanceProgressResponse(BaseModel):
     
     activity_id: int = Field(..., description="Activity ID")
     activity_title: str = Field(..., description="Activity title")
+    is_competition: bool = Field(False, description="Whether the activity is a competition")
+    required_platform: Optional[PlatformType] = Field(None, description="Required platform for the competition, if any")
     sessions: list[SessionAttendanceDetail] = Field(..., description="Per-session details")
     summary: AttendanceSummary = Field(..., description="Overall summary")
     

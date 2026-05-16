@@ -25,6 +25,8 @@ from app.services.activity_service import ActivityService
 from app.services.registration_service import RegistrationService
 from app.services.attendance_service import AttendanceService
 from app.services.member_invite_service import MemberInviteService
+from app.services.competition_service import CompetitionService
+from app.schemas.competition import CompetitionResultItemResponse
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
@@ -807,6 +809,32 @@ async def get_attendance_progress(
     attendance_progress = AttendanceProgressResponse(**progress)
     print(attendance_progress)
     return attendance_progress
+
+
+@router.get(
+    "/{activity_id}/my-competition-result",
+    response_model=Optional[CompetitionResultItemResponse],
+    summary="View your competition result"
+)
+async def get_my_competition_result(
+    activity_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Get your competition result for this activity.
+    
+    **Permission**: Student
+    
+    Returns null if no result has been imported for you yet, or if the activity is not a competition.
+    """
+    assert student.id is not None, "Student must have an ID"
+    
+    return await CompetitionService.get_student_competition_result(
+        session=session,
+        activity_id=activity_id,
+        student_id=student.id
+    )
 
 
 # =============================================================================

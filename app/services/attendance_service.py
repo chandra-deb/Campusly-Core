@@ -1254,6 +1254,8 @@ class AttendanceService:
         return {
             "activity_id": activity_id,
             "activity_title": activity.title,
+            "is_competition": activity.required_platform_for_competition is not None,
+            "required_platform": activity.required_platform_for_competition,
             "sessions": sessions_data,
             "summary": {
                 "total_sessions": len(activity.sessions),

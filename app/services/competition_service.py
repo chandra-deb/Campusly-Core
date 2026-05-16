@@ -213,3 +213,41 @@ class CompetitionService:
             total_participants=len(results_data),
             results=results_data
         )
+
+    @staticmethod
+    async def get_student_competition_result(
+        session: AsyncSession, 
+        activity_id: int, 
+        student_id: int
+    ) -> Optional[CompetitionResultItemResponse]:
+        """
+        Get a specific student's competition result for an activity.
+        Returns None if not found.
+        """
+        stmt = (
+            select(CompetitionResult, Student, User)
+            .join(Student, CompetitionResult.student_id == Student.id)
+            .join(User, Student.user_id == User.id)
+            .where(
+                CompetitionResult.activity_id == activity_id,
+                CompetitionResult.student_id == student_id
+            )
+        )
+        
+        result = await session.exec(stmt)
+        row = result.first()
+        
+        if not row:
+            return None
+            
+        comp_result, student, user = row
+        return CompetitionResultItemResponse(
+            rank=comp_result.rank,
+            score=comp_result.score,
+            time_taken=comp_result.time_taken,
+            handle=comp_result.handle,
+            avatar_url=comp_result.avatar_url,
+            student_id=student.id,
+            student_name=user.name,
+            student_department=student.department
+        )
