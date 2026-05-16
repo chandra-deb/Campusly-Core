@@ -93,3 +93,63 @@ class AttendanceProgressResponse {
 - You can now display competition-specific UI elements (like "Required Platform: HackerRank") directly on the student's attendance progress screen.
 - **Fetching the score:** When you receive `is_competition: true`, you can fetch the student's actual score/rank by making a secondary GET request to the new endpoint `GET /activities/{activity_id}/my-competition-result`. This keeps the API responses lightweight.
 - You can use the `is_competition` flag to toggle visibility of platform requirement warnings or special competition leaderboards if needed in the future.
+
+## New Endpoint Details: `GET /activities/{activity_id}/my-competition-result`
+
+When a student checks their progress for a competition activity, call this endpoint to display their personal ranking and score.
+
+**Returns:** `CompetitionResultItemResponse` object if a result exists, or `null` if the activity hasn't been graded yet (or the student didn't participate).
+
+### JSON Payload Example
+
+```json
+{
+  "rank": 3,
+  "score": 150.5,
+  "time_taken": 3600.0,
+  "handle": "john_doe_99",
+  "avatar_url": "https://hacker.com/john.png",
+  "student_id": 45,
+  "student_name": "John Doe",
+  "student_department": "CST"
+}
+```
+
+### Flutter/Dart Model
+
+```dart
+class CompetitionResultItemResponse {
+  final int rank;
+  final double score;
+  final double timeTaken;
+  final String handle;
+  final String? avatarUrl;
+  final int studentId;
+  final String studentName;
+  final String studentDepartment;
+
+  CompetitionResultItemResponse({
+    required this.rank,
+    required this.score,
+    required this.timeTaken,
+    required this.handle,
+    this.avatarUrl,
+    required this.studentId,
+    required this.studentName,
+    required this.studentDepartment,
+  });
+
+  factory CompetitionResultItemResponse.fromJson(Map<String, dynamic> json) {
+    return CompetitionResultItemResponse(
+      rank: json['rank'],
+      score: (json['score'] as num).toDouble(),
+      timeTaken: (json['time_taken'] as num).toDouble(),
+      handle: json['handle'],
+      avatarUrl: json['avatar_url'],
+      studentId: json['student_id'],
+      studentName: json['student_name'],
+      studentDepartment: json['student_department'],
+    );
+  }
+}
+```
