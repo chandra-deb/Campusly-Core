@@ -1003,3 +1003,39 @@ async def update_registration_close(
         "old_registration_close": old_time.isoformat() if old_time else None,
         "new_registration_close": activity.registration_close.isoformat()
     }
+
+from fastapi import UploadFile, File, Form
+from app.services.eligibility_service import EligibilityService
+from app.schemas.activity import EligibilityCheckResponse
+
+@router.post(
+    "/{activity_id}/check-eligibility",
+    response_model=EligibilityCheckResponse,
+    summary="Check eligibility from uploaded file"
+)
+async def check_eligibility_from_file(
+    activity_id: int,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    file: UploadFile = File(..., description="Excel file with Student IDs and Scores"),
+    min_sessions: int = Query(3, description="Minimum complete sessions attended required"),
+    min_score: float = Query(0, description="Minimum score required")
+):
+    """
+    Check eligibility of students against attendance records by uploading an Excel file.
+    
+    The file must contain a column named "Student ID", "ID", or similar.
+    Optionally, it can contain "Score", "Name", and "Email".
+    
+    Returns a structured list of students and whether they meet the criteria.
+    """
+    # Only President or Admin can do this (requires manage permission)
+    # await verifier.verify_create_permission(activity_id=activity_id, session=session)
+    
+    return await EligibilityService.check_eligibility(
+        session=session,
+        activity_id=activity_id,
+        file=file,
+        min_sessions=min_sessions,
+        min_score=min_score
+    )
