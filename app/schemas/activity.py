@@ -457,3 +457,25 @@ class ActivityDetailWithStatusResponse(ActivityDetailResponse):
         None,
         description="Student's registration status (only included for authenticated students)"
     )
+
+# ==================== Eligibility Check Schemas ====================
+
+class EligibilityStudentResult(BaseModel):
+    """Result for a single student from the eligibility check."""
+    student_id: str = Field(..., description="University Student ID")
+    name: Optional[str] = Field(None, description="Name from file (if provided)")
+    email: Optional[str] = Field(None, description="Email from file (if provided)")
+    score: Optional[float] = Field(None, description="Score from file (if provided)")
+    sessions_attended: int = Field(..., description="Number of complete sessions attended")
+    meets_attendance: bool = Field(..., description="True if attendance >= min_sessions")
+    meets_score: bool = Field(..., description="True if score >= min_score or no min_score was required")
+    is_eligible: bool = Field(..., description="True if both attendance and score requirements are met")
+
+class EligibilityCheckResponse(BaseModel):
+    """Result of an eligibility check against an uploaded file."""
+    activity_id: int
+    total_checked: int = Field(..., description="Total students processed from the file")
+    total_eligible: int = Field(..., description="Number of students eligible based on criteria")
+    min_sessions_required: int
+    min_score_required: float
+    results: list[EligibilityStudentResult]
