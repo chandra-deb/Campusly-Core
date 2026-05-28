@@ -76,6 +76,7 @@ class ActivityService:
             category=request.category,
             type=request.type,
             requires_approval=request.requires_approval,
+            reviewer_emails=request.reviewer_emails,
             questionnaire_schema=request.questionnaire_schema,
             max_participants=request.max_participants,
             has_waitlist=request.has_waitlist,
