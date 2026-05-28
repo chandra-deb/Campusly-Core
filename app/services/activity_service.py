@@ -790,7 +790,8 @@ class ActivityService:
             "registration_close": reg_close,
             "registration_open": reg_open,
             "priority_departments": json.dumps(activity.priority_departments),
-            "required_platform_for_competition": req_platform
+            "required_platform_for_competition": req_platform,
+            "requires_approval": 1 if activity.requires_approval else 0
         })
 
         # Keep competition registration zero-DB by preparing student platform hashes

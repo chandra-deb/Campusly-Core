@@ -451,7 +451,14 @@ class RegistrationService:
         max_p = int(config["max_participants"])
         wl_max = int(config["waitlist_max"])
         has_waitlist = int(config.get("has_waitlist", 1))  # Default to enabled for backward compatibility
-        
+
+        # Block atomic registration for activities that require approval/questionnaire
+        if int(config.get("requires_approval", 0)):
+            raise ValidationError(
+                "This activity requires an application with questionnaire answers. "
+                "Please use the /register-application endpoint instead."
+            )
+
         # Check registration close time (if set)
         if config.get("registration_close"):
             try:
