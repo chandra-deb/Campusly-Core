@@ -43,6 +43,9 @@ from app.schemas.activity import (
     ActivityDetailWithStatusResponse
 )
 from app.schemas.registration import (
+    RegistrationApplicationRequest,
+    ApplicationReviewRequest,
+    RegistrationResponse,
     RegistrationResultResponse,
     RegistrationQueuedResponse,
     RegistrationAtomicResponse,
@@ -342,83 +345,91 @@ async def get_activity_for_student(
         
         if details_json:
             activity_data = json.loads(details_json)
-            participants_key = f"activity:{activity_id}:participants"
             
-            # Check if student is in the participants hash
-            receipt_json = await redis_client.hget(participants_key, str(student_id))
-            
-            if not receipt_json:
-                # FAST PATH: Student is definitely NOT registered.
-                # We can calculate the status using cached details and count.
-                count_val = await redis_client.get(f"activity:{activity_id}:count")
-                current_count = int(count_val) if count_val else 0
+            # If the activity requires an application, we MUST go to the DB (Phase 2),
+            # because applications and reviews are not tracked in the high-speed Redis hash.
+            if activity_data.get("requires_approval", False):
+                pass # Skip the Redis Fast Path, fall through to Phase 2
+            else:
+                participants_key = f"activity:{activity_id}:participants"
                 
-                # Mock activity-like object for status calculation
-                max_p = activity_data["max_participants"]
-                wl_max = activity_data["waitlist_max"]
-                reg_close_str = activity_data["registration_close"]
-                reg_close = datetime.fromisoformat(reg_close_str) if reg_close_str else None
-                reg_open_str = activity_data["registration_open"]
-                reg_open = datetime.fromisoformat(reg_open_str) if reg_open_str else None
+                # Check if student is in the participants hash
+                receipt_json = await redis_client.hget(participants_key, str(student_id))
                 
-                # Check if waitlist is enabled (from activity details)
-                has_waitlist = activity_data.get("has_waitlist", False)
-                
-                # Determine activity state
-                if reg_open and now < ensure_timezone_aware(reg_open):
-                    activity_state = ActivityRegistrationState.REGISTRATION_NOT_STARTED
-                elif reg_close and now > ensure_timezone_aware(reg_close):
-                    activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
-                elif max_p is not None and current_count >= max_p:
-                    # Capacity is full - check if waitlist is available
-                    if not has_waitlist:
-                        # Waitlist disabled - no action possible
-                        activity_state = ActivityRegistrationState.WAITLIST_FULL
-                    elif wl_max is None: # Unlimited waitlist
-                        activity_state = ActivityRegistrationState.CAPACITY_FULL
-                    else:
-                        if current_count < (max_p + wl_max):
+                if not receipt_json:
+                    # FAST PATH: Student is definitely NOT registered.
+                    # We can calculate the status using cached details and count.
+                    count_val = await redis_client.get(f"activity:{activity_id}:count")
+                    current_count = int(count_val) if count_val else 0
+                    
+                    # Mock activity-like object for status calculation
+                    max_p = activity_data["max_participants"]
+                    wl_max = activity_data["waitlist_max"]
+                    reg_close_str = activity_data["registration_close"]
+                    reg_close = datetime.fromisoformat(reg_close_str) if reg_close_str else None
+                    reg_open_str = activity_data["registration_open"]
+                    reg_open = datetime.fromisoformat(reg_open_str) if reg_open_str else None
+                    
+                    # Check if waitlist is enabled (from activity details)
+                    has_waitlist = activity_data.get("has_waitlist", False)
+                    
+                    # Determine activity state
+                    if reg_open and now < ensure_timezone_aware(reg_open):
+                        activity_state = ActivityRegistrationState.REGISTRATION_NOT_STARTED
+                    elif reg_close and now > ensure_timezone_aware(reg_close):
+                        activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
+                    elif max_p is not None and current_count >= max_p:
+                        # Capacity is full - check if waitlist is available
+                        if not has_waitlist:
+                            # Waitlist disabled - no action possible
+                            activity_state = ActivityRegistrationState.WAITLIST_FULL
+                        elif wl_max is None: # Unlimited waitlist
                             activity_state = ActivityRegistrationState.CAPACITY_FULL
                         else:
-                            activity_state = ActivityRegistrationState.WAITLIST_FULL
-                else:
-                    activity_state = ActivityRegistrationState.REGISTRATION_OPEN
-                
-                # Calculate actions (simplified for Not Registered)
-                # Only can_register if it is explicitly OPEN
-                can_register = activity_state == ActivityRegistrationState.REGISTRATION_OPEN
-                can_join_waitlist = activity_state == ActivityRegistrationState.CAPACITY_FULL
-                
-                # Priority activity fields
-                priority_departments = activity_data.get("priority_departments", [])
-                is_priority_activity = len(priority_departments) > 0
-                final_position_at = (
-                    datetime.fromisoformat(reg_close_str) 
-                    if is_priority_activity and reg_close_str 
-                    else None
-                )
-                
-                status_response = StudentRegistrationStatusResponse(
-                    user_state=UserRegistrationState.NOT_REGISTERED,
-                    activity_state=activity_state,
-                    actions=RegistrationStatusActions(
-                        can_register=can_register,
-                        can_join_waitlist=can_join_waitlist,
-                        can_withdraw=False,
-                        can_leave_waitlist=False
-                    ),
-                    deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
-                    is_pending=False,
-                    waitlist_position=None,
-                    is_priority_activity=is_priority_activity,
-                    is_student_priority=False,  # Will be determined at registration time
-                    final_position_at=final_position_at
-                )
-                
-                # Build final response from cached data
-                # We skip ActivityDetailResponse.model_validate to avoid complex Relationship parsing
-                activity_data["registration_status"] = status_response
-                return activity_data
+                            if current_count < (max_p + wl_max):
+                                activity_state = ActivityRegistrationState.CAPACITY_FULL
+                            else:
+                                activity_state = ActivityRegistrationState.WAITLIST_FULL
+                    else:
+                        activity_state = ActivityRegistrationState.REGISTRATION_OPEN
+                    
+                    # Calculate actions (simplified for Not Registered)
+                    # Only can_register if it is explicitly OPEN
+                    can_register = activity_state == ActivityRegistrationState.REGISTRATION_OPEN
+                    can_join_waitlist = activity_state == ActivityRegistrationState.CAPACITY_FULL
+                    
+                    # Priority activity fields
+                    priority_departments = activity_data.get("priority_departments", [])
+                    is_priority_activity = len(priority_departments) > 0
+                    final_position_at = (
+                        datetime.fromisoformat(reg_close_str) 
+                        if is_priority_activity and reg_close_str 
+                        else None
+                    )
+                    
+                    status_response = StudentRegistrationStatusResponse(
+                        user_state=UserRegistrationState.NOT_REGISTERED,
+                        activity_state=activity_state,
+                        actions=RegistrationStatusActions(
+                            can_register=can_register,
+                            can_apply=activity_data.get("requires_approval", False) and can_register,
+                            can_view_application=False,
+                            can_join_waitlist=can_join_waitlist,
+                            can_withdraw=False,
+                            can_leave_waitlist=False
+                        ),
+                        deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
+                        is_pending=False,
+                        waitlist_position=None,
+                        is_priority_activity=is_priority_activity,
+                        is_student_priority=False,  # Will be determined at registration time
+                        final_position_at=final_position_at
+                    )
+                    
+                    # Build final response from cached data
+                    # We skip ActivityDetailResponse.model_validate to avoid complex Relationship parsing
+                    activity_data["registration_status"] = status_response
+                    return activity_data
 
     # ---------------------------------------------------------
     # PHASE 2: Authority DB Path (Synced/Pending/Cold Cache)
@@ -508,6 +519,58 @@ async def get_activity_for_student(
 # =============================================================================
 # REGISTRATION ENDPOINTS (Student)
 # =============================================================================
+
+@router.get(
+    "/{activity_id}/my-application",
+    response_model=RegistrationResponse,
+    summary="Get the student's submitted application and status for an activity"
+)
+async def get_my_application(
+    activity_id: int,
+    student_id: Annotated[int, Depends(get_current_student_id_from_token)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Retrieve the current student's registration/application details for an activity.
+    Includes questionnaire answers and president's review notes (if any).
+    
+    **Permission**: Student only
+    """
+    from app.services.registration_service import RegistrationService
+    app_data = await RegistrationService.get_application(
+        session=session,
+        activity_id=activity_id,
+        student_id=student_id
+    )
+    if not app_data:
+        from app.exceptions import NotFoundError
+        raise NotFoundError("Application not found.")
+    return app_data
+
+@router.post(
+    "/{activity_id}/register-application",
+    response_model=RegistrationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Submit a questionnaire application for an activity"
+)
+async def register_application(
+    activity_id: int,
+    request: RegistrationApplicationRequest,
+    student_id: Annotated[int, Depends(get_current_student_id_from_token)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Submit a registration application with answers to the questionnaire.
+    
+    **Permission**: Student only (Valid JWT with student_id required)
+    """
+    return await RegistrationService.register_application(
+        session=session,
+        activity_id=activity_id,
+        student_id=student_id,
+        request=request
+    )
+
 
 @router.post(
     "/{activity_id}/register",
@@ -657,6 +720,35 @@ async def list_activity_registrations(
         status_filter=status_filter
     )
     return registrations
+
+
+@router.post(
+    "/{activity_id}/registrations/{registration_id}/review",
+    response_model=RegistrationResponse,
+    summary="Review a pending registration application"
+)
+async def review_application(
+    activity_id: int,
+    registration_id: int,
+    request: ApplicationReviewRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Approve or reject a pending registration application for a student.
+    
+    **Permission**: President or Admin (activity creator)
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    return await RegistrationService.review_application(
+        session=session,
+        activity_id=activity_id,
+        registration_id=registration_id,
+        reviewer_id=current_user.id,
+        request=request
+    )
 
 
 # =============================================================================

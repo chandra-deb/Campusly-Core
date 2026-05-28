@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import Integer, ForeignKey, DateTime
+from sqlalchemy.dialects.postgresql import JSONB
 from app.models.enums import WaitlistStatus
 
 if TYPE_CHECKING:
@@ -78,6 +79,13 @@ class RegistrationWaitlist(SQLModel, table=True):
     status: WaitlistStatus = Field(
         default=WaitlistStatus.WAITING,
         description="Current status (WAITING, PROMOTED, EXPIRED, CANCELLED)"
+    )
+    
+    # Questionnaire answers snapshot (JSONB)
+    questionnaire_answers: Optional[dict] = Field(
+        default=None,
+        sa_column=Column(JSONB, nullable=True),
+        description="Optional answers submitted if the activity required an application"
     )
     
     # Relationships

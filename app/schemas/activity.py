@@ -32,6 +32,10 @@ class ActivityCreateRequest(BaseModel):
     has_waitlist: bool = Field(default=False, description="Enable waitlist feature")
     waitlist_max: Optional[int] = Field(None, gt=0, description="Max waitlist size (NULL = unlimited)")
     
+    # Questionnaire & Approvals
+    requires_approval: bool = Field(default=False, description="Require users to submit an application for approval.")
+    questionnaire_schema: dict = Field(default_factory=dict, description="JSON schema defining the application questions.")
+    
     # Registration Period
     registration_open: Optional[datetime] = Field(None, description="Registration opens at")
     registration_close: Optional[datetime] = Field(None, description="Registration closes at")
@@ -277,6 +281,10 @@ class ActivityResponse(BaseModel):
     has_waitlist: bool = Field(..., description="Waitlist enabled")
     waitlist_max: Optional[int] = Field(None, description="Max waitlist size")
     
+    # Questionnaire & Approvals
+    requires_approval: bool = Field(False, description="Whether this activity requires users to submit an application for approval.")
+    questionnaire_schema: dict = Field(default_factory=dict, description="JSON schema defining the application questions.")
+    
     required_platform_for_competition: Optional[PlatformType] = Field(
         None, description="If set, users must have a linked profile for this platform to register."
     )
@@ -323,6 +331,12 @@ class RegistrationStatusActions(BaseModel):
     """
     can_register: bool = Field(
         ..., description="Can click 'Register' (not registered, registration open, seats available)"
+    )
+    can_apply: bool = Field(
+        False, description="Can click 'Apply' for questionnaire-based registrations"
+    )
+    can_view_application: bool = Field(
+        False, description="Can click 'View Application' to see their submitted answers"
     )
     can_join_waitlist: bool = Field(
         ..., description="Can click 'Join Waitlist' (not registered, activity full, waitlist has space)"

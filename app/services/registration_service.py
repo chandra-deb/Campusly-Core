@@ -13,6 +13,7 @@ Design Decisions:
 - Lazy waitlist expiry (checked during promotion)
 - Leave position gaps after promotion (simplicity)
 """
+import re
 import json
 import redis.asyncio as redis
 from datetime import datetime, timezone, timedelta
@@ -35,6 +36,8 @@ from app.models.enums import (
     WaitlistStatus
 )
 from app.schemas.registration import (
+    RegistrationApplicationRequest,
+    ApplicationReviewRequest,
     RegistrationResponse,
     WaitlistPositionResponse,
     RegistrationResultResponse,
@@ -77,6 +80,244 @@ def is_student_priority(student_department: str, priority_departments: list[str]
 class RegistrationService:
     """Service for managing activity registrations."""
     
+    # =========================================================================
+    # APPLICATION REGISTRATION (QUESTIONNAIRE / REQUIRES APPROVAL)
+    # =========================================================================
+
+    @staticmethod
+    async def get_application(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int
+    ) -> Optional[ActivityRegistration]:
+        """Fetch a specific student's application (registration record)."""
+        statement = select(ActivityRegistration).where(
+            (ActivityRegistration.activity_id == activity_id) &
+            (ActivityRegistration.student_id == student_id)
+        )
+        result = await session.execute(statement)
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    def _validate_questionnaire_answers(schema: dict, answers: dict) -> None:
+        """Validates incoming answers against the schema types and constraints."""
+        if not schema or "questions" not in schema:
+            return  # No questions to validate
+
+        for q in schema["questions"]:
+            q_id = q.get("id")
+            if not q_id:
+                continue
+                
+            q_type = q.get("type", "text")
+            is_required = q.get("required", True)
+
+            # 1. Check Requirement
+            if q_id not in answers or answers[q_id] is None or answers[q_id] == "":
+                if is_required:
+                    raise ValidationError(f"Missing required answer for question: {q_id}")
+                continue  # Skip type validation if not answered and not required
+
+            answer = answers[q_id]
+
+            # 2. Check Type & Constraints
+            if q_type == "text":
+                if not isinstance(answer, str):
+                    raise ValidationError(f"Answer for {q_id} must be text.")
+                max_length = q.get("max_length")
+                if max_length and len(answer) > max_length:
+                    raise ValidationError(f"Answer for {q_id} exceeds maximum length of {max_length} characters.")
+            
+            elif q_type == "single_choice":
+                options = q.get("options", [])
+                if answer not in options:
+                    raise ValidationError(f"Answer for {q_id} must be one of: {', '.join(options)}")
+            
+            elif q_type == "multiple_choice":
+                if not isinstance(answer, list):
+                    raise ValidationError(f"Answer for {q_id} must be a list of choices.")
+                valid_options = set(q.get("options", []))
+                for item in answer:
+                    if item not in valid_options:
+                        raise ValidationError(f"Invalid option '{item}' for question {q_id}.")
+                        
+            elif q_type == "boolean":
+                if not isinstance(answer, bool):
+                    # Sometimes clients send strings "true"/"false" instead of actual booleans
+                    if str(answer).lower() not in ["true", "false"]:
+                        raise ValidationError(f"Answer for {q_id} must be true or false.")
+                        
+            elif q_type == "url":
+                if not isinstance(answer, str):
+                    raise ValidationError(f"Answer for {q_id} must be a text URL.")
+                # Basic URL pattern validation (HTTP/HTTPS)
+                url_pattern = re.compile(
+                    r'^https?://'  # http:// or https://
+                    r'(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,6}\.?|'  # domain...
+                    r'localhost|'  # localhost...
+                    r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})' # ...or ip
+                    r'(?::\d+)?'  # optional port
+                    r'(?:/?|[/?]\S+)$', re.IGNORECASE)
+                if not url_pattern.match(answer):
+                    raise ValidationError(f"Answer for {q_id} must be a valid HTTP/HTTPS URL.")
+                    
+            elif q_type == "number":
+                try:
+                    num_val = float(answer)
+                except (ValueError, TypeError):
+                    raise ValidationError(f"Answer for {q_id} must be a number.")
+                
+                # Check optional min/max constraints if President provided them
+                min_val = q.get("min")
+                max_val = q.get("max")
+                if min_val is not None and num_val < min_val:
+                    raise ValidationError(f"Answer for {q_id} must be at least {min_val}.")
+                if max_val is not None and num_val > max_val:
+                    raise ValidationError(f"Answer for {q_id} must be at most {max_val}.")
+
+    @staticmethod
+    async def register_application(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int,
+        request: RegistrationApplicationRequest
+    ) -> ActivityRegistration:
+        """
+        Submits a registration application for review.
+        Uses standard DB locking since traffic is expected to be lower.
+        """
+        # Lock activity to prevent mid-registration changes
+        activity = await session.scalar(
+            select(Activity)
+            .where(Activity.id == activity_id)
+            .with_for_update()
+        )
+        if not activity:
+            raise NotFoundError("Activity not found")
+        
+        if not activity.requires_approval:
+            raise ValidationError("This activity does not require an application. Use standard registration.")
+            
+        if activity.status != ActivityStatus.PUBLISHED:
+            raise ValidationError("Activity is not open for registration")
+            
+        now = datetime.now(timezone.utc)
+        if activity.registration_open and now < activity.registration_open:
+            raise ValidationError("Registration has not opened yet")
+        if activity.registration_close and now > activity.registration_close:
+            raise ValidationError("Registration has closed")
+            
+        # Check if already registered or pending
+        existing = await session.scalar(
+            select(ActivityRegistration)
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.student_id == student_id)
+        )
+        if existing:
+            if existing.status in [RegistrationStatus.REGISTERED, RegistrationStatus.PENDING_APPROVAL]:
+                raise ConflictError("You have already submitted an application or are registered")
+            elif existing.status == RegistrationStatus.WITHDRAWN:
+                raise ValidationError("You cannot re-register after withdrawing")
+            elif existing.status == RegistrationStatus.CANCELLED:
+                raise ValidationError("Your registration was cancelled")
+            elif existing.status == RegistrationStatus.REJECTED:
+                raise ValidationError("Your application was rejected")
+
+        # Validate answers
+        RegistrationService._validate_questionnaire_answers(activity.questionnaire_schema, request.questionnaire_answers)
+
+        # Create Pending Registration
+        registration = ActivityRegistration(
+            activity_id=activity_id,
+            student_id=student_id,
+            status=RegistrationStatus.PENDING_APPROVAL,
+            questionnaire_answers=request.questionnaire_answers
+        )
+        session.add(registration)
+        await session.commit()
+        await session.refresh(registration)
+        
+        return registration
+
+    @staticmethod
+    async def review_application(
+        session: AsyncSession,
+        activity_id: int,
+        registration_id: int,
+        reviewer_id: str,
+        request: ApplicationReviewRequest
+    ) -> ActivityRegistration:
+        """
+        President explicitly approves or rejects an application.
+        Approval means checking capacity and officially registering them.
+        """
+        # Implementation required here, locking the activity and updating registration
+        # We need pessimistic locking to ensure approving them doesn't exceed max_participants
+        activity = await session.scalar(
+            select(Activity)
+            .where(Activity.id == activity_id)
+            .with_for_update()
+        )
+        if not activity:
+            raise NotFoundError("Activity not found")
+
+        registration = await session.scalar(
+            select(ActivityRegistration)
+            .where(ActivityRegistration.id == registration_id)
+            .where(ActivityRegistration.activity_id == activity_id)
+            .with_for_update(of=ActivityRegistration)
+        )
+        if not registration:
+            raise NotFoundError("Registration not found")
+
+        if registration.status != RegistrationStatus.PENDING_APPROVAL:
+            raise ValidationError(f"Cannot review registration with status {registration.status}")
+
+        now = datetime.now(timezone.utc)
+        
+        if request.is_approved:
+            if activity.max_participants is not None:
+                # Count current registered
+                current_registered = await session.scalar(
+                    select(func.count(ActivityRegistration.id))
+                    .where(ActivityRegistration.activity_id == activity_id)
+                    .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+                )
+                if current_registered >= activity.max_participants:
+                    # Capacity is full, check if waitlist is enabled
+                    if activity.has_waitlist:
+                        # Convert to waitlist entry
+                        waitlist_entry = RegistrationWaitlist(
+                            activity_id=activity_id,
+                            student_id=registration.student_id,
+                            status=WaitlistStatus.WAITING,
+                            joined_at=now,
+                            questionnaire_answers=registration.questionnaire_answers
+                        )
+                        session.add(waitlist_entry)
+                        
+                        # We delete the pending application since it's now officially tracked in the Waitlist table
+                        # and we no longer need the duplicate trace!
+                        await session.delete(registration)
+                        await session.commit()
+                        
+                        return waitlist_entry
+                    else:
+                        raise ValidationError("Cannot approve: Activity has reached maximum participants capacity and waitlist is not enabled")
+
+            registration.status = RegistrationStatus.REGISTERED
+        else:
+            registration.status = RegistrationStatus.REJECTED
+
+        registration.reviewed_by = reviewer_id
+        registration.reviewed_at = now
+        registration.review_note = request.review_note
+
+        await session.commit()
+        await session.refresh(registration)
+
+        return registration
+
     # =========================================================================
     # ATOMIC REGISTRATION (REDIS-FIRST)
     # =========================================================================
@@ -1097,7 +1338,8 @@ class RegistrationService:
             student_id=next_in_queue.student_id,
             status=RegistrationStatus.REGISTERED,
             registered_at=effective_registered_at,
-            is_priority=is_priority_registration
+            is_priority=is_priority_registration,
+            questionnaire_answers=next_in_queue.questionnaire_answers
         )
         session.add(registration)
         
@@ -1301,7 +1543,9 @@ class RegistrationService:
                 registered_at=reg.registered_at,
                 withdrawn_at=reg.withdrawn_at,
                 cancelled_at=reg.cancelled_at,
-                cancellation_reason=reg.cancellation_reason
+                cancellation_reason=reg.cancellation_reason,
+                questionnaire_answers=reg.questionnaire_answers,
+                used_member_invite=reg.used_member_invite
             )
             for reg in registrations
         ]
@@ -1321,7 +1565,8 @@ class RegistrationService:
                     student_department=entry.student.department if entry.student else "Unknown",
                     position=position or 1,  # Should never be None for WAITING entries, but provide fallback
                     status=entry.status,
-                    joined_at=entry.joined_at
+                    joined_at=entry.joined_at,
+                    questionnaire_answers=entry.questionnaire_answers
                 )
             )
         
@@ -1344,6 +1589,7 @@ class RegistrationService:
             max_participants=activity.max_participants,
             has_waitlist=activity.has_waitlist,
             waitlist_max=activity.waitlist_max,
+            questionnaire_schema=activity.questionnaire_schema,
             registrations=registration_infos,
             waitlist_entries=waitlist_infos,
             registered_count=registered_count,

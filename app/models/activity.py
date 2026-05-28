@@ -6,7 +6,7 @@ from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum
-from sqlalchemy.dialects.postgresql import JSON
+from sqlalchemy.dialects.postgresql import JSON, JSONB
 from app.models.enums import ActivityStatus, ActivityType, PlatformType
 
 if TYPE_CHECKING:
@@ -64,6 +64,13 @@ class Activity(SQLModel, table=True):
     max_participants: Optional[int] = Field(default=None)  # NULL = unlimited
     has_waitlist: bool = Field(default=False)
     waitlist_max: Optional[int] = Field(default=None)  # NULL = unlimited waitlist
+    
+    # Questionnaire & Approvals
+    requires_approval: bool = Field(default=False)
+    questionnaire_schema: dict = Field(
+        default_factory=dict,
+        sa_column=Column(JSONB, nullable=False, server_default="{}"),
+    )
     
     # Registration Period
     registration_open: Optional[datetime] = Field(

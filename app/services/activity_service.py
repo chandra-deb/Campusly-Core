@@ -75,6 +75,8 @@ class ActivityService:
             description=request.description,
             category=request.category,
             type=request.type,
+            requires_approval=request.requires_approval,
+            questionnaire_schema=request.questionnaire_schema,
             max_participants=request.max_participants,
             has_waitlist=request.has_waitlist,
             waitlist_max=request.waitlist_max,
@@ -850,6 +852,8 @@ class ActivityService:
             "max_participants": activity.max_participants,
             "has_waitlist": activity.has_waitlist,
             "waitlist_max": activity.waitlist_max,
+            "requires_approval": activity.requires_approval,
+            "questionnaire_schema": activity.questionnaire_schema,
             "registration_open": activity.registration_open.isoformat() if activity.registration_open else None,
             "registration_close": activity.registration_close.isoformat() if activity.registration_close else None,
             "required_platform_for_competition": req_platform if req_platform != "" else None,
@@ -1081,6 +1085,10 @@ class ActivityService:
                 user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
             elif existing_registration.status == RegistrationStatus.REGISTERED:
                 user_state = UserRegistrationState.REGISTERED
+            elif existing_registration.status == RegistrationStatus.PENDING_APPROVAL:
+                user_state = UserRegistrationState.PENDING_APPROVAL
+            elif existing_registration.status == RegistrationStatus.REJECTED:
+                user_state = UserRegistrationState.REJECTED
             else:
                 # CANCELLED registrations: treated as if never registered
                 user_state = UserRegistrationState.NOT_REGISTERED
@@ -1136,7 +1144,10 @@ class ActivityService:
             )
             
             if not is_full:
-                activity_state = ActivityRegistrationState.REGISTRATION_OPEN
+                if activity.requires_approval:
+                    activity_state = ActivityRegistrationState.PENDING_APPROVAL
+                else:
+                    activity_state = ActivityRegistrationState.REGISTRATION_OPEN
             else:
                 # Check waitlist availability
                 has_waitlist_space = await ActivityService._has_waitlist_space(
@@ -1207,11 +1218,22 @@ class ActivityService:
         withdrawal_deadline = ActivityService._calculate_withdrawal_deadline(activity)
         within_deadline = withdrawal_deadline is not None and now < withdrawal_deadline
         
-        # Calculate all four action booleans
+        # Calculate all action booleans
         can_register = (
             user_state == UserRegistrationState.NOT_REGISTERED and
             activity_state == ActivityRegistrationState.REGISTRATION_OPEN
         )
+        
+        can_apply = (
+            user_state == UserRegistrationState.NOT_REGISTERED and
+            activity_state == ActivityRegistrationState.PENDING_APPROVAL
+        )
+
+        can_view_application = user_state in (
+            UserRegistrationState.PENDING_APPROVAL,
+            UserRegistrationState.REJECTED,
+            UserRegistrationState.REGISTERED
+        ) and activity.requires_approval
         
         can_join_waitlist = (
             user_state == UserRegistrationState.NOT_REGISTERED and
@@ -1231,6 +1253,8 @@ class ActivityService:
         # Build actions object
         actions = RegistrationStatusActions(
             can_register=can_register,
+            can_apply=can_apply,
+            can_view_application=can_view_application,
             can_join_waitlist=can_join_waitlist,
             can_withdraw=can_withdraw,
             can_leave_waitlist=can_leave_waitlist

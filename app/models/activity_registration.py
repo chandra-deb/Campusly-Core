@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, UniqueConstraint, Index, Column, func
 from sqlalchemy import Integer, String, ForeignKey, DateTime
+from sqlalchemy.dialects.postgresql import JSONB
 from app.models.enums import RegistrationStatus
 
 if TYPE_CHECKING:
@@ -97,6 +98,27 @@ class ActivityRegistration(SQLModel, table=True):
     # Cancellation reason
     cancellation_reason: Optional[str] = Field(default=None, max_length=500)
     
+    # Questionnaire answers snapshot (JSONB)
+    questionnaire_answers: Optional[dict] = Field(
+        default=None,
+        sa_column=Column(JSONB, nullable=True),
+    )
+    
+    # Approval/review metadata
+    reviewed_by: Optional[str] = Field(
+        default=None,
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
+    )
+    reviewed_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    review_note: Optional[str] = Field(default=None, max_length=1000)
+
     # Priority Registration
     # Cached at registration time - True if student's department was in activity's priority_departments
     # This snapshot prevents gaming by changing department after registration
