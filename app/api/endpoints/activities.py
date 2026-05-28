@@ -40,7 +40,8 @@ from app.schemas.activity import (
     StampRuleResponse,
     ActivityDetailResponse,
     StudentRegistrationStatusResponse,
-    ActivityDetailWithStatusResponse
+    ActivityDetailWithStatusResponse,
+    ActivityReviewersUpdateRequest,
 )
 from app.schemas.registration import (
     RegistrationApplicationRequest,
@@ -256,6 +257,38 @@ async def add_stamp_rule(
         activity=activity
     )
     return stamp_rule
+
+
+@router.patch("/{activity_id}/reviewers", response_model=ActivityDetailResponse)
+async def update_activity_reviewers(
+    activity_id: int,
+    request: ActivityReviewersUpdateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+):
+    """
+    Update the list of emails allowed to review applications and manage attendance.
+    
+    **Permission**: President or Admin (owner of activity)
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+
+    activity.reviewer_emails = request.reviewer_emails
+    session.add(activity)
+    await session.commit()
+    await session.refresh(activity)
+
+    # Sync cache if activity is already published
+    if activity.status == ActivityStatus.PUBLISHED:
+        await ActivityService.warm_activity_cache(
+            session=session,
+            redis_client=redis_client,
+            activity_id=activity.id
+        )
+
+    return await ActivityService.get_activity(session=session, activity_id=activity_id)
 
 
 @router.patch("/{activity_id}/publish", response_model=ActivityResponse)
@@ -755,13 +788,13 @@ async def list_activity_registrations(
     """
     List all registrations and waitlist entries for an activity.
     
-    **Permission**: President or Admin (activity owner)
+    **Permission**: President or Admin (activity owner) or an assigned Reviewer
     
     Returns registration details including student information,
     counts, and available spots.
     """
-    # Verify the user has permission to view this activity's registrations
-    await verifier.verify_modification_permission(activity_id)
+    # Verify the user has permission to review this activity's registrations
+    await verifier.verify_review_permission(activity_id)
     
     registrations =  await RegistrationService.get_activity_registrations(
         session=session,
@@ -787,9 +820,9 @@ async def review_application(
     """
     Approve or reject a pending registration application for a student.
     
-    **Permission**: President or Admin (activity creator)
+    **Permission**: President or Admin (activity creator) or an assigned Reviewer
     """
-    await verifier.verify_modification_permission(activity_id)
+    await verifier.verify_review_permission(activity_id)
 
     return await RegistrationService.review_application(
         session=session,

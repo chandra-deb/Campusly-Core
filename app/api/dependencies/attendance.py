@@ -54,6 +54,10 @@ async def get_session_for_president(
     # 3. Admin override
     if current_user.user_type == UserType.ADMIN:
         return activity_session
+        
+    # 3a. Fast path: Reviewer email override
+    if current_user.email in activity.reviewer_emails:
+        return activity_session
     
     # 4. Must be a student
     stmt = select(Student).where(Student.user_id == current_user.id)
@@ -119,6 +123,10 @@ async def get_window_for_president(
     
     # 4. Admin override
     if current_user.user_type == UserType.ADMIN:
+        return window
+        
+    # 4a. Fast path: Reviewer email override
+    if current_user.email in activity.reviewer_emails:
         return window
     
     # 5. Must be a student

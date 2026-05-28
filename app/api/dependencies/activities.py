@@ -97,6 +97,56 @@ class ActivityPermissionVerifier:
             
         return activity
 
+    async def verify_review_permission(self, activity_id: int) -> Activity:
+        """
+        Verify user has permission to review applications and manage attendance for an activity.
+        Grants access if the user is the President OR if their email is in the reviewer_emails list.
+        """
+        # 1. Fetch Activity
+        activity = await self.session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        # 2. Admin Override
+        if self.user.user_type == UserType.ADMIN:
+            return activity
+            
+        # 3. Fast path: Is their email explicitly in the allowed list?
+        if self.user.email in activity.reviewer_emails:
+            return activity
+
+        # 4. Fallback to President check if not explicitly allowed
+        try:
+            # We reuse the modification permission check logic here to verify President status
+            # But we already fetched the activity, so we do the remaining checks manually
+            
+            # Must be a student
+            stmt = select(Student).where(Student.user_id == self.user.id)
+            result = await self.session.exec(stmt)
+            student = result.first()
+            if not student:
+                 raise AuthorizationError("User is not a student")
+
+            stmt = select(OrganizationRole).where(
+                OrganizationRole.student_id == student.id,
+                OrganizationRole.org_id == activity.org_id,
+                OrganizationRole.role == OrgRole.PRESIDENT,
+                OrganizationRole.is_active == True
+            )
+            result = await self.session.exec(stmt)
+            role = result.first()
+
+            if not role:
+                raise AuthorizationError(
+                    "You must be the President of the owning organization or an assigned Trainer to review applications."
+                )
+            
+            return activity
+        except (AuthorizationError, NotFoundError):
+            raise AuthorizationError(
+                "You must be the President of the owning organization or an assigned Trainer to review applications."
+            )
+
 
 async def get_activity_verifier(
     current_user: Annotated[User, Depends(get_current_user)],
