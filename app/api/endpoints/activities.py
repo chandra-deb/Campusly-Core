@@ -44,6 +44,7 @@ from app.schemas.activity import (
 )
 from app.schemas.registration import (
     RegistrationApplicationRequest,
+    QuestionnaireAnswersResponse,
     ApplicationReviewRequest,
     RegistrationResponse,
     RegistrationResultResponse,
@@ -570,6 +571,54 @@ async def register_application(
         student_id=student_id,
         request=request
     )
+
+
+@router.get(
+    "/{activity_id}/registration/questionnaire",
+    response_model=QuestionnaireAnswersResponse,
+    summary="Get questionnaire answers for an activity registration"
+)
+async def get_registration_questionnaire(
+    activity_id: int,
+    student_id: Annotated[int, Depends(get_current_student_id_from_token)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Retrieve the submitted questionnaire answers for a specific activity.
+    
+    **Permission**: Student only
+    """
+    answers = await RegistrationService.get_student_questionnaire_answers(
+        session=session,
+        activity_id=activity_id,
+        student_id=student_id
+    )
+    return QuestionnaireAnswersResponse(questionnaire_answers=answers)
+
+
+@router.put(
+    "/{activity_id}/registration/questionnaire",
+    response_model=QuestionnaireAnswersResponse,
+    summary="Update questionnaire answers for an activity registration"
+)
+async def update_registration_questionnaire(
+    activity_id: int,
+    request: RegistrationApplicationRequest,
+    student_id: Annotated[int, Depends(get_current_student_id_from_token)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    Update the submitted questionnaire answers for a specific activity.
+    
+    **Permission**: Student only
+    """
+    answers = await RegistrationService.update_student_questionnaire_answers(
+        session=session,
+        activity_id=activity_id,
+        student_id=student_id,
+        answers=request.questionnaire_answers
+    )
+    return QuestionnaireAnswersResponse(questionnaire_answers=answers)
 
 
 @router.post(
