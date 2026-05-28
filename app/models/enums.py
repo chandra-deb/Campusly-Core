@@ -47,6 +47,8 @@ class StampRuleType(str, Enum):
 class RegistrationStatus(str, Enum):
     """Activity registration status."""
     REGISTERED = "REGISTERED"    # Active registration
+    PENDING_APPROVAL = "PENDING_APPROVAL" # Questionnaire application submitted, needs review
+    REJECTED = "REJECTED"        # Application denied
     WITHDRAWN = "WITHDRAWN"      # Student withdrew
     CANCELLED = "CANCELLED"      # Registration cancelled by admin/president
 
@@ -104,6 +106,8 @@ class UserRegistrationState(str, Enum):
     """
     NOT_REGISTERED = "NOT_REGISTERED"           # No registration or waitlist entry
     REGISTERED = "REGISTERED"                   # Active registration exists
+    PENDING_APPROVAL = "PENDING_APPROVAL"       # Application submitted, waiting for president
+    REJECTED = "REJECTED"                       # Application was reviewed and rejected
     WAITLISTED = "WAITLISTED"                   # On waitlist (WAITING status)
     PREVIOUSLY_WITHDRAWN = "PREVIOUSLY_WITHDRAWN"  # Withdrew, cannot re-register
     PREVIOUSLY_LEFT_WAITLIST = "PREVIOUSLY_LEFT_WAITLIST"  # Left waitlist, cannot re-register
@@ -120,12 +124,14 @@ class ActivityRegistrationState(str, Enum):
     STATE MEANINGS:
     - NOT_STARTED: Registration window hasn't opened yet (show "Opens on X")
     - OPEN: Registration is currently accepting students
+    - PENDING_APPROVAL: Registration accepts applications (requires approval)
     - CLOSED: Registration window has ended (show "Registration ended")
     - CAPACITY_FULL: Seats full but waitlist available
     - WAITLIST_FULL: Both seats and waitlist are full
     """
     REGISTRATION_NOT_STARTED = "REGISTRATION_NOT_STARTED"  # Registration hasn't opened yet
     REGISTRATION_OPEN = "REGISTRATION_OPEN"                 # Registration period is open
+    PENDING_APPROVAL = "PENDING_APPROVAL"                   # Taking applications
     REGISTRATION_CLOSED = "REGISTRATION_CLOSED"             # Registration period has ended
     CAPACITY_FULL = "CAPACITY_FULL"             # No seats, but waitlist available
     WAITLIST_FULL = "WAITLIST_FULL"             # No seats AND waitlist is full

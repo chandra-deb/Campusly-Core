@@ -10,6 +10,22 @@ from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus
 
 
 # =============================================================================
+# REQUEST SCHEMAS
+# =============================================================================
+
+class RegistrationApplicationRequest(BaseModel):
+    """Request schema for submitting a questionnaire application."""
+    questionnaire_answers: dict = Field(
+        ...,
+        description="The student's answers to the activity's questionnaire schema"
+    )
+
+class ApplicationReviewRequest(BaseModel):
+    """Request schema for a president to approve or reject an application."""
+    is_approved: bool = Field(..., description="True to approve, False to reject")
+    review_note: Optional[str] = Field(None, max_length=1000)
+
+# =============================================================================
 # RESPONSE SCHEMAS
 # =============================================================================
 
@@ -27,6 +43,10 @@ class RegistrationResponse(BaseModel):
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
     
+    # Questionnaire Application
+    questionnaire_answers: Optional[dict] = None
+    review_note: Optional[str] = None
+    
     # Member invite tracking
     used_member_invite: bool = Field(
         default=False,
@@ -40,7 +60,22 @@ class RegistrationResponse(BaseModel):
     activity_end_date: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
-        
+
+
+class RegistrationWaitlistResponse(BaseModel):
+    """
+    Response schema for a waitlist entry (from review_application).
+    Returned when a pending application is approved but activity is at capacity.
+    """
+    id: int
+    activity_id: int
+    student_id: int
+    status: WaitlistStatus
+    joined_at: datetime
+    promoted_at: Optional[datetime] = None
+    questionnaire_answers: Optional[dict] = None
+
+    model_config = {"from_attributes": True}
 
 
 class WaitlistPositionResponse(BaseModel):
@@ -166,6 +201,7 @@ class ActivityRegistrationInfo(BaseModel):
     withdrawn_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
+    questionnaire_answers: Optional[dict] = None
     
     # Member invite tracking (for president analytics)
     used_member_invite: bool = Field(
@@ -189,6 +225,7 @@ class ActivityWaitlistInfo(BaseModel):
     position: int
     status: WaitlistStatus
     joined_at: datetime
+    questionnaire_answers: Optional[dict] = None
 
     model_config = {"from_attributes": True}
         
@@ -204,6 +241,7 @@ class ActivityRegistrationsResponse(BaseModel):
     max_participants: Optional[int] = None
     has_waitlist: bool
     waitlist_max: Optional[int] = None
+    questionnaire_schema: Optional[dict] = None
     
     registrations: list[ActivityRegistrationInfo] = Field(default_factory=list)
     waitlist_entries: list[ActivityWaitlistInfo] = Field(default_factory=list)
