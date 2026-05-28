@@ -138,13 +138,18 @@ def verify_token(token: str, expected_type: str = "access") -> dict:
         raise AuthenticationError(f"Invalid token: {str(e)}")
 
 
-def create_tokens_for_user(user_id: str, student_id: int | None = None) -> tuple[str, str]:
+def create_tokens_for_user(
+    user_id: str,
+    student_id: int | None = None,
+    student_email: str | None = None,
+) -> tuple[str, str]:
     """
     Create both access and refresh tokens for a user.
     
     Args:
         user_id: User's unique identifier
         student_id: Optional Student ID (for student users) to bake into the token
+        student_email: Optional student email to bake into the token
     
     Returns:
         Tuple of (access_token, refresh_token)
@@ -152,6 +157,8 @@ def create_tokens_for_user(user_id: str, student_id: int | None = None) -> tuple
     access_payload = {"sub": user_id}
     if student_id:
         access_payload["student_id"] = student_id
+    if student_email:
+        access_payload["student_email"] = student_email
         
     access_token = create_access_token(data=access_payload)
     refresh_token = create_refresh_token(data={"sub": user_id})

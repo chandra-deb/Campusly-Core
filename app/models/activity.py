@@ -5,7 +5,7 @@ Activity model - Main entity for events/activities organized by student organiza
 from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
-from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum
+from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum, ARRAY
 from sqlalchemy.dialects.postgresql import JSON, JSONB
 from app.models.enums import ActivityStatus, ActivityType, PlatformType
 
@@ -70,6 +70,12 @@ class Activity(SQLModel, table=True):
     questionnaire_schema: dict = Field(
         default_factory=dict,
         sa_column=Column(JSONB, nullable=False, server_default="{}"),
+    )
+    
+    # Reviewers List (Emails of trainers/delegates who can review applications)
+    reviewer_emails: list[str] = Field(
+        default_factory=list, 
+        sa_column=Column(ARRAY(String), nullable=False, server_default="{}")
     )
     
     # Registration Period

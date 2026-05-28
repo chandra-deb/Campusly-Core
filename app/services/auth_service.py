@@ -287,6 +287,7 @@ async def authenticate_and_create_tokens(
     
     # Fetch student_id if user is a student
     student_id = None
+    student_email = user.email
     if user.user_type == UserType.STUDENT:
         result = await session.exec(
             select(Student.id).where(Student.user_id == user.id)
@@ -294,7 +295,9 @@ async def authenticate_and_create_tokens(
         student_id = result.first()
     
     # Create tokens
-    access_token, refresh_token = create_tokens_for_user(user.id, student_id)
+    access_token, refresh_token = create_tokens_for_user(
+        user.id, student_id, student_email
+    )
     
     return access_token, refresh_token
 
@@ -348,6 +351,7 @@ async def refresh_user_tokens(
     
     # Fetch student_id if user is a student
     student_id = None
+    student_email = user.email
     if user.user_type == UserType.STUDENT:
         result = await session.exec(
             select(Student.id).where(Student.user_id == user.id)
@@ -355,7 +359,9 @@ async def refresh_user_tokens(
         student_id = result.first()
     
     # Create new access token and new refresh token (token rotation)
-    access_token, new_refresh_token = create_tokens_for_user(user.id, student_id)
+    access_token, new_refresh_token = create_tokens_for_user(
+        user.id, student_id, student_email
+    )
     
     # Blocklist the old refresh token
     exp_timestamp = payload.get("exp")
