@@ -20,6 +20,13 @@ class RegistrationApplicationRequest(BaseModel):
         description="The student's answers to the activity's questionnaire schema"
     )
 
+class QuestionnaireAnswersResponse(BaseModel):
+    """Response schema for retrieving questionnaire answers."""
+    questionnaire_answers: Optional[dict] = Field(
+        None,
+        description="The student's answers to the activity's questionnaire schema"
+    )
+
 class ApplicationReviewRequest(BaseModel):
     """Request schema for a president to approve or reject an application."""
     is_approved: bool = Field(..., description="True to approve, False to reject")

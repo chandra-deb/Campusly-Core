@@ -240,6 +240,75 @@ class RegistrationService:
         return registration
 
     @staticmethod
+    async def get_student_questionnaire_answers(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int
+    ) -> Optional[dict]:
+        """Get the questionnaire answers submitted by a student for an activity."""
+        # Check active registration first
+        registration = await session.scalar(
+            select(ActivityRegistration)
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.student_id == student_id)
+        )
+        if registration:
+            return registration.questionnaire_answers
+            
+        # Check waitlist if registration not found
+        waitlist = await session.scalar(
+            select(RegistrationWaitlist)
+            .where(RegistrationWaitlist.activity_id == activity_id)
+            .where(RegistrationWaitlist.student_id == student_id)
+        )
+        if waitlist:
+            return waitlist.questionnaire_answers
+            
+        raise NotFoundError("Registration not found")
+
+    @staticmethod
+    async def update_student_questionnaire_answers(
+        session: AsyncSession,
+        activity_id: int,
+        student_id: int,
+        answers: dict
+    ) -> dict:
+        """Update the questionnaire answers submitted by a student for an activity."""
+        # 1. Fetch activity to get schema
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError("Activity not found")
+            
+        if not activity.requires_approval:
+            raise ValidationError("This activity does not require a questionnaire.")
+            
+        # 2. Validate new answers against schema
+        RegistrationService._validate_questionnaire_answers(activity.questionnaire_schema, answers)
+        
+        # 3. Update registration or waitlist
+        registration = await session.scalar(
+            select(ActivityRegistration)
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.student_id == student_id)
+        )
+        if registration:
+            registration.questionnaire_answers = answers
+            await session.commit()
+            return answers
+            
+        waitlist = await session.scalar(
+            select(RegistrationWaitlist)
+            .where(RegistrationWaitlist.activity_id == activity_id)
+            .where(RegistrationWaitlist.student_id == student_id)
+        )
+        if waitlist:
+            waitlist.questionnaire_answers = answers
+            await session.commit()
+            return answers
+            
+        raise NotFoundError("Registration not found")
+
+    @staticmethod
     async def review_application(
         session: AsyncSession,
         activity_id: int,
