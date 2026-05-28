@@ -16,6 +16,9 @@
 | [competition_profiles.md](./competition_profiles.md) | Competition handle setup and result import guide | Frontend/Admin developers |
 | [competition_result_import_frontend_guide.md](./competition_result_import_frontend_guide.md) | Competition result import mapping flow and participant-with-handles API proposal | Frontend/Backend developers |
 | [competition_result_import_implementation.md](./competition_result_import_implementation.md) | Participant-aware competition result import implementation | Backend developers |
+| [APPLICATION_REVIEW_API.md](./APPLICATION_REVIEW_API.md) | Endpoints for President registration reviews | Frontend/Backend developers |
+| [QUESTIONNAIRE_API.md](./QUESTIONNAIRE_API.md) | Questionnaires integration | Frontend/Mobile developers |
+| [TRAINER_REVIEWERS_API.md](./TRAINER_REVIEWERS_API.md) | Trainer/Reviewer Allowlist and Permissions | Frontend/Backend developers |
 
 ## 🔗 Base URL
 
