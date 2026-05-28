@@ -35,6 +35,7 @@ class ActivityCreateRequest(BaseModel):
     # Questionnaire & Approvals
     requires_approval: bool = Field(default=False, description="Require users to submit an application for approval.")
     questionnaire_schema: dict = Field(default_factory=dict, description="JSON schema defining the application questions.")
+    reviewer_emails: Optional[list[str]] = Field(default_factory=list, description="List of emails allowed to review applications.")
     
     # Registration Period
     registration_open: Optional[datetime] = Field(None, description="Registration opens at")
@@ -105,6 +106,14 @@ class ActivityCreateRequest(BaseModel):
             }
         }
     }
+
+
+class ActivityReviewersUpdateRequest(BaseModel):
+    """Schema for updating the reviewer emails of an activity."""
+    reviewer_emails: list[str] = Field(
+        default_factory=list,
+        description="The full strict list of emails allowed to review applications"
+    )
 
 
 class ActivitySessionCreateRequest(BaseModel):
@@ -284,6 +293,7 @@ class ActivityResponse(BaseModel):
     # Questionnaire & Approvals
     requires_approval: bool = Field(False, description="Whether this activity requires users to submit an application for approval.")
     questionnaire_schema: dict = Field(default_factory=dict, description="JSON schema defining the application questions.")
+    reviewer_emails: list[str] = Field(default_factory=list, description="List of emails allowed to review applications.")
     
     required_platform_for_competition: Optional[PlatformType] = Field(
         None, description="If set, users must have a linked profile for this platform to register."

@@ -854,6 +854,7 @@ class ActivityService:
             "waitlist_max": activity.waitlist_max,
             "requires_approval": activity.requires_approval,
             "questionnaire_schema": activity.questionnaire_schema,
+            "reviewer_emails": activity.reviewer_emails,
             "registration_open": activity.registration_open.isoformat() if activity.registration_open else None,
             "registration_close": activity.registration_close.isoformat() if activity.registration_close else None,
             "required_platform_for_competition": req_platform if req_platform != "" else None,
