@@ -325,16 +325,26 @@ class VolunteerService:
         await session.flush()
         await session.commit()
 
-        # Get active windows
+        # Return every active volunteer window to every assigned volunteer.
+        # Multiple volunteers intentionally cover the same attendance window.
+        volunteer_windows = sorted(
+            (
+                window
+                for window in volunteer.session.attendance_windows
+                if window.is_active
+                and window.attendance_mode == AttendanceMode.VOLUNTEER
+            ),
+            key=lambda window: (window.opens_at, window.window_number),
+        )
+
         active_windows = [
             ActiveWindowInfo(
-                id=w.id,
-                window_number=w.window_number,
-                opens_at=w.opens_at,
-                closes_at=w.closes_at,
+                id=window.id,
+                window_number=window.window_number,
+                opens_at=window.opens_at,
+                closes_at=window.closes_at,
             )
-            for w in volunteer.session.attendance_windows
-            if w.is_active
+            for window in volunteer_windows
         ]
 
         assert volunteer.id is not None
@@ -613,8 +623,10 @@ class VolunteerService:
 
         # Count active windows
         active_window_count = sum(
-            1 for w in volunteer.session.attendance_windows
-            if w.is_active
+            1
+            for window in volunteer.session.attendance_windows
+            if window.is_active
+            and window.attendance_mode == AttendanceMode.VOLUNTEER
         )
 
         return VolunteerShiftStatusResponse(
