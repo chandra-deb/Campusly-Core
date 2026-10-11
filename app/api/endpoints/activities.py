@@ -981,8 +981,37 @@ async def get_attendance_progress(
     )
     
     attendance_progress = AttendanceProgressResponse(**progress)
-    print(attendance_progress)
     return attendance_progress
+
+
+@router.get(
+    "/{activity_id}/students/{student_id}/progress",
+    response_model=AttendanceProgressResponse,
+    summary="View a student's attendance progress (President/Admin)"
+)
+async def get_student_progress_by_id(
+    activity_id: int,
+    student_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+):
+    """
+    View any registered student's attendance progress for an activity.
+    
+    **Permission**: President or Admin (activity owner)
+    
+    Same data as the student's own `/progress` endpoint, but served for an
+    arbitrary registered student. Use the `/registrations` list to find a
+    student by name or university ID, then call this with their student ID.
+    """
+    await verifier.verify_modification_permission(activity_id)
+    
+    progress = await AttendanceService.get_student_attendance_progress(
+        session=session,
+        student_id=student_id,
+        activity_id=activity_id
+    )
+    return AttendanceProgressResponse(**progress)
 
 
 @router.get(
