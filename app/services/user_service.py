@@ -134,6 +134,7 @@ async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
         name=user.name,
         user_type=user.user_type,
         is_active=user.is_active,
+        email_verified=user.email_verified,
         created_at=user.created_at,
         last_login=user.last_login,
         student_profile=student_profile,

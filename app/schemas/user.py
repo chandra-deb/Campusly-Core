@@ -67,6 +67,10 @@ class MeResponse(BaseModel):
     name: str = Field(..., description="Full name")
     user_type: UserType = Field(..., description="User type (ADMIN or STUDENT)")
     is_active: bool = Field(..., description="Account status")
+    email_verified: bool = Field(
+        ...,
+        description="Whether the user's email address has been verified"
+    )
     created_at: datetime = Field(..., description="Account creation timestamp")
     last_login: datetime | None = Field(None, description="Last login timestamp")
     
