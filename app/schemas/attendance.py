@@ -266,6 +266,30 @@ class AttendanceMarkRequest(BaseModel):
     }
 
 
+class ManualMarkRequest(BaseModel):
+    """
+    Request for a volunteer to manually mark attendance for a registered student.
+
+    Used when a student cannot scan the QR code themselves (dead phone, failed
+    camera, no data, etc.). The volunteer types the student's university ID.
+    """
+
+    student_number: str = Field(
+        ...,
+        min_length=1,
+        max_length=50,
+        description="University student ID of the registered student (e.g., STU-2023-0042)"
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "student_number": "STU-2023-0042"
+            }
+        }
+    }
+
+
 class AttendanceMarkResponse(BaseModel):
     """
     Response after successfully marking attendance (POST /attendance/mark).

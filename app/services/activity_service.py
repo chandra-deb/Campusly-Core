@@ -16,6 +16,8 @@ from app.models.organization import Organization
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
+from app.models.student import Student
+from app.models.session_volunteer import SessionVolunteer
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.stamp_rule import StampRule
 from app.models.competition import CompetitionProfile
@@ -192,11 +194,75 @@ class ActivityService:
         
         session.add(activity_session)
         await session.flush()  # Flush so the new session is included in the aggregation
+
+        # Business rule: the activity creator (president) is a default volunteer
+        # of every session they create.
+        await ActivityService._assign_creator_as_volunteer(
+            session=session,
+            activity=activity,
+            activity_session=activity_session,
+        )
+
         await ActivityService._sync_activity_dates(session, activity_id)
         await session.commit()
         await session.refresh(activity_session)
         
         return activity_session
+
+    @staticmethod
+    async def _assign_creator_as_volunteer(
+        session: AsyncSession,
+        activity: Activity,
+        activity_session: ActivitySession,
+    ) -> Optional[SessionVolunteer]:
+        """
+        Assign the activity creator (president) as a volunteer of a new session.
+
+        This is best-effort and never blocks session creation:
+        - Skips if the creator has no student profile (e.g. an admin created
+          the activity).
+        - Skips if the creator is already assigned to this session.
+
+        Args:
+            session: Database session (not committed here; caller commits)
+            activity: Activity being created under
+            activity_session: The freshly flushed ActivitySession
+
+        Returns:
+            The created SessionVolunteer, or None if skipped
+        """
+        assert activity_session.id is not None, "Session must be flushed before assigning volunteers"
+
+        if not activity.created_by:
+            return None
+
+        # Resolve creator's user ID -> student profile
+        student_stmt = select(Student).where(Student.user_id == activity.created_by)
+        student_result = await session.exec(student_stmt)
+        creator_student = student_result.first()
+        if not creator_student or creator_student.id is None:
+            # Admin (or non-student) created this activity - no volunteer to add
+            return None
+
+        # Idempotency: skip if already assigned
+        existing_stmt = select(SessionVolunteer).where(
+            SessionVolunteer.session_id == activity_session.id,
+            SessionVolunteer.student_id == creator_student.id,
+        )
+        existing_result = await session.exec(existing_stmt)
+        if existing_result.first():
+            return None
+
+        volunteer = SessionVolunteer(
+            session_id=activity_session.id,
+            student_id=creator_student.id,
+            assigned_by_user_id=activity.created_by,
+            is_active=True,
+        )
+        session.add(volunteer)
+        await session.flush()
+
+        return volunteer
     
     @staticmethod
     async def update_session(

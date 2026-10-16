@@ -909,6 +909,218 @@ class AttendanceService:
         )
 
     @staticmethod
+    async def mark_attendance_manual(
+        session: AsyncSession,
+        session_id: int,
+        window_id: int,
+        volunteer_id: int,
+        student_number: str,
+        device_info: Optional[str] = None
+    ) -> AttendanceMarkResponse:
+        """
+        Manually mark attendance for a registered student on a volunteer's behalf.
+
+        Used when a student cannot scan the QR code themselves (dead phone,
+        failed camera, no network, etc.). A volunteer of the session enters the
+        student's university ID and marks the window for them.
+
+        The resulting AttendanceCheck is recorded as VOLUNTEER_VERIFIED, exactly
+        like a volunteer QR scan, and a VolunteerScanLog entry is created for
+        analytics. Manual entries are distinguishable from QR scans because they
+        have no token_interval (QR scans always carry a TOTP interval).
+
+        Args:
+            session: Database session
+            session_id: The volunteer's session ID (authorization context)
+            window_id: Attendance window to mark
+            volunteer_id: Volunteer's student ID (who is doing the marking)
+            student_number: University student ID of the student to mark
+            device_info: Optional device info (User-Agent) for audit trail
+
+        Returns:
+            AttendanceMarkResponse with success status and volunteer name
+
+        Raises:
+            NotFoundError: If window/session/student not found or window not in session
+            AuthorizationError: If student is not registered for the activity
+            ValidationError: If window is closed or outside its time range
+            ConflictError: If student already marked for this window
+        """
+        from app.models import SessionVolunteer, VolunteerScanLog, VerificationMode
+        from sqlalchemy.orm import selectinload
+
+        # 1. Get window
+        window = await session.get(AttendanceWindow, window_id)
+        if not window:
+            raise NotFoundError(
+                "Attendance window not found.",
+                details={
+                    "error_code": "WINDOW_NOT_FOUND",
+                    "hint": "Refresh the volunteer home screen and try again."
+                }
+            )
+
+        # 2. Ensure the window belongs to the volunteer's session
+        if window.session_id != session_id:
+            raise NotFoundError(
+                "Attendance window does not belong to this session.",
+                details={
+                    "error_code": "WINDOW_SESSION_MISMATCH",
+                    "hint": "Refresh the volunteer home screen and try again."
+                }
+            )
+
+        # 3. Resolve the student by university student number
+        student_stmt = select(Student).where(Student.student_id == student_number)
+        result = await session.exec(student_stmt)
+        student = result.first()
+        if not student or student.id is None:
+            raise NotFoundError(
+                "No student found with that student number.",
+                details={
+                    "error_code": "STUDENT_NOT_FOUND",
+                    "hint": "Check the student number and try again."
+                }
+            )
+        student_id = student.id
+
+        # 4. Early duplicate check (student already marked for this window)
+        stmt = select(AttendanceCheck).where(
+            AttendanceCheck.student_id == student_id,
+            AttendanceCheck.window_id == window.id
+        )
+        result = await session.exec(stmt)
+        existing_check = result.first()
+
+        if existing_check:
+            raise ConflictError(
+                "This student has already been marked for this window.",
+                details={
+                    "error_code": "ALREADY_MARKED",
+                    "marked_at": existing_check.scanned_at.isoformat() if existing_check.scanned_at else None
+                }
+            )
+
+        # 5. Get activity_id from window's session
+        activity_session = await session.get(ActivitySession, window.session_id)
+        if not activity_session:
+            raise NotFoundError(
+                "Session not found for this window.",
+                details={"error_code": "SESSION_NOT_FOUND"}
+            )
+        activity_id = activity_session.activity_id
+
+        # 6. Student must be registered for the activity
+        is_registered = await AttendanceService.check_student_registration(
+            session=session,
+            student_id=student_id,
+            activity_id=activity_id
+        )
+        if not is_registered:
+            raise AuthorizationError(
+                "This student is not registered for this activity.",
+                details={
+                    "error_code": "NOT_REGISTERED",
+                    "hint": "Only students registered for the activity can be marked."
+                }
+            )
+
+        # 7. Window must be active
+        if not window.is_active:
+            raise ValidationError(
+                "This attendance window has been closed.",
+                details={
+                    "error_code": "WINDOW_CLOSED",
+                    "hint": "The organizer has closed this attendance window."
+                }
+            )
+
+        # 8. Current time must be within the window's time range (strict)
+        now = datetime.now(timezone.utc)
+        window_opens = ensure_timezone_aware(window.opens_at)
+        window_closes = ensure_timezone_aware(window.closes_at)
+        assert window_opens is not None, "Window opens_at should not be None"
+        assert window_closes is not None, "Window closes_at should not be None"
+
+        if now < window_opens:
+            raise ValidationError(
+                "This attendance window is not yet open.",
+                details={
+                    "error_code": "WINDOW_NOT_OPEN",
+                    "hint": f"Attendance opens at {window_opens.isoformat()}. Please wait.",
+                    "opens_at": window_opens.isoformat()
+                }
+            )
+
+        if now > window_closes:
+            raise ValidationError(
+                "The attendance window has closed.",
+                details={
+                    "error_code": "WINDOW_EXPIRED",
+                    "hint": "This attendance period has ended. Ask the organizer to extend or reopen it.",
+                    "closed_at": window_closes.isoformat()
+                }
+            )
+
+        # 9. Resolve the volunteer's assignment (for the scan log + response name)
+        volunteer_stmt = (
+            select(SessionVolunteer)
+            .options(selectinload(SessionVolunteer.student).selectinload(Student.user))
+            .where(
+                SessionVolunteer.session_id == session_id,
+                SessionVolunteer.student_id == volunteer_id,
+            )
+        )
+        result = await session.exec(volunteer_stmt)
+        volunteer = result.first()
+        if not volunteer or not volunteer.is_active:
+            raise AuthorizationError(
+                "You are not an active volunteer for this session.",
+                details={"error_code": "NOT_A_VOLUNTEER"}
+            )
+
+        # 10. Record attendance as volunteer-verified
+        attendance_check = AttendanceCheck(
+            student_id=student_id,
+            window_id=window.id,  # type: ignore[arg-type]
+            device_info=device_info,
+            is_valid=True,
+            verified_by_student_id=volunteer_id,
+            verification_mode=VerificationMode.VOLUNTEER_VERIFIED,
+        )
+
+        try:
+            session.add(attendance_check)
+            await session.flush()
+
+            # 11. Create volunteer scan log (token_interval=None => manual entry)
+            assert attendance_check.id is not None
+            assert volunteer.id is not None
+            scan_log = VolunteerScanLog(
+                session_volunteer_id=volunteer.id,
+                attendance_check_id=attendance_check.id,
+                window_id=window_id,
+                scanned_student_id=student_id,
+            )
+            session.add(scan_log)
+
+            await session.commit()
+            await session.refresh(attendance_check)
+        except IntegrityError:
+            # Race condition: someone marked this student between the check and insert
+            await session.rollback()
+            raise ConflictError("This student has already been marked for this window.")
+
+        volunteer_name = volunteer.student.user.name if volunteer.student else "Volunteer"
+
+        return AttendanceMarkResponse(
+            success=True,
+            marked_at=attendance_check.scanned_at,
+            message="Attendance marked successfully!",
+            verified_by=volunteer_name
+        )
+
+    @staticmethod
     async def get_session_windows(
         session: AsyncSession,
         session_id: int

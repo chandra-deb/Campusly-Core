@@ -22,10 +22,11 @@ from app.models import (
     AttendanceWindow,
     ActivitySession,
     Activity,
+    ActivityRegistration,
     Student,
     User,
 )
-from app.models.enums import ActivityStatus, SessionStatus, AttendanceMode
+from app.models.enums import ActivityStatus, SessionStatus, AttendanceMode, RegistrationStatus
 from app.schemas.volunteer import (
     AssignVolunteersResponse,
     VolunteerInfoResponse,
@@ -1147,6 +1148,69 @@ class VolunteerService:
                 )
             )
         
+        return StudentSearchResponse(
+            query=query,
+            results=results,
+            total=len(results),
+        )
+
+    @staticmethod
+    async def search_registered_students(
+        session: AsyncSession,
+        activity_id: int,
+        query: str,
+        limit: int = 20,
+    ) -> StudentSearchResponse:
+        """
+        Search students who are REGISTERED for a given activity.
+
+        Unlike the general student search (used by presidents to assign
+        volunteers), this only returns students with an active registration
+        for the activity — so volunteers can never see or mark students who
+        did not register.
+
+        Args:
+            session: Database session
+            activity_id: Activity to scope the search to
+            query: Search query (university student number or name)
+            limit: Maximum results to return
+
+        Returns:
+            StudentSearchResponse with matching registered students
+        """
+        search_pattern = f"%{query}%"
+
+        stmt = (
+            select(Student)
+            .options(selectinload(Student.user))
+            .join(User, Student.user_id == User.id)
+            .join(ActivityRegistration, ActivityRegistration.student_id == Student.id)  # type: ignore
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+            .where(
+                (User.name.ilike(search_pattern)) |
+                (Student.student_id.ilike(search_pattern))
+            )
+            .order_by(User.name)
+            .limit(limit)
+        )
+
+        result = await session.exec(stmt)
+        students = list(result.all())
+
+        results = []
+        for student in students:
+            assert student.id is not None
+            results.append(
+                StudentSearchResult(
+                    student_id=student.id,
+                    university_id=student.student_id,
+                    name=student.user.name,
+                    department=student.department.value,
+                    year=student.year,
+                )
+            )
+
         return StudentSearchResponse(
             query=query,
             results=results,
