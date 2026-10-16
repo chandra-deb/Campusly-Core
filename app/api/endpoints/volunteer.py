@@ -8,7 +8,7 @@ Includes:
 from datetime import datetime
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status, Request
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.auth import get_current_user, get_student_profile
@@ -32,7 +32,12 @@ from app.schemas.volunteer import (
     TimeSyncCheckRequest,
     StudentSearchResponse,
 )
+from app.schemas.attendance import (
+    AttendanceMarkResponse,
+    ManualMarkRequest,
+)
 from app.services.volunteer_service import VolunteerService
+from app.services.attendance_service import AttendanceService
 from app.utils.volunteer_token import check_time_sync
 
 
@@ -324,6 +329,86 @@ async def get_shift_status(
         session=db,
         session_id=volunteer.session_id,
         student_id=volunteer.student_id,
+    )
+
+
+# ==================== Manual Attendance Entry ====================
+
+@router.get(
+    "/{session_id}/volunteer/registered-students",
+    response_model=StudentSearchResponse,
+    summary="Search students registered for the activity",
+)
+async def search_registered_students(
+    volunteer: Annotated[SessionVolunteer, Depends(get_volunteer_assignment)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    q: Annotated[str, Query(min_length=2, description="Student number or name")],
+    limit: Annotated[int, Query(ge=1, le=50, description="Maximum results (default 20)")] = 20,
+):
+    """
+    Search for students **registered for this activity** so the volunteer can
+    manually mark their attendance.
+
+    **Volunteer only.** Unlike the president's general student search, results
+    are restricted to students with an active registration for the activity,
+    so students who did not register never appear.
+
+    Search matches the university student number or the student's name.
+    """
+    activity_id = volunteer.session.activity_id
+    return await VolunteerService.search_registered_students(
+        session=db,
+        activity_id=activity_id,
+        query=q,
+        limit=limit,
+    )
+
+
+@router.post(
+    "/{session_id}/volunteer/windows/{window_id}/mark-manual",
+    response_model=AttendanceMarkResponse,
+    summary="Manually mark attendance for a registered student",
+    responses={
+        400: {"description": "Window closed or outside its time range"},
+        403: {"description": "Student not registered for the activity"},
+        404: {"description": "Window, session, or student not found"},
+        409: {"description": "Student already marked for this window"},
+    }
+)
+async def mark_attendance_manual(
+    window_id: int,
+    request: ManualMarkRequest,
+    http_request: Request,
+    volunteer: Annotated[SessionVolunteer, Depends(get_volunteer_assignment)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Manually mark attendance for a registered student (volunteer only).
+
+    Use this when a student cannot scan the QR code themselves (dead phone,
+    failed camera, no network). The volunteer types the student's university
+    ID, searches above, then marks the window for them.
+
+    **Validation** (mirrors volunteer QR scanning):
+    - Window must belong to the volunteer's session
+    - Student must be registered for the activity
+    - Window must be active and within its time range (no grace period)
+    - Student must not already be marked for this window
+
+    The record is stored as `VOLUNTEER_VERIFIED` with a scan log entry so it
+    is auditable; manual entries carry no `token_interval`.
+    """
+    assert volunteer.student_id is not None, "Volunteer must have a student ID"
+
+    user_agent = http_request.headers.get("user-agent")
+
+    return await AttendanceService.mark_attendance_manual(
+        session=db,
+        session_id=volunteer.session_id,
+        window_id=window_id,
+        volunteer_id=volunteer.student_id,
+        student_number=request.student_number,
+        device_info=user_agent,
     )
 
 
