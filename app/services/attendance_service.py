@@ -243,11 +243,12 @@ class AttendanceService:
                     f"Window must start during session hours."
                 )
             
-            if closes_at > activity_session.end_time:
+            if closes_at > activity_session.end_time + timedelta(hours=1):
                 raise ValidationError(
                     f"Cannot create live window. Closing time would be {closes_at.strftime('%H:%M:%S')}, "
-                    f"which exceeds session end time ({activity_session.end_time.strftime('%H:%M:%S')}). "
-                    f"Please use a shorter duration ({(activity_session.end_time - opens_at).total_seconds() / 60:.0f} minutes max)."
+                    f"which exceeds one hour after session end "
+                    f"({(activity_session.end_time + timedelta(hours=1)).strftime('%H:%M:%S')}). "
+                    f"Please use a shorter duration ({((activity_session.end_time + timedelta(hours=1)) - opens_at).total_seconds() / 60:.0f} minutes max)."
                 )
         else:
             # Scheduled window
