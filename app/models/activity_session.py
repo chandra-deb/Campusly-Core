@@ -61,8 +61,20 @@ class ActivitySession(SQLModel, table=True):
     
     # Relationships
     activity: Optional["Activity"] = Relationship(back_populates="sessions")
-    attendance_windows: list["AttendanceWindow"] = Relationship(back_populates="session")
-    volunteers: list["SessionVolunteer"] = Relationship(back_populates="session")
+    attendance_windows: list["AttendanceWindow"] = Relationship(
+        back_populates="session",
+        sa_relationship_kwargs={
+            "cascade": "all, delete-orphan",
+            "passive_deletes": True,
+        },
+    )
+    volunteers: list["SessionVolunteer"] = Relationship(
+        back_populates="session",
+        sa_relationship_kwargs={
+            "cascade": "all, delete-orphan",
+            "passive_deletes": True,
+        },
+    )
     
     def __repr__(self) -> str:
         return f"<ActivitySession(id={self.id}, activity_id={self.activity_id}, session_number={self.session_number}, date={self.session_date})>"
