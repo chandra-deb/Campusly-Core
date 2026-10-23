@@ -234,6 +234,108 @@ class StudentService:
         )
 
     @staticmethod
+    async def get_organization_participation_history(
+        session: AsyncSession,
+        student_id: int,
+        org_id: int,
+    ) -> ParticipationHistoryResponse:
+        """Get registered activity summaries for a student in one organization."""
+        reg_stmt = (
+            select(ActivityRegistration)
+            .options(selectinload(ActivityRegistration.activity))
+            .join(Activity, Activity.id == ActivityRegistration.activity_id)
+            .where(
+                ActivityRegistration.student_id == student_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                Activity.org_id == org_id,
+            )
+        )
+        reg_result = await session.execute(reg_stmt)
+        registrations = reg_result.scalars().all()
+
+        if not registrations:
+            return ParticipationHistoryResponse(total_activities=0, activities=[])
+
+        activity_ids: list[int] = []
+        reg_by_activity: dict[int, ActivityRegistration] = {}
+        for reg in registrations:
+            assert reg.activity is not None, "Activity must be eager-loaded"
+            assert reg.activity.id is not None, "Activity must have an ID"
+            activity_ids.append(reg.activity.id)
+            reg_by_activity[reg.activity.id] = reg
+
+        session_stmt = (
+            select(ActivitySession)
+            .options(selectinload(ActivitySession.attendance_windows))
+            .where(ActivitySession.activity_id.in_(activity_ids))  # type: ignore[attr-defined]
+        )
+        session_result = await session.execute(session_stmt)
+        activity_sessions = session_result.scalars().all()
+
+        sessions_by_activity: dict[int, list[ActivitySession]] = defaultdict(list)
+        windows_by_session: dict[int, list[AttendanceWindow]] = defaultdict(list)
+        all_window_ids: list[int] = []
+        for activity_session in activity_sessions:
+            sessions_by_activity[activity_session.activity_id].append(activity_session)
+            assert activity_session.id is not None
+            for window in activity_session.attendance_windows:
+                assert window.id is not None
+                windows_by_session[activity_session.id].append(window)
+                all_window_ids.append(window.id)
+
+        scanned_window_ids: set[int] = set()
+        if all_window_ids:
+            check_stmt = select(AttendanceCheck.window_id).where(
+                AttendanceCheck.student_id == student_id,
+                AttendanceCheck.window_id.in_(all_window_ids),  # type: ignore[attr-defined]
+                AttendanceCheck.is_valid == True,  # noqa: E712
+            )
+            check_result = await session.execute(check_stmt)
+            scanned_window_ids = set(check_result.scalars().all())
+
+        summaries: list[ParticipationSummary] = []
+        for activity_id in activity_ids:
+            registration = reg_by_activity[activity_id]
+            activity = registration.activity
+            assert activity is not None
+            sessions = sessions_by_activity.get(activity_id, [])
+            total_sessions = len(sessions)
+            activity_windows = {
+                activity_session.id: windows_by_session.get(activity_session.id, [])
+                for activity_session in sessions
+                if activity_session.id is not None
+            }
+            completed = AttendanceService._get_completed_sessions(
+                scanned_window_ids=scanned_window_ids,
+                windows_by_session=activity_windows,
+            )
+            completed_sessions = len(completed)
+            completion_percentage = (
+                round((completed_sessions / total_sessions) * 100, 1)
+                if total_sessions > 0
+                else 0.0
+            )
+            summaries.append(
+                ParticipationSummary(
+                    activity_id=activity_id,
+                    activity_title=activity.title,
+                    activity_status=activity.status,
+                    registration_status=registration.status,
+                    start_date=activity.start_date,
+                    end_date=activity.end_date,
+                    total_sessions=total_sessions,
+                    attended_sessions=completed_sessions,
+                    completion_percentage=completion_percentage,
+                )
+            )
+
+        summaries.sort(key=lambda item: item.start_date, reverse=True)
+        return ParticipationHistoryResponse(
+            total_activities=len(summaries),
+            activities=summaries,
+        )
+
+    @staticmethod
     async def get_competition_profiles(
         session: AsyncSession,
         student_id: int,

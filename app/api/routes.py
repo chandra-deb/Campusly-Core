@@ -19,6 +19,7 @@ api_router.include_router(volunteer.router, tags=["Volunteers"])  # /sessions/{i
 api_router.include_router(volunteer.student_search_router, tags=["Volunteers"])  # /students/search
 api_router.include_router(volunteer.activity_router, tags=["Volunteers"])  # Activity-level volunteer stats
 api_router.include_router(student.router)  # Uses /me prefix from the router itself
+api_router.include_router(student.organization_router)
 api_router.include_router(competition.router)
 # api_router.include_router(users.router, prefix="/users", tags=["Users"])
 # api_router.include_router(organizations.router, prefix="/organizations", tags=["Organizations"])

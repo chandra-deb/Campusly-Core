@@ -69,3 +69,31 @@ class ParticipationHistoryResponse(BaseModel):
     """
     total_activities: int
     activities: list[ParticipationSummary]
+
+
+class OrganizationStudentActivity(BaseModel):
+    """Registered activity summary shown to an organization's president."""
+
+    activity_id: int
+    title: str
+    start_date: datetime
+    total_sessions: int = Field(description="Total sessions configured for the activity")
+    completed_sessions: int = Field(
+        description="Sessions where the student attended all attendance windows"
+    )
+
+
+class OrganizationStudentSummary(BaseModel):
+    student_id: int = Field(description="CAMS student record ID")
+    university_id: str = Field(description="University student ID")
+    name: str
+    department: str
+    year: int
+
+
+class OrganizationStudentActivitiesResponse(BaseModel):
+    """A student's registered activities within one organization."""
+
+    student: OrganizationStudentSummary
+    activities: list[OrganizationStudentActivity]
+    total: int

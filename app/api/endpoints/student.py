@@ -5,13 +5,17 @@ Uses /me prefix for current user's resources.
 """
 import logging
 from typing import Annotated
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, HTTPException
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
 
 from app.api.dependencies.core import get_session, get_redis
-from app.api.dependencies.auth import get_student_profile
+from app.api.dependencies.auth import get_student_profile, require_president_of_org
 from app.models.student import Student
+from app.models.organization_role import OrganizationRole
+from app.models.organization import Organization
 from app.services.registration_service import RegistrationService
 from app.services.student_service import StudentService
 from app.services.volunteer_service import VolunteerService
@@ -19,7 +23,10 @@ from app.schemas.registration import MyRegistrationsResponse
 from app.schemas.student import (
     ParticipationHistoryResponse,
     CompetitionProfileResponse,
-    CompetitionProfileCreate
+    CompetitionProfileCreate,
+    OrganizationStudentActivitiesResponse,
+    OrganizationStudentActivity,
+    OrganizationStudentSummary,
 )
 from app.schemas.volunteer import VolunteerHomeWindowResponse
 
@@ -28,6 +35,58 @@ logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/me", tags=["Student (Me)"])
+organization_router = APIRouter(prefix="/organizations", tags=["Organizations"])
+
+
+@organization_router.get(
+    "/{org_id}/students/{student_id}/activities",
+    response_model=OrganizationStudentActivitiesResponse,
+    summary="List a student's registered activities in an organization",
+)
+async def get_organization_student_activities(
+    org_id: int,
+    student_id: int,
+    _president_data: Annotated[
+        tuple[Student, OrganizationRole, Organization],
+        Depends(require_president_of_org),
+    ],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """Return registered activity summaries for the selected student."""
+    student_result = await session.exec(
+        select(Student)
+        .options(selectinload(Student.user))
+        .where(Student.id == student_id)
+    )
+    target_student = student_result.first()
+    if target_student is None:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    history = await StudentService.get_organization_participation_history(
+        session=session,
+        student_id=student_id,
+        org_id=org_id,
+    )
+    return OrganizationStudentActivitiesResponse(
+        student=OrganizationStudentSummary(
+            student_id=student_id,
+            university_id=target_student.student_id,
+            name=target_student.user.name,
+            department=target_student.department.value,
+            year=target_student.year,
+        ),
+        activities=[
+            OrganizationStudentActivity(
+                activity_id=activity.activity_id,
+                title=activity.activity_title,
+                start_date=activity.start_date,
+                total_sessions=activity.total_sessions,
+                completed_sessions=activity.attended_sessions,
+            )
+            for activity in history.activities
+        ],
+        total=history.total_activities,
+    )
 
 
 @router.get(
