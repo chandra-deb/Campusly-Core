@@ -1294,7 +1294,11 @@ class ActivityService:
         
         can_apply = (
             user_state == UserRegistrationState.NOT_REGISTERED and
-            activity_state == ActivityRegistrationState.PENDING_APPROVAL
+            activity.requires_approval and
+            activity_state in (
+                ActivityRegistrationState.PENDING_APPROVAL,
+                ActivityRegistrationState.CAPACITY_FULL
+            )
         )
 
         can_view_application = user_state in (
