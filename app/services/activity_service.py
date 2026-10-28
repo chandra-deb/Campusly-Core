@@ -1309,7 +1309,8 @@ class ActivityService:
         
         can_join_waitlist = (
             user_state == UserRegistrationState.NOT_REGISTERED and
-            activity_state == ActivityRegistrationState.CAPACITY_FULL
+            activity_state == ActivityRegistrationState.CAPACITY_FULL and
+            not activity.requires_approval
         )
         
         can_withdraw = (
