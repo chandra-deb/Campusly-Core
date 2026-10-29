@@ -1,3 +1,4 @@
+
 # Snippet: Block API documentation endpoints
 (block_api_docs) {
 	handle /api/docs* {
@@ -27,32 +28,32 @@
 }
 
 # Canonical redirect for www -> apex
-www.nuistcams.me {
-	redir https://nuistcams.me{uri} 308
+www.nuistcams.icu {
+	redir https://nuistcams.icu{uri} 308
 }
 
 # Production site
-nuistcams.me {
-	encode zstd gzip
-
-	import block_api_docs
-	import security_headers
-
-	# Proxy all API requests to production backend
-	handle /api/* {
-		reverse_proxy backend_prod:8000
-	}
-
-	# Serve production Flutter app
-	handle {
-		root * /srv/frontend/prod
-		try_files {path} /index.html
-		file_server
-	}
-}
+#prodtestnuistcams.icu {
+#	encode zstd gzip
+#
+#	import block_api_docs
+#	import security_headers
+#
+#	# Proxy all API requests to production backend
+#	handle /api/* {
+#		reverse_proxy backend_prod:8000
+#	}
+#
+#	# Serve production Flutter app
+#	handle {
+#		root * /srv/frontend/prod
+#		try_files {path} /index.html
+#		file_server
+#	}
+#}
 
 # Staging site
-staging.nuistcams.me {
+api.nuistcams.icu {
 	encode zstd gzip
 
 	# # Protect staging with basic auth (set values via environment)
