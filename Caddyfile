@@ -43,36 +43,37 @@ www.nuistcams.icu {
 #	handle /api/* {
 #		reverse_proxy backend_prod:8000
 #	}
-#
-#	# Serve production Flutter app
-#	handle {
-#		root * /srv/frontend/prod
-#		try_files {path} /index.html
-#		file_server
-#	}
 #}
 
 # Staging site
 api.nuistcams.icu {
 	encode zstd gzip
 
+	# WeChat WebView requests include MicroMessenger in User-Agent.
+	@wechat header_regexp wechat_user_agent User-Agent (?i)MicroMessenger
+
+	handle @wechat {
+		import block_api_docs
+		import security_headers
+
+		# Proxy all API requests to staging backend
+		handle /api/* {
+			reverse_proxy backend_staging:8000
+		}
+
+		# This host serves the API only.
+		handle {
+			respond "Not Found" 404
+		}
+	}
+
+	# Reject browsers and clients outside the WeChat WebView.
+	handle {
+		respond "Use WeChat to access this app" 403
+	}
+
 	# # Protect staging with basic auth (set values via environment)
 	# basic_auth {
 	# 	{$STAGING_BASIC_AUTH_USER:staging} {$STAGING_BASIC_AUTH_HASH:$2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG}
 	# }
-
-	import block_api_docs
-	import security_headers
-
-	# Proxy all API requests to staging backend
-	handle /api/* {
-		reverse_proxy backend_staging:8000
-	}
-
-	# Serve staging Flutter app
-	handle {
-		root * /srv/frontend/staging
-		try_files {path} /index.html
-		file_server
-	}
 }
