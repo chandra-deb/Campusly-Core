@@ -78,7 +78,8 @@ async def update_user_name(
     Raises:
         ValidationError: If the name is blank or outside the allowed length
     """
-    normalized_name = new_name.strip()
+    normalized_name = " ".join(new_name.split())
+    
     
 
     if len(normalized_name) < 2:
