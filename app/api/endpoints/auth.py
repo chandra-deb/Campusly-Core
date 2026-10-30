@@ -20,9 +20,14 @@ from app.schemas.auth import (
     ResetPasswordRequest,
     ResendVerificationRequest,
 )
-from app.schemas.user import UserResponse, StudentProfileResponse, MeResponse
+from app.schemas.user import (
+    UserResponse,
+    StudentProfileResponse,
+    MeResponse,
+    UpdateProfileRequest,
+)
 from app.services.auth_service import register_student, register_admin
-from app.services.user_service import get_me_data
+from app.services.user_service import get_me_data, update_user_name
 from app.api.dependencies.auth import get_current_user, require_student
 from app.models.user import User
 from app.models.student import Student
@@ -55,6 +60,29 @@ async def get_me(
     - user_type == "STUDENT" without PRESIDENT role → Show Student Dashboard
     """
     return await get_me_data(current_user, session)
+
+
+@router.patch(
+    "/me",
+    response_model=MeResponse,
+    summary="Update current user profile"
+)
+async def update_me(
+    request: UpdateProfileRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> MeResponse:
+    """
+    Update the authenticated user's profile.
+
+    Currently supports changing the display name (username) shown on the
+    profile and across organization views.
+
+    Returns the same payload as `GET /auth/me`, so clients can replace their
+    cached profile with the response.
+    """
+    updated_user = await update_user_name(current_user, request.name, session)
+    return await get_me_data(updated_user, session)
 
 
 @router.post(
