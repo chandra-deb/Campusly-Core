@@ -5,7 +5,7 @@ from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.exceptions import NotFoundError
+from app.exceptions import NotFoundError, ValidationError
 from app.models.user import User
 from app.models.student import Student
 from app.models.organization_role import OrganizationRole
@@ -56,6 +56,44 @@ async def get_user_by_email(email: str, session: AsyncSession) -> User:
     if not user:
         raise NotFoundError(f"User with email '{email}' not found")
     
+    return user
+
+
+async def update_user_name(
+    user: User,
+    new_name: str,
+    session: AsyncSession,
+) -> User:
+    """
+    Update a user's display name (username shown on their profile).
+
+    Args:
+        user: Authenticated User object
+        new_name: New display name
+        session: Database session
+
+    Returns:
+        Updated User object
+
+    Raises:
+        ValidationError: If the name is blank or outside the allowed length
+    """
+    normalized_name = new_name.strip()
+    
+
+    if len(normalized_name) < 2:
+        raise ValidationError("Name must be at least 2 characters long")
+    if len(normalized_name) > 100:
+        raise ValidationError("Name must be at most 100 characters long")
+
+    if user.name == normalized_name:
+        return user
+
+    user.name = normalized_name
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+
     return user
 
 
