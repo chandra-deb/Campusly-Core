@@ -3,7 +3,7 @@ User schemas for response validation.
 These represent how user data is returned to clients.
 """
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from app.models.enums import UserType, OrgRole
 
 
@@ -110,6 +110,34 @@ class MeResponse(BaseModel):
                         "is_active": True
                     }
                 ]
+            }
+        }
+    }
+
+
+class UpdateProfileRequest(BaseModel):
+    """Payload for updating the authenticated user's profile."""
+
+    name: str = Field(
+        ...,
+        min_length=2,
+        max_length=100,
+        description="New display name (2-100 characters)",
+    )
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        """Normalize whitespace and reject blank names."""
+        normalized = " ".join(value.split())
+        if len(normalized) < 2:
+            raise ValueError("Name must be at least 2 characters long")
+        return normalized
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "name": "Chandra Deb"
             }
         }
     }
