@@ -68,7 +68,7 @@ async def create_attendance_window(
     
     **Guardrails** 🛡️:
     - Attendance windows must fall **completely within** the session time boundaries
-    - Cannot start before session start time
+    - Cannot start more than **20 minutes** before session start time
     - Cannot end after session end time
     - Cannot overlap with existing windows in the same session
     

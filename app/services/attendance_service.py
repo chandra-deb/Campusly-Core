@@ -30,6 +30,7 @@ from app.schemas.attendance import (
     ActivityStampEligibilityResponse
 )
 from app.exceptions import ValidationError, NotFoundError, AuthorizationError, ConflictError
+from app.core.constants import ATTENDANCE_EARLY_OPENING_MINUTES
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.core.attendance_token import (
     create_attendance_token,
@@ -236,11 +237,11 @@ class AttendanceService:
                 )
             
             # GUARDRAIL: Validate live window is within session time boundaries
-            if opens_at < activity_session.start_time:
+            if opens_at < activity_session.start_time - timedelta(minutes=ATTENDANCE_EARLY_OPENING_MINUTES):
                 raise ValidationError(
                     f"Cannot create live window. Current time ({opens_at.strftime('%H:%M:%S')}) "
-                    f"is before session start time ({activity_session.start_time.strftime('%H:%M:%S')}). "
-                    f"Window must start during session hours."
+                    f"is more than {ATTENDANCE_EARLY_OPENING_MINUTES} minutes before session start time "
+                    f"({activity_session.start_time.strftime('%H:%M:%S')})."
                 )
             
             if closes_at > activity_session.end_time + timedelta(hours=1):
@@ -285,9 +286,9 @@ class AttendanceService:
                 )
             
             # GUARDRAIL: Validate window is within session time boundaries
-            if opens_at < activity_session.start_time:
+            if opens_at < activity_session.start_time - timedelta(minutes=ATTENDANCE_EARLY_OPENING_MINUTES):
                 raise ValidationError(
-                    f"Window cannot open before session start. "
+                    f"Window cannot open more than {ATTENDANCE_EARLY_OPENING_MINUTES} minutes before session start. "
                     f"Requested: {opens_at.strftime('%H:%M:%S')}, "
                     f"Session starts at: {activity_session.start_time.strftime('%H:%M:%S')}."
                 )
