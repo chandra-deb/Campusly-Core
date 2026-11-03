@@ -26,6 +26,7 @@ from app.services.registration_service import RegistrationService
 from app.services.attendance_service import AttendanceService
 from app.services.member_invite_service import MemberInviteService
 from app.services.competition_service import CompetitionService
+from app.services.block_service import BlockService
 from app.schemas.competition import CompetitionResultItemResponse
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
@@ -441,6 +442,11 @@ async def get_activity_for_student(
                         else None
                     )
                     
+                    # Org block: display side. Forces register/apply/waitlist off.
+                    block_reason = await BlockService.get_block_reason(
+                        session, redis_client, activity_data["org_id"], student_id
+                    )
+                    
                     status_response = StudentRegistrationStatusResponse(
                         user_state=UserRegistrationState.NOT_REGISTERED,
                         activity_state=activity_state,
@@ -457,8 +463,10 @@ async def get_activity_for_student(
                         waitlist_position=None,
                         is_priority_activity=is_priority_activity,
                         is_student_priority=False,  # Will be determined at registration time
-                        final_position_at=final_position_at
+                        final_position_at=final_position_at,
+                        block_reason=block_reason
                     )
+                    BlockService.apply_block_to_status(status_response, block_reason)
                     
                     # Build final response from cached data
                     # We skip ActivityDetailResponse.model_validate to avoid complex Relationship parsing
@@ -542,6 +550,13 @@ async def get_activity_for_student(
         elif registration_status_response.user_state == UserRegistrationState.WAITLISTED:
             registration_status_response.actions.can_leave_waitlist = within_deadline
             registration_status_response.actions.can_join_waitlist = False
+    
+    # Org block: display side (same helper as the Redis fast path).
+    # Runs last so it also covers requires_approval activities and Redis overrides.
+    block_reason = await BlockService.get_block_reason(
+        session, redis_client, activity.org_id, student_id
+    )
+    BlockService.apply_block_to_status(registration_status_response, block_reason)
     
     # Build response
     activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
