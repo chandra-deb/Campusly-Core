@@ -29,6 +29,7 @@ from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
+from app.services.block_service import BlockService
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
@@ -223,6 +224,9 @@ class RegistrationService:
             elif existing.status == RegistrationStatus.REJECTED:
                 raise ValidationError("Your application was rejected")
 
+        # Organization block (DB check: applications are low-traffic, so no Redis needed)
+        await BlockService.assert_not_blocked_db(session, activity.org_id, student_id)
+
         # Validate answers
         RegistrationService._validate_questionnaire_answers(activity.questionnaire_schema, request.questionnaire_answers)
 
@@ -414,6 +418,8 @@ class RegistrationService:
         """
         # Track if member invite is being used
         used_member_invite = False
+        # The cold-cache branch below rebinds `session`, so keep the caller's session
+        caller_session = session
         # 1. Fetch Activity Config from Redis
         # This replaces the DB query for Activity + Checks
         config_key = f"activity:{activity_id}:config"
@@ -469,6 +475,23 @@ class RegistrationService:
                     raise ValidationError(f"Registration has not opened yet. Opens at {reg_open.strftime('%Y-%m-%d %H:%M %Z')}.")
             except (ValueError, TypeError):
                 pass
+
+        # =================================================================
+        # ORGANIZATION BLOCK CHECK
+        # Students already holding a receipt keep their registration (blocks never
+        # touch existing registrations), so only check students without one.
+        # Hot path stays Redis-only; a cold org cache falls back to Postgres.
+        # =================================================================
+        if not await redis_client.hexists(f"activity:{activity_id}:participants", str(student_id)):
+            cached_org_id = config.get("org_id")
+            org_id = (
+                int(cached_org_id)
+                if cached_org_id
+                else await BlockService.get_activity_org_id(redis_client, activity_id)
+            )
+            await BlockService.assert_not_blocked(
+                caller_session, redis_client, org_id, student_id
+            )
 
         # =================================================================
         # MEMBER INVITE VALIDATION (Optional)
@@ -711,6 +734,17 @@ class RegistrationService:
             
             if not activity:
                 return False # Activity gone?
+
+            # Final validator for org blocks: Redis may have accepted this student
+            # from a stale block cache. Only a block that already existed when the
+            # student registered counts - a later block never voids a registration.
+            if status in ("REGISTERED", "WAITLIST"):
+                block_reason = await BlockService.get_block_reason_from_db(
+                    session, activity.org_id, student_id, at=dt
+                )
+                if block_reason:
+                    await session.rollback()  # release the activity row lock
+                    return False
                 
             if status == "REGISTERED":
                 count_stmt = select(func.count(ActivityRegistration.id)).where(
@@ -899,6 +933,9 @@ class RegistrationService:
                         "You previously left the waitlist for this activity. "
                         "Re-registration is not allowed."
                     )
+        
+        # 5b. Organization block (covers both registering and joining the waitlist)
+        await BlockService.assert_not_blocked_db(session, activity.org_id, student_id)
         
         # =====================================================================
         # PHASE 2: Capacity Check (WITH LOCK)
