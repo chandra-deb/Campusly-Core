@@ -18,6 +18,7 @@ from app.models.enums import (
     ActivityRegistrationState,
     AttendanceMode,
     VerificationMode,
+    BlockStatus,
 )
 
 # Base models (minimal dependencies)
@@ -47,6 +48,9 @@ from app.models.competition import CompetitionProfile, CompetitionResult
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 
+# Block models (depend on Organization, Student, Activity)
+from app.models.block import BlockBatch, StudentBlock, BlockBatchActivityServe
+
 # Achievement models
 from app.models.stamp import Stamp
 from app.models.certificate import Certificate
@@ -68,6 +72,7 @@ __all__ = [
     "ActivityRegistrationState",
     "AttendanceMode",
     "VerificationMode",
+    "BlockStatus",
     # Base models
     "User",
     "Organization",
@@ -87,6 +92,10 @@ __all__ = [
     # Registration models
     "ActivityRegistration",
     "RegistrationWaitlist",
+    # Block models
+    "BlockBatch",
+    "StudentBlock",
+    "BlockBatchActivityServe",
     # Achievement models
     "Stamp",
     "Certificate",
