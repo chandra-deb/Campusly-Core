@@ -22,6 +22,7 @@ from sqlmodel import select, update, func
 from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from app.core.scheduler import scheduler
 from app.core.database import async_session_maker
@@ -32,6 +33,10 @@ from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
 from app.models.enums import ActivityStatus, WaitlistStatus, RegistrationStatus
 from app.utils.datetime_utils import ensure_timezone_aware
+from app.services.block_service import BlockService
+
+BLOCK_SWEEPER_JOB_ID = "block_sweeper"
+BLOCK_SWEEPER_INTERVAL_MINUTES = 5
 
 
 def get_waitlist_expiration_job_id(activity_id: int) -> str:
@@ -261,6 +266,86 @@ def cancel_priority_finalization(activity_id: int) -> bool:
         return True
     
     return False
+
+
+# =============================================================================
+# Student Block Expiry
+# =============================================================================
+
+
+def get_block_consumption_job_id(activity_id: int) -> str:
+    """Job ID for counting an activity toward count-limited blocks."""
+    return f"block_consume_{activity_id}"
+
+
+def schedule_block_consumption(
+    activity_id: int,
+    registration_close: datetime
+) -> Optional[str]:
+    """
+    Schedule the job that counts this activity toward the organization's
+    count-limited blocks (max_activities) when its registration closes.
+
+    Called when an activity is published and on startup. Safe to call repeatedly;
+    the job itself is idempotent and the sweeper catches up on missed runs.
+
+    Returns:
+        Job ID if scheduled, None if registration_close is missing or in the past
+    """
+    job_id = get_block_consumption_job_id(activity_id)
+
+    registration_close = ensure_timezone_aware(registration_close)
+    if registration_close is None:
+        return None
+
+    if registration_close <= datetime.now(timezone.utc):
+        return None
+
+    scheduler.add_job(
+        func=consume_activity_for_blocks,
+        trigger=DateTrigger(run_date=registration_close, timezone=timezone.utc),
+        id=job_id,
+        args=[activity_id],
+        name=f"Count activity {activity_id} toward student blocks",
+        replace_existing=True,
+    )
+
+    print(f"📅 Scheduled {job_id} to run at {registration_close}")
+    return job_id
+
+
+async def consume_activity_for_blocks(activity_id: int) -> int:
+    """
+    Job: an activity's registration closed - count it toward the org's blocks.
+
+    Idempotent: BlockService derives closed activities from the DB and uses
+    ON CONFLICT DO NOTHING, so duplicate runs (multiple workers) are safe.
+    """
+    print(f"⏰ Job triggered: consume_activity_for_blocks({activity_id})")
+    return await BlockService.consume_activity(activity_id)
+
+
+async def sweep_expired_blocks() -> int:
+    """
+    Job (interval): housekeeping for student blocks.
+
+    Marks time-expired and count-consumed blocks as EXPIRED in Postgres and
+    rebuilds Redis for affected orgs. Read-time checks already ignore
+    time-expired entries, so this only keeps the data tidy.
+    """
+    return await BlockService.run_sweep()
+
+
+def schedule_block_sweeper() -> None:
+    """Register the recurring block sweeper (idempotent via replace_existing)."""
+    scheduler.add_job(
+        func=sweep_expired_blocks,
+        trigger=IntervalTrigger(minutes=BLOCK_SWEEPER_INTERVAL_MINUTES, timezone=timezone.utc),
+        id=BLOCK_SWEEPER_JOB_ID,
+        name="Sweep expired student blocks",
+        replace_existing=True,
+    )
+    print(f"📅 Scheduled {BLOCK_SWEEPER_JOB_ID} every {BLOCK_SWEEPER_INTERVAL_MINUTES} minutes")
 
 
 def _is_department_priority(department: str, priority_departments: list[str]) -> bool:
@@ -639,14 +724,44 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
         if job_id:
             priority_scheduled += 1
     
-    total_scheduled = waitlist_scheduled + priority_scheduled
+    # =========================================================================
+    # 3. Student blocks: consumption jobs + sweeper + startup catch-up
+    # =========================================================================
+    block_stmt = (
+        select(Activity)
+        .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
+        .where(Activity.registration_close > now)  # type: ignore[arg-type]
+    )
+    result = await session.exec(block_stmt)
+    block_scheduled = 0
+    for activity in result.all():
+        assert activity.id is not None, "Activity must have an ID"
+        if activity.registration_close is None:
+            continue
+        if schedule_block_consumption(activity.id, activity.registration_close):
+            block_scheduled += 1
+
+    schedule_block_sweeper()
+
+    # Catch up on anything that expired while the app was down.
+    # Never let a block-housekeeping failure stop the app from starting.
+    block_orgs_updated = 0
+    try:
+        block_orgs_updated = await BlockService.run_sweep()
+    except Exception as exc:
+        print(f"⚠️ Block catch-up sweep failed on startup: {exc}")
+    
+    total_scheduled = waitlist_scheduled + priority_scheduled + block_scheduled
     
     print(f"🔄 Re-scheduled {total_scheduled} pending jobs on startup:")
     print(f"   - Waitlist expirations: {waitlist_scheduled}")
     print(f"   - Priority finalizations: {priority_scheduled}")
+    print(f"   - Block consumptions: {block_scheduled} (catch-up updated {block_orgs_updated} orgs)")
     
     return {
         "total": total_scheduled,
         "waitlist_expirations": waitlist_scheduled,
         "priority_finalizations": priority_scheduled,
+        "block_consumptions": block_scheduled,
+        "block_catch_up_orgs": block_orgs_updated,
     }

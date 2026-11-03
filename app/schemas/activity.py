@@ -416,6 +416,15 @@ class StudentRegistrationStatusResponse(BaseModel):
         description="When final positions will be determined (registration_close) for priority activities"
     )
     
+    # Organization block (per-student state, not activity data)
+    block_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Set when the student is blocked by this activity's organization. "
+            "Registration actions are forced to false while blocked."
+        )
+    )
+    
     model_config = {
         "json_schema_extra": {
             "examples": [

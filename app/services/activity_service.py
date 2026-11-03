@@ -41,7 +41,12 @@ from app.schemas.activity import (
 )
 from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError
-from app.services.scheduler_service import schedule_waitlist_expiration, schedule_priority_finalization
+from app.services.scheduler_service import (
+    schedule_waitlist_expiration,
+    schedule_priority_finalization,
+    schedule_block_consumption,
+)
+from app.services.block_service import BlockService
 
 
 class ActivityService:
@@ -789,8 +794,17 @@ class ActivityService:
                 registration_close=activity.registration_close
             )
         
+        # Count this activity toward the org's count-limited student blocks
+        # once its registration closes (idempotent; the block sweeper catches up on misses)
+        if activity.registration_close:
+            schedule_block_consumption(
+                activity_id=activity.id,
+                registration_close=activity.registration_close
+            )
+        
         # =========================================================
         # REDIS SYNC: Warm up the cache for high-concurrency (Phase 2)
+        # Also warms the org's block hash (see warm_activity_cache)
         # =========================================================
         await ActivityService.warm_activity_cache(
             session=session,
@@ -850,6 +864,7 @@ class ActivityService:
         req_platform = activity.required_platform_for_competition if activity.required_platform_for_competition else ""
 
         await redis_client.hset(config_key, mapping={
+            "org_id": activity.org_id,
             "max_participants": max_p,
             "waitlist_max": wl_max,
             "has_waitlist": 1 if activity.has_waitlist else 0,
@@ -989,6 +1004,12 @@ class ActivityService:
         keys = [config_key, details_key, participants_key, count_key, ticket_seq_key, warmed_key]
         for k in keys:
             await redis_client.expire(k, ttl)
+
+        # 7. Warm the organization's block hash.
+        # Blocks belong to the ORG (own keys, own warmed flag, own TTL) so they
+        # are not wiped when activity keys are invalidated. Every cold-cache path
+        # (publish, read-through in /for-student, reviewer updates) lands here.
+        await BlockService.warm_org_blocks(session, redis_client, activity.org_id)
 
     @staticmethod
     async def get_activity_with_details(

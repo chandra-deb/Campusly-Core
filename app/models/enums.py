@@ -61,6 +61,19 @@ class WaitlistStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class BlockStatus(str, Enum):
+    """
+    Lifecycle of a single student's block inside an organization.
+
+    ACTIVE  -> block is in force
+    EXPIRED -> ended by itself (time reached or activity count consumed)
+    LIFTED  -> a president unblocked the student manually
+    """
+    ACTIVE = "ACTIVE"
+    EXPIRED = "EXPIRED"
+    LIFTED = "LIFTED"
+
+
 class ActivityType(str, Enum):
     """Types of activities."""
     GENERAL = "GENERAL"
