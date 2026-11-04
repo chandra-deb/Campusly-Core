@@ -6,7 +6,7 @@ Application-wide constants.
 # - Waitlist expires
 # - Withdrawals are disabled
 # - Leaving waitlist is disabled
-WITHDRAWAL_LOCKDOWN_HOURS = 0.03
+WITHDRAWAL_LOCKDOWN_HOURS = 1
 REGISTRATION_LOCKDOWN_DAYS = 0
 
 # Attendance windows may open this many minutes before the session starts.
