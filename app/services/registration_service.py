@@ -30,6 +30,7 @@ from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
 from app.services.block_service import BlockService
+from app.services.notification_service import notify_waitlist_promoted_background
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
     ActivityStatus,
@@ -1124,8 +1125,13 @@ class RegistrationService:
         session.add(registration)
         
         # Promote from waitlist (DB handles promotion logic + Redis sync)
-        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+        promoted = await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+        promoted_student_id = promoted.student_id if promoted else None
         await session.commit()
+
+        # Notify only after the commit succeeded (never SMS about a rolled-back promotion)
+        if promoted_student_id is not None:
+            notify_waitlist_promoted_background(promoted_student_id, activity_id)
         
         # =========================================================
         # REDIS SYNC (Standard Path)
@@ -1319,10 +1325,15 @@ class RegistrationService:
         session.add(registration)
         
         # Promote from waitlist (same transaction + Redis sync)
-        await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+        promoted = await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+        promoted_student_id = promoted.student_id if promoted else None
         
         # Single commit for both cancellation and promotion
         await session.commit()
+
+        # Notify only after the commit succeeded (never SMS about a rolled-back promotion)
+        if promoted_student_id is not None:
+            notify_waitlist_promoted_background(promoted_student_id, activity_id)
         
         # =========================================================
         # REDIS SYNC: Update State Cache
@@ -1476,8 +1487,9 @@ class RegistrationService:
         # - The promoted user was already counted as part of the system (as WAITLIST)
         # - Total stays: (registered - 1 + promoted) + (waitlist - 1) = same total - 1
         
-        # NOTE: Future enhancement - emit notification event here
-        # await event_bus.publish(WaitlistPromotedEvent(...))
+        # NOTE: The promotion SMS is NOT sent here. This helper runs before the
+        # caller's commit, so callers notify after commit using the returned
+        # registration (see notify_waitlist_promoted_background).
         
         return registration
     

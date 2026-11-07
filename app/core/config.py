@@ -77,6 +77,14 @@ class Settings(BaseSettings):
     REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN: bool = False
     SEND_VERIFICATION_EMAIL_ON_REGISTER: bool = False
     PASSWORD_RESET_EXPIRE_HOURS: int = 1
+
+    # SMS Notifications (TextBee Android SMS gateway)
+    # Disabled by default: when off, SMS content is logged instead of sent.
+    SMS_ENABLED: bool = False
+    TEXTBEE_API_KEY: str = ""
+    TEXTBEE_BASE_URL: str = "https://api.textbee.dev/api/v1"
+    # Prepended to local phone numbers that have no country code (e.g. 13812345678)
+    SMS_DEFAULT_COUNTRY_CODE: str = "+86"
     
     @property
     def allowed_origins_list(self) -> List[str]:
