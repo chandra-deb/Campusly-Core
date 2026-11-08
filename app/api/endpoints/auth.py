@@ -27,7 +27,7 @@ from app.schemas.user import (
     UpdateProfileRequest,
 )
 from app.services.auth_service import register_student, register_admin
-from app.services.user_service import get_me_data, update_user_name
+from app.services.user_service import get_me_data, update_user_profile
 from app.api.dependencies.auth import get_current_user, require_student
 from app.models.user import User
 from app.models.student import Student
@@ -75,13 +75,20 @@ async def update_me(
     """
     Update the authenticated user's profile.
 
-    Currently supports changing the display name (username) shown on the
-    profile and across organization views.
+    Supports `name` (display name) and `phone` (used for SMS notifications).
+    PATCH semantics: send only what you want to change; send `"phone": null`
+    to clear a stored number.
 
     Returns the same payload as `GET /auth/me`, so clients can replace their
     cached profile with the response.
     """
-    updated_user = await update_user_name(current_user, request.name, session)
+    updated_user = await update_user_profile(
+        current_user,
+        session,
+        new_name=request.name,
+        new_phone=request.phone,
+        phone_provided="phone" in request.model_fields_set,
+    )
     return await get_me_data(updated_user, session)
 
 
