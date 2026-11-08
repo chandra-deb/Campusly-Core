@@ -17,6 +17,7 @@ import asyncio
 import logging
 from typing import Coroutine
 
+from app.core.config import settings
 from app.core.database import async_session_maker
 from app.models.activity import Activity
 from app.models.student import Student
@@ -24,7 +25,7 @@ from app.services.sms_service import normalize_phone, send_sms
 
 logger = logging.getLogger(__name__)
 
-_MAX_TITLE_LENGTH = 50
+_MAX_TITLE_LENGTH = 40
 
 # Strong references so background tasks aren't garbage-collected mid-flight.
 _background_tasks: set[asyncio.Task] = set()
@@ -48,13 +49,24 @@ def _on_task_done(task: asyncio.Task) -> None:
 
 
 def build_waitlist_promoted_message(activity_title: str) -> str:
-    """Build the SMS text for a waitlist promotion."""
+    """
+    Build the SMS text for a waitlist promotion.
+
+    The student did not ask to be registered, so the message has to explain the
+    cause (someone withdrew), the new state (you are registered), what to do
+    (attend), and the escape hatch (withdraw in the app) without sounding like
+    an error. Plain ASCII only: non-GSM characters such as curly quotes or a
+    real ellipsis force the whole message into UCS-2 and cut each segment from
+    160 to 70 characters.
+    """
     title = activity_title.strip()
     if len(title) > _MAX_TITLE_LENGTH:
-        title = title[: _MAX_TITLE_LENGTH - 1].rstrip() + "…"
+        title = title[: _MAX_TITLE_LENGTH - 3].rstrip() + "..."
+
     return (
-        f'CAMS: A spot opened up! You are now registered for "{title}". '
-        "Open the app for details."
+        f'Campusly: You were promoted from the waitlist and are now registered '
+        f'for "{title}". Please attend if you can. If not, open the app and withdraw '
+        f"so the next student gets the spot: {settings.FRONTEND_BASE_URL}"
     )
 
 
