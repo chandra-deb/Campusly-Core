@@ -2,9 +2,13 @@
 User schemas for response validation.
 These represent how user data is returned to clients.
 """
+import re
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 from app.models.enums import UserType, OrgRole
+from app.core.config import settings
+
+_PHONE_DIGITS = 13  # + country code, e.g. +8615301593392 (14 chars total)
 
 
 # =============================================================================
@@ -12,19 +16,24 @@ from app.models.enums import UserType, OrgRole
 # =============================================================================
 
 class MeStudentProfile(BaseModel):
-    """Minimal student profile for /me endpoint (excludes phone for privacy)."""
-    
+    """Student profile for the /me endpoint."""
+
     student_id: str = Field(..., description="University student ID")
     department: str = Field(..., description="Department name")
     year: int = Field(..., description="Current year")
-    
+    phone: str | None = Field(
+        None,
+        description="Phone number used for SMS notifications (null if not set)",
+    )
+
     model_config = {
         "from_attributes": True,
         "json_schema_extra": {
             "example": {
                 "student_id": "STU2024001",
                 "department": "Computer Science",
-                "year": 3
+                "year": 3,
+                "phone": "+8613812345678",
             }
         }
     }
@@ -116,28 +125,73 @@ class MeResponse(BaseModel):
 
 
 class UpdateProfileRequest(BaseModel):
-    """Payload for updating the authenticated user's profile."""
+    """Payload for updating the authenticated user's profile. PATCH semantics."""
 
-    name: str = Field(
-        ...,
+    name: str | None = Field(
+        None,
         min_length=2,
         max_length=100,
-        description="New display name (2-100 characters)",
+        description="New display name (2-100 characters). Omit to leave unchanged.",
+    )
+    phone: str | None = Field(
+        None,
+        max_length=20,
+        description=(
+            "Phone number for SMS notifications. Must be 14 characters with "
+            "country code, e.g. '+8615301593392'. Send null to clear. Omit to "
+            "leave unchanged."
+        ),
     )
 
     @field_validator("name")
     @classmethod
-    def normalize_name(cls, value: str) -> str:
-        """Normalize whitespace and reject blank names."""
+    def normalize_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         normalized = " ".join(value.split())
         if len(normalized) < 2:
             raise ValueError("Name must be at least 2 characters long")
         return normalized
 
+    @field_validator("phone")
+    @classmethod
+    def normalize_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        trimmed = value.strip()
+        if not trimmed:
+            return None
+
+        digits = re.sub(r"\D", "", trimmed)
+        country = re.sub(r"\D", "", settings.SMS_DEFAULT_COUNTRY_CODE)
+
+        # Accept a local number without the country code and add it.
+        if (
+            len(digits) == _PHONE_DIGITS - len(country)
+            and not digits.startswith(country)
+        ):
+            digits = country + digits
+
+        if len(digits) != _PHONE_DIGITS:
+            raise ValueError(
+                f"Phone number must be {_PHONE_DIGITS} digits including the "
+                f"country code, e.g. +8615301593392"
+            )
+
+        return f"+{digits}"
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> "UpdateProfileRequest":
+        if not self.model_fields_set:
+            raise ValueError("Provide at least one field to update: name or phone")
+        return self
+
     model_config = {
         "json_schema_extra": {
             "example": {
-                "name": "Chandra Deb"
+                "name": "Chandra Deb",
+                "phone": "+8615301593392",
             }
         }
     }
