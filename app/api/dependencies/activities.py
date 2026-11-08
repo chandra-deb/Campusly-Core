@@ -2,7 +2,7 @@
 Activity dependencies for permission checking.
 Ensures only presidents can create/manage activities for their organizations.
 """
-from typing import Annotated
+from typing import Annotated, NamedTuple
 from fastapi import Depends
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -15,6 +15,7 @@ from app.models.organization_role import OrganizationRole
 from app.models.activity import Activity
 from app.models.enums import OrgRole, UserType
 from app.exceptions import AuthorizationError, NotFoundError
+from app.schemas.related_activity import RelatedActivityLinkRequest
 
 
 class ActivityPermissionVerifier:
@@ -156,3 +157,26 @@ async def get_activity_verifier(
     Dependency that returns a permission verifier for the current user.
     """
     return ActivityPermissionVerifier(user=current_user, session=session)
+
+
+class LinkableActivities(NamedTuple):
+    """Source and selected activities, both verified as manageable by the user."""
+    source: Activity
+    target: Activity
+
+
+async def get_linkable_activities(
+    activity_id: int,
+    request: RelatedActivityLinkRequest,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+) -> LinkableActivities:
+    """
+    Dependency for link requests: independently authorize BOTH activities.
+
+    Uses the standard management rule (active president of the owning org, or
+    admin). Reviewer-only access is not sufficient. The service re-reads state
+    under row locks, so these ORM objects are only used for permission checks.
+    """
+    source = await verifier.verify_modification_permission(activity_id)
+    target = await verifier.verify_modification_permission(request.related_activity_id)
+    return LinkableActivities(source=source, target=target)

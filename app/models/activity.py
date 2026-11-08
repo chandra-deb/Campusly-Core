@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from app.models.registration_waitlist import RegistrationWaitlist
     from app.models.certificate import Certificate
     from app.models.stamp import Stamp
+    from app.models.activity_group import ActivityGroup
 
 
 
@@ -51,6 +52,18 @@ class Activity(SQLModel, table=True):
             ForeignKey("users.id", ondelete="RESTRICT"),
             index=True,
             nullable=False
+        )
+    )
+    
+    # Related-activities membership (navigation metadata only).
+    # Mutated exclusively via RelatedActivityService; never via create/update requests.
+    group_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("activity_groups.id", ondelete="SET NULL"),
+            index=True,
+            nullable=True
         )
     )
     
@@ -159,6 +172,7 @@ class Activity(SQLModel, table=True):
     waitlist_entries: list["RegistrationWaitlist"] = Relationship(back_populates="activity")
     certificates: list["Certificate"] = Relationship(back_populates="activity")
     stamps: list["Stamp"] = Relationship(back_populates="activity")
+    group: Optional["ActivityGroup"] = Relationship(back_populates="activities")
     
     def __repr__(self) -> str:
         return f"<Activity(id={self.id}, title={self.title}, status={self.status})>"

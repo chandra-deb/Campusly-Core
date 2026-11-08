@@ -15,7 +15,12 @@ from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
 from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
-from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
+from app.api.dependencies.activities import (
+    get_activity_verifier,
+    get_linkable_activities,
+    ActivityPermissionVerifier,
+    LinkableActivities,
+)
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
@@ -27,6 +32,12 @@ from app.services.attendance_service import AttendanceService
 from app.services.member_invite_service import MemberInviteService
 from app.services.competition_service import CompetitionService
 from app.services.block_service import BlockService
+from app.services.related_activity_service import RelatedActivityService
+from app.schemas.related_activity import (
+    RelatedActivitiesResponse,
+    LinkCandidatesResponse,
+    RelatedActivityLinkResponse,
+)
 from app.schemas.competition import CompetitionResultItemResponse
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
@@ -883,6 +894,118 @@ async def get_activity_participants(
         activity_id=activity_id
     )
     return participants
+
+
+# =============================================================================
+# RELATED ACTIVITIES (PRESIDENT/ADMIN ONLY)
+# =============================================================================
+
+@router.get(
+    "/{activity_id}/related-activities",
+    response_model=RelatedActivitiesResponse,
+    summary="List activities related to this activity"
+)
+async def list_related_activities(
+    activity_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    skip: int = Query(0, ge=0, description="Number of records to skip"),
+    limit: int = Query(20, ge=1, le=100, description="Max number of records to return"),
+):
+    """
+    List the other members of this activity's group (control-panel navigation).
+
+    **Permission**: President of the owning organization or Admin
+    (reviewer-only access is not sufficient).
+
+    Standalone activities return `group_id: null` and an empty list.
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    return await RelatedActivityService.list_related_activities(
+        session=session, activity=activity, skip=skip, limit=limit
+    )
+
+
+@router.get(
+    "/{activity_id}/link-candidates",
+    response_model=LinkCandidatesResponse,
+    summary="List activities that can be linked to this activity"
+)
+async def list_link_candidates(
+    activity_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    q: Optional[str] = Query(None, max_length=255, description="Search by title"),
+    skip: int = Query(0, ge=0, description="Number of records to skip"),
+    limit: int = Query(20, ge=1, le=100, description="Max number of records to return"),
+):
+    """
+    Picker of same-organization activities (including drafts) that can be linked.
+
+    **Permission**: President of the owning organization or Admin
+
+    Advisory only: the link endpoint rechecks current state and permissions.
+    If this activity is ungrouped, a grouped candidate carries its `group_id`;
+    linking makes this activity join that whole group.
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+    return await RelatedActivityService.list_link_candidates(
+        session=session, activity=activity, q=q, skip=skip, limit=limit
+    )
+
+
+@router.post(
+    "/{activity_id}/related-activities",
+    response_model=RelatedActivityLinkResponse,
+    summary="Link an existing activity to this activity's group"
+)
+async def link_related_activity(
+    activity_id: int,
+    linkable: Annotated[LinkableActivities, Depends(get_linkable_activities)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Link two activities (organizational metadata only).
+
+    **Permission**: Must be able to manage BOTH activities
+
+    - Both ungrouped: a new group is created
+    - One grouped: the other joins that group
+    - Same group: successful no-op
+    - Different groups: 409 (groups are never merged)
+    - Self-link or different organizations: 400
+
+    Does not create registrations, publish, or emit registration events.
+    """
+    return await RelatedActivityService.link_activities(
+        session=session,
+        source_id=linkable.source.id,  # type: ignore[arg-type]
+        target_id=linkable.target.id,  # type: ignore[arg-type]
+        linked_by_user_id=current_user.id,
+    )
+
+
+@router.delete(
+    "/{activity_id}/activity-group",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove this activity from its group"
+)
+async def unlink_activity_group(
+    activity_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Remove this activity's membership from its whole group.
+
+    **Permission**: President of the owning organization or Admin
+
+    Only grouping metadata changes - never the activity itself, its
+    registrations, attendance, or awards. Succeeds if already ungrouped.
+    """
+    await verifier.verify_modification_permission(activity_id)
+    await RelatedActivityService.unlink_activity(session=session, activity_id=activity_id)
 
 
 # =============================================================================

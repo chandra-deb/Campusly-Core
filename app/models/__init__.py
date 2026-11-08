@@ -30,6 +30,7 @@ from app.models.student import Student
 from app.models.organization_role import OrganizationRole
 
 # Activity models
+from app.models.activity_group import ActivityGroup
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.stamp_rule import StampRule
@@ -81,6 +82,7 @@ __all__ = [
     "OrganizationRole",
     # Activity models
     "Activity",
+    "ActivityGroup",
     "ActivitySession",
     "StampRule",
     # Attendance models

@@ -27,6 +27,8 @@ CAMS is a system to digitize university student activities, replacing paper-base
 - [System Overview](./architecture/overview.md)
 - [Database Design](./architecture/database.md)
 - [API Design Principles](./architecture/api-design.md)
+- [Related Activities — Finalized V1 Plan](./designs/RELATED_ACTIVITIES_PLAN.md)
+- [Related Activities — Frontend API Guide](./FRONTEND_RELATED_ACTIVITIES_GUIDE.md)
 
 ### Features
 - [Authentication](./features/authentication.md)
