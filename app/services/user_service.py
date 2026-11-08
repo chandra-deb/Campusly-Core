@@ -59,43 +59,67 @@ async def get_user_by_email(email: str, session: AsyncSession) -> User:
     return user
 
 
+async def update_user_profile(
+    user: User,
+    session: AsyncSession,
+    *,
+    new_name: str | None = None,
+    new_phone: str | None = None,
+    phone_provided: bool = False,
+) -> User:
+    """
+    Update the authenticated user's display name and/or phone number.
+
+    phone_provided distinguishes "leave the phone alone" from "clear the
+    phone", which a plain None cannot express.
+    """
+    changed = False
+
+    if new_name is not None:
+        normalized_name = " ".join(new_name.split())
+
+        if len(normalized_name) < 2:
+            raise ValidationError("Name must be at least 2 characters long")
+        if len(normalized_name) > 100:
+            raise ValidationError("Name must be at most 100 characters long")
+
+        if user.name != normalized_name:
+            user.name = normalized_name
+            session.add(user)
+            changed = True
+
+    if phone_provided:
+        if user.user_type != UserType.STUDENT:
+            raise ValidationError("Only student accounts have a phone number")
+
+        result = await session.exec(
+            select(Student).where(Student.user_id == user.id)
+        )
+        student = result.first()
+
+        if not student:
+            raise NotFoundError(f"Student profile for user {user.id} not found")
+
+        normalized_phone = new_phone.strip() if new_phone else None
+        if normalized_phone != student.phone:
+            student.phone = normalized_phone
+            session.add(student)
+            changed = True
+
+    if changed:
+        await session.commit()
+        await session.refresh(user)
+
+    return user
+
+
 async def update_user_name(
     user: User,
     new_name: str,
     session: AsyncSession,
 ) -> User:
-    """
-    Update a user's display name (username shown on their profile).
-
-    Args:
-        user: Authenticated User object
-        new_name: New display name
-        session: Database session
-
-    Returns:
-        Updated User object
-
-    Raises:
-        ValidationError: If the name is blank or outside the allowed length
-    """
-    normalized_name = " ".join(new_name.split())
-    
-    
-
-    if len(normalized_name) < 2:
-        raise ValidationError("Name must be at least 2 characters long")
-    if len(normalized_name) > 100:
-        raise ValidationError("Name must be at most 100 characters long")
-
-    if user.name == normalized_name:
-        return user
-
-    user.name = normalized_name
-    session.add(user)
-    await session.commit()
-    await session.refresh(user)
-
-    return user
+    """Update a user's display name. Delegates to update_user_profile."""
+    return await update_user_profile(user, session, new_name=new_name)
 
 
 async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
@@ -104,7 +128,7 @@ async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
     
     Includes:
     - Basic user info (id, email, name, user_type, is_active, timestamps)
-    - Student profile if STUDENT (student_id, department, year - NOT phone)
+    - Student profile if STUDENT (student_id, department, year, phone)
     - All active organization roles if student has any
     
     Args:
@@ -135,11 +159,11 @@ async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
         student = result.first()
         
         if student:
-            # Build minimal student profile (no phone for privacy)
             student_profile = MeStudentProfile(
                 student_id=student.student_id,
                 department=student.department,
-                year=student.year
+                year=student.year,
+                phone=student.phone
             )
             
             # 2. Get all active organization roles with org details
