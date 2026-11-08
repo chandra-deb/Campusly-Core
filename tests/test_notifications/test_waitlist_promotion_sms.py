@@ -207,4 +207,19 @@ async def test_notify_promoted_never_raises(monkeypatch):
 def test_message_truncates_long_titles():
     message = notification_service.build_waitlist_promoted_message("A" * 200)
     assert "A" * 200 not in message
-    assert "…" in message
+    assert "..." in message
+
+
+def test_message_is_gsm_safe_ascii():
+    """Non-ASCII forces UCS-2 and cuts the per-segment budget from 160 to 70 chars."""
+    message = notification_service.build_waitlist_promoted_message("Hackathon 2026")
+    assert message.isascii()
+
+
+def test_message_explains_cause_and_links_app():
+    message = notification_service.build_waitlist_promoted_message("Hackathon 2026")
+    assert "withdrew" in message
+    assert "registered" in message
+    assert "attend" in message
+    assert "withdraw" in message
+    assert settings.FRONTEND_BASE_URL in message
