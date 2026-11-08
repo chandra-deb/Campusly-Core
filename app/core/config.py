@@ -85,6 +85,8 @@ class Settings(BaseSettings):
     TEXTBEE_BASE_URL: str = "https://api.textbee.dev/api/v1"
     # Prepended to local phone numbers that have no country code (e.g. 13812345678)
     SMS_DEFAULT_COUNTRY_CODE: str = "+86"
+    # Public app URL included in SMS links (no trailing slash).
+    FRONTEND_BASE_URL: str = "https://ncams.tech"
     
     @property
     def allowed_origins_list(self) -> List[str]:
