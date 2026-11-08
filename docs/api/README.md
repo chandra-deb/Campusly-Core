@@ -9,6 +9,7 @@
 | [openapi.yaml](./openapi.yaml) | Full OpenAPI 3.1 specification | All developers |
 | [auth.md](./auth.md) | Authentication, JWT, email verification, password reset | Backend/Mobile developers |
 | [update_profile.md](./update_profile.md) | Change the authenticated student's display name | Frontend/Mobile developers |
+| [phone_number_frontend_guide.md](./phone_number_frontend_guide.md) | Collect and edit a student's phone number (registration + profile) | Frontend/Mobile developers |
 | [API_QUICK_REFERENCE.md](./API_QUICK_REFERENCE.md) | Quick endpoint reference with auth | All developers |
 | [FLUTTER_INTEGRATION.md](./FLUTTER_INTEGRATION.md) | Flutter/Dart integration guide | Mobile developers |
 | [waitlist_and_registration.md](./waitlist_and_registration.md) | Waitlist & Registration API Logic (Legacy) | Mobile/Backend developers |
