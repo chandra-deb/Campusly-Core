@@ -7,6 +7,7 @@ from typing import Annotated, Optional
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, status, Query
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlmodel import select
 import redis.asyncio as redis
 import json
 from pydantic import BaseModel, Field
@@ -22,6 +23,7 @@ from app.models.activity import Activity
 from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState
 from app.schemas import registration
 from app.services.activity_service import ActivityService
+from app.services.scheduler_service import schedule_priority_finalization
 from app.services.registration_service import RegistrationService
 from app.services.attendance_service import AttendanceService
 from app.services.member_invite_service import MemberInviteService
@@ -383,7 +385,11 @@ async def get_activity_for_student(
             
             # If the activity requires an application, we MUST go to the DB (Phase 2),
             # because applications and reviews are not tracked in the high-speed Redis hash.
-            if activity_data.get("requires_approval", False):
+            if (activity_data.get("requires_approval", False) or (
+                (activity_data.get("priority_departments") or activity_data.get("priority_academic_levels"))
+                and activity_data.get("registration_close")
+                and ensure_timezone_aware(datetime.fromisoformat(activity_data["registration_close"])) < now
+            )):
                 pass # Skip the Redis Fast Path, fall through to Phase 2
             else:
                 participants_key = f"activity:{activity_id}:participants"
@@ -413,6 +419,8 @@ async def get_activity_for_student(
                         activity_state = ActivityRegistrationState.REGISTRATION_NOT_STARTED
                     elif reg_close and now > ensure_timezone_aware(reg_close):
                         activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
+                    elif activity_data.get("priority_departments") or activity_data.get("priority_academic_levels"):
+                        activity_state = ActivityRegistrationState.REGISTRATION_OPEN
                     elif max_p is not None and current_count >= max_p:
                         # Capacity is full - check if waitlist is available
                         if not has_waitlist:
@@ -435,9 +443,9 @@ async def get_activity_for_student(
                     
                     # Priority activity fields
                     priority_departments = activity_data.get("priority_departments", [])
-                    is_priority_activity = len(priority_departments) > 0
+                    is_priority_activity = bool(priority_departments or activity_data.get("priority_academic_levels"))
                     final_position_at = (
-                        datetime.fromisoformat(reg_close_str) 
+                        datetime.fromisoformat(reg_close_str) + timedelta(seconds=60)
                         if is_priority_activity and reg_close_str 
                         else None
                     )
@@ -495,7 +503,7 @@ async def get_activity_for_student(
     
     # Decide whether to honor Redis receipts.
     # For priority activities after registration close, the DB is the authority.
-    is_priority_activity = len(activity.priority_departments) > 0
+    is_priority_activity = activity.is_priority_activity
     registration_closed = (
         activity.registration_close is not None and
         ensure_timezone_aware(activity.registration_close) < now
@@ -514,6 +522,10 @@ async def get_activity_for_student(
             redis_user_state = UserRegistrationState.NOT_REGISTERED
             if status == "REGISTERED":
                 redis_user_state = UserRegistrationState.REGISTERED
+            elif status == "PENDING_PRIORITY":
+                redis_user_state = UserRegistrationState.PENDING_PRIORITY
+            elif status == "NOT_SELECTED":
+                redis_user_state = UserRegistrationState.NOT_SELECTED
             elif status == "WAITLIST":
                 redis_user_state = UserRegistrationState.WAITLISTED
             elif status == "WITHDRAWN" or status == "CANCELLED":
@@ -528,6 +540,8 @@ async def get_activity_for_student(
             if is_truly_pending:
                 registration_status_response.user_state = redis_user_state
                 registration_status_response.is_pending = True
+                registration_status_response.is_student_priority = receipt.get("is_priority", False)
+                registration_status_response.is_student_level_priority = receipt.get("is_level_priority", False)
                 
                 # Map waitlist position from ticket number during burst
                 if status == "WAITLIST" and activity.max_participants is not None:
@@ -544,7 +558,7 @@ async def get_activity_for_student(
                 deadline = start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
                 within_deadline = datetime.now(timezone.utc) < deadline
         
-        if registration_status_response.user_state == UserRegistrationState.REGISTERED:
+        if registration_status_response.user_state in (UserRegistrationState.REGISTERED, UserRegistrationState.PENDING_PRIORITY):
             registration_status_response.actions.can_withdraw = within_deadline
             registration_status_response.actions.can_register = False
         elif registration_status_response.user_state == UserRegistrationState.WAITLISTED:
@@ -1154,18 +1168,7 @@ async def revoke_member_invite(
 
 
 class RegistrationCloseUpdateRequest(BaseModel):
-    """
-    Request to update the registration close time.
-
-    !! CAVEATS !!
-    - Does NOT reschedule the APScheduler priority finalization job.
-      If finalization hasn't run yet, it will fire at the OLD time.
-    - Does NOT trigger finalize_priority_registrations() for registrations
-      made after the old close time — late registrants won't be priority-ordered
-      unless finalization is manually re-run.
-    - If finalization already ran, the existing roster order stays locked.
-      A new time extension requires manual re-finalization to reorder late entries.
-    """
+    """Update close time; unfinished priority allocation is rescheduled automatically."""
     registration_close: datetime = Field(
         ...,
         description="New registration close time (UTC)"
@@ -1184,31 +1187,22 @@ async def update_registration_close(
     session: Annotated[AsyncSession, Depends(get_session)],
     redis_client: Annotated[redis.Redis, Depends(get_redis)]
 ):
-    """
-    Update the registration close time for a published activity.
-
-    **Permission**: President or Admin (activity owner)
-
-    **What this does**:
-    - Updates registration_close in the database
-    - Rebuilds all Redis cache (config, details, participants) with the new time
-
-    !! CAVEATS — READ BEFORE USE !!
-    1. Does NOT reschedule the APScheduler priority finalization job.
-       If finalization hasn't run yet, it will still fire at the OLD time.
-    2. Does NOT trigger finalize_priority_registrations() for late registrations.
-       Students who registered after the old close time will NOT be priority-ordered
-       unless you manually re-run finalization.
-    3. If finalization already ran, the roster order is locked. Extending the
-       window requires manual re-finalization to correctly reorder new registrants.
-    4. Does NOT cancel registrations that now fall outside the new window.
-    """
+    """Update close time and reschedule unfinished priority allocation (president/admin)."""
     activity = await verifier.verify_modification_permission(activity_id)
 
+    # Serialize deadline changes with allocation. Preferences remain immutable.
+    activity = (await session.exec(select(Activity).where(Activity.id == activity_id)
+        .with_for_update().execution_options(populate_existing=True))).one()
+    if activity.is_priority_activity and activity.priority_finalized_at:
+        raise ValidationError("Cannot change registration close after priority allocation has finalized.")
     old_time = activity.registration_close
     activity.registration_close = ensure_timezone_aware(request.registration_close)
+    ActivityService.validate_priority_settings(activity)
     session.add(activity)
     await session.commit()
+
+    if activity.is_priority_activity:
+        schedule_priority_finalization(activity_id, activity.registration_close)
 
     await ActivityService.warm_activity_cache(
         session=session,

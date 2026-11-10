@@ -150,6 +150,19 @@ class Activity(SQLModel, table=True):
         description="When the member invite token was generated"
     )
     
+    # Deferred priority allocation
+    priority_academic_levels: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False, server_default="[]"),
+    )
+    priority_finalized_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+
+    @property
+    def is_priority_activity(self) -> bool:
+        return bool(self.priority_departments or self.priority_academic_levels)
+
     # Relationships
     organization: Optional["Organization"] = Relationship(back_populates="activities")
     creator: Optional["User"] = Relationship(back_populates="created_activities")

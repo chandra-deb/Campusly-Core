@@ -89,6 +89,12 @@ class RegistrationWaitlist(SQLModel, table=True):
     )
     
     # Relationships
+    is_priority: bool = Field(default=False)
+    is_level_priority: bool = Field(default=False)
+    used_member_invite: bool = Field(default=False)
+    ticket_number: Optional[int] = Field(default=None)
+    allocation_rank: Optional[int] = Field(default=None, index=True)
+
     activity: "Activity" = Relationship(back_populates="waitlist_entries")
     student: "Student" = Relationship(back_populates="waitlist_entries")
     
