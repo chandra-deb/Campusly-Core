@@ -980,8 +980,8 @@ async def link_related_activity(
     """
     return await RelatedActivityService.link_activities(
         session=session,
-        source_id=linkable.source.id,  # type: ignore[arg-type]
-        target_id=linkable.target.id,  # type: ignore[arg-type]
+        source_id=activity_id,
+        target_id=linkable.target.id,
         linked_by_user_id=current_user.id,
     )
 
@@ -989,7 +989,11 @@ async def link_related_activity(
 @router.delete(
     "/{activity_id}/activity-group",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Remove this activity from its group"
+    summary="Leave this activity's group",
+    responses={
+        403: {"description": "Not a president of the owning organization or admin"},
+        404: {"description": "Activity not found"},
+    },
 )
 async def unlink_activity_group(
     activity_id: int,
@@ -997,12 +1001,17 @@ async def unlink_activity_group(
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
     """
-    Remove this activity's membership from its whole group.
+    Remove only this activity from its group; the other members stay linked
+    to each other.
 
     **Permission**: President of the owning organization or Admin
 
-    Only grouping metadata changes - never the activity itself, its
-    registrations, attendance, or awards. Succeeds if already ungrouped.
+    Only this activity's grouping metadata changes - never the activity itself,
+    its registrations, attendance, or awards. Succeeds if already ungrouped.
+
+    Unlink never returns 409: the operation is idempotent and serialized by a
+    row lock, so concurrent link/unlink calls cannot conflict with it. The only
+    errors are 403 (permission) and 404 (activity does not exist).
     """
     await verifier.verify_modification_permission(activity_id)
     await RelatedActivityService.unlink_activity(session=session, activity_id=activity_id)
