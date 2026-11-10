@@ -8,7 +8,11 @@ Concurrency discipline (ALL membership mutations go through this service):
 - Activity rows are locked with SELECT ... FOR UPDATE, one at a time in
   ascending ID order, so concurrent links cannot deadlock.
 - State is re-read under the lock (populate_existing) - ORM values loaded by
-  permission dependencies may be stale.
+  permission dependencies may be stale. This relies on READ COMMITTED (the
+  PostgreSQL default): under REPEATABLE READ the snapshot taken by the earlier
+  permission reads would hide newer commits even after the lock is acquired.
+- Groups are retained when they become empty or singleton (a documented V1
+  decision; the frontend relies on the singleton state to offer "Leave group").
 - Groups are never merged, deleted, or moved implicitly in V1.
 """
 from typing import Optional
@@ -242,7 +246,7 @@ class RelatedActivityService:
     @staticmethod
     async def unlink_activity(session: AsyncSession, activity_id: int) -> None:
         """
-        Remove an activity from its whole group. Idempotent.
+        Remove only this activity from its group. Idempotent.
 
         Only this activity's `group_id` changes. Other members, registrations,
         attendance, awards, and Redis state are untouched. The group record is
