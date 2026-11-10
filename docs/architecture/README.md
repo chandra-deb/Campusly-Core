@@ -8,6 +8,7 @@ Technical architecture and design documentation for CAMS.
 - [Database Design](./database.md) - ERD, table schemas, relationships
 - [API Design Principles](./api-design.md) - API conventions and patterns
 - [Attendance System](./attendance.md) - Attendance data model and flows
+- [Academic-level prioritization](./academic-level-prioritization.md) - Allocation, concurrency, compatibility and rollout
 
 ## Diagrams
 
