@@ -24,14 +24,25 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check migration history is append-only
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        env:
+          MIGRATION_BASE: ${{ github.event.before }}
+        run: python3 scripts/check_migration_history.py --base "$MIGRATION_BASE"
 
       - name: Select tag from branch
         id: vars
         run: |
           if [[ "${GITHUB_REF_NAME}" == "main" ]]; then
             echo "image_tag=prod" >> "$GITHUB_OUTPUT"
-          else
+          elif [[ "${GITHUB_REF_NAME}" == "staging" ]]; then
             echo "image_tag=staging" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release images can only be published from main or staging" >&2
+            exit 1
           fi
 
       - name: Log in to the Container registry

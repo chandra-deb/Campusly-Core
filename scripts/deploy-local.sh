@@ -13,7 +13,6 @@
 #   REPO=ghcr.io/suvro-66/cams-backend
 #   TAG=staging
 #   REMOTE=debLH REMOTE_DIR=/home/ubuntu/cams
-#   SERVICES="backend_staging worker_staging"
 #
 set -euo pipefail
 
@@ -22,7 +21,6 @@ TAG="${TAG:-staging}"
 IMAGE="${REPO}:${TAG}"
 REMOTE="${REMOTE:-debLH}"
 REMOTE_DIR="${REMOTE_DIR:-/home/ubuntu/cams}"
-SERVICES="${SERVICES:-backend_staging worker_staging}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:8001/}"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -45,6 +43,10 @@ if [[ "${BUILD_ONLY}" == "1" && "${PUSH_ONLY}" == "1" ]]; then
   exit 2
 fi
 
+if [[ "${BUILD_ONLY}" != "1" ]]; then
+  python3 scripts/check_migration_history.py --require-clean --require-release-branch
+fi
+
 if [[ "${RUN_TESTS:-0}" == "1" ]]; then
   echo "==> Running tests"
   pytest
@@ -59,6 +61,11 @@ if [[ "${PUSH_ONLY}" == "1" ]]; then
     echo "!! ${IMAGE} does not exist locally; run without --push-only first" >&2
     exit 1
   fi
+  IMAGE_REVISION="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE}")"
+  if [[ "${IMAGE_REVISION}" != "$(git rev-parse HEAD)" ]]; then
+    echo "Existing image does not match this release commit; rebuild before publishing" >&2
+    exit 1
+  fi
   echo "==> Using existing local image ${IMAGE}"
 else
   echo "==> Building ${IMAGE} (linux/amd64)"
@@ -69,6 +76,9 @@ else
     -t "${IMAGE}" \
     .
 fi
+
+# Also validate --push-only images; they may predate the build-time check.
+docker run --rm --entrypoint python "${IMAGE}" -m app.migrations graph
 
 docker tag "${IMAGE}" "${IMMUTABLE}"
 
@@ -94,46 +104,6 @@ fi
 
 echo "==> Deploying to ${REMOTE}:${REMOTE_DIR}"
 
+# Pass the exact image we just published, avoiding races on the moving staging tag.
 # shellcheck disable=SC2029
-ssh "${REMOTE}" "cd '${REMOTE_DIR}' && STAGING_BACKEND_IMAGE='${IMAGE}' HEALTH_URL='${HEALTH_URL}' bash -s" <<'REMOTE_SCRIPT'
-set -euo pipefail
-
-COMPOSE=(docker compose -f docker-compose.infra.yml -f docker-compose.staging.yml --profile staging)
-PREVIOUS="${STAGING_BACKEND_IMAGE%:*}:previous"
-
-echo "==> Tagging the current image as ${PREVIOUS} (rollback)"
-OLD_ID="$(docker image inspect --format '{{.Id}}' "${STAGING_BACKEND_IMAGE}" 2>/dev/null || true)"
-if [[ -n "${OLD_ID}" ]]; then
-  docker tag "${OLD_ID}" "${PREVIOUS}"
-fi
-
-echo "==> Pulling ${STAGING_BACKEND_IMAGE}"
-"${COMPOSE[@]}" pull backend_staging worker_staging
-
-echo "==> Recreating backend_staging and worker_staging"
-"${COMPOSE[@]}" up -d --no-deps backend_staging worker_staging
-
-echo "==> Waiting for ${HEALTH_URL}"
-healthy=0
-for _ in $(seq 1 30); do
-  if curl -fsS "${HEALTH_URL}" >/dev/null; then
-    healthy=1
-    break
-  fi
-  sleep 2
-done
-
-if [[ "${healthy}" != "1" ]]; then
-  echo "!! Health check failed; rolling back to ${PREVIOUS}"
-  if docker image inspect "${PREVIOUS}" >/dev/null 2>&1; then
-    docker tag "${PREVIOUS}" "${STAGING_BACKEND_IMAGE}"
-    "${COMPOSE[@]}" up -d --no-deps backend_staging worker_staging
-  fi
-  "${COMPOSE[@]}" logs --tail=40 backend_staging
-  exit 1
-fi
-
-echo "==> Staging is up"
-docker inspect --format '    {{index .RepoDigests 0}}' "${STAGING_BACKEND_IMAGE}" 2>/dev/null || true
-docker image prune -f >/dev/null
-REMOTE_SCRIPT
+ssh "${REMOTE}" "cd '${REMOTE_DIR}' && HEALTH_URL='${HEALTH_URL}' bash -s -- staging '${IMMUTABLE}'" < scripts/deploy-server.sh
