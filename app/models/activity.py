@@ -5,9 +5,9 @@ Activity model - Main entity for events/activities organized by student organiza
 from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
-from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum, ARRAY
+from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum, ARRAY, CheckConstraint
 from sqlalchemy.dialects.postgresql import JSON, JSONB
-from app.models.enums import ActivityStatus, ActivityType, PlatformType
+from app.models.enums import ActivityStatus, ActivityType, PlatformType, PrioritizationMode
 
 if TYPE_CHECKING:
     from app.models.organization import Organization
@@ -30,6 +30,11 @@ class Activity(SQLModel, table=True):
     __tablename__ = "activities" # type: ignore
     __table_args__ = (
         Index("idx_activities_status_start", "status", "start_date"),
+        CheckConstraint(
+            "json_array_length(priority_departments) = 0 OR "
+            "json_array_length(priority_academic_levels) = 0",
+            name="ck_activity_single_priority_mode",
+        ),
     )
     
     # Primary Key
@@ -135,6 +140,23 @@ class Activity(SQLModel, table=True):
         default_factory=list,
         sa_column=Column(JSON, nullable=False, server_default="[]")
     )
+
+    priority_academic_levels: list[str] = Field(
+        default_factory=list,
+        sa_column=Column(JSON, nullable=False, server_default="[]"),
+    )
+    academic_priority_finalized_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+    @property
+    def prioritization_mode(self) -> PrioritizationMode:
+        # Derive mode from one authoritative configuration, including legacy rows.
+        if self.priority_academic_levels:
+            return PrioritizationMode.ACADEMIC_LEVEL
+        if self.priority_departments:
+            return PrioritizationMode.MAJOR
+        return PrioritizationMode.NONE
     
     # Member Invite Link
     # Secret token for org members to get priority registration (+1000 priority boost)
