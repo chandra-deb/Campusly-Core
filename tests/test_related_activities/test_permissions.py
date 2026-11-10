@@ -173,6 +173,28 @@ async def test_destination_access_is_checked_independently_of_link(
     b = await create_activity(db_session, org=org)
     await client.post(url(a.id), headers=president.headers, json={"related_activity_id": b.id})
 
-    resp = await client.get(url(b.id), headers=plain_student.headers)
+    # Both are management-only endpoints of the destination activity. (Plain
+    # GET /activities/{id} is readable by any authenticated user, so it can't
+    # demonstrate this.)
+    related = await client.get(url(b.id), headers=plain_student.headers)
+    invite = await client.get(url(b.id, "member-invite"), headers=plain_student.headers)
 
-    assert resp.status_code == 403
+    assert related.status_code == 403
+    assert invite.status_code == 403
+
+
+async def test_group_id_not_exposed_on_shared_activity_responses(
+    client, db_session, president, plain_student, org
+):
+    """group_id stays out of student-readable activity responses (V1 contract)."""
+    a = await create_activity(db_session, org=org)
+    b = await create_activity(db_session, org=org)
+    await client.post(url(a.id), headers=president.headers, json={"related_activity_id": b.id})
+
+    detail = await client.get(f"/api/activities/{a.id}", headers=plain_student.headers)
+    listing = await client.get("/api/activities", headers=plain_student.headers)
+
+    assert detail.status_code == 200
+    assert "group_id" not in detail.json()
+    assert listing.status_code == 200
+    assert all("group_id" not in item for item in listing.json())
