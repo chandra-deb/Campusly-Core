@@ -131,7 +131,7 @@ class RegistrationAtomicResponse(BaseModel):
     final position will be determined at registration close.
     """
     status: str = Field(
-        description="REGISTERED, WAITLIST, or PENDING_PRIORITY (for priority activities)"
+        description="REGISTERED, WAITLIST, PENDING_PRIORITY, NOT_SELECTED or EXPIRED"
     )
     ticket_number: int
     waitlist_position: Optional[int] = Field(
@@ -146,11 +146,11 @@ class RegistrationAtomicResponse(BaseModel):
     # Priority activity fields
     is_priority_activity: bool = Field(
         default=False,
-        description="True if this activity uses department prioritization"
+        description="True if this activity uses major or academic-level prioritization"
     )
     is_student_priority: bool = Field(
         default=False,
-        description="True if student's department is prioritized"
+        description="True if the student's department or academic level is prioritized"
     )
     final_position_at: Optional[datetime] = Field(
         default=None,
@@ -175,6 +175,21 @@ class RegistrationQueuedResponse(BaseModel):
     status: str = "PENDING"
 
 
+class AcademicPriorityApplicationResponse(BaseModel):
+    id: int
+    activity_id: int
+    student_id: int
+    academic_level: Optional[str] = None
+    is_priority: bool
+    status: str
+    submitted_at: datetime
+    allocation_rank: Optional[int] = None
+    student_name: Optional[str] = None
+    student_university_id: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
 class MyRegistrationsResponse(BaseModel):
     """
     Response for /me/registrations endpoint.
@@ -192,6 +207,7 @@ class MyRegistrationsResponse(BaseModel):
     # Summary counts
     total_registered: int = 0
     total_waitlisted: int = 0
+    priority_applications: list[AcademicPriorityApplicationResponse] = Field(default_factory=list)
 
 
 class ActivityRegistrationInfo(BaseModel):
@@ -252,6 +268,8 @@ class ActivityRegistrationsResponse(BaseModel):
     
     registrations: list[ActivityRegistrationInfo] = Field(default_factory=list)
     waitlist_entries: list[ActivityWaitlistInfo] = Field(default_factory=list)
+    priority_applications: list[AcademicPriorityApplicationResponse] = Field(default_factory=list)
+    pending_priority_count: int = 0
     
     # Summary counts
     registered_count: int = 0
