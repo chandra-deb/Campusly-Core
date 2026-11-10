@@ -2,7 +2,7 @@
 Activity dependencies for permission checking.
 Ensures only presidents can create/manage activities for their organizations.
 """
-from typing import Annotated, NamedTuple
+from typing import Annotated, NamedTuple, Optional
 from fastapi import Depends
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -26,6 +26,35 @@ class ActivityPermissionVerifier:
     def __init__(self, user: User, session: AsyncSession):
         self.user = user
         self.session = session
+        # Per-request caches: one verifier lives for one request, so checking
+        # several activities (e.g. linking two) doesn't repeat identical queries.
+        self._student: Optional[Student] = None
+        self._president_orgs: dict[int, bool] = {}
+
+    async def _get_student(self) -> Student:
+        """Fetch (and cache) the current user's student profile."""
+        if self._student is None:
+            stmt = select(Student).where(Student.user_id == self.user.id)
+            result = await self.session.exec(stmt)
+            student = result.first()
+            if not student:
+                raise AuthorizationError("User is not a student")
+            self._student = student
+        return self._student
+
+    async def _is_active_president(self, org_id: int) -> bool:
+        """Whether the user is an active president of the org (cached per org)."""
+        if org_id not in self._president_orgs:
+            student = await self._get_student()
+            stmt = select(OrganizationRole).where(
+                OrganizationRole.student_id == student.id,
+                OrganizationRole.org_id == org_id,
+                OrganizationRole.role == OrgRole.PRESIDENT,
+                OrganizationRole.is_active == True
+            )
+            result = await self.session.exec(stmt)
+            self._president_orgs[org_id] = result.first() is not None
+        return self._president_orgs[org_id]
 
     async def verify_create_permission(self, org_id: int) -> None:
         """
@@ -35,26 +64,8 @@ class ActivityPermissionVerifier:
         if self.user.user_type == UserType.ADMIN:
             return
 
-        # 2. Must be a student
-        # We need to fetch the student profile if not already loaded
-        stmt = select(Student).where(Student.user_id == self.user.id)
-        result = await self.session.exec(stmt)
-        student = result.first()
-
-        if not student:
-             raise AuthorizationError("User is not a student")
-
-        # 3. Check Organization Role
-        stmt = select(OrganizationRole).where(
-            OrganizationRole.student_id == student.id,
-            OrganizationRole.org_id == org_id,
-            OrganizationRole.role == OrgRole.PRESIDENT,
-            OrganizationRole.is_active == True
-        )
-        result = await self.session.exec(stmt)
-        role = result.first()
-
-        if not role:
+        # 2. Must be an active president of the org (also requires a student profile)
+        if not await self._is_active_president(org_id):
             raise AuthorizationError(
                 "You must be the President of this organization to create activities."
             )
@@ -73,29 +84,12 @@ class ActivityPermissionVerifier:
         if self.user.user_type == UserType.ADMIN:
             return activity
 
-        # 3. Must be a student
-        stmt = select(Student).where(Student.user_id == self.user.id)
-        result = await self.session.exec(stmt)
-        student = result.first()
-
-        if not student:
-             raise AuthorizationError("User is not a student")
-
-        # 4. Check Organization Role for the activity's org
-        stmt = select(OrganizationRole).where(
-            OrganizationRole.student_id == student.id,
-            OrganizationRole.org_id == activity.org_id,
-            OrganizationRole.role == OrgRole.PRESIDENT,
-            OrganizationRole.is_active == True
-        )
-        result = await self.session.exec(stmt)
-        role = result.first()
-
-        if not role:
+        # 3. Must be an active president of the activity's org (also requires a student profile)
+        if not await self._is_active_president(activity.org_id):
             raise AuthorizationError(
                 "You must be the President of the owning organization to manage this activity."
             )
-            
+
         return activity
 
     async def verify_review_permission(self, activity_id: int) -> Activity:
@@ -116,37 +110,19 @@ class ActivityPermissionVerifier:
         if self.user.email in activity.reviewer_emails:
             return activity
 
-        # 4. Fallback to President check if not explicitly allowed
+        # 4. Fallback to President check if not explicitly allowed.
+        # Any failure (including "not a student") maps to the same message.
         try:
-            # We reuse the modification permission check logic here to verify President status
-            # But we already fetched the activity, so we do the remaining checks manually
-            
-            # Must be a student
-            stmt = select(Student).where(Student.user_id == self.user.id)
-            result = await self.session.exec(stmt)
-            student = result.first()
-            if not student:
-                 raise AuthorizationError("User is not a student")
+            is_president = await self._is_active_president(activity.org_id)
+        except AuthorizationError:
+            is_president = False
 
-            stmt = select(OrganizationRole).where(
-                OrganizationRole.student_id == student.id,
-                OrganizationRole.org_id == activity.org_id,
-                OrganizationRole.role == OrgRole.PRESIDENT,
-                OrganizationRole.is_active == True
-            )
-            result = await self.session.exec(stmt)
-            role = result.first()
-
-            if not role:
-                raise AuthorizationError(
-                    "You must be the President of the owning organization or an assigned Trainer to review applications."
-                )
-            
-            return activity
-        except (AuthorizationError, NotFoundError):
+        if not is_president:
             raise AuthorizationError(
                 "You must be the President of the owning organization or an assigned Trainer to review applications."
             )
+
+        return activity
 
 
 async def get_activity_verifier(
@@ -179,4 +155,6 @@ async def get_linkable_activities(
     """
     source = await verifier.verify_modification_permission(activity_id)
     target = await verifier.verify_modification_permission(request.related_activity_id)
+    assert source.id is not None, "Source activity must have an ID"
+    assert target.id is not None, "Target activity must have an ID"
     return LinkableActivities(source=source, target=target)
