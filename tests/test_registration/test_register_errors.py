@@ -129,74 +129,17 @@ async def test_register_after_registration_close_returns_error(
 # Test 3.4: Register for COMPLETED activity → error
 # =============================================================================
 
-async def test_register_completed_activity_returns_error(
-    db_session,
-    student_with_token,
-    completed_activity,
-):
-    """
-    GIVEN: Activity with status=COMPLETED (already finished)
-     WHEN: Attempt to register via the legacy service path
-     THEN: ValidationError is raised
-    
-    📚 WHY DIRECT SERVICE CALL (not HTTP)?
-    COMPLETED activities never have a warmed Redis cache.
-    The HTTP endpoint's register_atomic() hits a cache miss and falls back
-    to async_session_maker() — which uses the production PostgreSQL engine.
-    That causes an event loop conflict in tests.
-    
-    The correct behavior (rejecting COMPLETED registrations) is validated
-    by the service layer, which uses the injected test session.
-    """
-    from app.services.registration_service import RegistrationService
-    from app.exceptions import ValidationError
-    
-    student, token = student_with_token
-    
-    with pytest.raises(ValidationError):
-        await RegistrationService.register_for_activity(
-            session=db_session,
-            activity_id=completed_activity.id,
-            student_id=student.id,
-        )
-
-
-# =============================================================================
-# Test 3.5: Register for CANCELLED activity → error
-# =============================================================================
-
-async def test_register_cancelled_activity_returns_error(
-    db_session,
-    student_with_token,
-    cancelled_activity,
-):
-    """
-    GIVEN: Activity with status=CANCELLED
-     WHEN: Attempt to register
-     THEN: ValidationError is raised
-
-    📚 WHY NOT HTTP?
-    The HTTP endpoint calls `register_atomic` which, on Redis cache miss,
-    imports `async_session_maker()` — the PRODUCTION PostgreSQL engine.
-    In tests we use SQLite, so the asyncpg driver blows up with a
-    "Future attached to a different loop" error.
-
-    CANCELLED activities will NEVER have a Redis cache in production either
-    (only PUBLISHED activities are warmed), so testing the atomic path for
-    CANCELLED activities is meaningless. We test via the legacy service
-    method instead (same as test 3.4 for COMPLETED activities).
-    """
-    from app.services.registration_service import RegistrationService
-    from app.exceptions import ValidationError
-
-    student, token = student_with_token
-
-    with pytest.raises(ValidationError):
-        await RegistrationService.register_for_activity(
-            session=db_session,
-            activity_id=cancelled_activity.id,
-            student_id=student.id,
-        )
+@pytest.mark.parametrize("status", [ActivityStatus.COMPLETED, ActivityStatus.CANCELLED])
+async def test_register_finished_activity_returns_error(client, db_session, student_with_token, status):
+    """A cold Redis cache must query the test DB and reject finished activities."""
+    activity = await create_activity(db_session, status=status)
+    _, token = student_with_token
+    response = await client.post(
+        f"/api/activities/{activity.id}/register",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 400
+    assert "not available" in response.json()["message"].lower()
 
 
 # =============================================================================
