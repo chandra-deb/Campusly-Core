@@ -1,165 +1,100 @@
+"""PostgreSQL transactions, FakeRedis, and HTTP fixtures shared by the suite.
+
+Database tests get a throwaway database. Every test owns an outer transaction;
+application commits/rollbacks use savepoints and cannot leak into another test.
 """
-🧪 CAMS Test Configuration — The Foundation of Our Entire Test Suite
-
-📚 LEARNING NOTES FOR YOU:
-============================
-
-This file is loaded automatically by pytest BEFORE any tests run.
-Every fixture defined here is available to ALL test files without importing.
-
-ARCHITECTURE DECISIONS:
-1. SQLite In-Memory DB — We don't need a real PostgreSQL for tests.
-   SQLite lives in RAM, is blazing fast, and disappears after tests.
-   
-2. Transaction Rollback Isolation — Each test runs inside a transaction
-   that gets ROLLED BACK after the test. This means:
-   - Each test sees a clean database
-   - No test affects another test
-   - WAY faster than recreating tables for each test
-   
-3. FakeRedis — Instead of needing a real Redis server, we use fakeredis
-   which runs entirely in-memory and even supports Lua scripts.
-   
-4. Dependency Overrides — FastAPI lets us swap out dependencies at test time.
-   We swap `get_session` → our test session, `get_redis` → our fake Redis.
-   This means our endpoints use test infrastructure without knowing it.
-
-FIXTURE SCOPES EXPLAINED:
-- session scope: Created ONCE for the entire test run (engine, tables)
-- function scope: Created fresh for EACH test (session, client, redis)
-"""
-import uuid
 import json
-import pytest
-import pytest_asyncio
+import os
+import uuid
 from datetime import datetime, timezone, timedelta
 from typing import AsyncGenerator
+from unittest.mock import patch
 
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncConnection
-from sqlalchemy.ext.asyncio.session import async_sessionmaker
-from sqlalchemy.pool import StaticPool
+import fakeredis.aioredis
+from httpx import AsyncClient, ASGITransport
+import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
-from httpx import AsyncClient, ASGITransport
-import fakeredis.aioredis
 
-from app.core.config import settings
+# Establish test settings BEFORE importing any application modules. Clear env
+# only while constructing settings, so even malformed app variables are ignored.
+# Restore it immediately so Docker retains its context and admin URL settings.
+with patch.dict(os.environ, {"CAMS_ENV_FILE": os.devnull}, clear=True):
+    from app.core import config
+
+    config.settings = config.Settings(
+        DATABASE_URL="postgresql+asyncpg://unused:unused@127.0.0.1:1/cams_test_unconfigured",
+        REDIS_URL="redis://127.0.0.1:1/0",
+        SECRET_KEY="cams-test-only-secret-key",
+        FRONTEND_BASE_URL="https://cams.example.test",
+    )
+settings = config.settings
+
 from app.core.security import create_access_token, hash_password
 from app.models.enums import (
     UserType, Department, ActivityStatus, ActivityType,
-    OrgRole, RegistrationStatus, WaitlistStatus
+    OrgRole, RegistrationStatus, WaitlistStatus,
 )
+from tests.database import temporary_postgres
 
 
-# =============================================================================
-# A. TEST DATABASE ENGINE (session-scoped — created ONCE)
-# =============================================================================
-#
-# 📚 WHY session-scoped?
-# Creating an engine + running CREATE TABLE for 15+ tables is expensive.
-# We do it ONCE, then reuse the same engine for ALL tests.
-# Individual test isolation is handled by transactions (see section B).
-#
-# 📚 WHY StaticPool?
-# SQLite in-memory DBs normally create a NEW database per connection.
-# StaticPool forces ALL connections to share the SAME in-memory DB.
-# Without this, your session would see empty tables!
-#
-
-@pytest_asyncio.fixture(scope="session")
-async def test_engine():
-    """
-    Create a test database engine pointing to an in-memory SQLite DB.
-    
-    This engine is shared across ALL tests in the session.
-    Tables are created once here and reused.
-    """
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",  # In-memory SQLite
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,  # All connections share same DB
-        echo=False,  # Set True to see SQL queries (noisy but helpful for debugging)
-    )
-    
-    # Import ALL models so SQLModel.metadata knows about every table
-    # This is the same pattern your app/core/database.py uses
-    from app import models  # noqa: F401
-    
-    # Create all tables ONCE
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.create_all)
-    
-    yield engine
-    
-    # Cleanup: drop all tables and dispose engine
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await engine.dispose()
+@pytest.fixture(scope="session")
+def postgres_url():
+    try:
+        with temporary_postgres() as url:
+            yield url
+    except RuntimeError as exc:
+        raise pytest.UsageError(str(exc)) from None
 
 
-# =============================================================================
-# B. TEST SESSION (function-scoped — fresh for EACH test)
-# =============================================================================
-#
-# 📚 THE ROLLBACK TRICK (Most Important Pattern):
-#
-# For each test:
-# 1. We BEGIN a transaction on the engine
-# 2. We create an AsyncSession bound to that transaction
-# 3. The test runs (inserts data, queries, etc.)
-# 4. After the test, we ROLLBACK the transaction
-#
-# Result: Every test sees a clean database, but we NEVER recreate tables.
-# This is 10-50x faster than DROP + CREATE for each test.
-#
-# The nested transaction (savepoint) pattern:
-#   Engine Connection (outer) → BEGIN
-#     Session (inner) → uses the same transaction
-#       test_register_happy() → INSERT INTO registrations
-#     Session closes
-#   Engine Connection → ROLLBACK (everything the test did is undone!)
-#
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def test_engine(postgres_url):
+    # NullPool prevents asyncpg connections crossing pytest event loops. The
+    # session fixture creates the schema; tests use their own function loop.
+    engine = create_async_engine(postgres_url, poolclass=NullPool)
+    try:
+        from app import models  # noqa: F401
+        async with engine.begin() as connection:
+            await connection.run_sync(SQLModel.metadata.create_all)
+        yield engine
+    finally:
+        await engine.dispose()
 
-@pytest_asyncio.fixture(scope="function")
-async def db_session(test_engine) -> AsyncGenerator[AsyncSession, None]:
-    """
-    Provide a clean database session for each test.
-    
-    Uses the transaction rollback pattern:
-    - Begins a transaction before the test
-    - Rolls back after the test (cleaning up ALL data the test created)
-    """
-    # Create a connection and begin a transaction
+
+@pytest_asyncio.fixture
+async def db_session(test_engine, monkeypatch) -> AsyncGenerator[AsyncSession, None]:
+    from app.core import database
+    from app.services import notification_service
+
+    # Fire-and-forget notification tasks otherwise race queries/teardown on the
+    # shared connection. Execute queued notifications sequentially after the test.
+    notifications = []
+    monkeypatch.setattr(notification_service, "_run_in_background", notifications.append)
+
+    # Reconfigure the EXISTING maker so modules that imported it earlier also
+    # use the test connection (cold cache, priority checks, background services).
+    maker = database.async_session_maker
+    original_options = maker.kw.copy()
+    monkeypatch.setattr(database, "engine", test_engine)
+    monkeypatch.setattr(settings, "DATABASE_URL", test_engine.url.render_as_string(hide_password=False))
     async with test_engine.connect() as connection:
-        # Begin a nested transaction (savepoint)
         transaction = await connection.begin()
-        
-        # Create a session bound to this connection
-        # expire_on_commit=False prevents lazy loading issues after commit
-        session = AsyncSession(bind=connection, expire_on_commit=False)
-        
+        maker.configure(bind=connection, join_transaction_mode="create_savepoint")
         try:
-            yield session
+            async with maker() as session:
+                try:
+                    yield session
+                finally:
+                    for notification in notifications:
+                        await notification
         finally:
-            # Always rollback — this undoes everything the test did
-            await session.close()
+            maker.kw.clear()
+            maker.kw.update(original_options)
             await transaction.rollback()
 
-
-# =============================================================================
-# C. FAKE REDIS (function-scoped — fresh for EACH test)
-# =============================================================================
-#
-# 📚 WHY fakeredis?
-# Your registration system uses Redis heavily:
-# - Lua scripts for atomic registration
-# - Hash maps for participant receipts
-# - Streams for background worker events
-# - Counters for capacity tracking
-#
-# fakeredis[lua] simulates ALL of this in-memory, including Lua script support.
-# No real Redis server needed!
-#
 
 @pytest_asyncio.fixture(scope="function")
 async def fake_redis():
@@ -306,7 +241,7 @@ async def student_token(student_user) -> str:
 # their real code, but with test infrastructure underneath.
 #
 # We override:
-# 1. get_session → test DB session (SQLite in-memory)
+# 1. get_session → test DB session (disposable PostgreSQL)
 # 2. get_redis → fake Redis (in-memory)
 #
 
@@ -320,7 +255,7 @@ async def client(
     
     This client:
     - Sends requests to your FastAPI app (no real HTTP server needed)
-    - Uses the test database session (SQLite in-memory)
+    - Uses the test database session (disposable PostgreSQL)
     - Uses fake Redis (no real Redis server needed)
     - Properly cleans up dependency overrides after the test
     """
@@ -334,19 +269,18 @@ async def client(
     async def override_get_redis():
         return fake_redis
     
+    previous_overrides = app.dependency_overrides.copy()
     app.dependency_overrides[get_session] = override_get_session
     app.dependency_overrides[get_redis] = override_get_redis
-    
-    # Create async client using ASGITransport
-    # This sends requests directly to the ASGI app (no real HTTP)
-    async with AsyncClient(
-        transport=ASGITransport(app=app),
-        base_url="http://test",
-    ) as ac:
-        yield ac
-    
-    # Clean up overrides so they don't leak to other tests
-    app.dependency_overrides.clear()
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test",
+        ) as ac:
+            yield ac
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
 
 
 # =============================================================================
