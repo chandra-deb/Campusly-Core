@@ -93,6 +93,7 @@ class ActivityService:
             start_date=request.start_date,
             end_date=request.end_date,
             priority_departments=request.priority_departments,
+            priority_academic_levels=[level.value for level in request.priority_academic_levels],
             required_platform_for_competition=request.required_platform_for_competition,
             status=ActivityStatus.DRAFT,
             created_at=datetime.now(timezone.utc),
@@ -105,6 +106,21 @@ class ActivityService:
         
         return activity
     
+    @staticmethod
+    async def update_prioritization(session, activity_id, request):
+        from app.services.academic_priority_service import AcademicPriorityService
+        activity = await AcademicPriorityService.lock_activity(session, activity_id)
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError("Prioritization can only be changed on a draft activity")
+        activity.priority_departments = request.priority_departments
+        activity.priority_academic_levels = [level.value for level in request.priority_academic_levels]
+        AcademicPriorityService.validate_configuration(activity)
+        activity.updated_at = datetime.now(timezone.utc)
+        session.add(activity)
+        await session.commit()
+        await session.refresh(activity)
+        return activity
+
     @staticmethod
     async def add_session(
         session: AsyncSession,
@@ -719,6 +735,9 @@ class ActivityService:
         
         activity.start_date = min_start
         activity.end_date = max_end
+        if activity.priority_academic_levels:
+            from app.services.academic_priority_service import AcademicPriorityService
+            AcademicPriorityService.validate_configuration(activity)
         session.add(activity)
 
     @staticmethod
@@ -745,11 +764,9 @@ class ActivityService:
             NotFoundError: If activity doesn't exist
             ValidationError: If activity can't be published (no sessions, etc.)
         """
-        # Fetch activity if not provided
-        if not activity:
-            activity = await session.get(Activity, activity_id)
-            if not activity:
-                raise NotFoundError(f"Activity with id {activity_id} not found")
+        # Serialize publication with draft priority edits and reload current settings.
+        from app.services.academic_priority_service import AcademicPriorityService
+        activity = await AcademicPriorityService.lock_activity(session, activity_id)
         
         # Validate current status
         if activity.status != ActivityStatus.DRAFT:
@@ -769,6 +786,8 @@ class ActivityService:
                 "Cannot publish activity without any sessions. Add at least one session first."
             )
         
+        AcademicPriorityService.validate_configuration(activity)
+
         # Update status
         activity.status = ActivityStatus.PUBLISHED
         activity.published_at = datetime.now(timezone.utc)
@@ -793,6 +812,10 @@ class ActivityService:
                 activity_id=activity.id,
                 registration_close=activity.registration_close
             )
+
+        if activity.priority_academic_levels:
+            from app.services.academic_priority_scheduler import schedule_academic_finalization
+            schedule_academic_finalization(activity.id, activity.registration_close)
         
         # Count this activity toward the org's count-limited student blocks
         # once its registration closes (idempotent; the block sweeper catches up on misses)
@@ -871,6 +894,8 @@ class ActivityService:
             "registration_close": reg_close,
             "registration_open": reg_open,
             "priority_departments": json.dumps(activity.priority_departments),
+            "prioritization_mode": activity.prioritization_mode.value,
+            "priority_academic_levels": json.dumps(activity.priority_academic_levels),
             "required_platform_for_competition": req_platform
         })
 
@@ -947,6 +972,12 @@ class ActivityService:
             "updated_at": activity.updated_at.isoformat(),
             "published_at": activity.published_at.isoformat() if activity.published_at else None,
             "priority_departments": activity.priority_departments,
+            "prioritization_mode": activity.prioritization_mode.value,
+            "priority_academic_levels": activity.priority_academic_levels,
+            "academic_priority_finalized_at": (
+                activity.academic_priority_finalized_at.isoformat()
+                if activity.academic_priority_finalized_at else None
+            ),
             "sessions": sessions_data,
             "stamp_rules": rules_data
         }
@@ -1130,6 +1161,10 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        if activity.priority_academic_levels:
+            from app.services.academic_priority_service import AcademicPriorityService
+            return await AcademicPriorityService.student_status(session, activity, student_id)
+
         now = datetime.now(timezone.utc)
         
         # =====================================================================
@@ -1374,6 +1409,7 @@ class ActivityService:
         
         return StudentRegistrationStatusResponse(
             user_state=user_state,
+            prioritization_mode=activity.prioritization_mode,
             activity_state=activity_state,
             waitlist_position=waitlist_position,
             actions=actions,
