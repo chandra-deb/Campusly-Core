@@ -160,6 +160,7 @@ async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
         
         if student:
             student_profile = MeStudentProfile(
+                academic_level=student.academic_level,
                 student_id=student.student_id,
                 department=student.department,
                 year=student.year,
