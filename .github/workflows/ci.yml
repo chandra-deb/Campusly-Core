@@ -13,6 +13,22 @@ jobs:
   test-backend:
     name: Test + Compose Validate
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: cams_test
+          POSTGRES_PASSWORD: cams_test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cams_test -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      TEST_POSTGRES_ADMIN_URL: postgresql://cams_test:cams_test@127.0.0.1:5432/postgres
 
     steps:
       - name: Checkout code
@@ -29,10 +45,29 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: uv pip install --system -r pyproject.toml
+        run: uv sync --locked --python 3.12
 
       - name: Run Pytest
-        run: pytest
+        run: uv run --locked --python 3.12 python -m pytest --junitxml=test-results/junit.xml --cov=app --cov-branch --cov-report=term --cov-report=xml:test-results/coverage.xml
+
+      - name: Upload test measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-results
+          path: test-results/
+
+      - name: Prepare compose validation environment
+        run: |
+          for target in .env .env.prod .env.staging; do
+            cat > "$target" <<'EOF'
+          POSTGRES_USER=cams_ci
+          POSTGRES_PASSWORD=ci-placeholder
+          POSTGRES_DB=cams_ci
+          POSTGRES_PORT=5432
+          REDIS_PORT=6379
+          EOF
+          done
 
       - name: Validate prod compose merge
         run: docker compose -f docker-compose.yml -f docker-compose.prod.yml config >/dev/null
