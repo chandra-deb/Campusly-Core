@@ -151,6 +151,10 @@ async def expire_waitlist_for_activity(activity_id: int) -> int:
     """
     print(f"⏰ Job triggered: expire_waitlist_for_activity({activity_id})")
     async with async_session_maker() as session:
+        activity = await session.get(Activity, activity_id)
+        if activity and activity.priority_academic_levels:
+            from app.services.academic_priority_scheduler import expire_academic_waitlist
+            return await expire_academic_waitlist(session, activity_id)
         # Use bulk update for efficiency
         stmt = (
             update(RegistrationWaitlist)
@@ -664,6 +668,9 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     Called from:
         app/main.py on application startup
     """
+    from app.services.academic_priority_scheduler import schedule_academic_recovery
+    schedule_academic_recovery()
+
     now = datetime.now(timezone.utc)
     future_threshold = now + timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
     
