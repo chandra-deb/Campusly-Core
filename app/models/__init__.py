@@ -47,6 +47,7 @@ from app.models.competition import CompetitionProfile, CompetitionResult
 
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
+from app.models.academic_priority_application import AcademicPriorityApplication
 
 # Block models (depend on Organization, Student, Activity)
 from app.models.block import BlockBatch, StudentBlock, BlockBatchActivityServe
@@ -92,6 +93,7 @@ __all__ = [
     # Registration models
     "ActivityRegistration",
     "RegistrationWaitlist",
+    "AcademicPriorityApplication",
     # Block models
     "BlockBatch",
     "StudentBlock",
