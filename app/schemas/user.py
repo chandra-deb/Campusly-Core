@@ -5,7 +5,7 @@ These represent how user data is returned to clients.
 import re
 from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
-from app.models.enums import UserType, OrgRole
+from app.models.enums import UserType, OrgRole, AcademicLevel
 from app.core.config import settings
 
 _PHONE_DIGITS = 13  # + country code, e.g. +8615301593392 (14 chars total)
@@ -19,6 +19,7 @@ class MeStudentProfile(BaseModel):
     """Student profile for the /me endpoint."""
 
     student_id: str = Field(..., description="University student ID")
+    academic_level: AcademicLevel | None = None
     department: str = Field(..., description="Department name")
     year: int = Field(..., description="Current year")
     phone: str | None = Field(
@@ -206,6 +207,7 @@ class StudentProfileResponse(BaseModel):
     
     id: str = Field(..., description="Student UUID")
     student_id: str = Field(..., description="University student ID")
+    academic_level: AcademicLevel | None = None
     department: str = Field(..., description="Department name")
     year: int = Field(..., description="Current year")
     phone: str | None = Field(None, description="Phone number")

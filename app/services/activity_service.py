@@ -47,6 +47,7 @@ from app.services.scheduler_service import (
     schedule_block_consumption,
 )
 from app.services.block_service import BlockService
+from app.services.priority_policy import final_position_at
 
 
 class ActivityService:
@@ -93,12 +94,14 @@ class ActivityService:
             start_date=request.start_date,
             end_date=request.end_date,
             priority_departments=request.priority_departments,
+            priority_academic_levels=request.priority_academic_levels,
             required_platform_for_competition=request.required_platform_for_competition,
             status=ActivityStatus.DRAFT,
             created_at=datetime.now(timezone.utc),
             updated_at=datetime.now(timezone.utc)
         )
         
+        ActivityService.validate_priority_settings(activity)
         session.add(activity)
         await session.commit()
         await session.refresh(activity)
@@ -722,6 +725,22 @@ class ActivityService:
         session.add(activity)
 
     @staticmethod
+    def validate_priority_settings(activity: Activity, first_session_start=None) -> None:
+        if not activity.is_priority_activity:
+            return
+        if activity.requires_approval:
+            raise ValidationError("Priority allocation cannot be combined with manual approval.")
+        opening = ensure_timezone_aware(activity.registration_open)
+        closing = ensure_timezone_aware(activity.registration_close)
+        if not opening or not closing or opening >= closing:
+            raise ValidationError("Priority activities require valid registration opening and closing times.")
+        start = ensure_timezone_aware(first_session_start or activity.start_date)
+        if start:
+            if (closing > start - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
+                    or closing >= start - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)):
+                raise ValidationError("Priority registration must close before the activity/withdrawal deadline.")
+
+    @staticmethod
     async def publish_activity(
         session: AsyncSession,
         redis_client: redis.Redis,
@@ -769,6 +788,8 @@ class ActivityService:
                 "Cannot publish activity without any sessions. Add at least one session first."
             )
         
+        ActivityService.validate_priority_settings(activity, min(s.start_time for s in sessions))
+
         # Update status
         activity.status = ActivityStatus.PUBLISHED
         activity.published_at = datetime.now(timezone.utc)
@@ -786,9 +807,8 @@ class ActivityService:
             activity_start=activity.start_date
         )
         
-        # Schedule priority finalization job if activity has priority departments
-        # This job runs at registration_close to reorder registrations by priority
-        if activity.priority_departments and activity.registration_close:
+        # Shared priority allocation runs at registration_close + 60 seconds.
+        if activity.is_priority_activity and activity.registration_close:
             schedule_priority_finalization(
                 activity_id=activity.id,
                 registration_close=activity.registration_close
@@ -871,6 +891,7 @@ class ActivityService:
             "registration_close": reg_close,
             "registration_open": reg_open,
             "priority_departments": json.dumps(activity.priority_departments),
+            "priority_academic_levels": json.dumps(activity.priority_academic_levels),
             "required_platform_for_competition": req_platform
         })
 
@@ -947,6 +968,8 @@ class ActivityService:
             "updated_at": activity.updated_at.isoformat(),
             "published_at": activity.published_at.isoformat() if activity.published_at else None,
             "priority_departments": activity.priority_departments,
+            "priority_academic_levels": activity.priority_academic_levels,
+            "priority_finalized_at": activity.priority_finalized_at.isoformat() if activity.priority_finalized_at else None,
             "sessions": sessions_data,
             "stamp_rules": rules_data
         }
@@ -957,37 +980,80 @@ class ActivityService:
         count_key = f"activity:{activity_id}:count"
         ticket_seq_key = f"activity:{activity_id}:ticket_seq"
 
-        # Count of people currently in the system (Registered + Waiting)
-        # This MUST include both to correctly enforce total capacity (Max + Waitlist)
-        total_in_system = len(registered_ids) + len(waiting_ids)
-        await redis_client.set(count_key, total_in_system)
-        
-        # Ticket sequence is the total number of registration attempts
-        # We use this to ensure unique, increasing ticket numbers
-        await redis_client.set(ticket_seq_key, total_in_system)
+        if activity.is_priority_activity:
+            records = (await session.exec(select(ActivityRegistration).where(
+                ActivityRegistration.activity_id == activity_id))).all()
+            entries = (await session.exec(select(RegistrationWaitlist).where(
+                RegistrationWaitlist.activity_id == activity_id))).all()
+            receipts = {}
+            for record in [*entries, *records]:
+                if isinstance(record, ActivityRegistration):
+                    status = record.status.value
+                    accepted_at = ensure_timezone_aware(record.registered_at)
+                else:
+                    status = {WaitlistStatus.WAITING: "WAITLIST", WaitlistStatus.PROMOTED: "REGISTERED",
+                              WaitlistStatus.CANCELLED: "LEFT_WAITLIST", WaitlistStatus.EXPIRED: "LEFT_WAITLIST"}[record.status]
+                    accepted_at = ensure_timezone_aware(record.joined_at)
+                receipts[str(record.student_id)] = json.dumps({
+                    "status": status, "ticket_number": record.ticket_number or 0,
+                    "registered_at_sec": int(accepted_at.timestamp()),
+                    "registered_at_micro": accepted_at.microsecond,
+                    "activity_id": activity_id, "student_id": record.student_id,
+                    "is_priority": record.is_priority, "is_level_priority": record.is_level_priority,
+                    "used_member_invite": record.used_member_invite,
+                })
+            # A warmer cannot clear in-flight receipts or rewind the sequence.
+            await redis_client.eval("""
+                local receipts = cjson.decode(ARGV[1])
+                for sid, receipt in pairs(receipts) do
+                    redis.call('HSETNX', KEYS[1], sid, receipt)
+                end
+                local count = 0
+                local ticket = tonumber(redis.call('GET', KEYS[3]) or '0')
+                for _, receipt in ipairs(redis.call('HVALS', KEYS[1])) do
+                    local r = cjson.decode(receipt)
+                    ticket = math.max(ticket, tonumber(r.ticket_number) or 0)
+                    if r.status == 'PENDING_PRIORITY' or r.status == 'REGISTERED' or r.status == 'WAITLIST' then
+                        count = count + 1
+                    end
+                end
+                redis.call('SET', KEYS[2], count)
+                redis.call('SET', KEYS[3], ticket)
+                return count
+            """, 3, participants_key, count_key, ticket_seq_key, json.dumps(receipts))
+        else:
+            # Count of people currently in the system (Registered + Waiting)
+            # This MUST include both to correctly enforce total capacity (Max + Waitlist)
+            total_in_system = len(registered_ids) + len(waiting_ids)
+            await redis_client.set(count_key, total_in_system)
 
-        # Clear existing participants hash if any
-        await redis_client.delete(participants_key)
-        
-        # Populate participants hash with existing data
-        # Note: We assign ticket 0 for pre-warmed users as they are already in DB
-        p_mapping = {}
-        for sid in registered_ids:
-            p_mapping[str(sid)] = json.dumps({
-                "status": "REGISTERED", 
-                "ticket_number": 0, 
-                "ts": int(datetime.now(timezone.utc).timestamp())
-            })
-        
-        for sid in waiting_ids:
-            p_mapping[str(sid)] = json.dumps({
-                "status": "WAITLIST", 
-                "ticket_number": 0, 
-                "ts": int(datetime.now(timezone.utc).timestamp())
-            })
-            
-        if p_mapping:
-            await redis_client.hset(participants_key, mapping=p_mapping)
+            # Ticket sequence is the total number of registration attempts
+            # We use this to ensure unique, increasing ticket numbers
+            await redis_client.set(ticket_seq_key, total_in_system)
+
+            # Clear existing participants hash if any
+            await redis_client.delete(participants_key)
+
+            # Populate participants hash with existing data
+            # Note: We assign ticket 0 for pre-warmed users as they are already in DB
+            p_mapping = {}
+            for sid in registered_ids:
+                p_mapping[str(sid)] = json.dumps({
+                    "status": "REGISTERED",
+                    "ticket_number": 0,
+                    "ts": int(datetime.now(timezone.utc).timestamp())
+                })
+
+            for sid in waiting_ids:
+                p_mapping[str(sid)] = json.dumps({
+                    "status": "WAITLIST",
+                    "ticket_number": 0,
+                    "ts": int(datetime.now(timezone.utc).timestamp())
+                })
+
+            if p_mapping:
+                await redis_client.hset(participants_key, mapping=p_mapping)
+
 
         # 5. Set Warmed Flag
         warmed_key = f"activity:{activity_id}:warmed"
@@ -1174,6 +1240,10 @@ class ActivityService:
                 user_state = UserRegistrationState.PREVIOUSLY_WITHDRAWN
             elif existing_registration.status == RegistrationStatus.REGISTERED:
                 user_state = UserRegistrationState.REGISTERED
+            elif existing_registration.status == RegistrationStatus.PENDING_PRIORITY:
+                user_state = UserRegistrationState.PENDING_PRIORITY
+            elif existing_registration.status == RegistrationStatus.NOT_SELECTED:
+                user_state = UserRegistrationState.NOT_SELECTED
             elif existing_registration.status == RegistrationStatus.PENDING_APPROVAL:
                 user_state = UserRegistrationState.PENDING_APPROVAL
             elif existing_registration.status == RegistrationStatus.REJECTED:
@@ -1220,6 +1290,8 @@ class ActivityService:
             activity_state = ActivityRegistrationState.REGISTRATION_NOT_STARTED
         elif registration_closed:
             activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
+        elif activity.is_priority_activity:
+            activity_state = ActivityRegistrationState.REGISTRATION_OPEN
         else:
             # Check capacity
             registered_count = await ActivityService._count_registrations(
@@ -1255,7 +1327,6 @@ class ActivityService:
         if activity.priority_departments:
             # Import helper function
             from app.services.registration_service import is_student_priority as check_priority
-            from app.models.student import Student
             
             # Fetch student's department
             student = await session.get(Student, student_id)
@@ -1268,7 +1339,7 @@ class ActivityService:
         # =====================================================================
         # Step 6 & 7: Build response with calculated actions and deadlines
         # =====================================================================
-        return ActivityService._build_status_response(
+        response = ActivityService._build_status_response(
             user_state=user_state,
             activity_state=activity_state,
             activity=activity,
@@ -1276,7 +1347,15 @@ class ActivityService:
             waitlist_position=waitlist_position,
             is_student_priority=is_student_priority
         )
-    
+        snapshot = existing_registration or waitlist_entry
+        if snapshot and snapshot.ticket_number is not None:
+            response.is_student_priority = snapshot.is_priority
+            response.is_student_level_priority = snapshot.is_level_priority
+        elif activity.priority_academic_levels:
+            student = await session.get(Student, student_id)
+            response.is_student_level_priority = bool(student and student.academic_level in activity.priority_academic_levels)
+        return response
+
     # =========================================================================
     # Private Helper Methods
     # =========================================================================
@@ -1335,7 +1414,7 @@ class ActivityService:
         )
         
         can_withdraw = (
-            user_state == UserRegistrationState.REGISTERED and
+            user_state in (UserRegistrationState.REGISTERED, UserRegistrationState.PENDING_PRIORITY) and
             within_deadline
         )
         
@@ -1356,6 +1435,7 @@ class ActivityService:
         
         # Build deadlines object (only include deadline for registered/waitlisted users)
         show_deadline = user_state in (
+            UserRegistrationState.PENDING_PRIORITY,
             UserRegistrationState.REGISTERED,
             UserRegistrationState.WAITLISTED
         )
@@ -1363,15 +1443,9 @@ class ActivityService:
             withdrawal_deadline=withdrawal_deadline if show_deadline else None
         )
         
-        # Priority activity fields
-        is_priority_activity = len(activity.priority_departments) > 0
-        # For priority activities, final position is determined at registration_close
-        final_position_at = (
-            ensure_timezone_aware(activity.registration_close) 
-            if is_priority_activity and activity.registration_close 
-            else None
-        )
-        
+        is_priority_activity = activity.is_priority_activity
+        scheduled_at = final_position_at(activity)
+
         return StudentRegistrationStatusResponse(
             user_state=user_state,
             activity_state=activity_state,
@@ -1381,7 +1455,9 @@ class ActivityService:
             is_pending=False,
             is_priority_activity=is_priority_activity,
             is_student_priority=is_student_priority,
-            final_position_at=final_position_at
+            final_position_at=scheduled_at,
+            allocation_finalized=activity.priority_finalized_at is not None,
+            priority_finalized_at=activity.priority_finalized_at,
         )
     
     @staticmethod
