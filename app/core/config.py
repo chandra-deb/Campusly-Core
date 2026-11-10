@@ -4,12 +4,13 @@ Loads settings from environment variables.
 """
 from typing import List, Literal, Optional
 from pathlib import Path
+import os
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Get the project root directory (where .env file is located)
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-ENV_FILE_PATH = PROJECT_ROOT / ".env"
+ENV_FILE_PATH = os.environ.get("CAMS_ENV_FILE", str(PROJECT_ROOT / ".env"))
 
 
 class Settings(BaseSettings):
