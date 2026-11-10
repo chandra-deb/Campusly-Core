@@ -306,6 +306,17 @@ class ActivityResponse(BaseModel):
     end_date: Optional[datetime] = Field(None, description="End date")
     status: ActivityStatus = Field(..., description="Activity status")
     
+    # Never serialized on this shared response. It is readable by students and may
+    # be served from the Redis details cache (which link/unlink deliberately does
+    # not touch), so exposing it would widen a student-visible contract and could
+    # be stale. Grouping is a president/admin navigation concern: use
+    # GET /activities/{id}/related-activities, which returns group_id.
+    group_id: Optional[int] = Field(
+        None,
+        exclude=True,
+        description="Internal related-activities group membership (not serialized).",
+    )
+    
     created_at: datetime = Field(..., description="Creation timestamp")
     updated_at: datetime = Field(..., description="Last update timestamp")
     published_at: Optional[datetime] = Field(None, description="Publication timestamp")
