@@ -13,12 +13,37 @@ from app.models.enums import (
     ActivityRegistrationState,
     Department,
     PlatformType,
+    AcademicLevel,
+    PrioritizationMode,
 )
 
 
 # ==================== Request Schemas ====================
 
-class ActivityCreateRequest(BaseModel):
+class PrioritizationSettings(BaseModel):
+    prioritization_mode: Optional[PrioritizationMode] = None
+    priority_departments: list[str] = Field(default_factory=list)
+    priority_academic_levels: list[AcademicLevel] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_prioritization(self):
+        inferred = (
+            PrioritizationMode.ACADEMIC_LEVEL if self.priority_academic_levels
+            else PrioritizationMode.MAJOR if self.priority_departments
+            else PrioritizationMode.NONE
+        )
+        if self.priority_departments and self.priority_academic_levels:
+            raise ValueError("Only one prioritization mode can be active")
+        if self.prioritization_mode is not None and self.prioritization_mode != inferred:
+            raise ValueError("Prioritization mode must match its nonempty selection")
+        if any(d not in {dept.value for dept in Department} for d in self.priority_departments):
+            raise ValueError("Invalid priority department")
+        self.prioritization_mode = inferred
+        self.priority_academic_levels = list(dict.fromkeys(self.priority_academic_levels))
+        return self
+
+
+class ActivityCreateRequest(PrioritizationSettings):
     """Create a new activity in DRAFT status."""
     
     org_id: int = Field(..., description="Organization ID creating this activity")
@@ -87,6 +112,18 @@ class ActivityCreateRequest(BaseModel):
             if v < info.data['start_date']:
                 raise ValueError("end_date cannot be before start_date")
         return v
+
+    @model_validator(mode="after")
+    def validate_academic_configuration(self):
+        if self.priority_academic_levels:
+            if self.requires_approval:
+                raise ValueError("Academic-level allocation cannot be combined with manual approval")
+            if not self.registration_open or not self.registration_close:
+                raise ValueError("Academic-level allocation requires registration_open and registration_close")
+            from app.utils.datetime_utils import ensure_timezone_aware
+            if ensure_timezone_aware(self.registration_open) >= ensure_timezone_aware(self.registration_close):
+                raise ValueError("registration_close must be after registration_open")
+        return self
     
     model_config = {
         "json_schema_extra": {
@@ -315,12 +352,25 @@ class ActivityResponse(BaseModel):
         default_factory=list, 
         description="Prioritized departments for registration"
     )
+    prioritization_mode: PrioritizationMode = PrioritizationMode.NONE
+    priority_academic_levels: list[AcademicLevel] = Field(default_factory=list)
+    academic_priority_finalized_at: Optional[datetime] = None
+
+    @model_validator(mode="after")
+    def derive_mode(self):
+        # Old Redis detail payloads may predate the additive mode field.
+        self.prioritization_mode = (
+            PrioritizationMode.ACADEMIC_LEVEL if self.priority_academic_levels
+            else PrioritizationMode.MAJOR if self.priority_departments
+            else PrioritizationMode.NONE
+        )
+        return self
     
     @computed_field
     @property
     def is_priority_activity(self) -> bool:
         """True if this activity has department prioritization."""
-        return len(self.priority_departments) > 0
+        return bool(self.priority_departments or self.priority_academic_levels)
     
     model_config = {"from_attributes": True}
 
@@ -401,15 +451,19 @@ class StudentRegistrationStatusResponse(BaseModel):
     is_pending: bool = Field(
         default=False, description="True if registration is queued in Redis and being processed"
     )
+    prioritization_mode: PrioritizationMode = PrioritizationMode.NONE
+    academic_level: Optional[AcademicLevel] = None
+    allocation_finalized: bool = False
+    status_message: Optional[str] = None
     
     # Priority activity fields
     is_priority_activity: bool = Field(
         default=False,
-        description="True if this activity uses department prioritization"
+        description="True if this activity uses major or academic-level prioritization"
     )
     is_student_priority: bool = Field(
         default=False,
-        description="True if student's department is in the priority list"
+        description="True if the student's department or academic level is prioritized"
     )
     final_position_at: Optional[datetime] = Field(
         default=None,
