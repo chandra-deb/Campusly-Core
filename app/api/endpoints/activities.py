@@ -43,6 +43,7 @@ from app.schemas.activity import (
     StudentRegistrationStatusResponse,
     ActivityDetailWithStatusResponse,
     ActivityReviewersUpdateRequest,
+    PrioritizationSettings,
 )
 from app.schemas.registration import (
     RegistrationApplicationRequest,
@@ -124,6 +125,19 @@ async def create_activity(
         created_by_user_id=current_user.id
     )
     return activity
+
+
+@router.patch("/{activity_id}/prioritization", response_model=ActivityResponse)
+async def update_prioritization(
+    activity_id: int,
+    request: PrioritizationSettings,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """Choose None, Major, or Academic Level on a draft (president/admin)."""
+    await verifier.verify_modification_permission(activity_id)
+    return await ActivityService.update_prioritization(session, activity_id, request)
 
 
 @router.post("/{activity_id}/sessions", response_model=ActivitySessionResponse, status_code=status.HTTP_201_CREATED)
@@ -383,7 +397,7 @@ async def get_activity_for_student(
             
             # If the activity requires an application, we MUST go to the DB (Phase 2),
             # because applications and reviews are not tracked in the high-speed Redis hash.
-            if activity_data.get("requires_approval", False):
+            if activity_data.get("requires_approval", False) or activity_data.get("priority_academic_levels"):
                 pass # Skip the Redis Fast Path, fall through to Phase 2
             else:
                 participants_key = f"activity:{activity_id}:participants"
@@ -448,6 +462,7 @@ async def get_activity_for_student(
                     )
                     
                     status_response = StudentRegistrationStatusResponse(
+                        prioritization_mode="MAJOR" if is_priority_activity else "NONE",
                         user_state=UserRegistrationState.NOT_REGISTERED,
                         activity_state=activity_state,
                         actions=RegistrationStatusActions(
@@ -500,7 +515,7 @@ async def get_activity_for_student(
         activity.registration_close is not None and
         ensure_timezone_aware(activity.registration_close) < now
     )
-    skip_redis_override = is_priority_activity and registration_closed
+    skip_redis_override = bool(activity.priority_academic_levels) or (is_priority_activity and registration_closed)
     
     if not skip_redis_override:
         # Check for Redis Receipt (Override DB if Redis is more recent)
@@ -1204,6 +1219,22 @@ async def update_registration_close(
     4. Does NOT cancel registrations that now fall outside the new window.
     """
     activity = await verifier.verify_modification_permission(activity_id)
+
+    if activity.priority_academic_levels:
+        from app.services.academic_priority_service import AcademicPriorityService
+        activity = await AcademicPriorityService.lock_activity(session, activity_id)
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError("Academic allocation deadlines are fixed at publication; edit the draft before publishing")
+        old_time = activity.registration_close
+        activity.registration_close = ensure_timezone_aware(request.registration_close)
+        AcademicPriorityService.validate_configuration(activity)
+        session.add(activity)
+        await session.commit()
+        return {
+            "activity_id": activity_id,
+            "old_registration_close": old_time.isoformat() if old_time else None,
+            "new_registration_close": activity.registration_close.isoformat(),
+        }
 
     old_time = activity.registration_close
     activity.registration_close = ensure_timezone_aware(request.registration_close)
