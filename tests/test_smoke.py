@@ -5,7 +5,7 @@
 ===================
 
 These tests don't test any business logic. They verify that:
-1. The test database engine works (SQLite in-memory)
+1. The test database engine works (disposable PostgreSQL)
 2. The test session creates and queries data
 3. FakeRedis works (including Lua scripts!)
 4. The FastAPI test client can call endpoints
@@ -38,7 +38,7 @@ async def test_database_session_creates_and_queries_user(db_session, admin_user)
     THEN: We find them with correct data
     
     📚 This proves:
-    - SQLite in-memory engine works
+    - disposable PostgreSQL engine works
     - Table creation worked
     - Session can INSERT and SELECT
     - Fixtures are being injected correctly

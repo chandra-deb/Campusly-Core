@@ -186,11 +186,6 @@ async def test_register_with_priority_department(
     The is_student_priority() helper is called during the atomic
     registration flow to tag priority students.
     
-    📚 WHY UNIT TEST (not HTTP)?
-    The register_atomic HTTP path uses async_session_maker()
-    (production PG engine) to look up student department for priority.
-    This conflicts with our test SQLite engine.
-    We test the LOGIC directly — the priority detection function.
     """
     from app.services.registration_service import is_student_priority
     from tests.factories import create_student, create_activity
@@ -260,3 +255,28 @@ async def test_register_via_legacy_service_returns_registered(
 
 # Import needed for the priority test
 from app.core.security import create_access_token
+
+
+@pytest.mark.parametrize("cold_cache", [False, True])
+async def test_priority_registration_via_http(
+    client, db_session, fake_redis, cold_cache,
+):
+    """Exercise internal sessions for both cache warming and department lookup."""
+    from app.core.security import create_access_token
+    from tests.factories import create_activity, create_student, warm_activity_cache
+
+    student = await create_student(db_session, department=Department.AI)
+    activity = await create_activity(db_session, priority_departments=["AI", "CST"])
+    if not cold_cache:
+        await warm_activity_cache(fake_redis, activity)
+    token = create_access_token({"sub": student.user.id, "student_id": student.id})
+
+    response = await client.post(
+        f"/api/activities/{activity.id}/register",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "PENDING_PRIORITY"
+    assert response.json()["is_priority_activity"] is True
+    assert response.json()["is_student_priority"] is True
+    assert await fake_redis.hget(f"activity:{activity.id}:participants", str(student.id))

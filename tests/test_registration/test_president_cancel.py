@@ -121,7 +121,7 @@ async def test_cancel_promotes_next_waitlisted_student(
         redis_client=fake_redis,
         activity_id=activity.id,
         student_id=registered.id,
-        cancelled_by_user_id="admin-user-id",
+        cancelled_by_user_id=activity.created_by,
         reason="Test cancellation",
     )
     

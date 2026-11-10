@@ -173,7 +173,7 @@ async def test_worker_save_idempotent_on_duplicate(
     """
     GIVEN: A registration already exists in DB for this student+activity
      WHEN: save_atomic_registration() is called again (retry/duplicate)
-     THEN: Returns True (idempotent) OR handles gracefully
+     THEN: Returns True and retains exactly one registration
     
     📚 IDEMPOTENCY:
     In distributed systems, "at-least-once delivery" means you MUST handle
@@ -183,9 +183,6 @@ async def test_worker_save_idempotent_on_duplicate(
     The service catches unique constraint violations and returns True,
     treating the duplicate as a successful (already processed) operation.
     
-    NOTE: SQLite may not raise the exact same constraint error as PostgreSQL.
-    This test verifies the behavior doesn't crash, even if the idempotency
-    path differs slightly between databases.
     """
     from sqlmodel import select
     from app.models.activity_registration import ActivityRegistration
@@ -195,6 +192,8 @@ async def test_worker_save_idempotent_on_duplicate(
     
     # First: Create the registration manually (simulating first worker run)
     await create_registration(db_session, student=student, activity=activity)
+    await db_session.commit()  # The first worker run has already committed.
+    activity_id, student_id = activity.id, student.id
     
     now = datetime.now(timezone.utc)
     payload = {
@@ -207,16 +206,21 @@ async def test_worker_save_idempotent_on_duplicate(
         "used_member_invite": False,
     }
     
-    # Second: Worker tries to save again → should not crash
-    # It may return True (unique constraint caught as success) or False
-    # The key assertion is: no unhandled exception
+    # Second: Worker tries to save again; a duplicate must count as success.
     result = await RegistrationService.save_atomic_registration(
         session=db_session,
         payload=payload,
     )
     
-    # Should not raise — either True (idempotent) or False (caught error)
-    assert result in (True, False), f"Expected True or False, got {result}"
+    assert result is True
+    registrations = (await db_session.exec(
+        select(ActivityRegistration).where(
+            ActivityRegistration.activity_id == activity_id,
+            ActivityRegistration.student_id == student_id,
+        )
+    )).all()
+    assert len(registrations) == 1
+    assert registrations[0].status == RegistrationStatus.REGISTERED
 
 
 # =============================================================================

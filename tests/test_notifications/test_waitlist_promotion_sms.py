@@ -216,9 +216,10 @@ def test_message_is_gsm_safe_ascii():
     assert message.isascii()
 
 
-def test_message_explains_cause_and_links_app():
+def test_message_explains_promotion_and_links_app():
     message = notification_service.build_waitlist_promoted_message("Hackathon 2026")
-    assert "withdrew" in message
+    # Promotion also follows president cancellations; don't claim a withdrawal.
+    assert "promoted from the waitlist" in message
     assert "registered" in message
     assert "attend" in message
     assert "withdraw" in message

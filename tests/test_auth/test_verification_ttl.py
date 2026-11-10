@@ -12,6 +12,7 @@ from app.services import auth_service
 
 @pytest.mark.asyncio
 async def test_register_student_sets_verification_ttl_to_10_minutes(db_session, monkeypatch) -> None:
+    monkeypatch.setattr(auth_service.settings, "SEND_VERIFICATION_EMAIL_ON_REGISTER", True)
     monkeypatch.setattr(auth_service, "generate_verification_code", lambda: "123456")
 
     async def fake_send_verification_email(to: str, code: str) -> bool:

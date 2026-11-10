@@ -1,75 +1,18 @@
-"""Tests for PATCH /auth/me (display name and phone number).
-
-Self-contained: builds its own SQLite engine with only the tables this endpoint
-touches, because the shared conftest engine cannot create the full schema
-(activities.questionnaire_schema is JSONB, which SQLite cannot render).
-"""
+"""Tests for PATCH /auth/me using the shared PostgreSQL and HTTP fixtures."""
 import uuid
 
-import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.ext.asyncio.session import async_sessionmaker
-from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel
-from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.security import create_access_token, hash_password
 from app.models.enums import Department, UserType
-from app.models.organization import Organization
-from app.models.organization_role import OrganizationRole
 from app.models.student import Student
 from app.models.user import User
 
 
 @pytest_asyncio.fixture
-async def session():
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(
-            SQLModel.metadata.create_all,
-            tables=[
-                User.__table__,
-                Student.__table__,
-                Organization.__table__,
-                OrganizationRole.__table__,
-            ],
-        )
-
-    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with maker() as s:
-        yield s
-
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await engine.dispose()
-
-
-@pytest_asyncio.fixture
-async def client(session):
-    from app.api.dependencies.core import get_redis, get_session
-    from app.main import app
-
-    async def override_get_session():
-        yield session
-
-    async def override_get_redis():
-        return None
-
-    app.dependency_overrides[get_session] = override_get_session
-    app.dependency_overrides[get_redis] = override_get_redis
-
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as ac:
-        yield ac
-
-    app.dependency_overrides.clear()
+async def session(db_session):
+    """Keep these tests' session name while sharing transaction isolation."""
+    return db_session
 
 
 async def _make_student(session, *, email=None, phone=None):
