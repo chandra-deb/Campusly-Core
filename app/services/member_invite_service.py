@@ -54,6 +54,9 @@ class MemberInviteService:
         Raises:
             ValidationError: If activity is not in PUBLISHED status or registration is closed
         """
+        if activity.priority_academic_levels:
+            raise ValidationError("Member invite priority is not available for academic-level allocation")
+
         # Validate activity status
         if activity.status != ActivityStatus.PUBLISHED:
             raise ValidationError(
