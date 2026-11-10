@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
 from sqlalchemy import String, ForeignKey, DateTime
-from app.models.enums import Department
+from app.models.enums import Department, AcademicLevel
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -87,4 +87,9 @@ class Student(SQLModel, table=True):
     
     def __repr__(self) -> str:
         return f"<Student(id={self.id}, student_id={self.student_id}, department={self.department})>"
+
+    @property
+    def academic_level(self) -> AcademicLevel | None:
+        from app.utils.academic_level import infer_academic_level
+        return infer_academic_level(self.student_id)
 
