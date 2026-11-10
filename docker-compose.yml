@@ -43,9 +43,9 @@ services:
 
   # 4. The Registration Worker
   worker:
-    image: ${BACKEND_IMAGE:-cams-backend:staging}
+    image: ${BACKEND_IMAGE:-cams-backend:latest}
     env_file: .env
-    command: python -m app.workers.registration_worker
+    command: sh -c "python -m app.migrations verify && exec python -m app.workers.registration_worker"
     restart: always
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:${POSTGRES_PORT}/${POSTGRES_DB}

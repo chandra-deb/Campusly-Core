@@ -26,7 +26,8 @@ RUN uv export --frozen --no-hashes --no-emit-project --no-dev -o /tmp/requiremen
 
 COPY . .
 
+RUN python -m app.migrations graph
 
-CMD ["sh", "-c", "alembic upgrade head && gunicorn app.main:app -w 5 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000"]
+CMD ["sh", "-c", "python -m app.migrations upgrade && exec gunicorn app.main:app -w 5 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000"]
 
 

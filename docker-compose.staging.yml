@@ -62,7 +62,7 @@ services:
     image: ${STAGING_BACKEND_IMAGE:-${BACKEND_IMAGE:-cams-backend:staging}}
     env_file: .env.staging
     profiles: ["staging"]
-    command: python -m app.workers.registration_worker
+    command: sh -c "python -m app.migrations verify && exec python -m app.workers.registration_worker"
     restart: always
     environment:
       - DATABASE_URL=postgresql+asyncpg://${STAGING_POSTGRES_USER:-${POSTGRES_USER}}:${STAGING_POSTGRES_PASSWORD:-${POSTGRES_PASSWORD}}@postgres_staging:${POSTGRES_PORT}/${STAGING_POSTGRES_DB:-camps_staging}

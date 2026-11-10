@@ -17,6 +17,8 @@ docs/
 docs_earlier/
 tests/
 scripts/
+backups/
+.deploy-*.lock
 *.log
 fix_models.py
 plan-*.md
