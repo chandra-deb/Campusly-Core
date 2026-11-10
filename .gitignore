@@ -8,7 +8,7 @@ wheels/
 *.egg-info
 .cursor/*
 data
-
+.perch
 
 
 # Virtual environments
@@ -26,6 +26,8 @@ env/
 *.db
 *.sqlite
 *.sqlite3
+backups/
+.deploy-*.lock
 
 # IDE
 .vscode/
