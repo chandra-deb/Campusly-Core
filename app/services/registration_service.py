@@ -454,6 +454,16 @@ class RegistrationService:
             if not config:
                 raise ValidationError("Failed to initialize registration configuration.")
             
+        if config.get("prioritization_mode") == "ACADEMIC_LEVEL":
+            from app.services.academic_priority_service import AcademicPriorityService
+            if caller_session is not None:
+                return await AcademicPriorityService.submit(
+                    caller_session, redis_client, activity_id, student_id, invite_token)
+            from app.core.database import async_session_maker
+            async with async_session_maker() as academic_session:
+                return await AcademicPriorityService.submit(
+                    academic_session, redis_client, activity_id, student_id, invite_token)
+
         # Parse Config (Stored as strings)
         max_p = int(config["max_participants"])
         wl_max = int(config["waitlist_max"])
@@ -736,6 +746,11 @@ class RegistrationService:
             if not activity:
                 return False # Activity gone?
 
+            if activity.priority_academic_levels:
+                # This mode never persists Redis tickets as confirmed seats.
+                await session.rollback()
+                return False
+
             # Final validator for org blocks: Redis may have accepted this student
             # from a stale block cache. Only a block that already existed when the
             # student registered counts - a later block never voids a registration.
@@ -877,6 +892,8 @@ class RegistrationService:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
         # 2. Check activity is published
+        if activity.priority_academic_levels:
+            raise ValidationError("Use the atomic registration endpoint to submit an academic application")
         if activity.status != ActivityStatus.PUBLISHED:
             raise ValidationError(
                 f"Cannot register for activity with status '{activity.status.value}'. "
@@ -1059,6 +1076,11 @@ class RegistrationService:
         **Standard Path (DB)**: If already synced to DB, we perform a standard 
         withdrawal with waitlist promotion.
         """
+        activity = await session.get(Activity, activity_id)
+        if activity and activity.priority_academic_levels:
+            from app.services.academic_priority_service import AcademicPriorityService
+            return await AcademicPriorityService.remove(session, activity_id, student_id)
+
         # 1. FAST PATH: Check Redis first
         participants_key = f"activity:{activity_id}:participants"
         receipt_json = await redis_client.hget(participants_key, str(student_id))
@@ -1175,6 +1197,11 @@ class RegistrationService:
         **Fast Path (Redis)**: If the waitlist entry is still pending in Redis,
         we cancel it there to provide instant feedback.
         """
+        activity = await session.get(Activity, activity_id)
+        if activity and activity.priority_academic_levels:
+            from app.services.academic_priority_service import AcademicPriorityService
+            return await AcademicPriorityService.remove(session, activity_id, student_id, leave_waitlist=True)
+
         # 1. FAST PATH: Check Redis first
         participants_key = f"activity:{activity_id}:participants"
         receipt_json = await redis_client.hget(participants_key, str(student_id))
@@ -1302,6 +1329,12 @@ class RegistrationService:
         Raises:
             NotFoundError: No active registration found
         """
+        activity = await session.get(Activity, activity_id)
+        if activity and activity.priority_academic_levels:
+            from app.services.academic_priority_service import AcademicPriorityService
+            return await AcademicPriorityService.remove(
+                session, activity_id, student_id, cancelled_by=cancelled_by_user_id, reason=reason)
+
         # Find active registration
         stmt = select(ActivityRegistration).where(
             ActivityRegistration.activity_id == activity_id,
@@ -1398,6 +1431,13 @@ class RegistrationService:
 
         if not activity:
             return None
+
+        if activity.priority_academic_levels:
+            from app.services.academic_priority_service import AcademicPriorityService
+            promoted = await AcademicPriorityService.promote(session, activity)
+            if auto_commit:
+                await session.commit()
+            return promoted
         
         
         # Get next waiting entry.
@@ -1567,6 +1607,10 @@ class RegistrationService:
         # Calculate positions for each waitlist entry
         waitlist_responses = []
         for entry in waitlist_entries:
+            if entry.activity and entry.activity.priority_academic_levels:
+                from app.services.academic_priority_service import AcademicPriorityService
+                if AcademicPriorityService.effective_status(entry.activity, "WAITLISTED") == "EXPIRED":
+                    continue
             position = await RegistrationService._calculate_waitlist_position(
                 session, entry.activity_id, entry.student_id
             )
@@ -1584,7 +1628,10 @@ class RegistrationService:
                 )
             )
         
+        from app.services.academic_priority_service import AcademicPriorityService
+        priority_applications = await AcademicPriorityService.list_applications(session, student_id=student_id)
         return MyRegistrationsResponse(
+            priority_applications=priority_applications,
             registrations=registration_responses,
             waitlist_entries=waitlist_responses,
             total_registered=len([r for r in registration_responses 
@@ -1671,6 +1718,10 @@ class RegistrationService:
         # Calculate positions for each waitlist entry
         waitlist_infos = []
         for entry in waitlist_entries:
+            if activity.priority_academic_levels:
+                from app.services.academic_priority_service import AcademicPriorityService
+                if AcademicPriorityService.effective_status(activity, "WAITLISTED") == "EXPIRED":
+                    continue
             position = await RegistrationService._calculate_waitlist_position(
                 session, activity_id, entry.student_id
             )
@@ -1701,7 +1752,12 @@ class RegistrationService:
         if activity.max_participants is not None:
             available_spots = max(0, activity.max_participants - registered_count)
         
+        from app.services.academic_priority_service import AcademicPriorityService
+        priority_applications = (await AcademicPriorityService.list_applications(session, activity_id=activity_id)
+                                 if activity.priority_academic_levels else [])
         return ActivityRegistrationsResponse(
+            priority_applications=priority_applications,
+            pending_priority_count=sum(a.status == "PENDING_PRIORITY" for a in priority_applications),
             activity_id=activity_id,
             activity_title=activity.title,
             max_participants=activity.max_participants,
@@ -1929,6 +1985,9 @@ class RegistrationService:
         # plain FIFO joined_at order. This keeps DB-derived position aligned
         # with finalization semantics.
         activity = await session.get(Activity, activity_id)
+        if activity and activity.priority_academic_levels:
+            from app.services.academic_priority_service import AcademicPriorityService
+            return await AcademicPriorityService.waitlist_position(session, activity_id, student_id)
         if (
             activity is not None
             and activity.priority_departments
