@@ -1,5 +1,7 @@
 # CAMS API Documentation
 
+- [Academic-level priority integration](./academic-level-prioritization.md) — mode selection, pending/final statuses and client rollout
+
 > Complete REST API documentation for the Campus Activity Management System.
 
 ## 📚 Documentation Files
