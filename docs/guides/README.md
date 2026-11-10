@@ -8,7 +8,7 @@ Developer guides for working with the CAMS project.
 |-------|-------------|--------|
 | [Setup](./setup.md) | Project setup and installation | ✅ Complete |
 | [Development](./development.md) | Development workflow and practices | ✅ Complete |
-| [Testing](./testing.md) | Testing guide | 📝 Planned |
+| [Testing](./testing.md) | Disposable PostgreSQL, isolation, coverage, and CI | ✅ Complete |
 | [Deployment](./deployment.md) | Deployment instructions | 📝 Planned |
 
 ## Quick Links

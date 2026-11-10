@@ -180,36 +180,41 @@ async def test_create_feature(client: AsyncClient, admin_auth_header):
 
 ## Testing
 
+Start Docker, then install the locked dependencies. Tests create and remove a
+disposable PostgreSQL 15 database and use FakeRedis; no application `.env` is
+required. See the [testing guide](./testing.md) for isolation details and CI.
+
 ### Run All Tests
 
 ```bash
-pytest
+uv sync --locked
+uv run --locked python -m pytest
 ```
 
 ### Run Specific Tests
 
 ```bash
 # Single file
-pytest tests/api/test_auth.py
+uv run --locked python -m pytest tests/test_smoke.py
 
 # Single test
-pytest tests/api/test_auth.py::test_register_student
+uv run --locked python -m pytest tests/test_smoke.py::test_authenticated_request_works
 
 # Pattern matching
-pytest -k "test_register"
+uv run --locked python -m pytest -k "test_register"
 ```
 
 ### Test with Verbose Output
 
 ```bash
-pytest -v
+uv run --locked python -m pytest -v
 ```
 
 ### Test with Coverage
 
 ```bash
-pytest --cov=app --cov-report=html
-# Open htmlcov/index.html
+uv run --locked python -m pytest --cov=app --cov-branch --cov-report=html:test-results/htmlcov
+# Open test-results/htmlcov/index.html
 ```
 
 ### Test Configuration
