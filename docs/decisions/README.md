@@ -30,6 +30,7 @@ What are the trade-offs?
 
 | ADR | Title | Status | Date |
 |-----|-------|--------|------|
+| [0023](./0023-academic-priority-allocation.md) | Independent academic priority allocation | Accepted | 2026-11-10 |
 | [0001](./0001-sync-registration-with-postgres-locking.md) | Sync Registration with PostgreSQL Locking | Accepted | - |
 | [0002](./0002-apscheduler-for-background-jobs.md) | APScheduler for Background Jobs | Accepted | 2025-11-30 |
 | [0003](./0003-mvp-attendance-anti-cheat-strategy.md) | MVP Attendance Anti-Cheat Strategy | Accepted | 2025-12-01 |
