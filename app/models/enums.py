@@ -5,6 +5,18 @@ These enums define fixed value sets used across multiple models.
 from enum import Enum
 
 
+class PrioritizationMode(str, Enum):
+    NONE = "NONE"
+    MAJOR = "MAJOR"
+    ACADEMIC_LEVEL = "ACADEMIC_LEVEL"
+
+
+class AcademicLevel(str, Enum):
+    BACHELOR = "BACHELOR"
+    MASTER = "MASTER"
+    PHD = "PHD"
+
+
 class UserType(str, Enum):
     """User account types."""
     ADMIN = "ADMIN"
@@ -118,6 +130,9 @@ class UserRegistrationState(str, Enum):
     when user_state == REGISTERED && activity_state == ACTIVITY_ENDED.
     """
     NOT_REGISTERED = "NOT_REGISTERED"           # No registration or waitlist entry
+    PENDING_PRIORITY = "PENDING_PRIORITY"       # Academic application, no confirmed seat
+    NOT_SELECTED = "NOT_SELECTED"               # No seat or waitlist place after allocation
+    EXPIRED = "EXPIRED"                         # Academic waitlist expired at the deadline
     REGISTERED = "REGISTERED"                   # Active registration exists
     PENDING_APPROVAL = "PENDING_APPROVAL"       # Application submitted, waiting for president
     REJECTED = "REJECTED"                       # Application was reviewed and rejected
