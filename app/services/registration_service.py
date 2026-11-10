@@ -14,6 +14,7 @@ Design Decisions:
 - Leave position gaps after promotion (simplicity)
 """
 import re
+import logging
 import json
 import redis.asyncio as redis
 from datetime import datetime, timezone, timedelta
@@ -29,6 +30,7 @@ from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.student import Student
+from app.services.priority_policy import final_position_at, waitlist_sort_key
 from app.services.block_service import BlockService
 from app.services.notification_service import notify_waitlist_promoted_background
 from app.utils.datetime_utils import ensure_timezone_aware
@@ -197,6 +199,9 @@ class RegistrationService:
         if not activity:
             raise NotFoundError("Activity not found")
         
+        if activity.is_priority_activity:
+            raise ValidationError("Priority allocation cannot be combined with manual approval.")
+
         if not activity.requires_approval:
             raise ValidationError("This activity does not require an application. Use standard registration.")
             
@@ -334,6 +339,8 @@ class RegistrationService:
         )
         if not activity:
             raise NotFoundError("Activity not found")
+        if activity.is_priority_activity:
+            raise ValidationError("Priority allocation cannot be combined with manual approval.")
 
         registration = await session.scalar(
             select(ActivityRegistration)
@@ -419,7 +426,7 @@ class RegistrationService:
         """
         # Track if member invite is being used
         used_member_invite = False
-        # The cold-cache branch below rebinds `session`, so keep the caller's session
+        # Reuse the caller session for checks that need PostgreSQL.
         caller_session = session
         # 1. Fetch Activity Config from Redis
         # This replaces the DB query for Activity + Checks
@@ -435,8 +442,8 @@ class RegistrationService:
             from app.services.activity_service import ActivityService
             from app.core.database import async_session_maker
             
-            async with async_session_maker() as session:
-                activity = await session.get(Activity, activity_id)
+            async with async_session_maker() as warm_session:
+                activity = await warm_session.get(Activity, activity_id)
                 if not activity or activity.status != ActivityStatus.PUBLISHED:
                      raise ValidationError(
                         "Registration not available. Activity might not be published."
@@ -444,7 +451,7 @@ class RegistrationService:
                 
                 # Warm up the cache
                 await ActivityService.warm_activity_cache(
-                    session=session,
+                    session=warm_session,
                     redis_client=redis_client,
                     activity_id=activity_id
                 )
@@ -554,6 +561,27 @@ class RegistrationService:
                     "Please link your account in your profile settings before registering."
                 )
 
+        priority_departments = json.loads(config.get("priority_departments", "[]") or "[]")
+        priority_levels = json.loads(config.get("priority_academic_levels", "[]") or "[]")
+        is_priority_activity = bool(priority_departments or priority_levels)
+        major_match = level_match = False
+        if is_priority_activity:
+            from app.core.database import async_session_maker
+            async def read_snapshot(db):
+                student = await db.get(Student, student_id)
+                if not student:
+                    raise ValidationError("Student profile not found.")
+                activity = await db.get(Activity, activity_id)
+                if activity and activity.requires_approval:
+                    raise ValidationError("Priority allocation cannot be combined with manual approval.")
+                return (is_student_priority(student.department, priority_departments),
+                        student.academic_level in priority_levels if student.academic_level else False)
+            if caller_session is not None:
+                major_match, level_match = await read_snapshot(caller_session)
+            else:
+                async with async_session_maker() as db:
+                    major_match, level_match = await read_snapshot(db)
+
         # 2. Prepare keys and arguments
         count_key = f"activity:{activity_id}:count"
         participants_key = f"activity:{activity_id}:participants"
@@ -586,7 +614,10 @@ class RegistrationService:
                 student_id,
                 activity_id,
                 expiry_ttl,
-                has_waitlist
+                has_waitlist,
+                int(is_priority_activity), int(major_match), int(level_match), int(used_member_invite),
+                datetime.fromisoformat(config["registration_close"]).timestamp() if config.get("registration_close") else 0,
+                datetime.fromisoformat(config["registration_open"]).timestamp() if config.get("registration_open") else 0,
             ]
         )
 
@@ -596,94 +627,36 @@ class RegistrationService:
         if "error" in result_data:
             raise ValidationError(result_data["message"])
 
-        # 4.5 Update Redis receipt with used_member_invite flag
-        # The Lua script doesn't know about member invites, so we update the receipt
-        # and push an updated payload to the stream for the background worker
-        if used_member_invite:
-            result_data["used_member_invite"] = True
-            updated_payload = json.dumps(result_data)
-            # Update the participant hash with the new payload
-            await redis_client.hset(participants_key, str(student_id), updated_payload)
-            # Push updated payload to stream (worker will use latest)
-            await redis_client.xadd(stream_key, {"payload": updated_payload})
-
-        # 5. Format for Response
-        dt = datetime.fromtimestamp(
-            result_data["registered_at_sec"], 
-            tz=timezone.utc
-        )
-        
+        # Lua returns the original receipt on a duplicate, including immutable flags.
+        dt = datetime.fromtimestamp(result_data["registered_at_sec"], tz=timezone.utc).replace(
+            microsecond=result_data.get("registered_at_micro", 0))
         status = result_data["status"]
         waitlist_position = None
-        
-        # Check if this is a priority activity
-        priority_deps_json = config.get("priority_departments", "[]")
-        priority_departments = json.loads(priority_deps_json) if priority_deps_json else []
-        is_priority_activity = len(priority_departments) > 0
-        
-        # For priority activities, determine if student is in a priority department
-        student_is_priority = False
-        final_position_at = None
-        
-        if is_priority_activity and status == "REGISTERED":
-            # Fetch student's department from database
-            # This is acceptable because priority activities are rare
-            # Local import to avoid circular dependency
-            from app.core.database import async_session_maker
-            
-            async with async_session_maker() as db_session:
-                student = await db_session.get(Student, student_id)
-                if student:
-                    student_is_priority = is_student_priority(
-                        student.department, 
-                        priority_departments
-                    )
-            
-            # Parse registration close time for final position
-            reg_close_str = config.get("registration_close", "")
-            if reg_close_str:
-                try:
-                    final_position_at = datetime.fromisoformat(reg_close_str)
-                except (ValueError, TypeError):
-                    pass
-        
-        # Message logic - different for priority vs normal activities
-        if status == "REGISTERED":
-            if is_priority_activity:
-                if final_position_at:
-                    message = f"Registered! Final position determined at {final_position_at.strftime('%b %d, %Y %H:%M')} UTC."
-                else:
-                    message = "Registered! Final position determined when registration closes."
-                # Use PENDING_PRIORITY status to indicate final position is pending
-                status = "PENDING_PRIORITY"
-            elif used_member_invite:
-                message = "Successfully registered with organization member priority!"
-            else:
-                message = "Successfully registered!"
-        else:
-            # Waitlist message (same for both activity types)
+        scheduled_at = None
+        if is_priority_activity and config.get("registration_close"):
+            scheduled_at = datetime.fromisoformat(config["registration_close"]) + timedelta(seconds=60)
+        if status == "PENDING_PRIORITY":
+            message = "Application accepted. Allocation is scheduled for registration close + 60 seconds."
+        elif status == "REGISTERED":
+            message = ("Successfully registered with organization member priority!"
+                       if result_data.get("used_member_invite", False) else "Successfully registered!")
+        elif status == "WAITLIST":
             if script_max_p != -1:
-                pos = result_data['ticket_number'] - script_max_p
-                waitlist_position = pos
-                if used_member_invite:
-                    message = f"Activity is full. You are #{pos} on the waitlist (with member priority)."
-                else:
-                    message = f"Activity is full. You are #{pos} on the waitlist."
+                waitlist_position = result_data["ticket_number"] - script_max_p
+                message = f"Activity is full. You are #{waitlist_position} on the waitlist."
             else:
                 message = "Added to waitlist."
-
+        else:
+            message = "This application is no longer active; reapplication is not allowed."
         return RegistrationAtomicResponse(
-            status=status,
-            ticket_number=result_data["ticket_number"],
-            waitlist_position=waitlist_position,
-            registered_at=dt,
-            activity_id=result_data["activity_id"],
-            student_id=result_data["student_id"],
-            message=message,
-            is_priority_activity=is_priority_activity,
-            is_student_priority=student_is_priority,
-            final_position_at=final_position_at,
-            used_member_invite=used_member_invite
+            status=status, ticket_number=result_data["ticket_number"],
+            waitlist_position=waitlist_position, registered_at=dt,
+            activity_id=result_data["activity_id"], student_id=result_data["student_id"],
+            message=message, is_priority_activity=is_priority_activity,
+            is_student_priority=result_data.get("is_priority", False),
+            is_student_level_priority=result_data.get("is_level_priority", False),
+            final_position_at=scheduled_at,
+            used_member_invite=result_data.get("used_member_invite", False),
         )
 
     @staticmethod
@@ -704,137 +677,92 @@ class RegistrationService:
         return None
 
     @staticmethod
-    async def save_atomic_registration(
-        session: AsyncSession,
-        payload: dict
-    ) -> bool:
-        """
-        Saves the atomic registration result from Redis to PostgreSQL.
-        This is called by the background worker.
-        
-        **Final Validator**: This method checks the DB state one last time.
-        If a conflict occurs (e.g. DB full despite Redis saying OK), it
-        returns False to signal the worker to stop or log.
+    async def save_atomic_registration(session: AsyncSession, payload: dict) -> bool:
+        """Persist one accepted event. False is permanent rejection; errors are retryable.
+
+        Activity locking serializes persistence, withdrawals and allocation. A
+        durable terminal record always wins over a delayed event or retry.
         """
         status = payload["status"]
-        activity_id = payload["activity_id"]
-        student_id = payload["student_id"]
-        
-        # Convert raw microsecond time to timezone-aware datetime
-        dt = datetime.fromtimestamp(
-            payload["registered_at_sec"], 
-            tz=timezone.utc
-        ).replace(microsecond=payload.get("registered_at_micro", 0))
-
+        activity_id, student_id = payload["activity_id"], payload["student_id"]
+        dt = datetime.fromtimestamp(payload["registered_at_sec"], tz=timezone.utc).replace(
+            microsecond=payload.get("registered_at_micro", 0))
         try:
-            # 1. Final Safety Check: Is there still space in DB?
-            # We fetch activity and count active registrations
-            stmt = select(Activity).where(Activity.id == activity_id).with_for_update()
-            result = await session.exec(stmt)
-            activity = result.first()
-            
+            activity = (await session.exec(select(Activity).where(
+                Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
             if not activity:
-                return False # Activity gone?
-
-            # Final validator for org blocks: Redis may have accepted this student
-            # from a stale block cache. Only a block that already existed when the
-            # student registered counts - a later block never voids a registration.
-            if status in ("REGISTERED", "WAITLIST"):
-                block_reason = await BlockService.get_block_reason_from_db(
-                    session, activity.org_id, student_id, at=dt
-                )
-                if block_reason:
-                    await session.rollback()  # release the activity row lock
-                    return False
-                
-            if status == "REGISTERED":
-                count_stmt = select(func.count(ActivityRegistration.id)).where(
-                    ActivityRegistration.activity_id == activity_id,
-                    ActivityRegistration.status == RegistrationStatus.REGISTERED
-                )
-                count_result = await session.exec(count_stmt)
-                current_count = count_result.one() or 0
-                
-                if activity.max_participants is not None and current_count >= activity.max_participants:
-                    # DB is actually full! (Redis drift)
-                    # We "silently ignore" by returning False
-                    return False
-                
-                # Save to confirmed registrations
-                registration = ActivityRegistration(
-                    activity_id=activity_id,
-                    student_id=student_id,
-                    status=RegistrationStatus.REGISTERED,
-                    registered_at=dt,
-                    used_member_invite=payload.get("used_member_invite", False)
-                )
-                session.add(registration)
-            
-            elif status in ["WITHDRAWN", "CANCELLED"]:
-                # AUDIT TRAIL: User registered but cancelled via Fast Path
-                # We save the record as Withdrawn/Cancelled immediately
-                
-                # Map string status to Enum
-                reg_status = RegistrationStatus.WITHDRAWN if status == "WITHDRAWN" else RegistrationStatus.CANCELLED
-                
-                registration = ActivityRegistration(
-                    activity_id=activity_id,
-                    student_id=student_id,
-                    status=reg_status,
-                    registered_at=dt,
-                    withdrawn_at=dt if reg_status == RegistrationStatus.WITHDRAWN else None,
-                    cancelled_at=dt if reg_status == RegistrationStatus.CANCELLED else None,
-                    cancellation_reason="Fast-path cancellation during burst"
-                )
-                session.add(registration)
-
-            elif status == "WAITLIST_CANCELLED" or status == "LEFT_WAITLIST":
-                # WAITLIST_CANCELLED is for backward compatibility
-                # AUDIT TRAIL: User was waitlisted but left via Fast Path
-                waitlist_entry = RegistrationWaitlist(
-                    activity_id=activity_id,
-                    student_id=student_id,
-                    status=WaitlistStatus.CANCELLED,
-                    joined_at=dt
-                )
-                session.add(waitlist_entry)
-
-            elif status == "WAITLIST":
-                # Save to waitlist (normal WAITLIST status)
-                # We also check waitlist capacity as safety
-                wait_count_stmt = select(func.count(RegistrationWaitlist.id)).where(
-                    RegistrationWaitlist.activity_id == activity_id,
-                    RegistrationWaitlist.status == WaitlistStatus.WAITING
-                )
-                wait_count_result = await session.exec(wait_count_stmt)
-                wait_count = wait_count_result.one() or 0
-                
-                if activity.waitlist_max is not None and wait_count >= activity.waitlist_max:
-                    return False
-                    
-                waitlist_entry = RegistrationWaitlist(
-                    activity_id=activity_id,
-                    student_id=student_id,
-                    status=WaitlistStatus.WAITING,
-                    joined_at=dt
-                )
-                session.add(waitlist_entry)
-
-            else:
-                # Unknown payload status should not be persisted as waitlist.
-                # Returning False lets the worker log and correct Redis drift.
+                await session.rollback()
                 return False
-            
+            existing = (await session.exec(select(ActivityRegistration).where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.student_id == student_id))).first()
+            waitlist = (await session.exec(select(RegistrationWaitlist).where(
+                RegistrationWaitlist.activity_id == activity_id,
+                RegistrationWaitlist.student_id == student_id))).first()
+            if existing or waitlist:
+                await session.commit()
+                return True
+            if not await session.get(Student, student_id):
+                await session.rollback()
+                return False
+            active_event = status in ("REGISTERED", "WAITLIST", "PENDING_PRIORITY")
+            if active_event:
+                reason = await BlockService.get_block_reason_from_db(
+                    session, activity.org_id, student_id, at=dt)
+                if reason:
+                    await session.rollback()
+                    return False
+            snapshots = dict(
+                is_priority=payload.get("is_priority", False),
+                is_level_priority=payload.get("is_level_priority", False),
+                used_member_invite=payload.get("used_member_invite", False),
+                ticket_number=payload.get("ticket_number"),
+            )
+            if active_event and activity.is_priority_activity:
+                # Acceptance time, not worker time, determines deadline eligibility.
+                registration = ActivityRegistration(
+                    activity_id=activity_id, student_id=student_id,
+                    status=RegistrationStatus.PENDING_PRIORITY, registered_at=dt, **snapshots)
+                session.add(registration)
+                if activity.priority_finalized_at:
+                    logging.getLogger(__name__).error(
+                        "Late priority application retained for reconciliation: activity=%s student=%s ticket=%s",
+                        activity_id, student_id, payload.get("ticket_number"))
+            elif status == "REGISTERED":
+                count = (await session.exec(select(func.count(ActivityRegistration.id)).where(
+                    ActivityRegistration.activity_id == activity_id,
+                    ActivityRegistration.status == RegistrationStatus.REGISTERED))).one()
+                if activity.max_participants is not None and count >= activity.max_participants:
+                    await session.rollback()
+                    return False
+                session.add(ActivityRegistration(activity_id=activity_id, student_id=student_id,
+                    status=RegistrationStatus.REGISTERED, registered_at=dt, **snapshots))
+            elif status == "WAITLIST":
+                count = (await session.exec(select(func.count(RegistrationWaitlist.id)).where(
+                    RegistrationWaitlist.activity_id == activity_id,
+                    RegistrationWaitlist.status == WaitlistStatus.WAITING))).one()
+                if not activity.has_waitlist or (activity.waitlist_max is not None and count >= activity.waitlist_max):
+                    await session.rollback()
+                    return False
+                session.add(RegistrationWaitlist(activity_id=activity_id, student_id=student_id,
+                    joined_at=dt, **snapshots))
+            elif status in ("WITHDRAWN", "CANCELLED"):
+                withdrawn = status == "WITHDRAWN"
+                session.add(ActivityRegistration(activity_id=activity_id, student_id=student_id,
+                    status=RegistrationStatus(status), registered_at=dt,
+                    withdrawn_at=dt if withdrawn else None, cancelled_at=None if withdrawn else dt,
+                    cancellation_reason="Fast-path cancellation during burst", **snapshots))
+            elif status in ("WAITLIST_CANCELLED", "LEFT_WAITLIST"):
+                session.add(RegistrationWaitlist(activity_id=activity_id, student_id=student_id,
+                    status=WaitlistStatus.CANCELLED, joined_at=dt, **snapshots))
+            else:
+                # Unknown/new payload versions must remain recoverable, never discarded.
+                raise ValueError(f"Unsupported registration event status: {status}")
             await session.commit()
             return True
-            
-        except Exception as e:
+        except Exception:
             await session.rollback()
-            # If it already exists, we consider it a success (idempotency)
-            if "unique constraint" in str(e).lower() or "duplicate key" in str(e).lower():
-                return True
-            # For other errors, return False to retry/log
-            return False
+            raise
 
     # =========================================================================
     # MAIN REGISTRATION FLOW (LEGACY/FALLBACK)
@@ -876,6 +804,9 @@ class RegistrationService:
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        if activity.is_priority_activity:
+            raise ValidationError("Priority activities must use the shared atomic registration endpoint.")
+
         # 2. Check activity is published
         if activity.status != ActivityStatus.PUBLISHED:
             raise ValidationError(
@@ -1044,123 +975,63 @@ class RegistrationService:
     # =========================================================================
     
     @staticmethod
-    async def withdraw_registration(
-        session: AsyncSession,
-        redis_client: redis.Redis,
-        activity_id: int,
-        student_id: int
-    ) -> WithdrawResponse:
-        """
-        Withdraw a student's registration from an activity.
-        
-        **Fast Path (Redis)**: If the registration is still pending in Redis, 
-        we cancel it there to provide instant feedback and avoid DB hits.
-        
-        **Standard Path (DB)**: If already synced to DB, we perform a standard 
-        withdrawal with waitlist promotion.
-        """
-        # 1. FAST PATH: Check Redis first
-        participants_key = f"activity:{activity_id}:participants"
-        receipt_json = await redis_client.hget(participants_key, str(student_id))
-        
-        if receipt_json:
-            receipt = json.loads(receipt_json)
-            # If status is REGISTERED or WAITLIST in Redis, we might be in the burst window
-            # Check if it exists in DB first to be sure
-            stmt = select(ActivityRegistration).where(
-                ActivityRegistration.activity_id == activity_id,
-                ActivityRegistration.student_id == student_id,
-                ActivityRegistration.status == RegistrationStatus.REGISTERED
-            )
-            result = await session.exec(stmt)
-            registration = result.first()
-            
-            if not registration:
-                # IT'S PENDING! (In Redis but not in DB)
-                # Mark as WITHDRAWN in Redis so the worker ignores it
-                receipt["status"] = "WITHDRAWN"
-                await redis_client.hset(participants_key, str(student_id), json.dumps(receipt))
-                
-                # Decrement Redis count to open up a spot immediately
-                count_key = f"activity:{activity_id}:count"
-                await redis_client.decr(count_key)
-                
-                return WithdrawResponse(
-                    success=True,
-                    message="Registration cancelled successfully (fast path).",
-                    registration_id=0
-                )
-
-        # 2. STANDARD PATH: Authority DB Withdrawal
-        # Fetch activity and validate status
-        activity = await session.get(Activity, activity_id)
+    async def withdraw_registration(session: AsyncSession, redis_client: redis.Redis,
+                                    activity_id: int, student_id: int) -> WithdrawResponse:
+        # The same activity lock as persistence/allocation makes withdrawal durable
+        # before a delayed worker can insert or allocation can select this student.
+        activity = (await session.exec(select(Activity).where(
+            Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
-        
-        # Validate activity status and deadline
-        if activity.status != ActivityStatus.PUBLISHED and activity.status != ActivityStatus.ACTIVE:
+        if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
             raise ValidationError(f"Cannot withdraw from activity with status '{activity.status.value}'.")
-        
-        if activity.start_date:
-            now = datetime.now(timezone.utc)
-            deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
-            if now >= ensure_timezone_aware(deadline):
-                raise ValidationError(f"Withdrawal deadline has passed.")
-        
-        # Find active registration (if not already found in fast path check)
-        stmt = select(ActivityRegistration).where(
+        now = datetime.now(timezone.utc)
+        if activity.start_date and now >= ensure_timezone_aware(activity.start_date) - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS):
+            raise ValidationError("Withdrawal deadline has passed.")
+        participants_key = f"activity:{activity_id}:participants"
+        receipt_json = await redis_client.hget(participants_key, str(student_id))
+        receipt = json.loads(receipt_json) if receipt_json else None
+        registration = (await session.exec(select(ActivityRegistration).where(
             ActivityRegistration.activity_id == activity_id,
-            ActivityRegistration.student_id == student_id,
-            ActivityRegistration.status == RegistrationStatus.REGISTERED
-        )
-        result = await session.exec(stmt)
-        registration = result.first()
-        
-        if not registration:
+            ActivityRegistration.student_id == student_id))).first()
+        was_registered = registration is not None and registration.status == RegistrationStatus.REGISTERED
+        fast_path = False
+        if registration:
+            if registration.status not in (RegistrationStatus.REGISTERED, RegistrationStatus.PENDING_PRIORITY):
+                raise NotFoundError("No active registration found for this activity.")
+            registration.status = RegistrationStatus.WITHDRAWN
+            registration.withdrawn_at = now
+        elif (not activity.priority_finalized_at and receipt
+              and receipt.get("status") in ("REGISTERED", "PENDING_PRIORITY")):
+            fast_path = True
+            accepted_at = datetime.fromtimestamp(receipt["registered_at_sec"], tz=timezone.utc).replace(
+                microsecond=receipt.get("registered_at_micro", 0))
+            # Tombstone also covers withdrawal before the original stream event persists.
+            registration = ActivityRegistration(
+                activity_id=activity_id, student_id=student_id,
+                status=RegistrationStatus.WITHDRAWN, registered_at=accepted_at, withdrawn_at=now,
+                ticket_number=receipt.get("ticket_number"), is_priority=receipt.get("is_priority", False),
+                is_level_priority=receipt.get("is_level_priority", False),
+                used_member_invite=receipt.get("used_member_invite", False),
+            )
+            session.add(registration)
+        else:
             raise NotFoundError("No active registration found for this activity.")
-        
-        # Update registration
-        registration.status = RegistrationStatus.WITHDRAWN
-        registration.withdrawn_at = datetime.now(timezone.utc)
-        session.add(registration)
-        
-        # Promote from waitlist (DB handles promotion logic + Redis sync)
-        promoted = await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
-        promoted_student_id = promoted.student_id if promoted else None
+        promoted = (await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+                    if was_registered else None)
         await session.commit()
-
-        # Notify only after the commit succeeded (never SMS about a rolled-back promotion)
-        if promoted_student_id is not None:
-            notify_waitlist_promoted_background(promoted_student_id, activity_id)
-        
-        # =========================================================
-        # REDIS SYNC (Standard Path)
-        # =========================================================
-        # Update Redis hash to stay in sync
-        receipt_data = {
-            "status": "WITHDRAWN",
-            "ticket_number": 0,
-            "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
-            "registered_at_micro": 0,
-            "activity_id": activity_id,
-            "student_id": student_id
+        if promoted:
+            notify_waitlist_promoted_background(promoted.student_id, activity_id)
+        receipt = receipt or {
+            "ticket_number": registration.ticket_number or 0,
+            "registered_at_sec": int(ensure_timezone_aware(registration.registered_at).timestamp()),
+            "registered_at_micro": registration.registered_at.microsecond,
+            "activity_id": activity_id, "student_id": student_id,
         }
-        await redis_client.hset(participants_key, str(student_id), json.dumps(receipt_data))
-        
-        # DECR count: Redis `count` tracks TOTAL people in the system (Registered + Waitlisted).
-        # When someone withdraws, one person leaves the system entirely.
-        # Even if waitlist promotion happens (B fills A's spot), the total decreases by 1:
-        #   Before: 10 registered + 5 waitlist = 15
-        #   After:  10 registered (A out, B promoted) + 4 waitlist = 14
-        # So DECR is always correct on withdrawal.
-        count_key = f"activity:{activity_id}:count"
-        await redis_client.decr(count_key)
-        
-        return WithdrawResponse(
-            success=True,
-            message="Successfully withdrawn from the activity.",
-            registration_id=registration.id or 0
-        )
+        receipt["status"] = "WITHDRAWN"
+        await redis_client.hset(participants_key, str(student_id), json.dumps(receipt))
+        await redis_client.decr(f"activity:{activity_id}:count")
+        return WithdrawResponse(registration_id=0 if fast_path else registration.id or 0)
 
     @staticmethod
     async def leave_waitlist(
@@ -1175,11 +1046,16 @@ class RegistrationService:
         **Fast Path (Redis)**: If the waitlist entry is still pending in Redis,
         we cancel it there to provide instant feedback.
         """
+        activity = (await session.exec(select(Activity).where(
+            Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
         # 1. FAST PATH: Check Redis first
         participants_key = f"activity:{activity_id}:participants"
         receipt_json = await redis_client.hget(participants_key, str(student_id))
         
-        if receipt_json:
+        if receipt_json and not activity.priority_finalized_at:
             receipt = json.loads(receipt_json)
             # Only intercept if it's currently WAITLIST status
             if receipt.get("status") == "WAITLIST":
@@ -1302,11 +1178,12 @@ class RegistrationService:
         Raises:
             NotFoundError: No active registration found
         """
+        await session.exec(select(Activity).where(Activity.id == activity_id).with_for_update())
         # Find active registration
         stmt = select(ActivityRegistration).where(
             ActivityRegistration.activity_id == activity_id,
             ActivityRegistration.student_id == student_id,
-            ActivityRegistration.status == RegistrationStatus.REGISTERED
+            ActivityRegistration.status.in_([RegistrationStatus.REGISTERED, RegistrationStatus.PENDING_PRIORITY])
         )
         result = await session.exec(stmt)
         registration = result.first()
@@ -1316,6 +1193,7 @@ class RegistrationService:
                 f"No active registration found for student {student_id} in this activity."
             )
         
+        was_registered = registration.status == RegistrationStatus.REGISTERED
         # Update registration
         registration.status = RegistrationStatus.CANCELLED
         registration.cancelled_at = datetime.now(timezone.utc)
@@ -1325,7 +1203,7 @@ class RegistrationService:
         session.add(registration)
         
         # Promote from waitlist (same transaction + Redis sync)
-        promoted = await RegistrationService._promote_from_waitlist(session, activity_id, redis_client)
+        promoted = await RegistrationService._promote_from_waitlist(session, activity_id, redis_client) if was_registered else None
         promoted_student_id = promoted.student_id if promoted else None
         
         # Single commit for both cancellation and promotion
@@ -1378,7 +1256,7 @@ class RegistrationService:
         """
         Promote the next person from waitlist to registered.
         
-        Uses FIFO ordering (joined_at ASC).
+        Ordinary activities use FIFO; priority activities use final allocation rank.
         Also updates Redis participant hash to keep it in sync with DB.
         
         Args:
@@ -1422,18 +1300,12 @@ class RegistrationService:
         if not waiting_rows:
             return None  # Waitlist is empty
 
-        if priority_departments:
-            next_in_queue, next_department = min(
-                waiting_rows,
-                key=lambda row: (
-                    not is_student_priority(row[1], priority_departments),
-                    ensure_timezone_aware(row[0].joined_at)
-                    or datetime.max.replace(tzinfo=timezone.utc),
-                ),
-            )
+        if activity.is_priority_activity:
+            next_in_queue, next_department = min(waiting_rows,
+                key=lambda row: waitlist_sort_key(row[0], row[1], activity))
         else:
             next_in_queue, next_department = waiting_rows[0]
-        
+
         effective_registered_at = (
             ensure_timezone_aware(next_in_queue.joined_at)
             or datetime.now(timezone.utc)
@@ -1455,7 +1327,10 @@ class RegistrationService:
             student_id=next_in_queue.student_id,
             status=RegistrationStatus.REGISTERED,
             registered_at=effective_registered_at,
-            is_priority=is_priority_registration,
+            is_priority=next_in_queue.is_priority if next_in_queue.ticket_number is not None else is_priority_registration,
+            is_level_priority=next_in_queue.is_level_priority,
+            used_member_invite=next_in_queue.used_member_invite,
+            ticket_number=next_in_queue.ticket_number,
             questionnaire_answers=next_in_queue.questionnaire_answers
         )
         session.add(registration)
@@ -1474,7 +1349,7 @@ class RegistrationService:
         participants_key = f"activity:{activity_id}:participants"
         receipt_data = {
             "status": "REGISTERED",
-            "ticket_number": 0,  # Promoted users don't have a ticket from burst
+            "ticket_number": next_in_queue.ticket_number or 0,
             "registered_at_sec": int(effective_registered_at.timestamp()),
             "registered_at_micro": effective_registered_at.microsecond,
             "activity_id": activity_id,
@@ -1523,7 +1398,7 @@ class RegistrationService:
         
         if not include_withdrawn:
             reg_stmt = reg_stmt.where(
-                ActivityRegistration.status == RegistrationStatus.REGISTERED
+                ActivityRegistration.status.in_([RegistrationStatus.REGISTERED, RegistrationStatus.PENDING_PRIORITY, RegistrationStatus.NOT_SELECTED])
             )
         
         reg_stmt = reg_stmt.order_by(col(ActivityRegistration.registered_at).desc())
@@ -1551,7 +1426,11 @@ class RegistrationService:
                 id=reg.id,  # type: ignore
                 activity_id=reg.activity_id,
                 student_id=reg.student_id,
-                status=reg.status,
+                status=reg.status, ticket_number=reg.ticket_number,
+                final_position_at=final_position_at(reg.activity) if reg.activity else None,
+                allocation_finalized=bool(reg.activity and reg.activity.priority_finalized_at),
+                priority_finalized_at=reg.activity.priority_finalized_at if reg.activity else None,
+                used_member_invite=reg.used_member_invite,
                 registered_at=reg.registered_at,
                 withdrawn_at=reg.withdrawn_at,
                 cancelled_at=reg.cancelled_at,
@@ -1589,7 +1468,8 @@ class RegistrationService:
             waitlist_entries=waitlist_responses,
             total_registered=len([r for r in registration_responses 
                                   if r.status == RegistrationStatus.REGISTERED]),
-            total_waitlisted=len(waitlist_responses)
+            total_waitlisted=len(waitlist_responses),
+            total_pending_priority=sum(r.status == RegistrationStatus.PENDING_PRIORITY for r in registrations)
         )
     
     @staticmethod
@@ -1657,6 +1537,7 @@ class RegistrationService:
                 student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
                 student_university_id=reg.student.student_id if reg.student else "Unknown",
                 student_department=reg.student.department if reg.student else "Unknown",
+                student_academic_level=reg.student.academic_level if reg.student else None,
                 status=reg.status,
                 registered_at=reg.registered_at,
                 withdrawn_at=reg.withdrawn_at,
@@ -1681,6 +1562,7 @@ class RegistrationService:
                     student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
                     student_university_id=entry.student.student_id if entry.student else "Unknown",
                     student_department=entry.student.department if entry.student else "Unknown",
+                    student_academic_level=entry.student.academic_level if entry.student else None,
                     position=position or 1,  # Should never be None for WAITING entries, but provide fallback
                     status=entry.status,
                     joined_at=entry.joined_at,
@@ -1688,6 +1570,8 @@ class RegistrationService:
                 )
             )
         
+        waitlist_infos.sort(key=lambda entry: entry.position)
+
         # Calculate counts
         registered_count = len([r for r in registrations 
                                 if r.status == RegistrationStatus.REGISTERED])
@@ -1710,6 +1594,10 @@ class RegistrationService:
             questionnaire_schema=activity.questionnaire_schema,
             registrations=registration_infos,
             waitlist_entries=waitlist_infos,
+            pending_priority_count=sum(r.status == RegistrationStatus.PENDING_PRIORITY for r in registrations),
+            allocation_finalized=activity.priority_finalized_at is not None,
+            priority_finalized_at=activity.priority_finalized_at,
+            final_position_at=final_position_at(activity),
             registered_count=registered_count,
             withdrawn_count=withdrawn_count,
             cancelled_count=cancelled_count,
@@ -1753,7 +1641,7 @@ class RegistrationService:
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
-        # Fetch REGISTERED participants only (not withdrawn/cancelled)
+        # Fetch confirmed participants and pending priority applications separately.
         reg_stmt = (
             select(ActivityRegistration)
             .options(
@@ -1762,7 +1650,9 @@ class RegistrationService:
             )
             .where(
                 ActivityRegistration.activity_id == activity_id,
-                ActivityRegistration.status == RegistrationStatus.REGISTERED
+                ActivityRegistration.status.in_([
+                    RegistrationStatus.REGISTERED, RegistrationStatus.PENDING_PRIORITY
+                ])
             )
             .order_by(col(ActivityRegistration.registered_at).asc())
         )
@@ -1774,9 +1664,22 @@ class RegistrationService:
             PublicParticipantInfo(
                 student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
                 student_department=reg.student.department if reg.student else None,
+                student_academic_level=reg.student.academic_level if reg.student else None,
                 registered_at=reg.registered_at
             )
             for reg in registrations
+            if reg.status == RegistrationStatus.REGISTERED
+        ]
+
+        pending_priority = [
+            PublicParticipantInfo(
+                student_name=reg.student.user.name if reg.student and reg.student.user else "Unknown",
+                student_department=reg.student.department if reg.student else None,
+                student_academic_level=reg.student.academic_level if reg.student else None,
+                registered_at=reg.registered_at,
+            )
+            for reg in registrations
+            if reg.status == RegistrationStatus.PENDING_PRIORITY and activity.is_priority_activity
         ]
         
         # Fetch waitlist if enabled (WAITING and EXPIRED statuses)
@@ -1798,12 +1701,17 @@ class RegistrationService:
             wait_result = await session.exec(wait_stmt)
             waitlist_data = wait_result.all()
             
+            if activity.is_priority_activity:
+                waitlist_data = sorted(waitlist_data, key=lambda entry:
+                    waitlist_sort_key(entry, entry.student.department if entry.student else None, activity))
+
             # Generate sequential positions based on chronological FIFO order (joined_at) for everyone
             waitlist_entries = [
                 PublicWaitlistEntry(
                     position=idx + 1,
                     student_name=entry.student.user.name if entry.student and entry.student.user else "Unknown",
                     student_department=entry.student.department if entry.student else None,
+                    student_academic_level=entry.student.academic_level if entry.student else None,
                     joined_at=entry.joined_at,
                     status=entry.status.value
                 )
@@ -1825,6 +1733,9 @@ class RegistrationService:
             max_participants=activity.max_participants,
             participants=participants,
             participant_count=participant_count,
+            is_priority_activity=activity.is_priority_activity,
+            pending_priority=pending_priority,
+            pending_priority_count=len(pending_priority),
             waitlist_enabled=activity.has_waitlist,
             waitlist=waitlist_entries,
             waitlist_count=len(waitlist_entries),
@@ -1899,9 +1810,9 @@ class RegistrationService:
         student_id: int
     ) -> Optional[int]:
         """
-        Calculate a student's position in the waitlist based on FIFO ordering.
-        
-        Position = count of WAITING entries with earlier joined_at + 1
+        Calculate position among active waiters using the shared queue order.
+
+        Priority activities preserve final allocation rank; ordinary activities use FIFO.
         Returns None if student is not on waitlist or not WAITING.
         
         Args:
@@ -1924,58 +1835,17 @@ class RegistrationService:
         if not entry:
             return None
 
-        # If the activity is a priority activity after registration close,
-        # compute waitlist position according to priority ordering rather than
-        # plain FIFO joined_at order. This keeps DB-derived position aligned
-        # with finalization semantics.
         activity = await session.get(Activity, activity_id)
-        if (
-            activity is not None
-            and activity.priority_departments
-            and activity.registration_close
-            and ensure_timezone_aware(activity.registration_close) < datetime.now(timezone.utc)
-        ):
-            priority_departments = activity.priority_departments
-            stmt = (
-                select(RegistrationWaitlist, Student.department)
-                .join(Student, RegistrationWaitlist.student_id == Student.id)
-                .where(
-                    RegistrationWaitlist.activity_id == activity_id,
-                    RegistrationWaitlist.status == WaitlistStatus.WAITING
-                )
-            )
-            result = await session.exec(stmt)
-            waitlist_rows = result.all()
-            if not waitlist_rows:
-                return None
+        rows = (await session.exec(select(RegistrationWaitlist, Student.department)
+            .join(Student, RegistrationWaitlist.student_id == Student.id)
+            .where(RegistrationWaitlist.activity_id == activity_id,
+                   RegistrationWaitlist.status == WaitlistStatus.WAITING))).all()
+        if activity and activity.is_priority_activity:
+            ordered = sorted(rows, key=lambda row: waitlist_sort_key(row[0], row[1], activity))
+        else:
+            ordered = sorted(rows, key=lambda row: (ensure_timezone_aware(row[0].joined_at), row[0].id))
+        return next((index for index, (waiting, _) in enumerate(ordered, 1) if waiting.id == entry.id), None)
 
-            sorted_rows = sorted(
-                waitlist_rows,
-                key=lambda row: (
-                    not is_student_priority(row[1], priority_departments),
-                    ensure_timezone_aware(row[0].joined_at)
-                    or datetime.max.replace(tzinfo=timezone.utc),
-                ),
-            )
-
-            for index, (waitlist_entry, _) in enumerate(sorted_rows, start=1):
-                if waitlist_entry.id == entry.id:
-                    return index
-            return None
-
-        # Default FIFO ordering for normal activities and for priority activities
-        # before registration has closed.
-        count_stmt = select(func.count(RegistrationWaitlist.id)).where(  # type: ignore[arg-type]
-            RegistrationWaitlist.activity_id == activity_id,
-            RegistrationWaitlist.status == WaitlistStatus.WAITING,
-            RegistrationWaitlist.joined_at < entry.joined_at
-        )
-        count_result = await session.exec(count_stmt)
-        earlier_count = count_result.one() or 0
-        
-        # Position is 1-based (count of earlier entries + 1)
-        return earlier_count + 1
-    
     @staticmethod
     async def _add_to_waitlist(
         session: AsyncSession,

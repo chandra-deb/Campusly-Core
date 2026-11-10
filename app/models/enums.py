@@ -47,6 +47,8 @@ class StampRuleType(str, Enum):
 class RegistrationStatus(str, Enum):
     """Activity registration status."""
     REGISTERED = "REGISTERED"    # Active registration
+    PENDING_PRIORITY = "PENDING_PRIORITY"
+    NOT_SELECTED = "NOT_SELECTED"
     PENDING_APPROVAL = "PENDING_APPROVAL" # Questionnaire application submitted, needs review
     REJECTED = "REJECTED"        # Application denied
     WITHDRAWN = "WITHDRAWN"      # Student withdrew
@@ -118,6 +120,8 @@ class UserRegistrationState(str, Enum):
     when user_state == REGISTERED && activity_state == ACTIVITY_ENDED.
     """
     NOT_REGISTERED = "NOT_REGISTERED"           # No registration or waitlist entry
+    PENDING_PRIORITY = "PENDING_PRIORITY"
+    NOT_SELECTED = "NOT_SELECTED"
     REGISTERED = "REGISTERED"                   # Active registration exists
     PENDING_APPROVAL = "PENDING_APPROVAL"       # Application submitted, waiting for president
     REJECTED = "REJECTED"                       # Application was reviewed and rejected
@@ -176,6 +180,12 @@ class VerificationMode(str, Enum):
     """
     SELF_SCAN = "SELF_SCAN"                   # Student scanned themselves
     VOLUNTEER_VERIFIED = "VOLUNTEER_VERIFIED"  # Volunteer verified student
+
+
+class AcademicLevel(str, Enum):
+    BACHELOR = "BACHELOR"
+    MASTER = "MASTER"
+    PHD = "PHD"
 
 
 class Department(str, Enum):

@@ -88,3 +88,8 @@ class Student(SQLModel, table=True):
     def __repr__(self) -> str:
         return f"<Student(id={self.id}, student_id={self.student_id}, department={self.department})>"
 
+    @property
+    def academic_level(self):
+        from app.utils.academic_level import infer_academic_level
+        return infer_academic_level(self.student_id)
+

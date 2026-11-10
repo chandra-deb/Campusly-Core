@@ -248,6 +248,7 @@ async def create_activity(
     end_date: Optional[datetime] = None,
     activity_type: ActivityType = ActivityType.GENERAL,
     priority_departments: Optional[list[str]] = None,
+    priority_academic_levels: Optional[list[str]] = None,
     member_invite_token: Optional[str] = None,
 ) -> Activity:
     """
@@ -286,6 +287,7 @@ async def create_activity(
         status=status,
         published_at=now if status == ActivityStatus.PUBLISHED else None,
         priority_departments=priority_departments or [],
+        priority_academic_levels=priority_academic_levels or [],
         member_invite_token=member_invite_token,
     )
     session.add(activity)
@@ -410,6 +412,7 @@ async def warm_activity_cache(
         "registration_open": activity.registration_open.isoformat() if activity.registration_open else "",
         "registration_close": activity.registration_close.isoformat() if activity.registration_close else "",
         "priority_departments": json.dumps(activity.priority_departments or []),
+        "priority_academic_levels": json.dumps(activity.priority_academic_levels or []),
     })
     
     await redis_client.set(count_key, str(current_count))

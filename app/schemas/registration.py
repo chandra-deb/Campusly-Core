@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field
 
-from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus
+from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus, AcademicLevel
 
 
 # =============================================================================
@@ -50,6 +50,11 @@ class RegistrationResponse(BaseModel):
     cancelled_at: Optional[datetime] = None
     cancellation_reason: Optional[str] = None
     
+    ticket_number: Optional[int] = None
+    final_position_at: Optional[datetime] = None
+    allocation_finalized: bool = False
+    priority_finalized_at: Optional[datetime] = None
+
     # Questionnaire Application
     questionnaire_answers: Optional[dict] = None
     review_note: Optional[str] = None
@@ -128,7 +133,7 @@ class RegistrationAtomicResponse(BaseModel):
     Returned immediately after the Lua script executes.
     
     For priority activities, status may be 'PENDING_PRIORITY' indicating
-    final position will be determined at registration close.
+    allocation is scheduled for registration close + 60 seconds.
     """
     status: str = Field(
         description="REGISTERED, WAITLIST, or PENDING_PRIORITY (for priority activities)"
@@ -146,7 +151,7 @@ class RegistrationAtomicResponse(BaseModel):
     # Priority activity fields
     is_priority_activity: bool = Field(
         default=False,
-        description="True if this activity uses department prioritization"
+        description="True if this activity uses major or academic-level prioritization"
     )
     is_student_priority: bool = Field(
         default=False,
@@ -154,9 +159,13 @@ class RegistrationAtomicResponse(BaseModel):
     )
     final_position_at: Optional[datetime] = Field(
         default=None,
-        description="When final positions will be determined (registration_close)"
+        description="Scheduled allocation time (registration_close + 60 seconds)"
     )
     
+    allocation_finalized: bool = False
+    priority_finalized_at: Optional[datetime] = None
+    is_student_level_priority: bool = False
+
     # Member invite fields
     used_member_invite: bool = Field(
         default=False,
@@ -182,7 +191,7 @@ class MyRegistrationsResponse(BaseModel):
     """
     registrations: list[RegistrationResponse] = Field(
         default_factory=list,
-        description="Confirmed registrations (REGISTERED status)"
+        description="Registrations and priority applications/outcomes; inspect each status"
     )
     waitlist_entries: list[WaitlistPositionResponse] = Field(
         default_factory=list,
@@ -192,6 +201,7 @@ class MyRegistrationsResponse(BaseModel):
     # Summary counts
     total_registered: int = 0
     total_waitlisted: int = 0
+    total_pending_priority: int = 0
 
 
 class ActivityRegistrationInfo(BaseModel):
@@ -203,6 +213,7 @@ class ActivityRegistrationInfo(BaseModel):
     student_name: str
     student_university_id: str| None  # University student ID But we dont have multi university system yet
     student_department: str
+    student_academic_level: Optional[AcademicLevel] = None
     status: RegistrationStatus
     registered_at: datetime
     withdrawn_at: Optional[datetime] = None
@@ -229,6 +240,7 @@ class ActivityWaitlistInfo(BaseModel):
     student_name: str
     student_university_id: str
     student_department: str
+    student_academic_level: Optional[AcademicLevel] = None
     position: int
     status: WaitlistStatus
     joined_at: datetime
@@ -254,6 +266,10 @@ class ActivityRegistrationsResponse(BaseModel):
     waitlist_entries: list[ActivityWaitlistInfo] = Field(default_factory=list)
     
     # Summary counts
+    pending_priority_count: int = 0
+    allocation_finalized: bool = False
+    priority_finalized_at: Optional[datetime] = None
+    final_position_at: Optional[datetime] = None
     registered_count: int = 0
     withdrawn_count: int = 0
     cancelled_count: int = 0
@@ -309,6 +325,7 @@ class PublicParticipantInfo(BaseModel):
     """
     student_name: str = Field(..., description="Participant's name")
     student_department: Optional[str] = Field(None, description="Department (optional)")
+    student_academic_level: Optional[AcademicLevel] = None
     registered_at: datetime = Field(..., description="High-precision registration time (for transparency)")
 
     model_config = {"from_attributes": True}
@@ -324,6 +341,7 @@ class PublicWaitlistEntry(BaseModel):
     position: int = Field(..., description="Position in waitlist (1 = first)")
     student_name: str = Field(..., description="Student's name")
     student_department: Optional[str] = Field(None, description="Department (optional)")
+    student_academic_level: Optional[AcademicLevel] = None
     joined_at: datetime = Field(..., description="High-precision join time (for transparency)")
     status: str = Field(default="WAITING", description="Status (WAITING or EXPIRED)")
 
@@ -350,6 +368,9 @@ class ActivityParticipantsResponse(BaseModel):
         description="List of confirmed participants (names + department only)"
     )
     participant_count: int = Field(0, description="Number of confirmed participants")
+    is_priority_activity: bool = False
+    pending_priority: list[PublicParticipantInfo] = Field(default_factory=list)
+    pending_priority_count: int = 0
     
     # Waitlist transparency (for testing phase)
     waitlist_enabled: bool = Field(False, description="Whether activity has waitlist")

@@ -13,6 +13,7 @@ from app.models.enums import (
     ActivityRegistrationState,
     Department,
     PlatformType,
+    AcademicLevel,
 )
 
 
@@ -51,6 +52,25 @@ class ActivityCreateRequest(BaseModel):
         description="List of departments to prioritize (e.g., ['AI', 'CST']). Empty = normal FCFS."
     )
     
+    priority_academic_levels: list[AcademicLevel] = Field(default_factory=list)
+
+    @field_validator("priority_academic_levels")
+    @classmethod
+    def deduplicate_levels(cls, values):
+        return list(dict.fromkeys(values))
+
+    @model_validator(mode="after")
+    def validate_priority_configuration(self):
+        if self.priority_departments or self.priority_academic_levels:
+            if self.requires_approval:
+                raise ValueError("Priority allocation cannot be combined with manual approval")
+            if not self.registration_open or not self.registration_close:
+                raise ValueError("Priority activities require registration opening and closing times")
+            from app.utils.datetime_utils import ensure_timezone_aware
+            if ensure_timezone_aware(self.registration_open) >= ensure_timezone_aware(self.registration_close):
+                raise ValueError("Registration opening must be before closing")
+        return self
+
     # Competition Rules
     required_platform_for_competition: Optional[PlatformType] = Field(
         default=None,
@@ -77,7 +97,7 @@ class ActivityCreateRequest(BaseModel):
                 f"Invalid department(s): {invalid}. "
                 f"Valid options: {sorted(valid_departments)}"
             )
-        return v
+        return list(dict.fromkeys(v))
     
     @field_validator('end_date')
     @classmethod
@@ -316,11 +336,28 @@ class ActivityResponse(BaseModel):
         description="Prioritized departments for registration"
     )
     
+    priority_academic_levels: list[AcademicLevel] = Field(default_factory=list)
+    priority_finalized_at: Optional[datetime] = None
+
+    @computed_field
+    @property
+    def priority_mode(self) -> str:
+        if self.priority_departments and self.priority_academic_levels:
+            return "COMBINED"
+        if self.priority_academic_levels:
+            return "ACADEMIC_LEVEL"
+        return "MAJOR" if self.priority_departments else "NONE"
+
+    @computed_field
+    @property
+    def allocation_finalized(self) -> bool:
+        return self.priority_finalized_at is not None
+
     @computed_field
     @property
     def is_priority_activity(self) -> bool:
-        """True if this activity has department prioritization."""
-        return len(self.priority_departments) > 0
+        """True if either preference list is nonempty."""
+        return bool(self.priority_departments or self.priority_academic_levels)
     
     model_config = {"from_attributes": True}
 
@@ -405,7 +442,7 @@ class StudentRegistrationStatusResponse(BaseModel):
     # Priority activity fields
     is_priority_activity: bool = Field(
         default=False,
-        description="True if this activity uses department prioritization"
+        description="True if this activity uses major or academic-level prioritization"
     )
     is_student_priority: bool = Field(
         default=False,
@@ -413,9 +450,13 @@ class StudentRegistrationStatusResponse(BaseModel):
     )
     final_position_at: Optional[datetime] = Field(
         default=None,
-        description="When final positions will be determined (registration_close) for priority activities"
+        description="Scheduled allocation time (registration_close + 60 seconds) for priority activities"
     )
     
+    allocation_finalized: bool = False
+    priority_finalized_at: Optional[datetime] = None
+    is_student_level_priority: bool = False
+
     # Organization block (per-student state, not activity data)
     block_reason: Optional[str] = Field(
         default=None,

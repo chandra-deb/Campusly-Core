@@ -17,11 +17,24 @@ ATOMIC_REGISTRATION_SCRIPT = """
 -- ARGV[4] = activity_id
 -- ARGV[5] = expiry_ttl (not used for HSET, but kept for compatibility)
 -- ARGV[6] = has_waitlist (1 if enabled, 0 if disabled)
+-- ARGV[7..10] = priority activity, major match, level match, validated member invite
+-- ARGV[11..12] = registration close/open Unix timestamps (0 = unset)
 
 -- 1. Idempotency Check: Is this student already in the participants hash?
 local existing = redis.call("HGET", KEYS[2], ARGV[3])
 if existing then
     return existing
+end
+
+local time_arr = redis.call("TIME")
+local now = tonumber(time_arr[1]) + tonumber(time_arr[2]) / 1000000
+local close_at = tonumber(ARGV[11]) or 0
+local open_at = tonumber(ARGV[12]) or 0
+if close_at > 0 and now >= close_at then
+    return cjson.encode({error = "CLOSED", message = "Registration has closed."})
+end
+if open_at > 0 and now < open_at then
+    return cjson.encode({error = "NOT_OPEN", message = "Registration has not opened yet."})
 end
 
 -- 2. Check Capacity & Determine Status
@@ -32,7 +45,9 @@ local has_waitlist = tonumber(ARGV[6]) == 1
 local status = ""
 
 -- Logic for Status
-if max_p == -1 or current <= max_p then
+if tonumber(ARGV[7]) == 1 then
+    status = "PENDING_PRIORITY"
+elseif max_p == -1 or current <= max_p then
     status = "REGISTERED"
 elseif has_waitlist and (wl_limit == -1 or current <= wl_limit) then
     status = "WAITLIST"
@@ -44,7 +59,6 @@ end
 
 -- 3. Issue Monotonic Ticket Number
 local ticket = redis.call("INCR", KEYS[4])
-local time_arr = redis.call("TIME") -- {seconds, microseconds}
 
 -- 4. Prepare Payload
 local payload_table = {
@@ -53,7 +67,10 @@ local payload_table = {
     registered_at_sec = tonumber(time_arr[1]),
     registered_at_micro = tonumber(time_arr[2]),
     activity_id = tonumber(ARGV[4]),
-    student_id = tonumber(ARGV[3])
+    student_id = tonumber(ARGV[3]),
+    is_priority = tonumber(ARGV[8]) == 1,
+    is_level_priority = tonumber(ARGV[9]) == 1,
+    used_member_invite = tonumber(ARGV[10]) == 1
 }
 local payload = cjson.encode(payload_table)
 

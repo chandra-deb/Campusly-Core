@@ -123,6 +123,8 @@ class ActivityRegistration(SQLModel, table=True):
     # Cached at registration time - True if student's department was in activity's priority_departments
     # This snapshot prevents gaming by changing department after registration
     is_priority: bool = Field(default=False)
+    is_level_priority: bool = Field(default=False)
+    ticket_number: Optional[int] = Field(default=None)
     
     # Member Invite Link
     # True if registration used org member invite link for priority access
