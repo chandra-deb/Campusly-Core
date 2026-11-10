@@ -168,8 +168,14 @@ See [docs/ddesign_v2.md](docs/ddesign_v2.md) for complete database schema and re
 
 ### Running Tests
 ```bash
-pytest
+uv sync --locked
+uv run --locked python -m pytest
 ```
+
+Start Docker first. Database tests automatically create and remove a disposable
+PostgreSQL 15 container; Redis is simulated in memory. No application `.env` is
+needed. See the [testing guide](docs/guides/testing.md) for coverage reports,
+CI, and running against a dedicated PostgreSQL server without Docker.
 
 ### Code Style
 ```bash
