@@ -16,10 +16,11 @@ POST /api/activities/{activity_id}/register endpoint.
 **Concurrency:**
 - Runs as a consumer group for horizontal scaling
 - Multiple workers can run in parallel
-- Each message is processed exactly once
+- Messages are processed at least once, with idempotent persistence
 """
 import asyncio
 import json
+import logging
 import sys
 import signal
 from datetime import datetime, timezone
@@ -67,6 +68,57 @@ async def create_consumer_group(redis_client: redis.Redis):
             raise
 
 
+async def process_message(redis_client, message_id, fields):
+    """Acknowledge only durable success/duplicate or a permanent rejection.
+
+    Exceptions leave the event in the group's pending list for bounded reclaim.
+    """
+    try:
+        payload = json.loads(fields.get("payload", ""))
+        activity_id, student_id = int(payload["activity_id"]), int(payload["student_id"])
+        # Validate the event envelope separately from retryable persistence.
+        int(payload["registered_at_sec"])
+        payload["status"]
+    except (ValueError, TypeError, KeyError):
+        logging.getLogger(__name__).exception("Malformed registration event: id=%s", message_id)
+        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+        return
+    participants_key = f"activity:{activity_id}:participants"
+    receipt_json = await redis_client.hget(participants_key, str(student_id))
+    if receipt_json:
+        receipt = json.loads(receipt_json)
+        if receipt.get("status") in ("WITHDRAWN", "CANCELLED", "LEFT_WAITLIST", "WAITLIST_CANCELLED"):
+            payload["status"] = receipt["status"]
+    async with async_session_maker() as session:
+        success = await RegistrationService.save_atomic_registration(session, payload)
+    if not success:
+        # Permanent invalidity (e.g. a block already in force at acceptance).
+        # Keep a tombstone so a retry cannot create a fresh application.
+        await redis_client.eval("""
+            local raw = redis.call('HGET', KEYS[1], ARGV[1])
+            if raw then
+                local receipt = cjson.decode(raw)
+                if receipt.status == 'REGISTERED' or receipt.status == 'WAITLIST' or receipt.status == 'PENDING_PRIORITY' then
+                    receipt.status = 'CANCELLED'
+                    receipt.rejection_reason = 'Persistence validation rejected application'
+                    redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(receipt))
+                    redis.call('DECR', KEYS[2])
+                end
+            end
+            return 1
+        """, 2, participants_key, f"activity:{activity_id}:count", str(student_id))
+        logging.getLogger(__name__).warning("Permanently rejected registration event: id=%s", message_id)
+    await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
+
+
+async def recover_pending(redis_client, cursor="0-0"):
+    """One bounded reclaim page per loop, including abandoned consumers."""
+    result = await redis_client.xautoclaim(
+        STREAM_KEY, CONSUMER_GROUP, CONSUMER_NAME, min_idle_time=30_000,
+        start_id=cursor, count=BATCH_SIZE)
+    return result[0], result[1]
+
+
 async def run_worker():
     """
     Main worker loop.
@@ -90,101 +142,29 @@ async def run_worker():
     print(f"   Group: {CONSUMER_GROUP}")
     print("   Press Ctrl+C to stop\n")
     
-    # Main event loop
+    reclaim_cursor = "0-0"
     while not shutdown_requested:
         try:
-            # Read new messages from stream
-            # XREADGROUP returns: [[stream_name, [(message_id, {field: value})]]]
+            reclaim_cursor, recovered = await recover_pending(redis_client, reclaim_cursor)
             messages = await redis_client.xreadgroup(
-                groupname=CONSUMER_GROUP,
-                consumername=CONSUMER_NAME,
-                streams={STREAM_KEY: ">"},  # ">" means only new messages
-                count=BATCH_SIZE,
-                block=BLOCK_MS
-            )
-            
-            if not messages:
-                # No new messages (timeout) - continue loop
-                continue
-            
-            # Process each message
-            for stream_name, message_list in messages:
-                for message_id, fields in message_list:
-                    
-                    # Print raw stream data
-                    print(f"\n📦 Raw stream data:")
-                    print(f"   Stream: {stream_name}")
-                    print(f"   Message ID: {message_id}")
-                    print(f"   Fields: {fields}")
-
-                    # Extract data from message
-                    # The new format sends a single 'payload' field which is a JSON string
-                    payload_json = fields.get("payload")
-                    if not payload_json:
-                        print(f"⚠️  Skipping message {message_id}: No payload field found")
-                        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-                        continue
-                    
-                    payload = json.loads(payload_json)
-                    activity_id = int(payload["activity_id"])
-                    student_id = int(payload["student_id"])
-                    
-                    # ---------------------------------------------------------
-                    # CHECK-AND-MUTATE (Race Condition Fix)
-                    # ---------------------------------------------------------
-                    # Check if the status has changed in Redis since the event was queued.
-                    # This handles the "Fast Path" where a user withdraws before the worker runs.
-                    participants_key = f"activity:{activity_id}:participants"
-                    current_receipt_json = await redis_client.hget(participants_key, str(student_id))
-                    
-                    if current_receipt_json:
-                        current_receipt = json.loads(current_receipt_json)
-                        current_status = current_receipt.get("status")
-                        original_status = payload.get("status")
-                        
-                        if current_status and current_status != original_status:
-                            print(f"ℹ️  Status changed for {student_id}: {original_status} -> {current_status}")
-                            
-                            # Standard mapping (e.g. REGISTERED -> WITHDRAWN, WAITLIST -> LEFT_WAITLIST)
-                            payload["status"] = current_status
-
-                    # Calculate age from the captured microsecond time
-                    timestamp = float(payload["registered_at_sec"]) + (float(payload["registered_at_micro"]) / 1_000_000)
-                    age_seconds = datetime.now(timezone.utc).timestamp() - timestamp
-                    
-                    print(f"🔄 Processing atomic registration (age: {age_seconds:.1f}s, ticket: {payload.get('ticket_number')}, status: {payload.get('status')})")
-                    
-                    # Process in a database transaction
-                    async with async_session_maker() as session:
-                        success = await RegistrationService.save_atomic_registration(
-                            session=session,
-                            payload=payload
-                        )
-                        
-                        # Acknowledge the message in both cases
-                        await redis_client.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-                        
-                        if not success:
-                            # If saving failed (e.g. DB full), remove from Redis hash
-                            # and decrement the count to correct the drift.
-                            participants_key = f"activity:{activity_id}:participants"
-                            count_key = f"activity:{activity_id}:count"
-                            
-                            await redis_client.hdel(participants_key, str(student_id))
-                            await redis_client.decr(count_key)
-                            
-                            print(f"⚠️  Registration for {student_id} ignored/failed (likely DB full). Corrected Redis count.")
-                        else:
-                            print(f"✅ Registration for {student_id} synced to DB.")
-        
+                groupname=CONSUMER_GROUP, consumername=CONSUMER_NAME,
+                streams={STREAM_KEY: ">"}, count=BATCH_SIZE, block=BLOCK_MS)
+            batches = [recovered] + [batch for _, batch in messages]
+            for batch in batches:
+                for message_id, fields in batch:
+                    try:
+                        await process_message(redis_client, message_id, fields)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logging.getLogger(__name__).exception(
+                            "Registration persistence failed; retained for retry: id=%s", message_id)
         except asyncio.CancelledError:
-            print("⚠️  Worker task cancelled")
             break
-        
-        except Exception as e:
-            print(f"❌ Unexpected error in worker loop: {e}")
-            await asyncio.sleep(1)  # Brief pause before retrying
-    
+        except Exception:
+            logging.getLogger(__name__).exception("Registration worker loop failed")
+            await asyncio.sleep(1)
+
     # Cleanup
     print("\n🧹 Cleaning up...")
     await redis_client.close()

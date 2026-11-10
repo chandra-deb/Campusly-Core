@@ -4,7 +4,7 @@ Scheduler service - Background job scheduling and execution logic.
 Handles:
 - Scheduling waitlist expiration when activity is published
 - Executing waitlist expiration 1 hour before activity starts
-- Scheduling priority registration finalization at registration close
+- Scheduling priority registration finalization at registration close + 60 seconds
 - Re-scheduling pending expirations/finalizations on server restart
 
 Design Decisions:
@@ -15,11 +15,13 @@ Design Decisions:
 - Idempotent operations (safe to run multiple times)
 """
 import asyncio
+import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from sqlmodel import select, update, func
 from sqlalchemy.orm import selectinload
+from sqlalchemy import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -30,10 +32,10 @@ from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
-from app.models.student import Student
 from app.models.enums import ActivityStatus, WaitlistStatus, RegistrationStatus
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.services.block_service import BlockService
+from app.services.priority_policy import PRIORITY_ALLOCATION_DELAY, final_position_at, application_sort_key
 
 BLOCK_SWEEPER_JOB_ID = "block_sweeper"
 BLOCK_SWEEPER_INTERVAL_MINUTES = 5
@@ -189,59 +191,19 @@ def get_priority_finalization_job_id(activity_id: int) -> str:
     return f"priority_finalize_{activity_id}"
 
 
-def schedule_priority_finalization(
-    activity_id: int,
-    registration_close: datetime
-) -> Optional[str]:
-    """
-    Schedule a job to finalize priority-based registration order.
-    
-    Called when an activity with priority_departments is published.
-    Job runs at registration_close time.
-    
-    Args:
-        activity_id: The activity to finalize
-        registration_close: When registration closes (UTC)
-        
-    Returns:
-        Job ID if scheduled, None if trigger time is in the past
-        
-    Example:
-        # In publish_activity():
-        if activity.priority_departments:
-            schedule_priority_finalization(activity.id, activity.registration_close)
-    """
+def schedule_priority_finalization(activity_id: int, registration_close: datetime) -> Optional[str]:
+    """Schedule at close + 60s; overdue unfinished jobs run promptly on recovery."""
+    close = ensure_timezone_aware(registration_close)
+    if close is None:
+        return None
+    run_at = max(close + PRIORITY_ALLOCATION_DELAY,
+                 datetime.now(timezone.utc) + timedelta(seconds=1))
     job_id = get_priority_finalization_job_id(activity_id)
-    
-    # Ensure registration_close is timezone-aware (UTC)
-    registration_close = ensure_timezone_aware(registration_close)
-    if registration_close is None:
-        print(f"⚠️ Skipping priority job {job_id}: no registration_close set")
-        return None
-    
-    # Don't schedule if already in the past
-    now = datetime.now(timezone.utc)
-    if registration_close <= now:
-        print(f"⚠️ Skipping job {job_id}: registration_close {registration_close} is in the past")
-        return None
-    
-    # Remove existing job if any (defensive)
-    existing_job = scheduler.get_job(job_id)
-    if existing_job:
-        scheduler.remove_job(job_id)
-        print(f"🔄 Removed existing job {job_id}")
-    
-    # Schedule the job
     scheduler.add_job(
-        func=finalize_priority_registrations,
-        trigger=DateTrigger(run_date=registration_close, timezone=timezone.utc),
-        id=job_id,
-        args=[activity_id],
+        finalize_priority_registrations, trigger=DateTrigger(run_date=run_at, timezone=timezone.utc),
+        id=job_id, args=[activity_id], replace_existing=True, misfire_grace_time=None,
         name=f"Finalize priority registrations for activity {activity_id}",
-        replace_existing=True,
     )
-    
-    print(f"📅 Scheduled {job_id} to run at {registration_close}")
     return job_id
 
 
@@ -348,302 +310,81 @@ def schedule_block_sweeper() -> None:
     print(f"📅 Scheduled {BLOCK_SWEEPER_JOB_ID} every {BLOCK_SWEEPER_INTERVAL_MINUTES} minutes")
 
 
-def _is_department_priority(department: str, priority_departments: list[str]) -> bool:
-    """
-    Check if a department is in the priority list (case-insensitive).
-    
-    Args:
-        department: Student's department
-        priority_departments: List of prioritized departments
-        
-    Returns:
-        True if department is prioritized
-    """
-    return department.upper() in [d.upper() for d in priority_departments]
-
-
 async def finalize_priority_registrations(activity_id: int) -> dict:
+    """Allocate persisted pending applications once, with outcomes and marker atomic.
+
+    The minute is a worker buffer, not a queue-drain guarantee. Late persistence
+    is retained for reconciliation by the worker and never reruns allocation.
     """
-    Finalize registration order based on department priority.
-    
-    This job runs at registration_close time for activities with priority_departments.
-    
-    Logic:
-    1. Fetch ALL students (both REGISTERED and WAITLIST) with their departments
-    2. Sort by: member_invite > is_priority > registered_at (FCFS within tiers)
-    3. Top max_participants → REGISTERED (promote from waitlist if needed)
-    4. Next waitlist_max → WAITLIST (demote from registered if needed)
-    5. Rest → CANCELLED
-    6. Update database
-    
-    Args:
-        activity_id: The activity to finalize
-        
-    Returns:
-        Summary dict with counts and details
-        
-    Note:
-        This operation is idempotent - running it multiple times is safe.
-        Only the first run will reorder; subsequent runs find correct state.
-    """
-    print(f"⏰ Job triggered: finalize_priority_registrations({activity_id})")
-    
-    async with async_session_maker() as session:
-        # 1. Fetch activity with priority_departments
-        activity = await session.get(Activity, activity_id)
-        if not activity:
-            print(f"⚠️ Activity {activity_id} not found")
-            return {"error": "Activity not found", "activity_id": activity_id}
-        
-        priority_deps = activity.priority_departments
-        max_participants = activity.max_participants
-        has_waitlist = activity.has_waitlist
-        waitlist_max = activity.waitlist_max
-        
-        if not priority_deps:
-            print(f"ℹ️ Activity {activity_id} has no priority departments, skipping")
-            return {"skipped": True, "reason": "No priority departments", "activity_id": activity_id}
-        
-        # 2. Fetch ALL students: both REGISTERED and WAITLIST entries
-        # We need to consider everyone who registered before the deadline
-        
-        # 2a. Fetch all REGISTERED students
-        registered_stmt = (
-            select(ActivityRegistration, Student.department)
-            .join(Student, ActivityRegistration.student_id == Student.id)
-            .where(ActivityRegistration.activity_id == activity_id)  # type: ignore[arg-type]
-            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)  # type: ignore[arg-type]
-        )
-        result = await session.exec(registered_stmt)
-        registered_with_dept = result.all()
-        
-        # 2b. Fetch all WAITING waitlist entries with their departments
-        # Note: Waitlist students may NOT have ActivityRegistration entries!
-        # They go directly to waitlist when activity is full.
-        waitlist_stmt = (
-            select(RegistrationWaitlist, Student.department)
-            .join(Student, RegistrationWaitlist.student_id == Student.id)
-            .where(RegistrationWaitlist.activity_id == activity_id)  # type: ignore[arg-type]
-            .where(RegistrationWaitlist.status == WaitlistStatus.WAITING)  # type: ignore[arg-type]
-        )
-        waitlist_result = await session.exec(waitlist_stmt)
-        waitlist_entries = waitlist_result.all()
-        
-        # 2c. Combine into unified pool: (registration_or_waitlist, department, original_status)
-        # For REGISTERED: tuple contains ActivityRegistration
-        # For WAITLIST: tuple contains RegistrationWaitlist (we'll create ActivityRegistration during sort)
-        all_students = []
-        
-        # Add registered students
-        for reg, dept in registered_with_dept:
-            all_students.append((reg, dept, "REGISTERED"))
-        
-        # Add waitlisted students - need to create temporary ActivityRegistration for sorting
-        for waitlist_entry, dept in waitlist_entries:
-            # Create temporary registration object for sorting (won't be saved yet)
-            temp_reg = ActivityRegistration(
-                student_id=waitlist_entry.student_id,
-                activity_id=waitlist_entry.activity_id,
-                registered_at=waitlist_entry.joined_at,  # Use waitlist join time for fair FCFS
-                used_member_invite=False,  # Waitlist entries don't track member_invite
-                is_priority=False  # Will be set during processing
+    try:
+        async with async_session_maker() as session:
+            activity = (await session.exec(select(Activity).where(
+                Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
+            if not activity:
+                return {"error": "Activity not found", "activity_id": activity_id}
+            if not activity.is_priority_activity or activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
+                return {"skipped": True, "reason": "Not an active priority activity"}
+            if activity.priority_finalized_at:
+                return {"skipped": True, "reason": "Already finalized"}
+            scheduled_at = final_position_at(activity)
+            now = datetime.now(timezone.utc)
+            if scheduled_at is None or now < scheduled_at:
+                return {"skipped": True, "reason": "Allocation is not due"}
+            applications = (await session.exec(select(ActivityRegistration).where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.PENDING_PRIORITY))).all()
+            confirmed = (await session.exec(select(func.count(ActivityRegistration.id)).where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED))).one()
+            # Legacy confirmed seats and waitlist entries are preserved.
+            existing_waitlist = (await session.exec(select(RegistrationWaitlist).where(
+                RegistrationWaitlist.activity_id == activity_id,
+                RegistrationWaitlist.status == WaitlistStatus.WAITING))).all()
+            seats_left = None if activity.max_participants is None else max(0, activity.max_participants - confirmed)
+            wait_left = (None if activity.waitlist_max is None
+                         else max(0, activity.waitlist_max - len(existing_waitlist)))
+            rank = max((entry.allocation_rank or 0 for entry in existing_waitlist), default=0)
+            registered = waiting = not_selected = 0
+            for application in sorted(applications, key=application_sort_key):
+                if seats_left is None or registered < seats_left:
+                    application.status = RegistrationStatus.REGISTERED
+                    registered += 1
+                elif activity.has_waitlist and (wait_left is None or waiting < wait_left):
+                    rank += 1
+                    session.add(RegistrationWaitlist(
+                        activity_id=activity_id, student_id=application.student_id,
+                        status=WaitlistStatus.WAITING, joined_at=application.registered_at,
+                        ticket_number=application.ticket_number, is_priority=application.is_priority,
+                        is_level_priority=application.is_level_priority,
+                        used_member_invite=application.used_member_invite, allocation_rank=rank,
+                    ))
+                    # Transfer, rather than duplicate the student in both public lists.
+                    await session.delete(application)
+                    waiting += 1
+                else:
+                    application.status = RegistrationStatus.NOT_SELECTED
+                    application.cancelled_at = now
+                    application.cancellation_reason = "Priority allocation: not selected"
+                    not_selected += 1
+            activity.priority_finalized_at = now
+            session.add(activity)
+            await session.commit()
+            return {"activity_id": activity_id, "total_students": len(applications),
+                    "final_registered": confirmed + registered,
+                    "final_waitlist": len(existing_waitlist) + waiting,
+                    "final_not_selected": not_selected}
+    except Exception:
+        # The session context rolls back both outcomes and marker. Use the same
+        # scheduler/job identity for retry; startup also recovers unfinished work.
+        logging.getLogger(__name__).exception("Priority allocation failed: activity=%s", activity_id)
+        if scheduler.running:
+            scheduler.add_job(
+                finalize_priority_registrations,
+                trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=60)),
+                id=get_priority_finalization_job_id(activity_id), args=[activity_id],
+                replace_existing=True, misfire_grace_time=None,
             )
-            all_students.append((temp_reg, dept, "WAITLIST", waitlist_entry))  # Include waitlist_entry reference
-        
-        if not all_students:
-            print(f"ℹ️ No registrations or waitlist for activity {activity_id}")
-            return {"total": 0, "activity_id": activity_id, "confirmed": 0, "promoted": 0, "demoted": 0}
-        
-        print(f"📊 Total students to reorder: {len(all_students)} (REGISTERED: {len(registered_with_dept)}, WAITLIST: {len(waitlist_entries)})")
-        
-        # 3. Sort by: member invite priority (highest), department priority, then registration time
-        # Priority order:
-        #   1. used_member_invite=True (org members with invite link) - highest
-        #   2. is_department_priority=True (priority departments)
-        #   3. Regular registrations
-        # Within each tier, sort by registration time (FCFS)
-        def sort_key(item: tuple) -> tuple:
-            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
-            if len(item) == 4:
-                reg, dept, original_status, waitlist_entry = item
-            else:
-                reg, dept, original_status = item
-            
-            is_dept_priority = _is_department_priority(dept, priority_deps)
-            # Sort key: (not member_invite, not dept_priority, registered_at)
-            # False < True in Python, so we negate to put priority first
-            return (not reg.used_member_invite, not is_dept_priority, reg.registered_at)
-        
-        sorted_students = sorted(all_students, key=sort_key)
-        
-        # 4. Determine final positions based on capacity
-        # Top max_participants → REGISTERED
-        # Next waitlist_max → WAITLIST
-        # Rest → CANCELLED
-        
-        confirmed_registered = []  # Top N who get REGISTERED
-        confirmed_waitlist = []    # Next M who get WAITLIST
-        rejected = []              # Rest who get CANCELLED
-        
-        for i, item in enumerate(sorted_students):
-            if max_participants is None or i < max_participants:
-                confirmed_registered.append(item)
-            elif has_waitlist:
-                # Check if within waitlist capacity
-                waitlist_position = i - (max_participants or 0)
-                if waitlist_max is None or waitlist_position < waitlist_max:
-                    confirmed_waitlist.append(item)
-                else:
-                    rejected.append(item)
-            else:
-                # No waitlist enabled, reject
-                rejected.append(item)
-        
-        # 5. Process changes and track statistics
-        promoted_count = 0
-        demoted_count = 0
-        stayed_registered_count = 0
-        stayed_waitlist_count = 0
-        cancelled_count = 0
-        
-        now = datetime.now(timezone.utc)
-        
-        # 5a. Process confirmed REGISTERED students
-        for item in confirmed_registered:
-            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
-            if len(item) == 4:
-                reg, dept, original_status, waitlist_entry = item
-            else:
-                reg, dept, original_status = item
-                waitlist_entry = None
-            
-            # Update is_priority flag
-            reg.is_priority = _is_department_priority(dept, priority_deps)
-            
-            if original_status == "WAITLIST":
-                # PROMOTION: Was on waitlist, now gets registered spot
-                # Create actual ActivityRegistration (temp one from sorting)
-                assert waitlist_entry is not None, "Waitlist entry must exist for WAITLIST status"
-                
-                # Create new registration, preserving timestamp from waitlist
-                new_registration = ActivityRegistration(
-                    student_id=reg.student_id,
-                    activity_id=reg.activity_id,
-                    registered_at=waitlist_entry.joined_at,  # ✅ Preserve original timestamp
-                    status=RegistrationStatus.REGISTERED,
-                    is_priority=_is_department_priority(dept, priority_deps),
-                    used_member_invite=False  # Waitlist entries can't use member invite
-                )
-                session.add(new_registration)
-                
-                # Mark waitlist entry as promoted
-                waitlist_entry.status = WaitlistStatus.PROMOTED
-                waitlist_entry.promoted_at = now
-                
-                promoted_count += 1
-                print(f"✅ PROMOTED: Student {reg.student_id} (dept: {dept}) from waitlist to registered")
-            else:
-                # STAYED: Was registered, stays registered
-                # Just update the priority flag
-                stayed_registered_count += 1
-        
-        # 5b. Process confirmed WAITLIST students
-        for item in confirmed_waitlist:
-            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
-            if len(item) == 4:
-                reg, dept, original_status, existing_waitlist = item
-            else:
-                reg, dept, original_status = item
-                existing_waitlist = None
-            
-            if original_status == "REGISTERED":
-                # DEMOTION: Was registered, now goes to waitlist
-                # MVP: Delete ActivityRegistration, create RegistrationWaitlist
-                
-                # Preserve timestamp before deletion
-                preserved_timestamp = reg.registered_at
-                preserved_student_id = reg.student_id
-                
-                # Delete the registration
-                await session.delete(reg)
-                
-                # Check if waitlist entry already exists (defensive)
-                check_waitlist_stmt = (
-                    select(RegistrationWaitlist)
-                    .where(RegistrationWaitlist.activity_id == activity_id)  # type: ignore[arg-type]
-                    .where(RegistrationWaitlist.student_id == preserved_student_id)  # type: ignore[arg-type]
-                )
-                check_result = await session.exec(check_waitlist_stmt)
-                existing_entry = check_result.first()
-                
-                if not existing_entry:
-                    # Create new waitlist entry with preserved timestamp
-                    new_waitlist = RegistrationWaitlist(
-                        activity_id=activity_id,
-                        student_id=preserved_student_id,
-                        status=WaitlistStatus.WAITING,
-                        joined_at=preserved_timestamp,  # ✅ Preserve original registered_at
-                    )
-                    session.add(new_waitlist)
-                else:
-                    # Update existing (shouldn't happen normally)
-                    existing_entry.status = WaitlistStatus.WAITING
-                    existing_entry.joined_at = preserved_timestamp  # ✅ Preserve timestamp
-                
-                demoted_count += 1
-                print(f"⬇️ DEMOTED: Student {preserved_student_id} (dept: {dept}) from registered to waitlist")
-            else:
-                # STAYED: Was on waitlist, stays on waitlist
-                # The waitlist entry already exists, just keep it
-                stayed_waitlist_count += 1
-        
-        # 5c. Process REJECTED students (over capacity)
-        for item in rejected:
-            # Handle both 3-tuple (REGISTERED) and 4-tuple (WAITLIST)
-            if len(item) == 4:
-                reg, dept, original_status, waitlist_entry = item
-            else:
-                reg, dept, original_status = item
-                waitlist_entry = None
-            
-            if original_status == "REGISTERED":
-                # Cancel their registration
-                reg.status = RegistrationStatus.CANCELLED
-                reg.cancelled_at = now
-                reg.cancellation_reason = "Priority reordering: over capacity"
-            else:
-                # They were on waitlist - mark as expired
-                assert waitlist_entry is not None, "Waitlist entry must exist for WAITLIST status"
-                waitlist_entry.status = WaitlistStatus.EXPIRED
-                # Note: expired_at field doesn't exist in model, using status change only
-            
-            cancelled_count += 1
-            print(f"❌ CANCELLED: Student {reg.student_id} (dept: {dept}) - over capacity")
-        
-        await session.commit()
-        
-        summary = {
-            "activity_id": activity_id,
-            "total_students": len(sorted_students),
-            "final_registered": len(confirmed_registered),
-            "final_waitlist": len(confirmed_waitlist),
-            "final_cancelled": len(rejected),
-            "promoted": promoted_count,
-            "demoted": demoted_count,
-            "stayed_registered": stayed_registered_count,
-            "stayed_waitlist": stayed_waitlist_count,
-            "cancelled": cancelled_count,
-            "priority_departments": priority_deps,
-        }
-        
-        print(f"✅ Finalized priority registrations: {summary}")
-        
-        # TODO: Future enhancement - send notifications to students about their final status
-        # - Notify promoted students they've been upgraded from waitlist
-        # - Notify demoted students they've been moved to waitlist
-        # - Notify rejected students if over capacity
-        
-        return summary
+        raise
 
 
 async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
@@ -653,7 +394,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     Since APScheduler uses in-memory jobstore, all jobs are lost on restart.
     This function queries the database for:
     1. PUBLISHED activities with start_date > now + lock_hours → waitlist expiration
-    2. PUBLISHED activities with priority_departments and registration_close > now → priority finalization
+    2. Unfinished published/active priority activities, including overdue allocation jobs
     
     Args:
         session: Database session
@@ -697,13 +438,14 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     # =========================================================================
     # 2. Re-schedule priority finalization jobs
     # =========================================================================
-    # Find all PUBLISHED activities with priority_departments and registration_close > now
-    # Note: PostgreSQL JSON doesn't support != operator, so we use json_array_length > 0
+    # Recover unfinished shared priority jobs, including the buffer and overdue jobs.
     priority_stmt = (
         select(Activity)
-        .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
-        .where(Activity.registration_close > now)  # type: ignore[arg-type]
-        .where(func.json_array_length(Activity.priority_departments) > 0)  # type: ignore[arg-type]
+        .where(Activity.status.in_([ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE]))  # type: ignore[arg-type]
+        .where(Activity.registration_close.is_not(None))
+        .where(Activity.priority_finalized_at.is_(None))
+        .where(or_(func.json_array_length(Activity.priority_departments) > 0,
+                   func.json_array_length(Activity.priority_academic_levels) > 0))
     )
     
     result = await session.exec(priority_stmt)
