@@ -16,3 +16,5 @@ Detailed documentation of CAMS features, including user flows, business logic, a
 | [Background Jobs](./background-jobs.md) | Scheduled tasks, waitlist expiration | ✅ Complete |
 | [Stamps & Certificates](./stamps-certificates.md) | Stamp rules, certificate issuance | 📝 Planned |
 | [Analytics](./analytics.md) | Admin dashboards, reports | 📝 Planned |
+| [Campus Writing v1 Specification](../specs/campus-writing-v1.md) | Reflective posts, anonymity, reflections, discussion, moderation, and parallel-agent work packages | 📝 Spec draft |
+| [Campus Writing implementation](./campus-writing.md) | Student writing UI, protected moderation APIs, verification evidence and rollout checklist | Implemented; disabled by default |

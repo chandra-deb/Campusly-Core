@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "cases": [
+    {"id":"cjk","field":"body","input":"校园写作","stored_text":"校园写作","counted_text":"校园写作","char_count":4},
+    {"id":"emoji-codepoints","field":"body","input":"😀🎓","stored_text":"😀🎓","counted_text":"😀🎓","char_count":2},
+    {"id":"crlf","field":"body","input":"  first\r\nsecond\rthird  ","stored_text":"first\nsecond\nthird","counted_text":"first second third","char_count":18},
+    {"id":"unicode-whitespace","field":"body","input":"\u3000A\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205fB\u3000","stored_text":"A\u00a0\u1680\u2002\u2003\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205fB","counted_text":"A B","char_count":3},
+    {"id":"nfc","field":"body","input":"Cafe\u0301","stored_text":"Café","counted_text":"Café","char_count":4},
+    {"id":"zwj","field":"body","input":"👩\u200d💻","stored_text":"👩\u200d💻","counted_text":"👩\u200d💻","char_count":2},
+    {"id":"zwnj","field":"body","input":"a\u200cb","stored_text":"a\u200cb","counted_text":"a\u200cb","char_count":2},
+    {"id":"literal-html","field":"body","input":"<b>hello</b>","stored_text":"<b>hello</b>","counted_text":"<b>hello</b>","char_count":12},
+    {"id":"name-collapse","field":"name","input":"  A\t B\n C  ","stored_text":"A B C","counted_text":"A B C","char_count":5},
+    {"id":"body-preserves-spacing","field":"body","input":" \tA  B\n\nC\t ","stored_text":"A  B\n\nC","counted_text":"A B C","char_count":5},
+    {"id":"empty-draft","field":"body","input":"\n\t ","stored_text":"","counted_text":"","char_count":0},
+    {"id":"nul","field":"body","input":"a\u0000b","error":"INVALID_TEXT"},
+    {"id":"vertical-tab","field":"body","input":"a\u000bb","error":"INVALID_TEXT"},
+    {"id":"form-feed","field":"body","input":"a\u000cb","error":"INVALID_TEXT"},
+    {"id":"next-line-control","field":"body","input":"a\u0085b","error":"INVALID_TEXT"},
+    {"id":"delete-control","field":"body","input":"a\u007fb","error":"INVALID_TEXT"},
+    {"id":"bidi-format","field":"body","input":"a\u202eb","error":"INVALID_TEXT"},
+    {"id":"zero-width-space","field":"body","input":"a\u200bb","error":"INVALID_TEXT"},
+    {"id":"bom","field":"body","input":"\ufeffa","error":"INVALID_TEXT"}
+  ],
+  "boundaries": [
+    {"field":"body","min":500,"max":10000,"raw_cap":40000},
+    {"field":"comment","min":50,"max":2000,"raw_cap":8000}
+  ]
+}
