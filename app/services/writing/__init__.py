@@ -1,0 +1,1 @@
+"""Campus writing domain services."""

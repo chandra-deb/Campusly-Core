@@ -54,6 +54,10 @@ from app.models.block import BlockBatch, StudentBlock, BlockBatchActivityServe
 # Achievement models
 from app.models.stamp import Stamp
 from app.models.certificate import Certificate
+from app.models.writing import (
+    Post, PostActivity, PostLike, PostRead, Comment, Collection,
+    CollectionPost, Report, AdminAuditLog,
+)
 
 
 __all__ = [
@@ -99,4 +103,6 @@ __all__ = [
     # Achievement models
     "Stamp",
     "Certificate",
+    "Post", "PostActivity", "PostLike", "PostRead", "Comment", "Collection",
+    "CollectionPost", "Report", "AdminAuditLog",
 ]

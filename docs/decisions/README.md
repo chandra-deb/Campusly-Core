@@ -37,6 +37,7 @@ What are the trade-offs?
 | [0005](./0005-public-participants-endpoint.md) | Separate Public Participants Endpoint | Accepted | 2025-12-11 |
 | [0007](./0007-atomic-registration-vending-machine.md) | Atomic Registration "Vending Machine" Pattern | Accepted | 2025-12-26 |
 | [0008](./0008-use-redis-codes-for-email-verification-and-password-reset.md) | Redis Codes for Email Verification and Password Reset | Accepted | 2026-03-11 |
+| [0023](./0023-campus-writing-feature.md) | Campus Writing Feature (Reflective Posts) | Accepted | 2026-11-15 |
 
 ## Adding a New ADR
 

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "anonymous_post": {
+    "id": 101, "excerpt": "Thoughtful writing.", "body_char_count": 500,
+    "is_anonymous": true, "author": null, "activities": [], "published_at": "2026-11-15T00:30:00Z", "edited_at": null,
+    "like_count": 2, "read_count": 3, "comment_count": 1,
+    "viewer": {"has_liked": false, "can_edit": false, "can_delete": false, "can_hide_comments": false}
+  },
+  "author_reply": {
+    "id": 202, "post_id": 101, "parent_id": 201, "body": "Thank you for reading and sharing your thoughtful perspective.",
+    "author": null, "author_label": "AUTHOR", "is_post_author": true, "created_at": "2026-11-15T00:40:00Z",
+    "unavailable": false, "reply_count": 0, "viewer": {"can_delete": false, "can_hide": false, "can_restore": false}
+  },
+  "tombstone": {
+    "id": 201, "post_id": 101, "parent_id": null, "body": null, "author": null, "author_label": "UNAVAILABLE",
+    "is_post_author": false, "created_at": "2026-11-15T00:35:00Z", "unavailable": true, "reply_count": 1,
+    "viewer": {"can_delete": false, "can_hide": false, "can_restore": false}
+  },
+  "owner_draft": {
+    "id": 102, "body": "", "body_char_count": 0, "status": "DRAFT", "is_anonymous": true,
+    "activity_ids": [], "activities": [], "created_at": "2026-11-15T00:30:00Z", "updated_at": "2026-11-15T00:30:00Z",
+    "published_at": null, "edited_at": null, "hidden_at": null, "hidden_reason": null, "version": 1,
+    "like_count": 0, "read_count": 0, "comment_count": 0, "can_publish": true, "next_post_available_at": "2026-11-15T00:30:00Z"
+  },
+  "post_moderation": {"hidden_at":"2026-11-15T01:00:00Z","hidden_by_admin_id":"fixture-admin","hidden_reason":"Review required for this content.","deleted_at":null,"can_hide":false,"can_restore":true,"can_reveal":true},
+  "unavailable_activity": {"activity_id":null,"title":"Activity unavailable","unavailable":true},
+  "terminal_page": {"items":[],"next_cursor":null,"has_more":false},
+  "disabled_config": {"enabled":false,"limits":{"body_min_chars":500,"body_max_chars":10000,"comment_min_chars":50,"comment_max_chars":2000,"max_activity_links":3},"read_chars_per_minute":600},
+  "daily_limit_error": {"error":"Conflict Error","message":"You have already published a post in this UTC day.","details":{"code":"DAILY_POST_LIMIT_REACHED","server_now":"2026-11-15T00:30:00Z","next_post_available_at":"2026-11-16T00:00:00Z"}}
+}

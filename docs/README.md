@@ -36,6 +36,7 @@ CAMS is a system to digitize university student activities, replacing paper-base
 - [Registration & Waitlist](./features/registration.md)
 - [Attendance & QR System](./features/attendance.md)
 - [Background Jobs](./features/background-jobs.md)
+- [Campus Writing](./features/campus-writing.md)
 
 ### API
 - [Authentication API](./api/auth.md)
