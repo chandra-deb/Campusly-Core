@@ -25,8 +25,10 @@ The system uses:
 - `email_verified = true` → student can log in if active
 
 ### Admin Registration
-Admin registration currently creates verified admin accounts directly.
-This avoids blocking bootstrap and administrative setup flows.
+Only an existing active administrator may register another administrator, using
+their access token. The new account is verified directly. There is no public
+first-admin/bootstrap exception; the first trusted admin must be provisioned
+out of band by an operator with database access.
 
 ## Endpoints
 
@@ -73,7 +75,7 @@ This avoids blocking bootstrap and administrative setup flows.
 ### POST /auth/register/admin
 **Summary:** Register a new admin account
 
-**Auth:** Public / setup flow
+**Auth:** Active administrator (`Authorization: Bearer <admin_access_token>`)
 
 **Request Body:**
 
@@ -95,6 +97,8 @@ This avoids blocking bootstrap and administrative setup flows.
 - Sets `email_verified = true`
 
 **Errors:**
+- `401` — Invalid/expired token or inactive account
+- `403` — Missing credentials or caller is not an administrator
 - `409` — Duplicate admin identity
 - `422` — Validation error
 

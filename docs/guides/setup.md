@@ -207,16 +207,24 @@ You should see the Swagger UI with all endpoints.
 
 ### 2. Register a Test User
 
+Public registration creates students only. Administrator creation through
+`/api/auth/register/admin` requires an existing active administrator's bearer
+token; there is no public bootstrap exception. Provision the first trusted admin
+out of band through an operator-controlled database workflow.
+
 ```bash
-curl -X POST http://localhost:8000/api/auth/register/admin \
+curl -X POST http://localhost:8000/api/auth/register \
   -H "Content-Type: application/json" \
-  -d '{"email": "admin@test.com", "password": "Test123", "name": "Test Admin"}'
+  -d '{"email": "test-student@nuist.edu.cn", "password": "Test1234", "name": "Test Student", "student_id": "TEST-001", "department": "CST", "year": 1}'
 ```
 
-Expected response:
+With the default temporary-login settings, the response is:
 ```json
-{"message": "Admin registration successful! Please login."}
+{"message": "Registration successful! Your account is currently unverified, but login is allowed temporarily."}
 ```
+
+Use your configured `UNIVERSITY_EMAIL_DOMAIN` if different. If email verification
+is required for login, verify the student email before the next step.
 
 ### 3. Test Authentication
 
@@ -224,7 +232,7 @@ Expected response:
 # Login and capture tokens
 curl -X POST http://localhost:8000/api/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email": "admin@test.com", "password": "Test123"}'
+  -d '{"email": "test-student@nuist.edu.cn", "password": "Test1234"}'
 ```
 
 Expected response:

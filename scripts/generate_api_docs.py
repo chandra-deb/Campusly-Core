@@ -250,7 +250,7 @@ Use query parameters:
                 # Add security to each endpoint (except public auth endpoints)
                 if "security" not in details:
                     # Public endpoints like /auth/login and /auth/register don't need auth
-                    if path not in ["/auth/login", "/auth/register", "/auth/register/admin"]:
+                    if path not in ["/auth/login", "/auth/register"]:
                         details["security"] = [{"bearerAuth": []}]
                 
                 # Add common error responses

@@ -1398,7 +1398,7 @@ final apiClient = ApiClient(
 | Endpoint | Method | Auth Required | Description |
 |----------|--------|---------------|-------------|
 | `/auth/register` | POST | No | Register new student |
-| `/auth/register/admin` | POST | No | Register admin |
+| `/auth/register/admin` | POST | Active admin | Register admin |
 | `/auth/login` | POST | No | Login & get tokens |
 | `/auth/refresh` | POST | No | Refresh access token |
 | `/auth/me` | GET | Yes | Get user profile |

@@ -55,7 +55,7 @@
 |--------|----------|------|-------------|
 | `GET` | `/api/auth/me` | Any authenticated | Test |
 | `POST` | `/api/auth/register` | 🔵 Any | Register a new student account |
-| `POST` | `/api/auth/register/admin` | 🔵 Any | Register a new admin account |
+| `POST` | `/api/auth/register/admin` | 🔴 Admin only | Register a new admin account |
 
 ### Other
 

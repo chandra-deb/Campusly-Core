@@ -98,11 +98,13 @@ Register a new student account. After successful registration, the user must log
 **Description:**
 Register a new admin account. This endpoint creates a university administrator user.
 
-> ⚠️ **Note:** In production, this endpoint should be protected or require admin approval.
+> Requires an existing active administrator's bearer token in every environment;
+> this is not a public signup or first-admin bootstrap endpoint.
 
 **Headers:**
 | Header | Value |
 |---|---|
+| `Authorization` | `Bearer <admin_access_token>` |
 | `Content-Type` | `application/json` |
 
 **Request Body:**
@@ -356,11 +358,14 @@ class AuthService {
     }
   }
 
-  /// Register a new admin account
-  Future<MessageResponse> registerAdmin(RegisterAdminRequest request) async {
+  /// Register a new admin account using an existing active admin's token
+  Future<MessageResponse> registerAdmin(RegisterAdminRequest request, String adminAccessToken) async {
     final response = await http.post(
       Uri.parse('$baseUrl/auth/register/admin'),
-      headers: {'Content-Type': 'application/json'},
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $adminAccessToken',
+      },
       body: jsonEncode(request.toJson()),
     );
 
