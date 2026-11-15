@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     APP_NAME: str = "Campus Activity Management System"
     APP_VERSION: str = "0.1.0"
     DEBUG: bool = True
+    # Campus Writing ships disabled; use the same environment values on all instances.
+    WRITING_ENABLED: bool = False
+    WRITING_POST_BODY_MIN_CHARS: int = 500
+    WRITING_POST_BODY_MAX_CHARS: int = 10000
+    WRITING_COMMENT_MIN_CHARS: int = 50
+    WRITING_COMMENT_MAX_CHARS: int = 2000
     ALLOWED_ORIGINS: str = "*"  # Allow all origins in development. In production, set to specific domains.
     ALLOWED_ORIGIN_REGEX: Optional[str] = None
     
