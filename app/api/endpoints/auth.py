@@ -28,7 +28,7 @@ from app.schemas.user import (
 )
 from app.services.auth_service import register_student, register_admin
 from app.services.user_service import get_me_data, update_user_profile
-from app.api.dependencies.auth import get_current_user, require_student
+from app.api.dependencies.auth import get_current_user, require_admin, require_student
 from app.models.user import User
 from app.models.student import Student
 from app.core.config import settings
@@ -118,13 +118,14 @@ async def register(
     "/register/admin",
     response_model=MessageResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Register a new admin account",
+    summary="Register a new admin account (active administrators only)",
 )
 async def register_admin_user(
     registration_data: RegisterAdminRequest,
+    current_admin: Annotated[User, Depends(require_admin)],
     session: Annotated[AsyncSession, Depends(get_session)]
 ) -> MessageResponse:
-    """Register a new admin user."""
+    """Provision an admin as an existing active admin; never public bootstrap."""
     await register_admin(registration_data, session)
     return MessageResponse(message="Admin registration successful! Please login.")
 

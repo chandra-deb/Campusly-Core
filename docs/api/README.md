@@ -35,7 +35,6 @@ CAMS uses **JWT Bearer authentication** for protected endpoints.
 
 ### Public Auth Endpoints
 - `POST /auth/register`
-- `POST /auth/register/admin`
 - `POST /auth/login`
 - `POST /auth/refresh`
 - `POST /auth/verify-email`
@@ -49,6 +48,9 @@ Include the access token in the `Authorization` header:
 ```bash
 curl -H "Authorization: Bearer <access_token>" http://localhost:8000/api/auth/me
 ```
+
+`POST /auth/register/admin` requires an existing active administrator's access
+token. It is not a public setup or first-admin bootstrap endpoint.
 
 ### Token Model
 - Access token: 15 minutes
@@ -69,7 +71,7 @@ See [auth.md](./auth.md) for the full authentication API.
 
 ### Authentication (`/auth`)
 - `POST /auth/register` - Register new student
-- `POST /auth/register/admin` - Register new admin
+- `POST /auth/register/admin` - Register new admin (active administrators only)
 - `POST /auth/login` - Login and receive JWT tokens
 - `POST /auth/refresh` - Refresh access token
 - `GET /auth/me` - Get current user profile
