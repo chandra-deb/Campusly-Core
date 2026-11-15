@@ -3,9 +3,19 @@ API Router - Aggregates all endpoint routers.
 """
 from fastapi import APIRouter
 from app.api.endpoints import auth, admin, activities, attendance, student, volunteer, competition, blocks
+from app.api.endpoints.writing import collections as writing_collections
+from app.api.endpoints.writing.comments import router as writing_comments_router
+from app.api.endpoints.writing.moderation import router as writing_reports_router, admin_router as writing_admin_router
+from app.api.endpoints.writing.posts import router as writing_posts_router, config_router as writing_config_router
 
 # Create main API router
 api_router = APIRouter()
+api_router.include_router(writing_collections.router)
+api_router.include_router(writing_comments_router)
+api_router.include_router(writing_reports_router)
+api_router.include_router(writing_admin_router)
+api_router.include_router(writing_posts_router)
+api_router.include_router(writing_config_router)
 
 # Import endpoint routers
 # from app.api.endpoints import users, organizations
