@@ -418,6 +418,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     waitlist_stmt = (
         select(Activity)
         .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
+        .where(Activity.registration_mode == "INDIVIDUAL")
         .where(Activity.start_date > future_threshold)  # type: ignore[arg-type]
     )
     
@@ -482,6 +483,9 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
             continue
         if schedule_block_consumption(activity.id, activity.registration_close):
             block_scheduled += 1
+
+    from app.services.team_scheduler import recover_team_jobs
+    await recover_team_jobs(session)
 
     schedule_block_sweeper()
 

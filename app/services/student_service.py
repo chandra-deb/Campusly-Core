@@ -110,6 +110,9 @@ class StudentService:
         Returns:
             ParticipationHistoryResponse sorted by start_date descending.
         """
+        from app.services.team_registration_service import TeamRegistrationService
+        await TeamRegistrationService.student_teams(session, student_id)
+
 
         # ------------------------------------------------------------------ #
         # Step 1: REGISTERED registrations only
@@ -240,6 +243,9 @@ class StudentService:
         org_id: int,
     ) -> ParticipationHistoryResponse:
         """Get registered activity summaries for a student in one organization."""
+        from app.services.team_registration_service import TeamRegistrationService
+        await TeamRegistrationService.student_teams(session, student_id)
+
         reg_stmt = (
             select(ActivityRegistration)
             .options(selectinload(ActivityRegistration.activity))

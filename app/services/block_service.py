@@ -363,6 +363,9 @@ class BlockService:
         session: AsyncSession, activity_ids: list[int]
     ) -> dict[int, list[int]]:
         """student_id -> [activity_ids] for REGISTERED registrations only."""
+        from app.services.team_registration_service import ensure_team_registration_current
+        for activity_id in sorted(activity_ids):
+            await ensure_team_registration_current(session, activity_id)
         stmt = (
             select(ActivityRegistration.student_id, ActivityRegistration.activity_id)
             .where(col(ActivityRegistration.activity_id).in_(activity_ids))

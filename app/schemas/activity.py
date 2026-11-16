@@ -14,6 +14,7 @@ from app.models.enums import (
     Department,
     PlatformType,
     AcademicLevel,
+    RegistrationMode,
 )
 
 
@@ -28,6 +29,12 @@ class ActivityCreateRequest(BaseModel):
     category: Optional[str] = Field(None, max_length=100, description="Category (e.g., Technology, Business)")
     type: ActivityType = Field(..., description="Activity type")
     
+    registration_mode: RegistrationMode = RegistrationMode.INDIVIDUAL
+    team_size_min: Optional[int] = Field(None, gt=0)
+    team_size_max: Optional[int] = Field(None, gt=0)
+    max_teams: Optional[int] = Field(None, gt=0)
+    max_waitlisted_teams: Optional[int] = Field(None, gt=0)
+
     # Capacity
     max_participants: Optional[int] = Field(None, gt=0, description="Max participants (NULL = unlimited)")
     has_waitlist: bool = Field(default=False, description="Enable waitlist feature")
@@ -306,6 +313,19 @@ class ActivityResponse(BaseModel):
     category: Optional[str] = Field(None, description="Category")
     type: ActivityType = Field(..., description="Activity type")
     
+    registration_mode: RegistrationMode = RegistrationMode.INDIVIDUAL
+    team_size_min: Optional[int] = Field(None, gt=0)
+    team_size_max: Optional[int] = Field(None, gt=0)
+    max_teams: Optional[int] = Field(None, gt=0)
+    max_waitlisted_teams: Optional[int] = Field(None, gt=0)
+    team_grace_seconds: Optional[int] = None
+    team_boundary_resolved_at: Optional[datetime] = None
+    team_boundary_effective_at: Optional[datetime] = None
+    capacity_unit: str = "PERSON"
+    confirmed_team_count: int = 0
+    waitlisted_team_count: int = 0
+    registered_member_count: int = 0
+
     max_participants: Optional[int] = Field(None, description="Max participants")
     has_waitlist: bool = Field(..., description="Waitlist enabled")
     waitlist_max: Optional[int] = Field(None, description="Max waitlist size")
@@ -457,6 +477,8 @@ class StudentRegistrationStatusResponse(BaseModel):
     priority_finalized_at: Optional[datetime] = None
     is_student_level_priority: bool = False
 
+    team_registration: Optional[dict] = None
+
     # Organization block (per-student state, not activity data)
     block_reason: Optional[str] = Field(
         default=None,
@@ -553,3 +575,20 @@ class EligibilityCheckResponse(BaseModel):
     min_sessions_required: int
     min_score_required: float
     results: list[EligibilityStudentResult]
+
+
+class ActivityRegistrationSettingsRequest(BaseModel):
+    """Complete admission settings, editable only in DRAFT."""
+    registration_mode: RegistrationMode
+    team_size_min: Optional[int] = Field(None, gt=0)
+    team_size_max: Optional[int] = Field(None, gt=0)
+    max_teams: Optional[int] = Field(None, gt=0)
+    max_waitlisted_teams: Optional[int] = Field(None, gt=0)
+    max_participants: Optional[int] = Field(None, gt=0)
+    waitlist_max: Optional[int] = Field(None, gt=0)
+    has_waitlist: bool = False
+
+    requires_approval: Optional[bool] = None
+    questionnaire_schema: Optional[dict] = None
+    priority_departments: Optional[list[str]] = None
+    priority_academic_levels: Optional[list[AcademicLevel]] = None

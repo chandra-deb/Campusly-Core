@@ -22,6 +22,8 @@ from app.schemas.competition import (
 class CompetitionService:
     @staticmethod
     async def get_competition_participants(session: AsyncSession, activity_id: int) -> CompetitionParticipantResponse:
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError("Activity not found.")
@@ -74,6 +76,8 @@ class CompetitionService:
     @staticmethod
     async def import_results(session: AsyncSession, payload: CompetitionResultImportRequest) -> ImportResponse:
         # 1. Verify Activity
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, payload.activity_id)
         activity = await session.get(Activity, payload.activity_id)
         if not activity:
             raise NotFoundError("Activity not found.")

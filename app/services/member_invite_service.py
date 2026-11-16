@@ -23,6 +23,9 @@ from app.services.organization_service import check_org_membership
 MEMBER_INVITE_PRIORITY_BOOST = 1000
 
 
+from app.services.registration_policy import require_individual
+
+
 class MemberInviteService:
     """Service for managing member invite links for activities."""
     
@@ -54,6 +57,7 @@ class MemberInviteService:
         Raises:
             ValidationError: If activity is not in PUBLISHED status or registration is closed
         """
+        require_individual(activity)
         # Validate activity status
         if activity.status != ActivityStatus.PUBLISHED:
             raise ValidationError(
@@ -105,6 +109,7 @@ class MemberInviteService:
         Returns:
             MemberInviteInfoResponse with current invite status
         """
+        require_individual(activity)
         assert activity.id is not None, "Activity must have an ID"
         
         if not activity.member_invite_token:
@@ -154,6 +159,7 @@ class MemberInviteService:
         Raises:
             ValidationError: If no invite link exists to revoke
         """
+        require_individual(activity)
         if not activity.member_invite_token:
             raise ValidationError(
                 "No invite link exists for this activity."
@@ -197,6 +203,7 @@ class MemberInviteService:
         Raises:
             ValidationError: If token is invalid or student is not an org member
         """
+        require_individual(activity)
         assert activity.id is not None, "Activity must have an ID"
         
         # 1. Validate token matches activity

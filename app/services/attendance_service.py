@@ -105,6 +105,9 @@ class AttendanceService:
         Returns:
             True if student has active registration, False otherwise
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         stmt = select(ActivityRegistration).where(
             ActivityRegistration.student_id == student_id,
             ActivityRegistration.activity_id == activity_id,
@@ -1339,6 +1342,9 @@ class AttendanceService:
         Raises:
             NotFoundError: If activity doesn't exist
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         from app.models.activity import Activity
         from sqlalchemy.orm import selectinload
         
@@ -1710,6 +1716,9 @@ class AttendanceService:
         Raises:
             NotFoundError: If window or activity doesn't exist
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         from app.models.student import Student
         from app.models.user import User
         from app.models.activity import Activity
@@ -1830,6 +1839,9 @@ class AttendanceService:
         Raises:
             NotFoundError: If session or activity doesn't exist
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         from app.models.student import Student
         from app.models.activity import Activity
         from sqlalchemy import func, case, and_
@@ -2010,6 +2022,9 @@ class AttendanceService:
         Raises:
             NotFoundError: If activity doesn't exist
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         from app.models.activity import Activity
         from app.models.student import Student
         from app.models.user import User
