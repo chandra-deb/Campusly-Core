@@ -62,7 +62,7 @@ async def get_activity_special_volunteer(
         raise AuthorizationError("Your volunteer status has been deactivated")
 
     on_shift: Optional[SessionVolunteer] = next(
-        (a for a in assignments if a.is_on_shift), None
+        (a for a in assignments if a.is_active and a.is_on_shift), None
     )
     if not on_shift:
         raise ValidationError(

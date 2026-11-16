@@ -12,9 +12,10 @@ The student shows a rotating QR (30s, HMAC per app/utils/special_qr_token.py)
 and the volunteer scans it - the mirror image of the existing volunteer flow.
 """
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload
 from sqlmodel import select, func
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -27,7 +28,6 @@ from app.models import (
     SpecialCheckWindow,
     SpecialQrKey,
     Student,
-    User,
 )
 from app.models.enums import RegistrationStatus, SpecialCheckMethod
 from app.schemas.special_check import (
@@ -89,11 +89,19 @@ def _window_response(
 async def _get_open_window(
     session: AsyncSession,
     activity_id: int,
+    *,
+    lock: Optional[Literal["shared", "exclusive"]] = None,
 ) -> Optional[SpecialCheckWindow]:
     stmt = select(SpecialCheckWindow).where(
         SpecialCheckWindow.activity_id == activity_id,
         SpecialCheckWindow.is_open == True,  # noqa: E712
     )
+    if lock:
+        # Mutations hold a shared lock until commit; closing takes an exclusive
+        # lock before clearing keys. Refresh any previously loaded window state.
+        stmt = stmt.with_for_update(read=lock == "shared").execution_options(
+            populate_existing=True
+        )
     return (await session.exec(stmt)).first()
 
 
@@ -101,7 +109,8 @@ async def _require_open_window(
     session: AsyncSession,
     activity_id: int,
 ) -> SpecialCheckWindow:
-    window = await _get_open_window(session, activity_id)
+    """Keep the window open until this mutation commits or rolls back."""
+    window = await _get_open_window(session, activity_id, lock="shared")
     if not window:
         raise ValidationError(
             "The special check window is not open for this activity. "
@@ -156,6 +165,55 @@ async def _get_student_with_user(
     return student
 
 
+async def _already_marked_response(
+    session: AsyncSession,
+    existing: SpecialCheck,
+) -> ScanSpecialQrResponse:
+    """
+    Build the friendly ALREADY_MARKED response for an existing mark.
+
+    Used for both an existing mark and a concurrent insert that wins the race.
+    """
+    marked_by_student: Optional[Student] = None
+    if existing.marked_by_student_id:
+        stmt = (
+            select(Student)
+            .options(selectinload(Student.user))
+            .where(Student.id == existing.marked_by_student_id)
+        )
+        marked_by_student = (await session.exec(stmt)).first()
+
+    return ScanSpecialQrResponse(
+        status="ALREADY_MARKED",
+        message=(
+            f"{existing.student.user.name} was already marked special "
+            "for this activity."
+        ),
+        student=_student_info(existing.student),
+        method=existing.method.value,
+        marked_at=existing.marked_at,
+        marked_by_name=(
+            marked_by_student.user.name if marked_by_student else None
+        ),
+    )
+
+
+async def _insert_check(
+    session: AsyncSession,
+    check: SpecialCheck,
+) -> Optional[SpecialCheck]:
+    """Insert once without aborting the transaction when another marker wins."""
+    stmt = (
+        insert(SpecialCheck)
+        .values(**check.model_dump(exclude={"id"}))
+        .on_conflict_do_nothing(constraint="uq_special_checks_activity_student")
+        .returning(SpecialCheck)
+    )
+    created = (await session.exec(stmt)).scalar_one_or_none()
+    await session.commit()
+    return created
+
+
 def _check_info(check: SpecialCheck) -> SpecialCheckInfo:
     """Build SpecialCheckInfo from a SpecialCheck with relations eagerly loaded."""
     assert check.id is not None
@@ -203,13 +261,29 @@ class SpecialCheckService:
             opened_at=_now_utc(),
             is_open=True,
         )
-        session.add(window)
+        stmt = (
+            insert(SpecialCheckWindow)
+            .values(**window.model_dump(exclude={"id"}))
+            .on_conflict_do_nothing(
+                index_elements=[SpecialCheckWindow.activity_id],
+                index_where=SpecialCheckWindow.is_open,
+            )
+            .returning(SpecialCheckWindow)
+        )
+        window = (await session.exec(stmt)).scalar_one_or_none()
+        if window is None:
+            raise ConflictError(
+                "A special check window is already open for this activity"
+            )
+        count_stmt = select(func.count(SpecialCheck.id)).where(
+            SpecialCheck.activity_id == activity.id
+        )
+        total = (await session.exec(count_stmt)).one()
         await session.commit()
-        await session.refresh(window)
 
         return SpecialCheckWindowOpenResponse(
             message="Special check window opened. Students can now show their QR codes.",
-            window=_window_response(window, total_marked=0),
+            window=_window_response(window, total_marked=total),
         )
 
     @staticmethod
@@ -223,7 +297,7 @@ class SpecialCheckService:
         Also clears all student QR secrets for the activity, so every
         outstanding rotating QR becomes invalid immediately.
         """
-        window = await _get_open_window(session, activity.id)
+        window = await _get_open_window(session, activity.id, lock="exclusive")
         if not window:
             raise ValidationError("There is no open special check window for this activity")
 
@@ -355,28 +429,26 @@ class SpecialCheckService:
         secret_key = generate_secret_key()
         now = _now_utc()
 
-        stmt = select(SpecialQrKey).where(
-            SpecialQrKey.activity_id == activity.id,
-            SpecialQrKey.student_id == student.id,
+        values = dict(
+            activity_id=activity.id,
+            student_id=student.id,
+            window_id=window.id,
+            secret_key=secret_key,
+            is_active=True,
+            activated_at=now,
+            deactivated_at=None,
         )
-        qr_key = (await session.exec(stmt)).first()
-
-        if qr_key:
-            qr_key.secret_key = secret_key
-            qr_key.is_active = True
-            qr_key.activated_at = now
-            qr_key.deactivated_at = None
-            qr_key.window_id = window.id
-        else:
-            qr_key = SpecialQrKey(
-                activity_id=activity.id,
-                student_id=student.id,
-                window_id=window.id,
-                secret_key=secret_key,
-                is_active=True,
-                activated_at=now,
+        stmt = (
+            insert(SpecialQrKey)
+            .values(**values)
+            .on_conflict_do_update(
+                constraint="uq_special_qr_keys_activity_student",
+                set_=values,
             )
-        session.add(qr_key)
+            .returning(SpecialQrKey)
+            .execution_options(populate_existing=True)
+        )
+        (await session.exec(stmt)).scalar_one()
         await session.commit()
 
         return ActivateSpecialQrResponse(
@@ -470,6 +542,7 @@ class SpecialCheckService:
         key_stmt = select(SpecialQrKey).where(
             SpecialQrKey.activity_id == activity.id,
             SpecialQrKey.student_id == qr_student_id,
+            SpecialQrKey.window_id == window.id,
         )
         qr_key = (await session.exec(key_stmt)).first()
         if not qr_key or not qr_key.secret_key or not qr_key.is_active:
@@ -496,25 +569,7 @@ class SpecialCheckService:
         # Duplicate -> friendly ALREADY_MARKED, never an error
         existing = await _get_existing_check(session, activity.id, qr_student_id)
         if existing:
-            marked_by_student = (
-                await _get_student_with_user(session, existing.marked_by_student_id)
-                if existing.marked_by_student_id
-                else None
-            )
-            student = await _get_student_with_user(session, qr_student_id)
-            return ScanSpecialQrResponse(
-                status="ALREADY_MARKED",
-                message=(
-                    f"{student.user.name} was already marked special "
-                    "for this activity."
-                ),
-                student=_student_info(student),
-                method=existing.method.value,
-                marked_at=existing.marked_at,
-                marked_by_name=(
-                    marked_by_student.user.name if marked_by_student else None
-                ),
-            )
+            return await _already_marked_response(session, existing)
 
         check = SpecialCheck(
             activity_id=activity.id,
@@ -525,8 +580,14 @@ class SpecialCheckService:
             device_info=device_info,
             token_interval=matched_interval,
         )
-        session.add(check)
-        await session.commit()
+        check = await _insert_check(session, check)
+        if check is None:
+            existing = await _get_existing_check(session, activity.id, qr_student_id)
+            if not existing:
+                raise ConflictError(
+                    "Could not record the scan. Please try again."
+                )
+            return await _already_marked_response(session, existing)
 
         student = await _get_student_with_user(session, qr_student_id)
         volunteer = await _get_student_with_user(session, volunteer_student_id)
@@ -572,19 +633,7 @@ class SpecialCheckService:
 
         existing = await _get_existing_check(session, activity.id, student.id)
         if existing:
-            marked_by_student = (
-                await _get_student_with_user(session, existing.marked_by_student_id)
-                if existing.marked_by_student_id
-                else None
-            )
-            return ScanSpecialQrResponse(
-                status="ALREADY_MARKED",
-                message=f"{student.user.name} was already marked special for this activity.",
-                student=_student_info(student),
-                method=existing.method.value,
-                marked_at=existing.marked_at,
-                marked_by_name=marked_by_student.user.name if marked_by_student else None,
-            )
+            return await _already_marked_response(session, existing)
 
         check = SpecialCheck(
             activity_id=activity.id,
@@ -594,8 +643,14 @@ class SpecialCheckService:
             method=SpecialCheckMethod.MANUAL,
             device_info=device_info,
         )
-        session.add(check)
-        await session.commit()
+        check = await _insert_check(session, check)
+        if check is None:
+            existing = await _get_existing_check(session, activity.id, student.id)
+            if not existing:
+                raise ConflictError(
+                    "Could not record the mark. Please try again."
+                )
+            return await _already_marked_response(session, existing)
 
         volunteer = await _get_student_with_user(session, volunteer_student_id)
 

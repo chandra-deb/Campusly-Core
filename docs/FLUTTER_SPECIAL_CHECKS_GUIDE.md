@@ -181,4 +181,11 @@ Duplicate (not an error):
   per (activity, student). Duplicates return `ALREADY_MARKED`, never 409.
 - Closing the window clears `special_qr_keys.secret_key` for the activity —
   the mirror of `end_shift` in the volunteer flow.
+- Activation and marking hold a shared PostgreSQL window lock until commit;
+  closing takes an exclusive lock before clearing keys. Scanning also requires
+  the key to belong to the currently open window, so keys left active by an
+  older backend cannot be reused after reopening.
+- Concurrent marks use an atomic insert and return the original mark to the
+  losing request. QR activation uses an atomic upsert; reopening reports the
+  existing activity-wide mark count.
 - Special marks are intentionally **not** connected to the stamp engine.
