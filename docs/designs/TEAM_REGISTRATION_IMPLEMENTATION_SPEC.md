@@ -152,6 +152,17 @@ Every team write follows this order:
 6. Apply the entire command, projection changes, capacity reconciliation, audit events, version increments, and receipt. Use a savepoint for the requested command after due housekeeping, so a domain rejection or translated integrity conflict rolls back command writes while preserving valid housekeeping. Commit once. Infrastructure failures roll back the entire transaction and leave reconciliation available for retry. Increment versions for system transitions as well as user changes; return a version conflict if housekeeping invalidates the caller's expected version.
 7. Schedule/rebuild jobs and invalidate optional caches after commit. Notifications run after commit, using existing background notification conventions. Failed scheduling/notification cannot change registration success; the database sweep recovers transitions.
 
+Audited cancellation is the recovery exception to step 4. Cancelling the entire
+activity skips allocation and ends its teams directly. For `cancel_team`, attempt
+reconciliation in a savepoint; on `TEAM_PROJECTION_CONFLICT`, roll back that attempt
+and its pending promotion notifications, refresh locked state, and evaluate the
+authorized cancellation with the usual version check. Retry reconciliation after
+the cancellation. If another broken waiting roster still prevents allocation, its
+failed attempt rolls back while the audited cancellation and receipt can commit,
+provided the remaining registered projections are consistent. Log the unresolved
+allocation and keep ordinary reads/commands failing closed until it is repaired.
+Other failures retain their normal rollback behavior.
+
 Use the activity lock as the capacity serialization point, including waitlist limit checks. Membership unique-index conflicts return a stable 409 with conflicting selected student IDs visible to that caller; no partial team is created. Catch and translate integrity violations within the command transaction/savepoint rather than relying on the current generic DB exception handler, which maps database errors to 400.
 
 For deadlock/serialization failures, retry the full transaction a bounded number of times using the same idempotency key; re-read time and state each attempt. Lock timeout returns a retriable failure without partial writes. Concurrency tests must use independent PostgreSQL connections, not a shared test savepoint connection.

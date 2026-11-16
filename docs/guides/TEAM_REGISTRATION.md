@@ -99,6 +99,19 @@ Reinstatement supplies `member_student_ids` and `leader_student_id` explicitly,
 requires a complete eligible roster/free place, creates fresh membership episodes,
 and keeps existing boundary markers. Reviewer/volunteer roles cannot administer.
 
+If allocation fails with `TEAM_PROJECTION_CONFLICT` (for example, a waiting
+member's account became inactive), reasoned `cancel_team` and activity cancellation
+remain available. Activity cancellation ends all teams without first allocating
+any waiting places. For team cancellation, failed reconciliation is rolled back
+to a savepoint before cancellation is evaluated; authority, version, audit,
+projection consistency and receipt checks still apply. Reconciliation is retried after cancellation so valid
+teams can promote and due deadlines can finish in the same transaction. If another
+broken waiting roster remains, cancellation still commits and logs the unresolved
+allocation for further administrative cancellation. No partial promotion or
+notification survives a failed allocation, and ordinary reads and commands keep
+failing closed until the incident is repaired. Other domain and database failures
+are not bypassed by this recovery path.
+
 Two activity-level workflows also use the same idempotent transaction boundary:
 
 - `POST /cancel`: `{reason}`. Ends all active teams and member
