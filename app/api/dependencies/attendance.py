@@ -249,6 +249,8 @@ async def get_activity_for_registered_student(
         NotFoundError: If activity doesn't exist
         AuthorizationError: If student is not registered
     """
+    from app.services.team_registration_service import ensure_team_registration_current
+    await ensure_team_registration_current(db, activity_id)
     # 1. Fetch the activity
     activity = await db.get(Activity, activity_id)
     if not activity:

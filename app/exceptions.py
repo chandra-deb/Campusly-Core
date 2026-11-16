@@ -61,3 +61,13 @@ class ConflictError(CAMSException):
         - Overlapping activity sessions
     """
     pass
+
+
+class ServiceUnavailableError(CAMSException):
+    """A transient infrastructure failure; retry without changing the command."""
+    pass
+
+
+class RateLimitError(CAMSException):
+    """The authenticated account exceeded a bounded request budget."""
+    pass

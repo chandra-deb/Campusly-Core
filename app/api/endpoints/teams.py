@@ -1,0 +1,140 @@
+"""Activity-scoped team API. Responses are validated inside the command boundary."""
+from typing import Annotated
+from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi.routing import APIRoute
+from sqlalchemy.exc import DBAPIError
+import logging
+from sqlmodel.ext.asyncio.session import AsyncSession
+from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.core import get_session, get_redis
+from app.models.user import User
+from app.models.enums import TeamStatus
+from app.schemas.team_registration import (
+    TeamCreate, TeamVersion, TeamAddMembers, AdminAction, TeamResponse,
+    MyTeamResponse, TeamListResponse, TeamCandidatesResponse, TeamEventsResponse,
+    TeamActivityCancellation, TeamScheduleCorrection, TeamErrorResponse,
+)
+from app.services.team_registration_service import TeamRegistrationService
+from app.services.team_activity_commands import TeamActivityCommandService
+from app.schemas.activity import ActivityResponse
+from app.exceptions import ServiceUnavailableError
+
+
+class TeamRoute(APIRoute):
+    """Keep database diagnostics out of team responses, including debug mode."""
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def guarded(request):
+            try:
+                return await handler(request)
+            except DBAPIError:
+                logging.getLogger(__name__).exception("Team API database failure")
+                raise ServiceUnavailableError("Team registration is temporarily unavailable.",
+                    details={"code": "TEAM_SERVICE_UNAVAILABLE", "retriable": True}) from None
+        return guarded
+
+router = APIRouter(prefix="/activities/{activity_id}", tags=["Teams"], route_class=TeamRoute,
+    responses={status: {"model": TeamErrorResponse} for status in (400, 401, 403, 404, 409, 429, 503)})
+Session = Annotated[AsyncSession, Depends(get_session)]
+Actor = Annotated[User, Depends(get_current_user)]
+Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)]
+
+
+def service(session, actor):
+    return TeamRegistrationService(session, actor)
+
+
+@router.get('/team-candidates', response_model=TeamCandidatesResponse)
+async def candidates(activity_id: int, session: Session, actor: Actor,
+                     q: str = Query(min_length=2, max_length=100), limit: int = Query(20, ge=1, le=50), cache=Depends(get_redis)):
+    from app.exceptions import ValidationError
+    if len(q.strip()) < 2:
+        raise ValidationError('Enter at least two characters.', details={'code': 'TEAM_SEARCH_QUERY_INVALID'})
+    from app.services.team_search_rate_limit import limit_candidate_search
+    await limit_candidate_search(cache, actor.id)
+    return await service(session, actor).candidates(activity_id, q, limit)
+
+
+@router.post('/teams', response_model=TeamResponse, status_code=201)
+async def create(activity_id: int, body: TeamCreate, request: Request, session: Session, actor: Actor,
+                 key: Key, cache=Depends(get_redis)):
+    return await service(session, actor).command(activity_id, 'create', body, key, path=request.url.path, redis_client=cache)
+
+
+@router.get('/teams/me', response_model=MyTeamResponse)
+async def me(activity_id: int, session: Session, actor: Actor):
+    return await service(session, actor).me(activity_id)
+
+
+@router.get('/teams', response_model=TeamListResponse)
+async def listing(activity_id: int, session: Session, actor: Actor, status: TeamStatus | None = None,
+                  cursor: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+    return await service(session, actor).listing(activity_id, status, cursor, limit)
+
+
+@router.get('/teams/{team_id}', response_model=TeamResponse)
+async def detail(activity_id: int, team_id: int, session: Session, actor: Actor):
+    return await service(session, actor).detail(activity_id, team_id)
+
+
+@router.post('/teams/{team_id}/members', response_model=TeamResponse)
+async def add(activity_id: int, team_id: int, body: TeamAddMembers, request: Request,
+              session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
+    return await service(session, actor).command(activity_id, 'add', body, key,
+        path=request.url.path, team_id=team_id, redis_client=cache)
+
+
+@router.post('/teams/{team_id}/leave', response_model=TeamResponse)
+async def leave(activity_id: int, team_id: int, body: TeamVersion, request: Request,
+                session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
+    return await service(session, actor).command(activity_id, 'leave', body, key,
+        path=request.url.path, team_id=team_id, redis_client=cache)
+
+
+@router.post('/teams/{team_id}/members/{student_id}/remove', response_model=TeamResponse)
+async def remove(activity_id: int, team_id: int, student_id: int, body: TeamVersion, request: Request,
+                 session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
+    return await service(session, actor).command(activity_id, 'remove', body, key,
+        path=request.url.path, team_id=team_id, target_id=student_id, redis_client=cache)
+
+
+@router.post('/teams/{team_id}/withdraw', response_model=TeamResponse)
+async def withdraw(activity_id: int, team_id: int, body: TeamVersion, request: Request,
+                   session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
+    return await service(session, actor).command(activity_id, 'withdraw', body, key,
+        path=request.url.path, team_id=team_id, redis_client=cache)
+
+
+@router.post('/teams/{team_id}/admin-actions', response_model=TeamResponse)
+async def admin_action(activity_id: int, team_id: int, body: AdminAction, request: Request,
+                       session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
+    return await service(session, actor).command(activity_id, 'admin', body, key,
+        path=request.url.path, team_id=team_id, redis_client=cache)
+
+
+@router.get('/teams/{team_id}/events', response_model=TeamEventsResponse)
+async def events(activity_id: int, team_id: int, session: Session, actor: Actor,
+                 cursor: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+    return await service(session, actor).events(activity_id, team_id, cursor, limit)
+
+
+
+@router.post('/cancel', response_model=ActivityResponse)
+async def cancel_activity(activity_id: int, body: TeamActivityCancellation, request: Request,
+                          session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
+    return await TeamActivityCommandService(session, actor).command(activity_id, 'cancel_activity', body, key,
+        path=request.url.path, redis_client=cache)
+
+
+@router.post('/correct-team-schedule', response_model=ActivityResponse)
+async def schedule_correction(activity_id: int, body: TeamScheduleCorrection, request: Request,
+                              session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
+    return await TeamActivityCommandService(session, actor).command(activity_id, 'schedule_correction', body, key,
+        path=request.url.path, redis_client=cache)
+
+
+@router.get('/team-events', response_model=TeamEventsResponse)
+async def activity_events(activity_id: int, session: Session, actor: Actor,
+                          cursor: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+    return await service(session, actor).events(activity_id, cursor=cursor, limit=limit)
