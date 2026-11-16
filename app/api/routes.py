@@ -3,6 +3,7 @@ API Router - Aggregates all endpoint routers.
 """
 from fastapi import APIRouter
 from app.api.endpoints import auth, admin, activities, attendance, student, volunteer, competition, blocks
+from app.api.endpoints import special_checks
 from app.api.endpoints.writing import collections as writing_collections
 from app.api.endpoints.writing.comments import router as writing_comments_router
 from app.api.endpoints.writing.moderation import router as writing_reports_router, admin_router as writing_admin_router
@@ -32,5 +33,7 @@ api_router.include_router(student.router)  # Uses /me prefix from the router its
 api_router.include_router(student.organization_router)
 api_router.include_router(competition.router)
 api_router.include_router(blocks.router)  # /organizations/{org_id}/blocks...
+api_router.include_router(special_checks.activity_router, tags=["Special Checks"])
+api_router.include_router(special_checks.me_router, tags=["Special Checks"])
 # api_router.include_router(users.router, prefix="/users", tags=["Users"])
 # api_router.include_router(organizations.router, prefix="/organizations", tags=["Organizations"])

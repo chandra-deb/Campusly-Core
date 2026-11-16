@@ -63,6 +63,17 @@ class WaitlistStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+class SpecialCheckMethod(str, Enum):
+    """
+    How a student was marked as SPECIAL for an activity.
+
+    - QR_SCAN:   Volunteer scanned the student's rotating QR code
+    - MANUAL:    Volunteer manually marked the student by university ID/name
+    """
+    QR_SCAN = "QR_SCAN"
+    MANUAL = "MANUAL"
+
+
 class BlockStatus(str, Enum):
     """
     Lifecycle of a single student's block inside an organization.

@@ -64,7 +64,10 @@ def _verify_representative_index_plans(connection):
 
 def test_single_head_and_parent():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == [REVISION]
+    heads = scripts.get_heads()
+    assert len(heads) == 1
+    # Later features may extend the chain beyond the writing migrations.
+    assert REVISION in {revision.revision for revision in scripts.walk_revisions(head=heads[0])}
     assert scripts.get_revision(REVISION).down_revision == "e93f1a6b2c04"
     assert scripts.get_revision("e93f1a6b2c04").down_revision == BASE
 
