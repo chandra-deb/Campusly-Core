@@ -14,7 +14,8 @@ from app.models.enums import UserType, Department
 from tests.database import temporary_postgres
 
 BASE = "d41c82f790ab"
-REVISION = "f24a7b9c103e"
+REVISION = "f24a7b9c103e"  # writing revision under test
+HEAD = "f271a6c84e90"  # global head once the team migrations are merged
 
 
 def _verify_representative_index_plans(connection):
@@ -64,7 +65,8 @@ def _verify_representative_index_plans(connection):
 
 def test_single_head_and_parent():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
-    assert scripts.get_heads() == [REVISION]
+    assert scripts.get_heads() == [HEAD]
+    assert scripts.get_revision(HEAD).down_revision == "e81f0ac2d903"
     assert scripts.get_revision(REVISION).down_revision == "e93f1a6b2c04"
     assert scripts.get_revision("e93f1a6b2c04").down_revision == BASE
 
