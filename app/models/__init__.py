@@ -106,3 +106,8 @@ __all__ = [
     "Post", "PostActivity", "PostLike", "PostRead", "Comment", "Collection",
     "CollectionPost", "Report", "AdminAuditLog",
 ]
+
+from app.models.team_registration import (
+    ActivityTeam, ActivityTeamMembership, TeamRegistrationEvent, TeamRegistrationRequest,
+)
+from app.models import team_constraints  # install deferred PostgreSQL invariants

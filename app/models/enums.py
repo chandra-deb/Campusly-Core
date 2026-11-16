@@ -5,6 +5,20 @@ These enums define fixed value sets used across multiple models.
 from enum import Enum
 
 
+class RegistrationMode(str, Enum):
+    INDIVIDUAL = "INDIVIDUAL"
+    TEAM = "TEAM"
+
+
+class TeamStatus(str, Enum):
+    CONFIRMED = "CONFIRMED"
+    GRACE = "GRACE"
+    WAITLISTED = "WAITLISTED"
+    WITHDRAWN = "WITHDRAWN"
+    CANCELLED = "CANCELLED"
+    EXPIRED = "EXPIRED"
+
+
 class UserType(str, Enum):
     """User account types."""
     ADMIN = "ADMIN"

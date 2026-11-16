@@ -5,7 +5,7 @@ Loads settings from environment variables.
 from typing import List, Literal, Optional
 from pathlib import Path
 import os
-from pydantic import model_validator
+from pydantic import model_validator, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Get the project root directory (where .env file is located)
@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     # Application
     APP_NAME: str = "Campus Activity Management System"
     APP_VERSION: str = "0.1.0"
+    TEAM_REGISTRATION_ENABLED: bool = False
+    TEAM_MEMBERSHIP_GRACE_MINUTES: Optional[int] = None
+    TEAM_CANDIDATE_SEARCH_PER_MINUTE: int = Field(30, gt=0)
+    TEAM_CANDIDATE_SEARCH_PER_HOUR: int = Field(300, gt=0)
     DEBUG: bool = True
     # Campus Writing ships disabled; use the same environment values on all instances.
     WRITING_ENABLED: bool = False
@@ -121,6 +125,14 @@ class Settings(BaseSettings):
                 f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
                 f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
             )
+        return self
+
+    @model_validator(mode='after')
+    def validate_team_configuration(self) -> 'Settings':
+        if self.TEAM_MEMBERSHIP_GRACE_MINUTES is not None and self.TEAM_MEMBERSHIP_GRACE_MINUTES <= 0:
+            raise ValueError("TEAM_MEMBERSHIP_GRACE_MINUTES must be positive")
+        if self.TEAM_REGISTRATION_ENABLED and self.TEAM_MEMBERSHIP_GRACE_MINUTES is None:
+            raise ValueError("Team enablement requires TEAM_MEMBERSHIP_GRACE_MINUTES")
         return self
 
     @model_validator(mode='after')
