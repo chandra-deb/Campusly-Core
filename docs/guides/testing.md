@@ -30,11 +30,13 @@ The test database lifecycle is:
 
 1. Start a PostgreSQL 15 container on a random loopback-only port, with its data
    directory in tmpfs and no persistent volume.
-2. Create a uniquely named `cams_test_<uuid>` database and create the SQLModel
-   schema once per pytest process.
-3. Give each test an outer transaction. Sessions use `create_savepoint`, so
+2. Create a uniquely named `cams_test_<uuid>` database and run the real Alembic
+   migration chain to head once per pytest process.
+3. Give most tests an outer transaction. Sessions use `create_savepoint`, so
    application `commit()` and `rollback()` cannot escape test isolation.
-4. Roll back the test's outer transaction. At session teardown, drop the unique
+4. Team recovery tests use independent committed connections and truncate only
+   the disposable database tables between cases. Other tests roll back their outer
+   transactions. At session teardown, drop the unique
    database and remove the container, even after a failing test or setup error.
 
 Tests ignore the application `.env` and replace settings with known test
@@ -49,10 +51,12 @@ Email credentials are empty and SMS is disabled. Background promotion
 notifications are queued by the fixture and awaited sequentially before the
 transaction closes, preventing races on its shared connection.
 
-These fixtures test service and HTTP behavior sequentially. They do not measure
-multi-connection concurrency or real Redis/network performance. The schema is
-created from model metadata; this suite does not validate the Alembic migration
-chain. Abrupt process termination (`kill -9` or host shutdown) cannot run Python
+The team concurrency tests use committed seeds and independent PostgreSQL
+connections in isolated migrated schemas. Release checks test fresh installation
+and previous-head upgrades with existing data, and compare the team model/catalog
+contract, including constraints, indexes, triggers, functions and sequences. Model
+metadata creates only an independent reference schema for that comparison. The
+suite does not measure sustained load or real Redis/network performance. Abrupt process termination (`kill -9` or host shutdown) cannot run Python
 cleanup; any leftover container is identifiable by its `cams-pytest-` prefix.
 
 ## Use a dedicated PostgreSQL server
@@ -65,7 +69,9 @@ TEST_POSTGRES_ADMIN_URL='postgresql://test_user:test_password@127.0.0.1:5432/pos
   uv run --locked python -m pytest
 ```
 
-Use a dedicated test server and a role with `CREATEDB` permission. The supplied
+Use a dedicated test server and a role with `CREATEDB` permission. The full suite
+also needs `CREATEROLE` to exercise the audit-permission template with a temporary
+non-owner role; that role and its schema are removed afterward. The supplied
 URL is an admin connection: tests always create a new database and drop only
 that database. Existing databases and tables are not reset. PostgreSQL 15 is the
 version used by the local container and CI.
