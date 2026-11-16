@@ -506,10 +506,32 @@ class TeamRegistrationService:
         if waiver == event_id:
             team.minimum_size_waiver_event_id = event_id
             self.session.add(team)
-        if not self.locked:
+        if not self.locked and not (administrative and body.action == "cancel_team"):
             await self._promote(self.now)
         await self.session.flush()
         return team
+
+    async def _reconcile_for_cancellation(self, activity_id):
+        """Keep audited cancellation available during an allocation incident.
+
+        A failed allocation must not partially promote teams or enqueue notices.
+        Roll it back to a savepoint and refresh the locked state before allowing
+        cancellation to remove the offending roster. If another broken roster
+        remains, later cancellation commands can remove it in the same way.
+        Ordinary commands and reads still fail closed on these conflicts.
+        """
+        promotion_count = len(self.promotions)
+        try:
+            async with self.session.begin_nested():
+                await self.reconcile()
+        except ConflictError as exc:
+            if (exc.details or {}).get("code") != "TEAM_PROJECTION_CONFLICT":
+                raise
+            self.promotions = self.promotions[:promotion_count]
+            logger.error("Team allocation requires repair; allowing audited cancellation activity=%s", activity_id)
+            # Savepoint rollback expires changed ORM objects. Reload them under
+            # the existing activity lock before version checks or serialization.
+            await self._lock(activity_id)
 
     async def command(self, activity_id, action, body, key, *, path, method="POST", team_id=None, target_id=None, redis_client=None):
         if not key or not key.strip() or len(key) > 200:
@@ -518,6 +540,7 @@ class TeamRegistrationService:
         fingerprint = hashlib.sha256(json.dumps({"method": method, "path": path,
             "body": body.model_dump(mode="json")}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.request_id = key
+        cancellation = action == "cancel_activity" or (action == "admin" and body.action == "cancel_team")
         for attempt in range(3):
             try:
                 await self._lock(activity_id)
@@ -531,13 +554,21 @@ class TeamRegistrationService:
                     response = self.response_model.model_validate(receipt.response)
                     await self.session.commit()
                     return response
-                await self.reconcile()
+                # Ending the activity overrides allocation: never promote or
+                # notify waiting teams immediately before cancelling them all.
+                if action != "cancel_activity":
+                    if cancellation:
+                        await self._reconcile_for_cancellation(activity_id)
+                    else:
+                        await self.reconcile()
                 error = None
                 response = None
                 promotion_count = len(self.promotions)
                 try:
                     async with self.session.begin_nested():
                         team = await self._execute(action, body, team_id, target_id)
+                        if cancellation:
+                            await self._reconcile_for_cancellation(activity_id)
                         if await self.consistency():
                             fail("TEAM_PROJECTION_CONFLICT", "Team projections require administrative repair.", conflict=True)
                         response = await self.command_response(team)
