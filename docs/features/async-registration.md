@@ -1,5 +1,13 @@
 # Asynchronous Registration System
 
+> **Historical design; reviewed 16 November 2026.** The current registration
+> endpoint returns HTTP 201 with a Redis admission receipt, rather than the
+> 202/polling contract described here. Priority applications remain pending until
+> allocation. The performance figures below were not revalidated, and stream
+> length (`XLEN`) is not the number of unfinished jobs. Use the
+> [current source and evidence review](../reviews/registration-consistency-and-research.md)
+> for outreach claims and implementation planning.
+
 ## Summary
 
 High-throughput registration system using Redis Streams to handle 500+ concurrent registration requests per second without database bottlenecks or deadlocks.

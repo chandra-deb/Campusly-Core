@@ -1,5 +1,11 @@
 # Topic: Concurrency Patterns in Backend Systems
 
+> These notes include an earlier preference for synchronous registration. The
+> current code uses Redis admission and asynchronous PostgreSQL persistence;
+> compare the approaches using the
+> [16 November 2026 review](../../docs/reviews/registration-consistency-and-research.md)
+> rather than treating the older verdict below as the current architecture.
+
 ## Summary
 Patterns and techniques for handling concurrent requests safely in database-backed systems, particularly for limited-inventory scenarios like activity registration.
 

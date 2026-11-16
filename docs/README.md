@@ -27,6 +27,7 @@ CAMS is a system to digitize university student activities, replacing paper-base
 - [System Overview](./architecture/overview.md)
 - [Database Design](./architecture/database.md)
 - [API Design Principles](./architecture/api-design.md)
+- [Registration consistency, fairness and research review (16 November 2026)](./reviews/registration-consistency-and-research.md) — current source evidence, reproduced edge cases, proposed fixes and scaling experiments
 
 ### Features
 - [Authentication](./features/authentication.md)
