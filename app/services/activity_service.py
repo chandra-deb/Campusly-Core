@@ -48,6 +48,7 @@ from app.services.scheduler_service import (
 )
 from app.services.block_service import BlockService
 from app.services.priority_policy import final_position_at
+from app.services.notification_service import notify_activity_published_background
 
 
 class ActivityService:
@@ -821,7 +822,12 @@ class ActivityService:
                 activity_id=activity.id,
                 registration_close=activity.registration_close
             )
-        
+
+        # Broadcast a browser push to all active students. Fire-and-forget so
+        # publishing isn't slowed down by the recipient query; pushes are
+        # enqueued and delivered one per second by the Webpushr worker.
+        notify_activity_published_background(activity.id, activity.title)
+
         # =========================================================
         # REDIS SYNC: Warm up the cache for high-concurrency (Phase 2)
         # Also warms the org's block hash (see warm_activity_cache)

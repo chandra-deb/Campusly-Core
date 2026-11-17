@@ -31,6 +31,7 @@ from sqlalchemy import exc as sa_exc
 from app.api.exception_handlers import sqlalchemy_enum_lookup_handler
 import sqlalchemy.exc
 from app.services.scheduler_service import reschedule_all_pending_expirations
+from app.services.webpushr_service import start_push_worker, stop_push_worker
 import redis.asyncio as redis
 
 
@@ -70,7 +71,11 @@ async def lifespan(app: FastAPI):
     # Re-schedule pending waitlist expirations
     async with async_session_maker() as session:
         await reschedule_all_pending_expirations(session)
-    
+
+    # Start the rate-limited Webpushr push queue worker
+    start_push_worker()
+    print("✅ Webpushr push queue started")
+
     yield
     
     # Shutdown
@@ -79,6 +84,10 @@ async def lifespan(app: FastAPI):
     # Shutdown scheduler gracefully
     scheduler.shutdown(wait=False)
     print("✅ Background scheduler stopped")
+
+    # Let queued pushes drain, then stop the worker and close its HTTP client
+    await stop_push_worker()
+    print("✅ Webpushr push queue stopped")
     
     await close_db()
     print("✅ Database connections closed")

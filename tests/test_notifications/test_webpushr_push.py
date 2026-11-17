@@ -3,6 +3,7 @@ Unit tests for the Webpushr one-by-one browser push.
 
 The HTTP call is served by httpx.MockTransport; no real provider is contacted.
 """
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -26,6 +27,23 @@ def _patch_http(monkeypatch, handler):
         return real_client(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(webpushr_service.httpx, "AsyncClient", factory)
+
+
+@pytest.fixture(autouse=True)
+async def _reset_push_worker():
+    """Each test gets a fresh worker/HTTP client; no state leaks between tests."""
+    await webpushr_service.stop_push_worker()
+    yield
+    await webpushr_service.stop_push_worker()
+
+
+async def _wait_for_queue_drained(timeout=3.0):
+    """Wait until no pushes remain queued, then let the in-flight send finish."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while webpushr_service.queued_push_count() > 0 and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
 
 
 def _enable(monkeypatch):
@@ -77,7 +95,7 @@ async def test_send_push_posts_expected_request(monkeypatch):
         "message": "message",
         "target_url": "https://ncams.tech",
         "name": "CAMS",
-        "cams_user_id": "user-1",
+        "attribute": {"cams_user_id": "user-1"},
     }
 
 
@@ -158,7 +176,7 @@ def _patch_notification_deps(monkeypatch, objects):
         notification_service, "async_session_maker", lambda: _FakeSessionContext(objects)
     )
     monkeypatch.setattr(notification_service, "send_sms", fake_send_sms)
-    monkeypatch.setattr(notification_service, "send_push_to_user", fake_send_push)
+    monkeypatch.setattr(notification_service, "enqueue_push", fake_send_push)
     return sms_sent, pushes
 
 
@@ -204,3 +222,146 @@ def test_push_message_is_short_and_links_app():
     assert len(message) <= 255
     assert "..." in message
     assert target_url == settings.FRONTEND_BASE_URL
+
+
+# ---------------------------------------------------------------------------
+# Rate-limited queue (enqueue_push + worker)
+# ---------------------------------------------------------------------------
+
+async def test_enqueue_skips_empty_user_id(monkeypatch):
+    _enable(monkeypatch)
+    called = []
+    _patch_http(monkeypatch, lambda request: called.append(request) or httpx.Response(200))
+
+    assert await webpushr_service.enqueue_push("", "t", "m", "https://ncams.tech") is False
+    assert webpushr_service.queued_push_count() == 0
+    assert called == []
+
+
+async def test_enqueued_pushes_are_drained_in_order(monkeypatch):
+    _enable(monkeypatch)
+    monkeypatch.setattr(settings, "WEBPUSHR_SEND_INTERVAL_SEC", 0.01)
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["attribute"]["cams_user_id"])
+        return httpx.Response(200, json={"status": "success"})
+
+    _patch_http(monkeypatch, handler)
+
+    for user_id in ("user-1", "user-2", "user-3"):
+        assert await webpushr_service.enqueue_push(
+            user_id, "t", "m", "https://ncams.tech"
+        ) is True
+
+    await _wait_for_queue_drained()
+    assert sent == ["user-1", "user-2", "user-3"]
+
+
+async def test_rate_limited_push_is_retried_then_succeeds(monkeypatch):
+    _enable(monkeypatch)
+    monkeypatch.setattr(settings, "WEBPUSHR_SEND_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(settings, "WEBPUSHR_RETRY_BASE_DELAY_SEC", 0.01)
+    monkeypatch.setattr(settings, "WEBPUSHR_MAX_RETRIES", 2)
+    attempts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) < 3:
+            return httpx.Response(
+                200, json={"status": "failure", "type": "rate_limit"}
+            )
+        return httpx.Response(200, json={"status": "success"})
+
+    _patch_http(monkeypatch, handler)
+
+    await webpushr_service.enqueue_push("user-1", "t", "m", "https://ncams.tech")
+    await _wait_for_queue_drained()
+    assert len(attempts) == 3
+
+
+async def test_rate_limited_push_is_dropped_after_max_retries(monkeypatch):
+    _enable(monkeypatch)
+    monkeypatch.setattr(settings, "WEBPUSHR_SEND_INTERVAL_SEC", 0.0)
+    monkeypatch.setattr(settings, "WEBPUSHR_RETRY_BASE_DELAY_SEC", 0.01)
+    monkeypatch.setattr(settings, "WEBPUSHR_MAX_RETRIES", 2)
+    attempts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(404, json={"status": "failure", "type": "rate_limit"})
+
+    _patch_http(monkeypatch, handler)
+
+    await webpushr_service.enqueue_push("user-1", "t", "m", "https://ncams.tech")
+    await _wait_for_queue_drained()
+    # one initial attempt + MAX_RETRIES retries
+    assert len(attempts) == 3
+    assert webpushr_service.queued_push_count() == 0
+
+
+async def test_broadcast_uses_send_all_endpoint_without_attribute(monkeypatch):
+    """A broadcast is ONE request to /send/all with no targeting attribute."""
+    _enable(monkeypatch)
+    monkeypatch.setattr(settings, "WEBPUSHR_SEND_INTERVAL_SEC", 0.0)
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"status": "success", "ID": 1})
+
+    _patch_http(monkeypatch, handler)
+
+    assert await webpushr_service.enqueue_broadcast(
+        "New activity", "message", "https://ncams.tech"
+    ) is True
+    await _wait_for_queue_drained()
+    assert captured["url"] == "https://api.webpushr.com/v1/notification/send/all"
+    assert "attribute" not in captured["body"]
+    assert captured["body"]["title"] == "New activity"
+
+
+# ---------------------------------------------------------------------------
+# Activity-published broadcast
+# ---------------------------------------------------------------------------
+
+def test_published_activity_push_message_is_short():
+    title, message, target_url = notification_service.build_activity_published_push(
+        "A" * 200
+    )
+    assert title == "New activity"
+    assert len(message) <= 255
+    assert "..." in message
+    assert "now published" in message
+    assert target_url == settings.FRONTEND_BASE_URL
+
+
+async def test_activity_published_enqueues_one_broadcast(monkeypatch):
+    _enable(monkeypatch)
+    calls = []
+
+    async def fake_enqueue_broadcast(title, message, target_url):
+        calls.append((title, message, target_url))
+        return True
+
+    monkeypatch.setattr(notification_service, "enqueue_broadcast", fake_enqueue_broadcast)
+
+    assert await notification_service.notify_activity_published(7, "Hackathon 2026") is True
+    assert len(calls) == 1
+    assert calls[0][0] == "New activity"
+    assert "Hackathon 2026" in calls[0][1]
+    assert calls[0][2] == settings.FRONTEND_BASE_URL
+
+
+async def test_activity_published_skips_broadcast_when_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "WEBPUSHR_ENABLED", False)
+    called = []
+
+    async def unexpected(*args, **kwargs):
+        called.append(1)
+        return True
+
+    monkeypatch.setattr(notification_service, "enqueue_broadcast", unexpected)
+    assert await notification_service.notify_activity_published(7, "Hackathon") is False
+    assert called == []
