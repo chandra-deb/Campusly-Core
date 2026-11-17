@@ -94,6 +94,16 @@ class Settings(BaseSettings):
     SMS_DEFAULT_COUNTRY_CODE: str = "+86"
     # Public app URL included in SMS links (no trailing slash).
     FRONTEND_BASE_URL: str = "https://ncams.tech"
+
+    # Webpushr Browser Push Notifications (one-by-one, addressed by CAMS user id)
+    # Disabled by default: when off, the payload is logged instead of sent.
+    WEBPUSHR_ENABLED: bool = False
+    WEBPUSHR_KEY: str = ""
+    WEBPUSHR_AUTH_TOKEN: str = ""
+    WEBPUSHR_BASE_URL: str = "https://api.webpushr.com/v1"
+    # The frontend tags each subscriber once, after login:
+    #   webpushr('attributes', {"cams_user_id": "<cams user id>"})
+    WEBPUSHR_USER_ID_ATTRIBUTE: str = "cams_user_id"
     
     @property
     def allowed_origins_list(self) -> List[str]:
