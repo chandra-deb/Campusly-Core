@@ -9,7 +9,7 @@ wheels/
 .cursor/*
 data
 .perch
-
+.tailscale-local
 
 # Virtual environments
 .venv
