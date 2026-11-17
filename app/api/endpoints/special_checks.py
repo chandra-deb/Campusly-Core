@@ -20,6 +20,7 @@ from app.schemas.special_check import (
     ActivateSpecialQrResponse,
     ManualSpecialMarkRequest,
     MySpecialChecksResponse,
+    PreviewSpecialQrResponse,
     ScanSpecialQrRequest,
     ScanSpecialQrResponse,
     SpecialCheckWindowCloseResponse,
@@ -163,6 +164,39 @@ async def get_volunteer_special_status(
         activity=activity,
         volunteer_student_id=volunteer.student_id,
         is_on_shift=True,  # dependency guarantees on-shift
+    )
+
+
+@activity_router.post(
+    "/{activity_id}/special-checks/preview",
+    response_model=PreviewSpecialQrResponse,
+    summary="Volunteer: resolve a student's special QR without marking",
+    responses={
+        400: {"description": "Window closed, QR expired/invalid, or student not registered"},
+    },
+)
+async def preview_special_qr(
+    activity_id: int,
+    request: ScanSpecialQrRequest,
+    context: Annotated[tuple[Activity, SessionVolunteer], Depends(get_activity_special_volunteer)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Resolve the raw QR payload into student details WITHOUT creating a mark.
+
+    Intended as a confirmation step: call this on QR decode, show a confirm
+    popup with the returned `student`, and only on confirmation call
+    `POST .../scan` with the SAME raw `qr_payload` to create the mark.
+
+    Validation, auth and errors are identical to `POST .../scan`, except that
+    `status` is `"ELIGIBLE"` (no mark yet) or `"ALREADY_MARKED"` (already on the
+    list). No `method` field is returned.
+    """
+    activity, _volunteer = context
+    return await SpecialCheckService.preview_qr(
+        session=db,
+        activity=activity,
+        request=request,
     )
 
 
