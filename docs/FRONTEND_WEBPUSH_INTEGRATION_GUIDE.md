@@ -22,18 +22,33 @@ addressed by a stable custom attribute on the Webpushr subscriber:
 cams_user_id = <CAMS User.id (UUID string)>
 ```
 
-The backend computes recipients from its own database at send time (so there
-is no stale targeting data), then calls Webpushr's
-`POST /v1/notification/send/attribute` with the pair
-`{"cams_user_id": "<user id>"}`.
+For **per-user** pushes the backend computes recipients from its own database
+at send time (so there is no stale targeting data), then calls Webpushr's
+`POST /v1/notification/send/attribute` with
+`{"attribute": {"cams_user_id": "<user id>"}}`.
+
+Activity-publication announcements instead use a single Webpushr broadcast
+(`POST /v1/notification/send/all`). That reaches **every Webpushr subscriber**,
+not only students — no backend recipient query is involved.
 
 **There are no new backend endpoints for the frontend to call, and no API keys
 for the frontend to handle.** Your only job is to make sure every subscribed
 browser is tagged with the logged-in user's CAMS `User.id`.
 
-Currently the only event that triggers a push is **waitlist promotion** (sent
-alongside the existing SMS). More events can be added later without any
-frontend changes as long as this tag is correct.
+Two events currently trigger a push:
+- **Waitlist promotion** — sent alongside the existing SMS to that one student.
+- **Activity published** — broadcast to **all Webpushr subscribers** (one API
+  call, `POST /v1/notification/send/all`) when a president publishes a new
+  activity. This is not limited to students, because the broadcast endpoint
+  cannot be filtered by our database.
+
+More events can be added later without any frontend changes as long as this
+tag is correct.
+
+On the backend, all pushes go through a single queue that delivers **one
+notification per second** (configurable) and retries Webpushr `rate_limit`
+responses, so bursts — including a full-student broadcast — drain safely
+instead of being rejected.
 
 ---
 
@@ -151,13 +166,14 @@ push.
 
 | Item | Value |
 |---|---|
-| Endpoint used by backend | `POST https://api.webpushr.com/v1/notification/send/attribute` |
-| Attribute pair | `{ "cams_user_id": "<CAMS User.id>" }` |
+| Per-user endpoint | `POST https://api.webpushr.com/v1/notification/send/attribute` |
+| Per-user payload | `{ "attribute": { "cams_user_id": "<CAMS User.id>" } }` |
+| Broadcast endpoint | `POST https://api.webpushr.com/v1/notification/send/all` (no targeting attribute) |
 | Config flag | `WEBPUSHR_ENABLED` (default `false` → payload only logged) |
 | Credentials | `WEBPUSHR_KEY`, `WEBPUSHR_AUTH_TOKEN` (backend env only) |
 | Attribute key override | `WEBPUSHR_USER_ID_ATTRIBUTE` (default `cams_user_id`) |
 | Low-level service | `app/services/webpushr_service.py` |
-| Event hook (waitlist promotion) | `app/services/notification_service.py` |
+| Event hooks | `app/services/notification_service.py` (waitlist promotion, activity published) |
 
 No request/response schema is exposed to the frontend — this is a server-side
 integration with an external provider. The frontend only supplies the tag.
@@ -180,8 +196,8 @@ integration with an external provider. The frontend only supplies the tag.
 
 ## 6. Out of scope for this MVP
 
-- No broadcast / "send to all" and no segment or cohort grouping — all pushes
-  are one-by-one.
+- No segment or cohort grouping — per-user pushes are one-by-one; the only
+  broadcast is activity publication to all subscribers.
 - No push preference UI or unsubscribe handling beyond Webpushr's own
   browser-level controls.
 - No push history, delivery stats, or status polling exposed to the frontend.

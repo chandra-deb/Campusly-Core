@@ -104,6 +104,17 @@ class Settings(BaseSettings):
     # The frontend tags each subscriber once, after login:
     #   webpushr('attributes', {"cams_user_id": "<cams user id>"})
     WEBPUSHR_USER_ID_ATTRIBUTE: str = "cams_user_id"
+    # Pushes are queued and drained by a single worker at this interval (seconds)
+    # to respect Webpushr's ~1 request/second API limit.
+    WEBPUSHR_SEND_INTERVAL_SEC: float = 1.0
+    # A rate_limit response is retried this many times with exponential backoff
+    # (delay = WEBPUSHR_RETRY_BASE_DELAY_SEC * 2^(attempt-1)) before being dropped.
+    WEBPUSHR_MAX_RETRIES: int = 3
+    WEBPUSHR_RETRY_BASE_DELAY_SEC: float = 2.0
+    # Max queued pushes (0 = unlimited). When full, new pushes are dropped+logged.
+    WEBPUSHR_QUEUE_MAXSIZE: int = 10000
+    # On shutdown, wait this long for the queue to drain before cancelling it.
+    WEBPUSHR_SHUTDOWN_DRAIN_SEC: float = 10.0
     
     @property
     def allowed_origins_list(self) -> List[str]:
