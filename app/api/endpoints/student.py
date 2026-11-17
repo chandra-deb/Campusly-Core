@@ -28,7 +28,10 @@ from app.schemas.student import (
     OrganizationStudentActivity,
     OrganizationStudentSummary,
 )
-from app.schemas.volunteer import VolunteerHomeWindowResponse
+from app.schemas.volunteer import (
+    VolunteerHomeWindowResponse,
+    CurrentAssignmentResponse,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -145,6 +148,34 @@ async def get_my_volunteer_window(
     print(response)
 
     return response
+
+
+@router.get(
+    "/volunteer/current",
+    response_model=CurrentAssignmentResponse,
+    summary="Get my current volunteer assignment",
+)
+async def get_my_current_assignment(
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """
+    Get the current volunteer assignment for the Home quick actions.
+
+    **Permission**: Student only
+
+    Returns at most one assignment, selected from the student's active
+    assignments using the current open-window / upcoming / started rules and
+    the activity-end-plus-one-hour cutoff. Both attendance and Special Check
+    availability are returned for the same activity/session pair. `server_time`
+    is always present, even when `assignment` is null.
+    """
+    assert student.id is not None, "Student must have an ID"
+
+    return await VolunteerService.get_current_assignment(
+        session=session,
+        student_id=student.id,
+    )
 
 
 @router.get(

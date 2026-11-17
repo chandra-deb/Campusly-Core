@@ -7,8 +7,10 @@ Handles:
 - Validating volunteer tokens for attendance marking
 - Getting volunteer scans and stats
 """
-from datetime import datetime, timezone
-from typing import Optional
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Literal, Optional
 
 from sqlalchemy import func
 from sqlmodel import select
@@ -23,6 +25,7 @@ from app.models import (
     ActivitySession,
     Activity,
     ActivityRegistration,
+    SpecialCheckWindow,
     Student,
     User,
 )
@@ -47,8 +50,168 @@ from app.schemas.volunteer import (
     StudentSearchResponse,
     VolunteerHomeWindowResponse,
     VolunteerWindowInfo,
+    CurrentAssignmentResponse,
+    CurrentAssignmentInfo,
+    CurrentAssignmentAttendanceInfo,
+    CurrentAssignmentSpecialCheckInfo,
 )
+from app.utils.datetime_utils import ensure_timezone_aware
 from app.utils.volunteer_token import generate_secret_key, validate_token
+
+
+logger = logging.getLogger(__name__)
+
+
+# Cutoff after an activity's end during which its assignments remain discoverable.
+# This mirrors the inclusive closing boundary used for attendance windows: an
+# assignment is eligible while ``now <= activity.end_date + 1 hour``.
+ACTIVITY_END_GRACE = timedelta(hours=1)
+
+# Activity statuses that are allowed to surface a current assignment.
+_CURRENT_ASSIGNMENT_ACTIVITY_STATUSES = frozenset(
+    {ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE, ActivityStatus.COMPLETED}
+)
+
+
+@dataclass
+class _AssignmentCandidate:
+    """Raw per-assignment context needed to pick the current assignment."""
+
+    activity_id: int
+    activity_title: str
+    org_name: str
+    session_id: int
+    session_number: int
+    activity_end_date: Optional[datetime]
+    activity_status: ActivityStatus
+    session_status: SessionStatus
+    session_start_time: Optional[datetime]
+    attendance_windows: list[AttendanceWindow]
+    special_check_window_open: bool
+
+
+@dataclass
+class _SelectedAssignment:
+    """A candidate that won discovery, with its computed attendance state."""
+
+    candidate: _AssignmentCandidate
+    attendance_status: Literal["ready", "upcoming", "none"]
+    attendance_window: Optional[AttendanceWindow]
+
+
+def _classify_attendance(
+    windows: list[AttendanceWindow],
+    now: datetime,
+) -> tuple[Literal["ready", "upcoming", "none"], Optional[AttendanceWindow]]:
+    """Classify a session's volunteer attendance windows against ``now``.
+
+    Only active, VOLUNTEER-mode windows count. A window is ready while
+    ``opens_at <= now <= closes_at`` (inclusive, matching the attendance
+    service). Otherwise a future window is upcoming. Naive timestamps are
+    normalized to UTC before comparison.
+    """
+    ready: list[AttendanceWindow] = []
+    upcoming: list[AttendanceWindow] = []
+
+    for window in windows:
+        if not window.is_active or window.attendance_mode != AttendanceMode.VOLUNTEER:
+            continue
+        opens = ensure_timezone_aware(window.opens_at)
+        closes = ensure_timezone_aware(window.closes_at)
+        if opens is None or closes is None:
+            continue
+        if opens <= now <= closes:
+            ready.append(window)
+        elif now < opens:
+            upcoming.append(window)
+
+    def window_order(window: AttendanceWindow) -> tuple[datetime, int]:
+        return (ensure_timezone_aware(window.opens_at), window.id or 0)  # type: ignore[arg-type]
+
+    if ready:
+        return "ready", min(ready, key=window_order)
+    if upcoming:
+        return "upcoming", min(upcoming, key=window_order)
+    return "none", None
+
+
+def _select_current_assignment(
+    candidates: list[_AssignmentCandidate],
+    now: datetime,
+) -> Optional[_SelectedAssignment]:
+    """Filter and rank assignments, returning at most one winner.
+
+    Kept free of DB/session dependencies so the eligibility and ordering rules
+    can be tested directly with naive and aware timestamps.
+
+    Ranking (lowest sort key wins):
+      1. Open attendance window or open Special Check window for the activity.
+         Within this group: a ready attendance window first, then sessions that
+         have started (most recent start first), else earliest upcoming start.
+      2. Session has not started, ordered by earliest session start.
+      3. Session has started with closed windows, ordered by most recent start.
+
+    All ties break by session ID ascending.
+    """
+    eligible: list[tuple[_AssignmentCandidate, Literal["ready", "upcoming", "none"], Optional[AttendanceWindow], bool]] = []
+
+    for candidate in candidates:
+        if candidate.session_status == SessionStatus.CANCELLED:
+            continue
+        if candidate.activity_status not in _CURRENT_ASSIGNMENT_ACTIVITY_STATUSES:
+            continue
+
+        activity_end = ensure_timezone_aware(candidate.activity_end_date)
+        if activity_end is None:
+            logger.warning(
+                "Excluding volunteer assignment from current-assignment discovery: "
+                "activity %s has no end_date (invalid data)",
+                candidate.activity_id,
+            )
+            continue
+        if now > activity_end + ACTIVITY_END_GRACE:
+            continue
+
+        attendance_status, attendance_window = _classify_attendance(
+            candidate.attendance_windows, now
+        )
+        session_start = ensure_timezone_aware(candidate.session_start_time)
+        started = session_start is not None and session_start <= now
+        eligible.append((candidate, attendance_status, attendance_window, started))
+
+    if not eligible:
+        return None
+
+    def rank(
+        item: tuple[_AssignmentCandidate, Literal["ready", "upcoming", "none"], Optional[AttendanceWindow], bool]
+    ) -> tuple:
+        candidate, attendance_status, _window, started = item
+        session_start = ensure_timezone_aware(candidate.session_start_time)
+        start_ts = session_start.timestamp() if session_start is not None else 0.0
+        has_ready = attendance_status == "ready"
+
+        if has_ready or candidate.special_check_window_open:
+            # Group 1: ready attendance first, then started sessions (most
+            # recent start first) before upcoming ones (earliest start first).
+            return (
+                0,
+                0 if has_ready else 1,
+                0 if started else 1,
+                -start_ts if started else start_ts,
+                candidate.session_id,
+            )
+        if not started:
+            # Group 2: not-yet-started sessions, soonest first.
+            return (1, start_ts, candidate.session_id)
+        # Group 3: started sessions with closed windows, most recent first.
+        return (2, -start_ts, candidate.session_id)
+
+    chosen = min(eligible, key=rank)
+    return _SelectedAssignment(
+        candidate=chosen[0],
+        attendance_status=chosen[1],
+        attendance_window=chosen[2],
+    )
 
 
 class VolunteerService:
@@ -792,6 +955,114 @@ class VolunteerService:
             status="none",
             message="You don't have any volunteer shifts assigned",
         )
+
+    # ==================== Current Volunteer Assignment (Me) ====================
+
+    @staticmethod
+    async def get_current_assignment(
+        session: AsyncSession,
+        student_id: int,
+    ) -> CurrentAssignmentResponse:
+        """
+        Discover the single current assignment for the volunteer's Home card.
+
+        Returns at most one assignment, chosen by ``_select_current_assignment``.
+        ``server_time`` is always returned so the client can run countdowns off
+        server time. No shift secret is ever included.
+        """
+        now = datetime.now(timezone.utc)
+
+        vol_stmt = (
+            select(SessionVolunteer)
+            .options(
+                selectinload(SessionVolunteer.session)
+                .selectinload(ActivitySession.activity)
+                .selectinload(Activity.organization),
+                selectinload(SessionVolunteer.session)
+                .selectinload(ActivitySession.attendance_windows),
+            )
+            .where(
+                SessionVolunteer.student_id == student_id,
+                SessionVolunteer.is_active == True,  # noqa: E712
+            )
+        )
+        volunteers = list((await session.exec(vol_stmt)).all())
+
+        # One query for every activity involved, instead of one per assignment.
+        activity_ids = {
+            volunteer.session.activity_id
+            for volunteer in volunteers
+            if volunteer.session is not None
+        }
+        open_activity_ids: set[int] = set()
+        if activity_ids:
+            sc_stmt = select(SpecialCheckWindow.activity_id).where(
+                SpecialCheckWindow.activity_id.in_(activity_ids),
+                SpecialCheckWindow.is_open == True,  # noqa: E712
+            )
+            open_activity_ids = set((await session.exec(sc_stmt)).all())
+
+        candidates: list[_AssignmentCandidate] = []
+        for volunteer in volunteers:
+            activity_session = volunteer.session
+            activity = activity_session.activity if activity_session else None
+            if activity_session is None or activity is None:
+                logger.warning(
+                    "Skipping volunteer assignment %s with missing session/activity",
+                    volunteer.id,
+                )
+                continue
+
+            org = activity.organization
+            candidates.append(
+                _AssignmentCandidate(
+                    activity_id=activity.id or 0,
+                    activity_title=activity.title,
+                    org_name=org.name if org else "",
+                    session_id=activity_session.id or 0,
+                    session_number=activity_session.session_number,
+                    activity_end_date=activity.end_date,
+                    activity_status=activity.status,
+                    session_status=activity_session.status,
+                    session_start_time=activity_session.start_time,
+                    attendance_windows=activity_session.attendance_windows or [],
+                    special_check_window_open=activity.id in open_activity_ids,
+                )
+            )
+
+        selected = _select_current_assignment(candidates, now)
+        if selected is None:
+            return CurrentAssignmentResponse(server_time=now, assignment=None)
+
+        candidate = selected.candidate
+        window_info: Optional[VolunteerWindowInfo] = None
+        if selected.attendance_window is not None:
+            window = selected.attendance_window
+            opens_at = ensure_timezone_aware(window.opens_at)
+            closes_at = ensure_timezone_aware(window.closes_at)
+            assert opens_at is not None and closes_at is not None
+            window_info = VolunteerWindowInfo(
+                id=window.id or 0,
+                starts_at=opens_at,
+                ends_at=closes_at,
+            )
+
+        assignment = CurrentAssignmentInfo(
+            activity_id=candidate.activity_id,
+            activity_title=candidate.activity_title,
+            org_name=candidate.org_name,
+            session_id=candidate.session_id,
+            session_number=candidate.session_number,
+            activity_ends_at=ensure_timezone_aware(candidate.activity_end_date),  # type: ignore[arg-type]
+            attendance=CurrentAssignmentAttendanceInfo(
+                status=selected.attendance_status,
+                window=window_info,
+            ),
+            special_check=CurrentAssignmentSpecialCheckInfo(
+                window_open=candidate.special_check_window_open,
+            ),
+        )
+        return CurrentAssignmentResponse(server_time=now, assignment=assignment)
 
     # ==================== Token Validation ====================
 
