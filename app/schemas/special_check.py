@@ -153,6 +153,27 @@ class ScanSpecialQrResponse(BaseModel):
     )
 
 
+class PreviewSpecialQrResponse(BaseModel):
+    """
+    Result of resolving a student's special QR WITHOUT creating a mark.
+
+    Used as a confirmation step before the volunteer commits via the scan
+    endpoint. Intentionally distinct from ScanSpecialQrResponse: `marked_at`
+    is null for ELIGIBLE and there is no `method` field.
+    """
+    status: Literal["ELIGIBLE", "ALREADY_MARKED"] = Field(
+        ..., description="Whether the student can still be marked special"
+    )
+    message: str = Field(..., description="Volunteer-friendly message")
+    student: SpecialStudentInfo = Field(..., description="Who was resolved")
+    marked_at: Optional[datetime] = Field(
+        None, description="Original mark time when ALREADY_MARKED, else null"
+    )
+    marked_by_name: Optional[str] = Field(
+        None, description="Original marking volunteer when ALREADY_MARKED, else null"
+    )
+
+
 class ManualSpecialMarkRequest(BaseModel):
     """Volunteer manually marks a registered student by university student ID."""
     student_number: str = Field(
