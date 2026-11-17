@@ -35,6 +35,7 @@ from app.schemas.special_check import (
     ManualSpecialMarkRequest,
     MySpecialCheckInfo,
     MySpecialChecksResponse,
+    PreviewSpecialQrResponse,
     ScanSpecialQrRequest,
     ScanSpecialQrResponse,
     SpecialCheckInfo,
@@ -165,15 +166,11 @@ async def _get_student_with_user(
     return student
 
 
-async def _already_marked_response(
+async def _mark_details(
     session: AsyncSession,
     existing: SpecialCheck,
-) -> ScanSpecialQrResponse:
-    """
-    Build the friendly ALREADY_MARKED response for an existing mark.
-
-    Used for both an existing mark and a concurrent insert that wins the race.
-    """
+) -> tuple[datetime, Optional[str]]:
+    """Resolve an existing mark's time + marking volunteer name."""
     marked_by_student: Optional[Student] = None
     if existing.marked_by_student_id:
         stmt = (
@@ -183,6 +180,21 @@ async def _already_marked_response(
         )
         marked_by_student = (await session.exec(stmt)).first()
 
+    return existing.marked_at, (
+        marked_by_student.user.name if marked_by_student else None
+    )
+
+
+async def _already_marked_response(
+    session: AsyncSession,
+    existing: SpecialCheck,
+) -> ScanSpecialQrResponse:
+    """
+    Build the friendly ALREADY_MARKED response for an existing mark.
+
+    Used for both an existing mark and a concurrent insert that wins the race.
+    """
+    marked_at, marked_by_name = await _mark_details(session, existing)
     return ScanSpecialQrResponse(
         status="ALREADY_MARKED",
         message=(
@@ -191,11 +203,72 @@ async def _already_marked_response(
         ),
         student=_student_info(existing.student),
         method=existing.method.value,
-        marked_at=existing.marked_at,
-        marked_by_name=(
-            marked_by_student.user.name if marked_by_student else None
-        ),
+        marked_at=marked_at,
+        marked_by_name=marked_by_name,
     )
+
+
+async def _validate_scan_context(
+    session: AsyncSession,
+    activity: Activity,
+    request: ScanSpecialQrRequest,
+) -> tuple[Student, int, SpecialCheckWindow]:
+    """
+    Validate a QR scan/resolve context for both scan_qr and preview_qr.
+
+    Checks, in order (messages intentionally identical for both endpoints):
+    1. The special check window is open
+    2. The QR payload is well-formed
+    3. The student has an active secret for THIS activity
+    4. The HMAC token matches (30s window + 1 grace interval)
+    5. The student is registered for the activity
+
+    Returns (student with user eagerly loaded, matched token interval, window).
+    Performs no writes.
+    """
+    assert activity.id is not None, "Activity must have an ID"
+    window = await _require_open_window(session, activity.id)
+
+    parsed = parse_qr_payload(request.qr_payload)
+    if not parsed:
+        raise ValidationError(
+            "Invalid QR payload format. Expected 'student_id:activity_id:token'."
+        )
+    qr_student_id, qr_activity_id, token = parsed
+
+    if qr_activity_id != activity.id:
+        raise ValidationError(
+            "This QR code is for a different activity. "
+            "Make sure you selected the correct activity before scanning."
+        )
+
+    key_stmt = select(SpecialQrKey).where(
+        SpecialQrKey.activity_id == activity.id,
+        SpecialQrKey.student_id == qr_student_id,
+        SpecialQrKey.window_id == window.id,
+    )
+    qr_key = (await session.exec(key_stmt)).first()
+    if not qr_key or not qr_key.secret_key or not qr_key.is_active:
+        raise ValidationError(
+            "Invalid or expired QR code. Ask the student to refresh it "
+            "on their phone."
+        )
+
+    matched_interval = validate_token(
+        secret_key=qr_key.secret_key,
+        student_id=qr_student_id,
+        activity_id=activity.id,
+        provided_token=token,
+    )
+    if matched_interval is None:
+        raise ValidationError(
+            "QR code has expired (rotates every 30 seconds). "
+            "Ask the student to show the refreshed code."
+        )
+
+    await _require_registered(session, activity.id, qr_student_id)
+    student = await _get_student_with_user(session, qr_student_id)
+    return student, matched_interval, window
 
 
 async def _insert_check(
@@ -522,49 +595,11 @@ class SpecialCheckService:
         Duplicate (activity, student) marks are NOT errors: the volunteer gets
         status=ALREADY_MARKED with the original mark details.
         """
-        assert activity.id is not None, "Activity must have an ID"
-        window = await _require_open_window(session, activity.id)
-
-        parsed = parse_qr_payload(request.qr_payload)
-        if not parsed:
-            raise ValidationError(
-                "Invalid QR payload format. Expected 'student_id:activity_id:token'."
-            )
-        qr_student_id, qr_activity_id, token = parsed
-
-        if qr_activity_id != activity.id:
-            raise ValidationError(
-                "This QR code is for a different activity. "
-                "Make sure you selected the correct activity before scanning."
-            )
-
-        # Look up the student's secret for this activity
-        key_stmt = select(SpecialQrKey).where(
-            SpecialQrKey.activity_id == activity.id,
-            SpecialQrKey.student_id == qr_student_id,
-            SpecialQrKey.window_id == window.id,
+        student, matched_interval, window = await _validate_scan_context(
+            session, activity, request
         )
-        qr_key = (await session.exec(key_stmt)).first()
-        if not qr_key or not qr_key.secret_key or not qr_key.is_active:
-            raise ValidationError(
-                "Invalid or expired QR code. Ask the student to refresh it "
-                "on their phone."
-            )
-
-        matched_interval = validate_token(
-            secret_key=qr_key.secret_key,
-            student_id=qr_student_id,
-            activity_id=activity.id,
-            provided_token=token,
-        )
-        if matched_interval is None:
-            raise ValidationError(
-                "QR code has expired (rotates every 30 seconds). "
-                "Ask the student to show the refreshed code."
-            )
-
-        # The student must be registered for the activity
-        await _require_registered(session, activity.id, qr_student_id)
+        assert student.id is not None
+        qr_student_id = student.id
 
         # Duplicate -> friendly ALREADY_MARKED, never an error
         existing = await _get_existing_check(session, activity.id, qr_student_id)
@@ -589,7 +624,6 @@ class SpecialCheckService:
                 )
             return await _already_marked_response(session, existing)
 
-        student = await _get_student_with_user(session, qr_student_id)
         volunteer = await _get_student_with_user(session, volunteer_student_id)
 
         return ScanSpecialQrResponse(
@@ -599,6 +633,46 @@ class SpecialCheckService:
             method=SpecialCheckMethod.QR_SCAN.value,
             marked_at=check.marked_at,
             marked_by_name=volunteer.user.name,
+        )
+
+    @staticmethod
+    async def preview_qr(
+        session: AsyncSession,
+        activity: Activity,
+        request: ScanSpecialQrRequest,
+    ) -> PreviewSpecialQrResponse:
+        """
+        Resolve a student's special QR for a confirmation popup WITHOUT marking.
+
+        Uses the same validation as scan_qr (identical 400 errors), then reports
+        whether the student is still ELIGIBLE or was ALREADY_MARKED. Pure read:
+        no SpecialCheck insert and no commit that changes marks.
+        """
+        student, _matched_interval, _window = await _validate_scan_context(
+            session, activity, request
+        )
+        assert student.id is not None
+
+        existing = await _get_existing_check(session, activity.id, student.id)
+        if existing:
+            marked_at, marked_by_name = await _mark_details(session, existing)
+            return PreviewSpecialQrResponse(
+                status="ALREADY_MARKED",
+                message=(
+                    f"{student.user.name} was already marked special "
+                    "for this activity."
+                ),
+                student=_student_info(student),
+                marked_at=marked_at,
+                marked_by_name=marked_by_name,
+            )
+
+        return PreviewSpecialQrResponse(
+            status="ELIGIBLE",
+            message=f"{student.user.name} can be marked special for this activity.",
+            student=_student_info(student),
+            marked_at=None,
+            marked_by_name=None,
         )
 
     @staticmethod

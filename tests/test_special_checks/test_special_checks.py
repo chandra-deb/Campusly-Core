@@ -19,6 +19,7 @@ from app.models import (
     OrganizationRole,
     SessionVolunteer,
     SpecialCheck,
+    SpecialCheckWindow,
     SpecialQrKey,
     Student,
     User,
@@ -32,6 +33,7 @@ from app.models.enums import (
 )
 from app.utils.special_qr_token import (
     build_qr_payload,
+    generate_secret_key,
     generate_token_for_interval,
     get_current_interval,
 )
@@ -126,6 +128,7 @@ async def setup(db_session, published_activity):
         "participant2": participant2_user,
         "participant2_student": participant2_student,
         "outsider": outsider_user,
+        "outsider_student": outsider_student,
     }
 
 
@@ -493,3 +496,241 @@ async def test_mixed_assignments_require_an_active_shift(
         assert response.status_code == (200 if active_on_shift else 400), response.text
     if not active_on_shift:
         assert not (await db_session.exec(select(SpecialCheck))).all()
+
+
+# ==================== Volunteer: preview/resolve QR (confirmation step) ====================
+
+async def _count_checks(db_session, activity_id):
+    return len((await db_session.exec(
+        select(SpecialCheck).where(SpecialCheck.activity_id == activity_id)
+    )).all())
+
+
+async def _preview(client, setup, payload, headers=None):
+    url = f"/api/activities/{setup['activity'].id}/special-checks/preview"
+    return await client.post(
+        url, headers=headers or auth(setup["volunteer"]),
+        json={"qr_payload": payload},
+    )
+
+
+async def _scan(client, setup, payload, headers=None):
+    url = f"/api/activities/{setup['activity'].id}/special-checks/scan"
+    return await client.post(
+        url, headers=headers or auth(setup["volunteer"]),
+        json={"qr_payload": payload},
+    )
+
+
+@pytest.mark.asyncio
+async def test_preview_eligible_returns_student_and_creates_no_mark(
+    client, setup, open_window, db_session
+):
+    """A valid QR resolves to ELIGIBLE with full student detail but NO insert."""
+    assert await _count_checks(db_session, setup["activity"].id) == 0
+
+    qr = await activate_qr(client, setup)
+    payload = current_qr_payload(qr)
+
+    resp = await _preview(client, setup, payload)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert body["status"] == "ELIGIBLE"
+    assert body["marked_at"] is None
+    assert body["marked_by_name"] is None
+    assert setup["participant"].name in body["message"]
+
+    student = (await db_session.exec(
+        select(Student).where(Student.user_id == setup["participant"].id)
+    )).one()
+    assert body["student"] == {
+        "student_id": student.id,
+        "university_id": student.student_id,
+        "name": setup["participant"].name,
+        "department": student.department.value,
+        "year": student.year,
+    }
+
+    # Pure read: preview must not create a mark.
+    assert await _count_checks(db_session, setup["activity"].id) == 0
+
+
+@pytest.mark.asyncio
+async def test_preview_already_marked_returns_original_mark_details(
+    client, setup, open_window, db_session
+):
+    """A second resolve returns ALREADY_MARKED with the ORIGINAL mark info."""
+    qr = await activate_qr(client, setup)
+    payload = current_qr_payload(qr)
+
+    first = await _scan(client, setup, payload)
+    assert first.status_code == 200, first.text
+    assert first.json()["status"] == "MARKED"
+    original = first.json()
+    assert await _count_checks(db_session, setup["activity"].id) == 1
+
+    resp = await _preview(client, setup, payload)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert body["status"] == "ALREADY_MARKED"
+    assert body["student"] == original["student"]
+    assert body["marked_at"] == original["marked_at"]
+    assert body["marked_by_name"] == original["marked_by_name"]
+    assert setup["participant"].name in body["message"]
+
+    # Still exactly one mark after preview.
+    assert await _count_checks(db_session, setup["activity"].id) == 1
+
+
+@pytest.mark.asyncio
+async def test_preview_bad_payloads_match_scan_errors(client, setup, open_window):
+    """Malformed / wrong-activity / tampered / expired QRs -> same 400 as scan."""
+    qr = await activate_qr(client, setup)
+
+    bad_payloads = [
+        "not-a-valid-payload",  # malformed
+        current_qr_payload(qr).replace(f':{qr["activity_id"]}:', ":999999:", 1),
+        build_qr_payload(qr["student_id"], qr["activity_id"], "0" * 16),  # tampered
+        build_qr_payload(  # expired (beyond the 1-interval grace window)
+            qr["student_id"], qr["activity_id"],
+            generate_token_for_interval(
+                qr["secret_key"], qr["student_id"], qr["activity_id"],
+                get_current_interval() - 5,
+            ),
+        ),
+    ]
+
+    for payload in bad_payloads:
+        scan = await _scan(client, setup, payload)
+        preview = await _preview(client, setup, payload)
+        assert scan.status_code == 400, scan.text
+        assert preview.status_code == 400, preview.text
+        assert preview.json()["message"] == scan.json()["message"]
+
+
+@pytest.mark.asyncio
+async def test_preview_unregistered_student_matches_scan_error(
+    client, setup, open_window, db_session
+):
+    """A valid token for an unregistered student -> same 400 as scan."""
+    activity = setup["activity"]
+    window = (await db_session.exec(
+        select(SpecialCheckWindow).where(
+            SpecialCheckWindow.activity_id == activity.id,
+            SpecialCheckWindow.is_open == True,  # noqa: E712
+        )
+    )).one()
+    secret = generate_secret_key()
+    db_session.add(SpecialQrKey(
+        activity_id=activity.id,
+        student_id=setup["outsider_student"].id,
+        window_id=window.id,
+        secret_key=secret,
+        is_active=True,
+        activated_at=datetime.now(timezone.utc),
+    ))
+    await db_session.flush()
+
+    token = generate_token_for_interval(
+        secret, setup["outsider_student"].id, activity.id, get_current_interval()
+    )
+    payload = build_qr_payload(setup["outsider_student"].id, activity.id, token)
+
+    scan = await _scan(client, setup, payload)
+    preview = await _preview(client, setup, payload)
+    assert scan.status_code == 400, scan.text
+    assert preview.status_code == 400, preview.text
+    assert preview.json()["message"] == scan.json()["message"] == (
+        "Student is not registered for this activity"
+    )
+
+
+@pytest.mark.asyncio
+async def test_preview_closed_window_matches_scan_error(client, setup, open_window):
+    """Once the window closes, preview fails with the same window-closed 400."""
+    qr = await activate_qr(client, setup)
+    payload = current_qr_payload(qr)
+
+    closed = await client.post(
+        f"/api/activities/{setup['activity'].id}/special-checks/window/close",
+        headers=auth(setup["president"]),
+    )
+    assert closed.status_code == 200, closed.text
+
+    scan = await _scan(client, setup, payload)
+    preview = await _preview(client, setup, payload)
+    assert scan.status_code == 400, scan.text
+    assert preview.status_code == 400, preview.text
+    assert preview.json()["message"] == scan.json()["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_scan_request", [True, False])
+async def test_preview_reuses_scan_request_validation(
+    client, setup, open_window, reuse_scan_request
+):
+    """The preview request body uses ScanSpecialQrRequest verbatim (10..100)."""
+    url_suffix = "scan" if reuse_scan_request else "preview"
+    resp = await client.post(
+        f"/api/activities/{setup['activity'].id}/special-checks/{url_suffix}",
+        headers=auth(setup["volunteer"]),
+        json={"qr_payload": "short"},  # < 10 chars
+    )
+    assert resp.status_code == 422, resp.text
+
+
+async def _assert_auth_rejected_like_scan(client, setup, headers, payload):
+    scan = await _scan(client, setup, payload, headers=headers)
+    preview = await _preview(client, setup, payload, headers=headers)
+    assert 400 <= scan.status_code < 500, scan.text
+    assert preview.status_code == scan.status_code, preview.text
+    body = preview.json()
+    # No student PII must leak from a rejected caller.
+    assert "student" not in body
+    assert "marked_at" not in body
+    assert "marked_by_name" not in body
+    return preview
+
+
+@pytest.mark.asyncio
+async def test_preview_non_volunteer_rejected(client, setup, open_window):
+    qr = await activate_qr(client, setup)
+    resp = await _assert_auth_rejected_like_scan(
+        client, setup, auth(setup["participant"]), current_qr_payload(qr)
+    )
+    assert resp.status_code == 404, resp.text  # same as scan for non-volunteers
+
+
+@pytest.mark.asyncio
+async def test_preview_off_shift_volunteer_rejected(
+    client, setup, open_window, db_session
+):
+    vol = (await db_session.exec(select(SessionVolunteer).where(
+        SessionVolunteer.student_id == setup["volunteer_student"].id
+    ))).one()
+    vol.secret_key = None
+    vol.shift_started_at = None
+
+    qr = await activate_qr(client, setup)
+    resp = await _assert_auth_rejected_like_scan(
+        client, setup, auth(setup["volunteer"]), current_qr_payload(qr)
+    )
+    assert resp.status_code == 400, resp.text  # same as scan for off-shift
+
+
+@pytest.mark.asyncio
+async def test_preview_deactivated_volunteer_rejected(
+    client, setup, open_window, db_session
+):
+    vol = (await db_session.exec(select(SessionVolunteer).where(
+        SessionVolunteer.student_id == setup["volunteer_student"].id
+    ))).one()
+    vol.is_active = False
+
+    qr = await activate_qr(client, setup)
+    resp = await _assert_auth_rejected_like_scan(
+        client, setup, auth(setup["volunteer"]), current_qr_payload(qr)
+    )
+    assert resp.status_code == 403, resp.text  # same as scan for deactivated
