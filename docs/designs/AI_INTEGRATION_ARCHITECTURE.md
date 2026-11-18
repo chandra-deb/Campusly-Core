@@ -516,6 +516,11 @@ The scaffold above is implemented. Notes for integrators:
   `.../v1/chat/completions` with `Authorization: Bearer <AI_API_KEY>`. The
   adapter uses httpx rather than the `openai` SDK, so no extra dependency is
   needed; `tests/test_ai/test_provider_openai_compat.py` verifies the format.
+- **Local Docker networking:** Groq rejects the container's direct IP (HTTP 403).
+  The desktop/VPN proxy listens only on `127.0.0.1`, so
+  `scripts/start-proxy-relay.sh` exposes it to containers via
+  `host.docker.internal:17892` (set as `HTTP(S)_PROXY` in the local `.env`).
+  Run that script once per machine reboot; the VPN can stay on.
 - **Tests:** `uv run pytest tests/test_ai -q` covers the resolver, registry error
   translation, all Phase 1 tools against a real test DB, the HTTP route via
   existing DI, client-managed history replay, and stub-provider orchestration.
