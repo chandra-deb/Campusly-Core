@@ -2,6 +2,7 @@
 API Router - Aggregates all endpoint routers.
 """
 from fastapi import APIRouter
+from app.ai.api.routes import router as ai_router
 from app.api.endpoints import auth, admin, activities, attendance, student, volunteer, competition, blocks
 from app.api.endpoints import special_checks
 from app.api.endpoints.writing import collections as writing_collections
@@ -35,5 +36,6 @@ api_router.include_router(competition.router)
 api_router.include_router(blocks.router)  # /organizations/{org_id}/blocks...
 api_router.include_router(special_checks.activity_router, tags=["Special Checks"])
 api_router.include_router(special_checks.me_router, tags=["Special Checks"])
+api_router.include_router(ai_router)  # /api/ai/chat — president-only AI chat
 # api_router.include_router(users.router, prefix="/users", tags=["Users"])
 # api_router.include_router(organizations.router, prefix="/organizations", tags=["Organizations"])
