@@ -525,3 +525,27 @@ The scaffold above is implemented. Notes for integrators:
   translation, all Phase 1 tools against a real test DB, the HTTP route via
   existing DI, client-managed history replay, and stub-provider orchestration.
 
+### Speech-to-text: `POST /api/ai/transcribe`
+
+Same `/api` base; auth is `get_current_user` only — any authenticated user,
+no president/org scope. Body is `multipart/form-data`:
+
+| Part | Required | Notes |
+|---|---|:---:|
+| `file` | yes | audio blob; classified by magic bytes, not the `.webm` filename |
+| `model` | no | accepted for compatibility; upstream model is pinned to `STT_MODEL` |
+| `response_format` | no | accepted but ignored; upstream always forced to `text` |
+| `language` | no | forwarded when present |
+| `prompt` | no | forwarded, capped at 224 chars |
+
+Success is `200` with `{"transcript": "You have three activities this week."}`.
+Errors use the standard CAMS JSON envelope `{"error", "message"}`: `400`
+missing/empty/unsupported audio, `413` over the 25 MB cap, `401` invalid session,
+`429` upstream rate limit, `502` upstream unreachable/5xx.
+
+Audio is read into memory up to `STT_MAX_AUDIO_BYTES` and forwarded to
+`{STT_BASE_URL}/audio/transcriptions` with the server-side `STT_API_KEY`.
+Nothing is persisted — Retry simply re-uploads the same bytes as a fresh call.
+Coverage lives in `tests/test_ai/test_transcribe.py` and
+`tests/test_ai/test_provider_transcribe.py`.
+

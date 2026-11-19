@@ -21,6 +21,7 @@
 | [APPLICATION_REVIEW_API.md](./APPLICATION_REVIEW_API.md) | Endpoints for President registration reviews | Frontend/Backend developers |
 | [QUESTIONNAIRE_API.md](./QUESTIONNAIRE_API.md) | Questionnaires integration | Frontend/Mobile developers |
 | [TRAINER_REVIEWERS_API.md](./TRAINER_REVIEWERS_API.md) | Trainer/Reviewer Allowlist and Permissions | Frontend/Backend developers |
+| [speech_to_text.md](./speech_to_text.md) | Speech-to-text upload endpoint for microphone input (request, JSON responses, errors, Retry) | Frontend developers |
 
 ## 🔗 Base URL
 
