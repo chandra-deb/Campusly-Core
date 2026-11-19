@@ -54,3 +54,17 @@ class LLMProvider(Protocol):
         messages: list[Message],
         tools: list[ToolSpec],
     ) -> ModelResponse: ...
+
+
+class TranscriptionProvider(Protocol):
+    """Audio upload -> transcript. Built by ``factory.build_stt_provider``."""
+
+    async def transcribe(
+        self,
+        *,
+        audio: bytes,
+        filename: str,
+        content_type: str,
+        language: str | None = None,
+        prompt: str | None = None,
+    ) -> str: ...

@@ -33,6 +33,15 @@ class AISettings(BaseSettings):
     # AI_ENABLED_TOOLS='["list_activities","create_activity_draft"]'
     AI_ENABLED_TOOLS: Annotated[list[str], NoDecode] = []
 
+    # Speech-to-text (separate endpoint from chat: OpenAI-compatible
+    # /audio/transcriptions, e.g. Groq). Kept separate so chat and STT can use
+    # different vendors without either leaking its key to the client.
+    STT_BASE_URL: str = ""
+    STT_API_KEY: str = ""
+    STT_MODEL: str = "whisper-large-v3-turbo"
+    STT_TIMEOUT_SECONDS: int = 30
+    STT_MAX_AUDIO_BYTES: int = 25 * 1024 * 1024
+
     @field_validator("AI_ENABLED_TOOLS", mode="before")
     @classmethod
     def parse_enabled_tools(cls, value: Any) -> Any:
