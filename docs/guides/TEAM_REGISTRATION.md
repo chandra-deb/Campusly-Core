@@ -17,20 +17,14 @@ student through `ActivityRegistration` projections.
 2. Deploy this backend **and worker** everywhere before exposing team activities.
    Older binaries cannot safely serve team-mode activities.
 3. Deploy the coordinated H5 changes from the separate `cams-h5` repository.
-4. As the table owner, apply
-   [`ops/team-audit-permissions.sql`](../../ops/team-audit-permissions.sql) with
-   `psql -v runtime_role=your_api_role`. Then connect **as the actual runtime
-   API/worker role** and verify sequence `USAGE` and the audit table grants before
-   enabling the feature flag: without `USAGE` on `team_waitlist_sequence` and
-   `team_registration_event_sequence`, every team write fails. See
-   [Database-role release gate](#database-role-release-gate) for the full check.
-
-   ```sql
-   SELECT has_sequence_privilege(current_user, 'team_registration_event_sequence', 'USAGE') AS event_seq,
-          has_sequence_privilege(current_user, 'team_waitlist_sequence', 'USAGE') AS waitlist_seq;
-   ```
-
-   Expected: both `true`.
+4. **Only if the runtime API/worker role is different from the role that runs
+   migrations**, apply
+   [`ops/team-audit-permissions.sql`](../../ops/team-audit-permissions.sql) as the
+   migration owner with `psql -v runtime_role=your_api_role`. In this repository's
+   Compose deployment the same `POSTGRES_USER` creates the database, runs
+   `app.migrations upgrade` and runs the API/worker, so that role already owns the
+   tables and sequences created by the migrations and has all privileges on them —
+   **no extra SQL is needed**. See [Database-role release gate](#database-role-release-gate).
 5. Set `TEAM_MEMBERSHIP_GRACE_MINUTES` to an explicitly chosen positive integer,
    then set `TEAM_REGISTRATION_ENABLED=True`. The default flag is false and there
    is deliberately no default grace duration. Each activity snapshots the duration
@@ -256,20 +250,17 @@ by `(activity_id, student_id)` and waiting memberships appear in My teams.
   a real SMS gateway, or sustained production load.
 
 
-## Database-role release gate
+## Database-role release gate (only for split-role deployments)
 
-The runtime API/worker role must be separate from the table/migration owner and
-must not be a superuser or inherit/can-set-role to an owner role. Apply
-[`ops/team-audit-permissions.sql`](../../ops/team-audit-permissions.sql) as the owner,
-using psql `-v runtime_role=your_api_role`. The template revokes public/direct audit
-privileges and grants only SELECT/INSERT plus sequence USAGE/SELECT. It also grants the new team lifecycle/receipt table and sequence permissions
-needed by normal operations, with no DELETE/TRUNCATE grants, and read access to
-`alembic_version` for startup verification. Existing user/org/activity/projection
-tables retain their normal application grants. It does not create environment-specific
-roles or change a deployment automatically.
+Migrations create the team tables and sequences and therefore grant their owner all
+privileges on them. In the default Compose setup the migration runner and the
+API/worker share `POSTGRES_USER`, so the `verify` step already passes and there is
+nothing to grant. You only need this section if you deliberately run the app under a
+**different role** from the migration owner (a recommended least-privilege setup).
 
-Before enablement, connect **as the actual runtime role** and verify effective
-privileges (including inherited grants):
+In that case apply [`ops/team-audit-permissions.sql`](../../ops/team-audit-permissions.sql)
+as the owner with `psql -v runtime_role=your_api_role`, and connect **as the actual
+runtime role** to verify effective privileges (including inherited grants):
 
 ```sql
 SELECT current_user,
@@ -281,11 +272,14 @@ SELECT current_user,
        has_sequence_privilege(current_user,'team_registration_event_sequence','USAGE') AS can_sequence;
 ```
 
-Expected: read/append/sequence true; update/delete/truncate false. Also verify the
-role cannot alter/drop tables, disable triggers, or create objects in the application
-schema. If inherited privileges still grant mutation/ownership, remove those grants
-before enabling teams. A disposable non-owner-role test exercises the actual grant
-template and checks that UPDATE/DELETE/TRUNCATE are denied.
+Expected for a split role: read/append/sequence true; update/delete/truncate false.
+The `protect_team_audit` trigger blocks UPDATE/DELETE on the audit table regardless
+of role, and the application never issues DELETE/TRUNCATE on the other team tables,
+so the REVOKEs are defence in depth rather than a functional requirement.
+
+`python -m app.migrations verify` checks the current role's sequence/table
+privileges when `TEAM_REGISTRATION_ENABLED=True` and fails fast with the exact
+remedy if they are missing, instead of letting the first team write fail.
 
 
 ### Release-review verification — 2026-11-11

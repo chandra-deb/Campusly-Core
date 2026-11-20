@@ -111,7 +111,8 @@ def check_team_permissions(connection: Connection) -> None:
     if missing:
         raise CommandError(
             "Runtime role lacks team registration privileges: " + ", ".join(missing) +
-            ". Apply ops/team-audit-permissions.sql as the migration owner before enabling TEAM_REGISTRATION_ENABLED."
+            ". If the API/worker role differs from the migration owner, apply "
+            "ops/team-audit-permissions.sql as the owner before enabling TEAM_REGISTRATION_ENABLED."
         )
 
 

@@ -1,6 +1,9 @@
--- Apply as the migration/table owner, with psql -v runtime_role=your_api_role.
--- The API/worker role must be separate from the migration owner and must not
--- inherit an owner/superuser role. Never run the application as a superuser.
+-- OPTIONAL: only for split-role deployments where the API/worker role is different
+-- from the role that runs migrations. If the same role does both (the default in
+-- docker-compose: POSTGRES_USER creates the DB, runs migrations and runs the app),
+-- it already owns the tables/sequences created by migrations and needs no grants.
+-- Apply as the migration/table owner with psql -v runtime_role=your_api_role.
+-- Never run the application as a superuser.
 REVOKE ALL PRIVILEGES ON TABLE team_registration_events FROM PUBLIC;
 REVOKE ALL PRIVILEGES ON TABLE team_registration_events FROM :"runtime_role";
 GRANT SELECT, INSERT ON TABLE team_registration_events TO :"runtime_role";

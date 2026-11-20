@@ -220,11 +220,12 @@ timestamps) are **not** listed here.
   returns exact seconds until the oldest request expires; rejected requests do
   not consume the other budget.
 
-- **Audit grants are a manual deployment dependency** — **ADDRESSED:** the rollout
-  guide now makes applying `ops/team-audit-permissions.sql` an explicit step, and
-  `python -m app.migrations verify` checks the runtime role's sequence/table
-  privileges when `TEAM_REGISTRATION_ENABLED=True` and fails fast with the exact
-  remedy instead of letting the first team write fail.
+- **Audit grants are a manual deployment dependency** — **ADDRESSED:** this only
+  applies to split-role deployments where the runtime role differs from the
+  migration owner. In this repository's Compose setup both use `POSTGRES_USER`,
+  so the owner already has all privileges and no SQL grant is needed. The rollout
+  guide now says so, and `python -m app.migrations verify` checks privileges when
+  `TEAM_REGISTRATION_ENABLED=True` and fails fast with the exact remedy.
 
 ### 8.3 Test coverage still missing
 
