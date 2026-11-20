@@ -194,7 +194,7 @@ timestamps) are **not** listed here.
   endpoint router list twice.
 
 - **Misleading migration header (FIXED)** — `e81f0ac2d903` was originally reparented
-  onto staging's head (`b8c4f2d9a6e1`) and its docstring corrected. This also
+  onto staging's head (currently `c9d4e7a1b2f3`) and its docstring corrected. This also
   removed the multiple-head conflict that made the branch unmergable.
 
 - **Downgrade guard misses audit/receipt history** — **FIXED.** The guard in

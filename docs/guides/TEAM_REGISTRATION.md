@@ -9,7 +9,7 @@ student through `ActivityRegistration` projections.
 ## Deployment and rollback
 
 1. Apply the additive team migrations in order:
-   `d41c82f790ab → e93f1a6b2c04 → f24a7b9c103e → b8c4f2d9a6e1 → e81f0ac2d903 → f271a6c84e90 → b5e9f2a4c7d1`.
+   `d41c82f790ab → e93f1a6b2c04 → f24a7b9c103e → b8c4f2d9a6e1 → c9d4e7a1b2f3 → e81f0ac2d903 → f271a6c84e90 → b5e9f2a4c7d1`.
    The first team migration defaults all existing activities to `INDIVIDUAL`,
    preserving registration statuses/history. `b5e9f2a4c7d1` re-creates the hardened
    invariant function and restricts the `activities` trigger to team-mode rows on
