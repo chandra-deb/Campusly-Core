@@ -4,7 +4,8 @@ SpecialCheck model - Activity-wide "special student" marks.
 Design Notes:
 - This is intentionally NOT an AttendanceCheck: attendance checks are
   session/window-scoped (window_id is NOT NULL there), while special marks
-  are activity-wide
+  are activity-wide. window_id is optional here because the president may
+  mark students in bulk at any time, even before any window is opened.
 - Being marked SPECIAL is a flag only - it does NOT feed the stamp engine
 - Unique (activity_id, student_id) prevents duplicate marks
 - Full audit trail: who scanned (volunteer), when, how (QR or manual),
@@ -66,14 +67,18 @@ class SpecialCheck(SQLModel, table=True):
         ),
         description="The student who was marked special"
     )
-    window_id: int = Field(
+    window_id: Optional[int] = Field(
+        default=None,
         sa_column=Column(
             Integer,
             ForeignKey("special_check_windows.id", ondelete="CASCADE"),
             index=True,
-            nullable=False,
+            nullable=True,
         ),
-        description="Special check window during which the mark happened"
+        description=(
+            "Special check window during which the mark happened; NULL for "
+            "president marks made outside/without a window"
+        ),
     )
     marked_by_student_id: Optional[int] = Field(
         default=None,
@@ -118,7 +123,7 @@ class SpecialCheck(SQLModel, table=True):
     marked_by: Optional["Student"] = Relationship(
         sa_relationship_kwargs={"foreign_keys": "[SpecialCheck.marked_by_student_id]"}
     )
-    window: "SpecialCheckWindow" = Relationship(back_populates="special_checks")
+    window: Optional["SpecialCheckWindow"] = Relationship(back_populates="special_checks")
 
     def __repr__(self) -> str:
         return (

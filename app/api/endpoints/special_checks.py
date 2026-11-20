@@ -9,6 +9,7 @@ Roles and their endpoints:
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Header, Query, Request
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.activities import ActivityPermissionVerifier, get_activity_verifier
@@ -18,6 +19,8 @@ from app.api.dependencies.special_check import get_activity_special_volunteer
 from app.models import Activity, SessionVolunteer, Student, User
 from app.schemas.special_check import (
     ActivateSpecialQrResponse,
+    BulkSpecialMarkRequest,
+    BulkSpecialMarkResponse,
     ManualSpecialMarkRequest,
     MySpecialChecksResponse,
     PreviewSpecialQrResponse,
@@ -134,6 +137,49 @@ async def list_special_checks(
     """
     activity = await verifier.verify_modification_permission(activity_id)
     return await SpecialCheckService.list_special_checks(session=db, activity=activity)
+
+
+@activity_router.post(
+    "/{activity_id}/special-checks/bulk-mark",
+    response_model=BulkSpecialMarkResponse,
+    summary="President: mark students special in bulk by student ID",
+    responses={
+        403: {"description": "Not the president of this activity's organization"},
+    },
+)
+async def bulk_mark_special(
+    activity_id: int,
+    request: BulkSpecialMarkRequest,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    http_request: Request,
+):
+    """
+    Mark registered students as special in bulk (**president only**).
+
+    Works at any time: no special check window needs to be open, and it is
+    allowed even if no window has ever been created. Pass university student
+    ID strings (not internal numeric IDs). The operation is idempotent —
+    each requested ID gets its own `MARKED` / `ALREADY_MARKED` / `NOT_FOUND` /
+    `NOT_REGISTERED` result. Existing volunteer QR/manual marks are unchanged.
+    """
+    activity = await verifier.verify_modification_permission(activity_id)
+
+    # Presidents are students; record their student id as the auditor, matching
+    # the volunteer manual-mark path. Admin overrides may have no student
+    # profile, in which case the auditor stays null.
+    president_student = (
+        await db.exec(select(Student).where(Student.user_id == current_user.id))
+    ).first()
+
+    return await SpecialCheckService.bulk_mark(
+        session=db,
+        activity=activity,
+        president_student_id=president_student.id if president_student else None,
+        request=request,
+        device_info=http_request.headers.get("user-agent"),
+    )
 
 
 # ==================== Volunteer: scanning ====================
