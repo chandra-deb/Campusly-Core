@@ -17,7 +17,7 @@ The experiments are **proposals, not completed results**. Use approved synthetic
 
 **Do not claim:** delivery exactly once, guaranteed live delivery via Pub/Sub, throughput improvement, statistical significance, or successful production deployment without evidence.
 
-**Fallback:** If Go is late, report a smaller B0 system and fault/reconnect tests with an honest revised title; do not fabricate a comparison.
+**Fallback — withdrawn by owner 2026-11-21.** The Go WebSocket gateway is mandatory for M2. Do not report a B0-only comparison or narrow the title/hypothesis because the gateway is late without a new explicit owner decision. If the gateway is blocked, record the concrete blocker and stop; do not fabricate a comparison. Original fallback retained for traceability: "If Go is late, report a smaller B0 system and fault/reconnect tests with an honest revised title; do not fabricate a comparison."
 
 ## Machine Learning: activity question-answering
 

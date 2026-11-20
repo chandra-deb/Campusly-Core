@@ -1,6 +1,7 @@
 # M2 delegation brief — GPT-6.2 Astra
 
-**Prepared:** 2026-11-21 · **Status:** Authorized for implementation; decision points A–C unresolved.  
+**Prepared:** 2026-11-21 · **Status:** Authorized for implementation. Decisions A and B delegated to Astra; decision C closed by owner (Go gateway mandatory). Accelerated sequencing M2 → M3 → M4 authorized, gates still apply.
+
 **Target milestone:** M2 — realtime proof of concept (target window Nov 27–30, 2026).  
 **Branch:** continue on `feature/activity-messaging-m1` unless a separate M2 branch is explicitly approved.  
 **Owner decision (2026-11-21):** M1 owner study, teach-back and acceptance are **deferred until after M2**; one combined M1+M2 teach-back will follow. M1 is implemented and test-verified but **not accepted**. This is an explicit scope decision, not evidence of acceptance.
@@ -39,7 +40,7 @@ Repository code outranks these documents where they disagree about implemented A
 - Registration logic (ADR-0004, `RegistrationStatus`, `UserRegistrationState`, waitlist docs) applies **only** to the registration domain. Do not import it into messaging.
 - Keep president checks in the single `require_organization_manager(activity_id)` capability, not scattered `role == PRESIDENT` checks.
 - Stale `app/**/__pycache__` files are not implemented AI source.
-- Stop and ask only at decision points A–C below; otherwise proceed in small steps.
+- Decisions A and B are yours to make; record the rationale in ADR-0025. Stop and ask only for a genuine blocker or any change to decision C (the gateway is mandatory). Otherwise proceed in small steps.
 
 ## Implementation order and exit tests
 
@@ -62,11 +63,11 @@ Repository code outranks these documents where they disagree about implemented A
 
 Bounded channel (e.g. 64 events), non-blocking enqueue, drop or disconnect on overflow with a counter, per-write deadline (e.g. 5 s), ping/pong read deadline (e.g. 30 s). Document the chosen values in the ADR; they affect benchmark fairness.
 
-## Decision points — stop and ask the owner before choosing
+## Decision points
 
-- **A. Token signing.** Reuse `SECRET_KEY` with a distinct `chat_subscribe` type claim (recommended: simplest, short-lived, no new secret) vs a dedicated symmetric key for gateway tokens.
-- **B. B0 fanout.** Redis for both B0 and B1 (recommended: isolates the WebSocket process boundary as the comparison variable) vs in-process fanout for B0.
-- **C. Go fallback.** Proposed cutoff Nov 30; if the gateway is not runnable, narrow to B0 and revise the report title/hypothesis honestly rather than delay the Dec 8 submission.
+- **A. Token signing — delegated to Astra.** Choose reuse of `SECRET_KEY` with a distinct `chat_subscribe` type claim or a dedicated symmetric key for gateway tokens. Record the choice, alternatives and trade-offs in ADR-0025; no need to stop for owner approval.
+- **B. B0 fanout — delegated to Astra.** Choose Redis for both B0 and B1 or in-process fanout for B0. State the comparison variable and the controls held constant in ADR-0025 and the evidence ledger; no need to stop for owner approval.
+- **C. Go gateway — CLOSED by owner (2026-11-21): the gateway must be runnable.** Do not narrow to B0-only, do not revise the title/hypothesis around a missing gateway, and do not treat the Nov 30 target window as permission to drop it. If the gateway is blocked, stop and report the concrete blocker; the owner alone may authorize a scope change. Accelerated sequencing does not relax this requirement.
 
 ## Working agreement
 
@@ -74,7 +75,7 @@ Bounded channel (e.g. 64 events), non-blocking enqueue, drop or disconnect on ov
 - Do not push, deploy, publish, merge, create reminders or edit Notion. No branch push without explicit authorization.
 - Record commands, versions, commit hashes, raw outputs and failures in an `M2_IMPLEMENTATION.md` evidence ledger, mirroring `M1_IMPLEMENTATION.md`.
 - Distinguish `PROPOSED`, `IMPLEMENTED`, `TESTED`, `OBSERVED` and `PENDING` in every document.
-- Do not mark M1 accepted or start M3.
+- Do not mark M1 accepted or start M3 as part of this M2 task; those are separate gates.
 
 ## Parallel documentation tracks (same commit as the code)
 
@@ -86,4 +87,4 @@ Bounded channel (e.g. 64 events), non-blocking enqueue, drop or disconnect on ov
 
 ## Explicitly not authorized
 
-No push, deployment, production rollout, Notion changes, M1 acceptance, M3 benchmarks, AI worker work, or any claim that a latency/throughput result was measured.
+No push, deployment, production rollout, Notion changes, M1 acceptance, M3 benchmarks as part of this M2 task, AI worker work, or any claim that a latency/throughput result was measured. M3 will be a separate authorized task once M2 exits and the combined teach-back is done.

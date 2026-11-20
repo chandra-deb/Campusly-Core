@@ -38,7 +38,7 @@ A successful engineering project does not automatically constitute a publishable
 ```mermaid
 flowchart TD
     U[Campusly PWA / future Android] -->|REST: send, history, admin| API[FastAPI — Messaging Domain]
-    U <-->|WebSocket: events| GW[Go Real-time Gateway — later milestone]
+    U <-->|WebSocket: events| GW[Go Real-time Gateway — M2, mandatory]
     API -->|transaction| DB[(PostgreSQL: messages + outbox)]
     DB -->|undelivered events| DIS[Outbox dispatcher]
     DIS -->|live fanout| R[(Redis Pub/Sub)]
@@ -194,7 +194,7 @@ Only two room states: **Exists** and **Deleted**. Hard delete permanently remove
 
 **Report structure:** Motivation → background → design + diagrams → experimental setup → results → analysis → failure modes → limitations → conclusion → references. Report completion is independent of production deployment.
 
-**Fallback if Go integration isn't ready by Nov 30:** evaluate persistent messaging with FastAPI alone, live fanout with Redis or without it, and failure/reconnect characteristics; accurately narrow the title and hypothesis. A truthful, small study is better than an unfinished ambitious one.
+**Fallback if Go integration isn't ready by Nov 30:** evaluate persistent messaging with FastAPI alone, live fanout with Redis or without it, and failure/reconnect characteristics; accurately narrow the title and hypothesis. A truthful, small study is better than an unfinished ambitious one. **Owner amendment (2026-11-21):** this fallback is withdrawn for M2 — the Go gateway must be runnable. Any scope reduction requires a new explicit owner decision; a blocked gateway is reported as a blocker, not silently dropped.
 
 ## G. Machine Learning / LLM study design
 
@@ -232,7 +232,7 @@ Only two room states: **Exists** and **Deleted**. Hard delete permanently remove
     experiments/                 # scripts/manifest/raw results (as needed)
     blogs/                       # milestone blog posts (as needed)
   <existing FastAPI source and tests>  # inspect actual staging tree; do not rename
-  services/realtime-gateway/     # proposed Go service, later milestone only
+  services/realtime-gateway/     # M2 Go service, mandatory per owner decision 2026-11-21
 ```
 
 Do not reorganize existing Campusly repositories without inspection. Paths are illustrative except the instruction/docs files supplied by this pack. Place them in the existing staging-derived repository root; do not create a second application or move backend files without a separate decision.

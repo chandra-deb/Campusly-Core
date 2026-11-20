@@ -10,7 +10,7 @@
 - **PostgreSQL:** source of truth for chat and transactional outbox; room sequence/cursor to recover offline messages.
 - **Outbox dispatcher (after persistence):** reliable dispatch after commit, retries, idempotency, redacted event payloads.
 - **Redis Pub/Sub:** ephemeral live fanout across processes; not the only durable path.
-- **Go gateway (later):** authenticated WebSocket connections, scoped room subscriptions, heartbeat, slow-client handling and fanout. No direct writes to business tables.
+- **Go gateway (M2, mandatory):** authenticated WebSocket connections, scoped room subscriptions, heartbeat, slow-client handling and fanout. No direct writes to business tables.
 - **Future AI worker:** separate durable work consumption, read-only authorized tools first, post replies through FastAPI; messaging continues if AI fails.
 - **Notifications:** existing provider retained behind replaceable interface; do not redesign now.
 
@@ -26,7 +26,7 @@
 ```mermaid
 flowchart TD
     U[Campusly PWA or Android] -->|REST: send, fetch, authorize| A[FastAPI Messaging Module]
-    U <-->|WebSocket: live events| G[Go Gateway - later milestone]
+    U <-->|WebSocket: live events| G[Go Gateway - M2, mandatory]
     A --> P[(PostgreSQL messages and outbox)]
     P --> D[Outbox Dispatcher]
     D --> R[(Redis Pub Sub)]
