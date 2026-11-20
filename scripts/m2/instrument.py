@@ -2,7 +2,7 @@
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 import csv
 import gzip
 import json
@@ -38,18 +38,33 @@ def resources():
     return samples
 
 
-async def trial(config, directory):
+@asynccontextmanager
+async def subscribers(count, room_count, actor_count=2):
+    async with httpx.AsyncClient(base_url=os.environ["LAB_API"], timeout=15) as http:
+        paths, actors = await rooms(http, room_count, actors=actor_count)
+        before = resources()
+        sockets = []
+        try:
+            for i in range(count):
+                ws = await subscribe(http, paths[i % room_count], actors[i % len(actors)])
+                sockets.append(ws)
+            yield http, paths, actors, sockets, before
+        finally:
+            await asyncio.gather(*(ws.close() for ws in sockets), return_exceptions=True)
+
+
+async def trial(config, directory, group=None):
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "config.json").write_text(json.dumps(config, indent=2))
     rng = random.Random(config["seed"])
     count, room_count = config["connections"], config["rooms"]
     if count < room_count or min(count, room_count, config["seconds"], config["rate"]) <= 0:
         raise ValueError("Each room needs a subscriber and a positive workload")
-    async with httpx.AsyncClient(base_url=os.environ["LAB_API"], timeout=15) as http, AsyncExitStack() as stack:
-        paths, actors = await rooms(http, room_count)
+    async with AsyncExitStack() as stack:
+        if group is None:
+            group = await stack.enter_async_context(subscribers(count, room_count))
+        http, paths, actors, sockets, before = group
         received, writes, errors = [], [], []
-        sockets = []
-        before = resources()
         async def reader(i, ws):
             try:
                 async for raw in ws:
@@ -59,18 +74,16 @@ async def trial(config, directory):
                         received.append((event["entity_id"], i, seen))
             except Exception as exc:
                 errors.append(type(exc).__name__)
-        for i in range(count):
-            ws = await subscribe(http, paths[i % room_count], actors[i % len(actors)])
-            sockets.append(ws)
-            stack.push_async_callback(ws.close)
         readers = [asyncio.create_task(reader(i, ws)) for i, ws in enumerate(sockets)]
         async def stop_readers():
             for task in readers:
                 task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
         stack.push_async_callback(stop_readers)
+        cursors = []
         for path in paths:
-            (await send(http, path, actors[0], body="Warmup")).raise_for_status()
+            warmup = (await send(http, path, actors[0], body="Warmup")).raise_for_status()
+            cursors.append(warmup.json()["sequence"])
         await asyncio.sleep(config["warmup"])
         start_resources = resources()
         start = clock()
@@ -78,7 +91,7 @@ async def trial(config, directory):
             key = UUID(int=rng.getrandbits(128))
             started = clock()
             try:
-                result = await send(http, paths[room], actors[i % len(actors)], "x" * config["bytes"], key)
+                result = await send(http, paths[room], actors[(i + config["seed"]) % len(actors)], "x" * config["bytes"], key)
                 ack = clock()
                 msg = result.raise_for_status().json()
                 writes.append((room, str(key), msg["id"], started, ack, result.status_code))
@@ -100,8 +113,7 @@ async def trial(config, directory):
         unique = {(mid, i) for mid, i, _ in receipts if i % room_count == successful[mid][0]}
         fanout = [(seen - successful[mid][4]) / 1e6 for mid, _, seen in receipts]
         persisted = set()
-        for path in paths:
-            cursor = 0
+        for path, cursor in zip(paths, cursors):
             while True:
                 page = await http.get(path + "/messages", headers=actors[0], params={"after_sequence":cursor})
                 messages = page.raise_for_status().json()["messages"]
@@ -113,7 +125,7 @@ async def trial(config, directory):
         reconnect_start = clock()
         replacement = await subscribe(http, paths[0], actors[0])
         reconnect_ms = (clock() - reconnect_start) / 1e6
-        await replacement.close()
+        sockets[0] = replacement
         for filename, header, rows in [
             ("writes", ("room","client_message_id","message_id","send_ns","ack_ns","status"),writes),
             ("receipts", ("message_id","subscriber","receipt_ns"),receipts),
