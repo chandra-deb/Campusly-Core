@@ -85,3 +85,5 @@ Gather official documentation and academic sources used. For each technical clai
 - [ ] I have inspected implementation, run scripts and raw data for all reported results.
 - [ ] I have revised the text and checked the official template, PDF and printed copy.
 - [ ] No `PENDING` unverified result is presented as a finding.
+
+**Instrumentation note.** Each WebSocket process logs a cumulative counter on queue overflow. A slow-reader experiment must distinguish buffered traffic from an observed overflow.

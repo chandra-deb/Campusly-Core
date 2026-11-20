@@ -17,3 +17,5 @@ Draft for owner review. A student can disconnect between the database commit and
 **IMPLEMENTED** — The loopback client records each HTTP acknowledgement and each subscriber receipt against the same monotonic clock. A receipt can precede observation of the HTTP acknowledgement. Its signed interval stays in the data.
 
 A ticket can still have time left when its room is erased. If deletion is published before the socket subscribes, Pub/Sub cannot replay it. **IMPLEMENTED** — both listeners subscribe first and ask FastAPI to check the room again before announcing readiness. The smoke test keeps an unexpired ticket across deletion and tries it on a new socket.
+
+**IMPLEMENTED** — A process-local counter records queue-overflow disconnects without logging the room or its messages. A disconnect on its own cannot establish that the queue filled. A stopped reader may still have operating-system buffer space.

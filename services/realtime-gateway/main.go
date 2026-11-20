@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -25,6 +26,9 @@ type claims struct {
 	Type     string
 }
 type hello struct{ Room, Token string }
+
+var overflowDisconnects atomic.Uint64
+
 type gateway struct {
 	redis *redis.Client
 	key   []byte
@@ -106,7 +110,7 @@ func (g gateway) serve(w http.ResponseWriter, r *http.Request) {
 			select {
 			case queue <- msg.Payload:
 			default:
-				log.Print("socket queue full")
+				log.Printf("socket queue overflow, total %d", overflowDisconnects.Add(1))
 				return
 			}
 		}

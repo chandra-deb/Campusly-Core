@@ -1,9 +1,11 @@
 """One Redis subscription per socket in both benchmark topologies."""
 import asyncio
 import json
-import httpx
+import logging
+from itertools import count
 from uuid import UUID
 
+import httpx
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from jose import JWTError
 from redis.asyncio import Redis
@@ -11,6 +13,9 @@ from redis.exceptions import RedisError
 
 from app.core.config import settings
 from app.services.chat_ticket import verify
+
+
+overflow_disconnects = count(1)
 
 
 async def relay(ws: WebSocket, activity_id: int):
@@ -69,7 +74,9 @@ async def relay(ws: WebSocket, activity_id: int):
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-        except (RedisError, httpx.HTTPError, TimeoutError, asyncio.QueueFull, WebSocketDisconnect):
+        except asyncio.QueueFull:
+            logging.warning("Chat socket queue overflow, total %d", next(overflow_disconnects))
+        except (RedisError, httpx.HTTPError, TimeoutError, WebSocketDisconnect):
             pass
         finally:
             for task in tasks:
