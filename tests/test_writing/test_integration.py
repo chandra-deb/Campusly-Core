@@ -1,5 +1,6 @@
 """I1: route inventory and API mounting checks (no database access)."""
 import re
+from fastapi.routing import APIRoute
 
 from app.main import app
 
@@ -88,7 +89,7 @@ def test_every_writing_operation_is_authenticated_and_admin_routes_require_admin
             yield from calls(dependency)
 
     for route in app.routes:
-        if not hasattr(route, 'dependant'):
+        if not isinstance(route, APIRoute):
             continue
         operations = {f'{method} {normalized(route.path)}' for method in route.methods}
         if not operations.intersection(expected):
