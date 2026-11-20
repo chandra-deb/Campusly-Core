@@ -9,3 +9,5 @@ Draft for owner review. A student can disconnect between the database commit and
 **IMPLEMENTED** — The invitation is used to join. A joined student then asks FastAPI for a fresh subscription ticket. Sharing the login signing key would give the gateway unnecessary authority, so the two ticket types use independent keys.
 
 **IMPLEMENTED** — Each FastAPI socket subscribes to its room through Redis. The client waits for a ready frame before requesting missed history. A slow writer has a bounded queue so that the dispatcher can keep publishing.
+
+**IMPLEMENTED** — The Go process uses the same wire protocol as FastAPI. Its health endpoint pings Redis. Both disconnect a client whose queue fills. A short-lived credential limits admission, while the room deletion event closes an existing subscription.

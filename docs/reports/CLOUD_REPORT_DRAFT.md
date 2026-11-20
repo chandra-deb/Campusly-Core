@@ -77,3 +77,5 @@ Gather official documentation and academic sources used. For each technical clai
 **IMPLEMENTED (admission).** FastAPI checks active student identity and room membership before issuing a 60-second subscription ticket. It carries the activity, room and student identifiers. A dedicated signing key isolates gateway verification from login credentials.
 
 **IMPLEMENTED (B0).** FastAPI accepts an initial authentication frame with a five-second deadline, subscribes to Redis, then confirms readiness. Each connection has a 64-event queue. Overflow, a five-second write timeout or a deleted-room event ends the connection. A renewed Redis subscription also ends it because the intervening gap may contain a deletion.
+
+**IMPLEMENTED (B1).** Go verifies the same scoped ticket and subscribes to the same Redis channel as B0. It applies the same per-connection queue capacity and write timeout. Health checks include a bounded Redis ping.

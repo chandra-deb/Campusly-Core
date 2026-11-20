@@ -112,4 +112,6 @@ sequenceDiagram
     R-->>W: Close room subscription
 ```
 
-IMPLEMENTED: dispatcher to Redis, membership tickets and FastAPI delivery. Go delivery remains PROPOSED.
+IMPLEMENTED: dispatcher to Redis, membership tickets and FastAPI delivery. Go delivery is described below.
+
+**IMPLEMENTED** — B1 uses the same first-frame ticket, per-socket Redis subscription and readiness acknowledgement. The Go process needs a Redis URL and the dedicated subscription key. It has no PostgreSQL dependency.
