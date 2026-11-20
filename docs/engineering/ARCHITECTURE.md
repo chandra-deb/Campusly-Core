@@ -112,4 +112,4 @@ sequenceDiagram
     R-->>W: Close room subscription
 ```
 
-IMPLEMENTED at step 1: dispatcher to Redis. Subscription and socket paths are PROPOSED pending their exit tests.
+IMPLEMENTED: dispatcher to Redis, membership tickets and FastAPI delivery. Go delivery remains PROPOSED.

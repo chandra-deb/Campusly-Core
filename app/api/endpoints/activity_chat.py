@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import SQLAlchemyError
@@ -18,6 +18,7 @@ from app.models.chat import ChatMessage, ChatPinAction
 from app.models.student import Student
 from app.services import activity_chat as chat
 from app.services import chat_ticket
+from app.services.chat_socket import relay
 
 
 class DiscussionRoute(APIRoute):
@@ -156,3 +157,8 @@ async def delete(activity_id: int, request: DeleteRequest, actor: Actor, db: DB)
 async def subscription_token(activity_id: int, db: DB, actor: Actor):
     room, _ = await chat.member_room(db, activity_id, actor.id)
     return {"token": chat_ticket.issue(actor.id, activity_id, room.id), "room_id": room.id}
+
+
+@router.websocket(DISCUSSION + "/ws")
+async def discussion_ws(websocket: WebSocket, activity_id: int):
+    await relay(websocket, activity_id)

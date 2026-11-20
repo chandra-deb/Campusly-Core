@@ -1,0 +1,71 @@
+"""One Redis subscription per socket in both benchmark topologies."""
+import asyncio
+import json
+from uuid import UUID
+
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect
+from jose import JWTError
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
+from app.core.config import settings
+from app.services.chat_ticket import verify
+
+
+async def relay(ws: WebSocket, activity_id: int):
+    await ws.accept()
+    try:
+        async with asyncio.timeout(5):
+            hello = await ws.receive_json()
+            room = UUID(hello["room"])
+            verify(hello["token"], activity_id, room)
+    except WebSocketDisconnect:
+        return
+    except (JWTError, ValueError, KeyError, TypeError, AttributeError, TimeoutError, HTTPException):
+        await ws.close(1008)
+        return
+
+    queue = asyncio.Queue(maxsize=64)
+    async with Redis.from_url(settings.REDIS_URL, decode_responses=True) as redis, redis.pubsub() as sub:
+        async def ingest():
+            async for item in sub.listen():
+                if item["type"] == "message":
+                    queue.put_nowait(item["data"])
+                elif item["type"] == "subscribe":
+                    # A second acknowledgement means redis-py reconnected and
+                    # may have missed deletion. Force a new history sync.
+                    return
+
+        async def deliver():
+            while True:
+                data = await queue.get()
+                await asyncio.wait_for(ws.send_text(data), 5)
+                if json.loads(data)["event_type"] == "chat.room.deleted":
+                    return
+
+        async def peer():
+            # Ping/pong handled by the WebSocket transport.
+            await ws.receive()
+
+        tasks = []
+        try:
+            async with asyncio.timeout(5):
+                await sub.subscribe(f"chat.room.{room}")
+                ack = await sub.get_message(timeout=5)
+                if not ack or ack["type"] != "subscribe":
+                    return
+                await ws.send_json({"type": "ready"})
+            tasks = [asyncio.create_task(fn()) for fn in (ingest, deliver, peer)]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except (RedisError, TimeoutError, asyncio.QueueFull, WebSocketDisconnect):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(ws.close(), 5)
+            except (WebSocketDisconnect, RuntimeError, TimeoutError):
+                pass
