@@ -93,3 +93,5 @@ Gather official documentation and academic sources used. For each technical clai
 - [ ] No `PENDING` unverified result is presented as a finding.
 
 **PROPOSED M3 trial protocol (frozen before collection).** The paired experiment crosses connection count, per-room rate, payload size and room count. It uses three repetitions, identical scheduling on the two topologies and single-client monotonic timestamps. A 1,200 MiB available-memory floor applies before each group. [Frozen environment, workload, resource boundaries and run order](../experiments/m3/manifest.json)
+
+**IMPLEMENTED (failure protocol).** Each topology gets a separate fresh lab for faults. The driver retains HTTP retry status, history equality, unique and duplicate deliveries, and monotonic recovery intervals. It kills only the socket process confirmed to be a sibling created by its launcher. It verifies the Compose labels and loopback port before restarting the disposable Redis container. A slow application reader pauses while a second subscriber keeps reading.
