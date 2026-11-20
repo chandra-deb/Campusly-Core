@@ -16,18 +16,18 @@ Complete only after implementation and evaluation. Include research problem, imp
 
 Campus activity organizers need reliable communication around registration, attendance, announcements and student questions. General-purpose group chat makes activity data and communications difficult to coordinate. An activity-aware messaging system can integrate authorization, message history and future AI support with the existing Campusly activity management platform. The cloud-computing challenge is to support concurrent clients and recover from disconnections while separating durable state from ephemeral real-time delivery.
 
-The study examines a conventional persistent messaging baseline and, if implemented by the deadline, an independently deployable Go real-time gateway. It focuses on measured latency, resource use, failure recovery and engineering complexity rather than assuming microservice separation is intrinsically faster.
+The study examines a conventional persistent messaging baseline and an independently runnable Go real-time gateway. It focuses on measured latency, resource use, failure recovery and engineering complexity rather than assuming microservice separation is intrinsically faster.
 
 ## 2. Scope and Requirements — Proposed, to verify against code
 
 - Students join by following the activity announcement link. The active organization president manages official notices and deletion.
 - PostgreSQL stores durable, ordered messages; REST APIs validate and persist them.
 - Live updates are delivered over authorized WebSockets; disconnected clients recover via history API.
-- Redis can fan out events between processes; optional Go gateway isolates connection management.
+- Redis fans out events in both configurations. The Go gateway isolates connection management in B1.
 - Authentication, role validation and room membership are enforced across boundaries.
 - AI agent design is excluded from the core Cloud benchmark; later AI is an event consumer.
 
-## 3. Architecture and implementation — M1 draft for owner review
+## 3. Architecture and implementation — M1 and M2 draft for owner review
 
 **IMPLEMENTED.** The persistent baseline uses FastAPI and PostgreSQL. The activity creation transaction records a pending discussion request for a president-created activity. A second transaction creates the unique room and clears the request. Recovery checks these records under a lock, so a failed provisioning attempt leaves an activity available and a repeated request can discover an earlier successful commit.
 
@@ -35,7 +35,7 @@ A student redeems the opaque token using an authenticated request. A message wri
 
 **TESTED.** Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. Latency, throughput, crash recovery of PostgreSQL itself and fanout delivery remain unmeasured. [M1 evidence and reproduction](../engineering/M1_IMPLEMENTATION.md) · [Sequence diagram](../engineering/ARCHITECTURE.md)
 
-**IMPLEMENTED (worker), PROPOSED (socket topology).** Both configurations will use the implemented outbox worker, which publishes committed event metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The comparison protocol and measured results belong in later sections.
+**IMPLEMENTED.** Both configurations use the same outbox worker, which publishes committed event metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The comparison protocol and measured results belong in later sections.
 
 **IMPLEMENTED (admission).** FastAPI checks active student identity and room membership before issuing a 60-second subscription ticket. It carries the activity, room and student identifiers. A dedicated signing key isolates gateway verification from login credentials.
 
@@ -50,6 +50,10 @@ A student redeems the opaque token using an authenticated request. A message wri
 **IMPLEMENTED (admission race).** After Redis acknowledges the subscription, both servers recheck the signed ticket with FastAPI. A room erased before the subscription cannot admit a client with an unexpired ticket. A deletion after the recheck arrives on the subscribed channel.
 
 ## 4. Methodology — PROPOSED; not run
+
+**Instrumentation note.** Each WebSocket process logs a cumulative counter on queue overflow. A slow-reader experiment must distinguish buffered traffic from an observed overflow.
+
+The workload client measures send-to-ack and ack-to-WebSocket receipt separately. Both use the same host monotonic clock. The raw recorder check exercises the CSV and JSON outputs. [M2 evidence](../engineering/M2_IMPLEMENTATION.md)
 
 See `docs/engineering/RESEARCH_PROTOCOL.md` for baseline conditions, workloads, metrics and failure injection. Add exact code revision, machine specifications, software versions, run commands, warmup, repetitions, variable controls, timing method and measurement uncertainty before running.
 
@@ -85,5 +89,3 @@ Gather official documentation and academic sources used. For each technical clai
 - [ ] I have inspected implementation, run scripts and raw data for all reported results.
 - [ ] I have revised the text and checked the official template, PDF and printed copy.
 - [ ] No `PENDING` unverified result is presented as a finding.
-
-**Instrumentation note.** Each WebSocket process logs a cumulative counter on queue overflow. A slow-reader experiment must distinguish buffered traffic from an observed overflow.
