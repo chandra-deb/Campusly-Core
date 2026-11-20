@@ -23,6 +23,8 @@ A milestone is **not complete** because an agent says it is complete. Both evide
 - [ ] Student reviewed code and draft, asked questions, and can explain key operations, boundaries and failure cases.
 - [ ] User explicitly accepts milestone; `MILESTONES.md` updated only after this acceptance.
 
+**Owner exception (2026-11-21):** for M1–M4 the user deferred the study/teach-back and explicit acceptance boxes to one combined session after M4. Do not check those boxes or mark M1–M4 accepted before then; record work as implemented/test-verified with acceptance pending. All other completion evidence still applies at each milestone. See `MILESTONES.md`.
+
 ## If a test fails / time runs out
 
 Record the failure and environmental details; reduce scope, preserve partial evidence, and update report with limitations. Never invent a success. The Dec 8 Cloud Computing submission takes precedence over optional product features.

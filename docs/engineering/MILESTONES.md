@@ -1,9 +1,9 @@
 # Campusly Messaging & AI — Milestones and Gates
 
-**Status:** M0 accepted by the user 2026-11-21 (evidence gaps recorded below). **M1 implementation verified 2026-11-21; owner acceptance and teach-back deferred by user decision until after M2.** **M2 authorized for implementation 2026-11-21** using GPT-6.2 Astra; decisions A (token signing) and B (B0 fanout) delegated to Astra, decision C closed by owner — the Go gateway must be runnable. See [M2_ASTRA_BRIEF.md](M2_ASTRA_BRIEF.md).
+**Status:** M0 accepted by the user 2026-11-21 (evidence gaps recorded below). **M1 implementation verified 2026-11-21; owner study, teach-back and acceptance of M1–M4 deferred by user decision to one combined session after M4 finishes.** **M2 authorized for implementation 2026-11-21** using GPT-6.2 Astra; decisions A (token signing) and B (B0 fanout) delegated to Astra, decision C closed by owner — the Go gateway must be runnable. See [M2_ASTRA_BRIEF.md](M2_ASTRA_BRIEF.md).
 
 **Course deadline:** Cloud Computing report: 2026-12-08 (PDF and printed copy). **ML report:** deadline to be confirmed.  
-**Current authorized focus:** M2 — realtime proof of concept only. The owner authorized accelerated sequencing (M2 → M3 → M4) on 2026-11-21: start each stage as soon as the previous exit criteria and acceptance are met, not when a calendar window opens. Target windows remain estimates, not waits. The combined M1+M2 teach-back is the gate before M3 unless the owner changes it. No deployment, publish, push or Notion action is authorized.
+**Current authorized focus:** M2 — realtime proof of concept only. The owner authorized accelerated sequencing (M2 → M3 → M4) on 2026-11-21: start each stage as soon as the previous stage's engineering exit criteria are met, not when a calendar window opens. Target windows remain estimates, not waits. The owner moved the combined M1–M4 teach-back and acceptance to **after M4**, so it is not a gate before M3 or M4. No deployment, publish, push or Notion action is authorized.
 
 | Stage | Target window (2026) | Engineering exit evidence | Required living document update |
 |---|---|---|---|
@@ -19,7 +19,7 @@
 ## Gate discipline
 
 - One active milestone at a time. If delayed, record scope reduction and revised target **before** starting another stage.
-- Each milestone ends with: runnable/replicable artifact, tests, security checks, Mermaid diagram if architecture changed, decision/failure log, blog draft, corresponding **course report draft update**, and study/teach-back check. Use `DEFINITION_OF_DONE.md`.
+- Each milestone ends with: runnable/replicable artifact, tests, security checks, Mermaid diagram if architecture changed, decision/failure log, blog draft, corresponding **course report draft update**, and study/teach-back check. Use `DEFINITION_OF_DONE.md`. **Owner exception (2026-11-21):** for M1–M4 the study/teach-back and acceptance check is deferred to one combined session after M4; all other completion evidence still applies at each milestone.
 - No activity/data model assumptions: inspect real staging code, then update this file and `ARCHITECTURE.md`.
 - The Cloud report does **not** depend on a fully functional multi-service product. If M2 overruns, evaluate a smaller FastAPI baseline and label all omissions.
 - Do not mark dates in this plan as commitments or evidence of completion. No automation/reminder is authorized by this plan.
@@ -36,23 +36,24 @@
 
 **Acceptance note:** the user explicitly accepted M0 on 2026-11-21 despite the gaps above. Feature branch, recorded test baseline, the access/lifetime decision (by ADR-0024 pointer) and blog 001 were closed during the M1 review on 2026-11-21; the standalone ADR-0001 file was never created and is not back-filled. The JWT/migrations/Redis/Compose inspection item remains partial and is recorded as a limitation, not as completed evidence.
 
-## M1 evidence checklist — owner review deferred to after M2 by user decision
+## M1 evidence checklist — owner review deferred to after M4 by user decision
 
 - [x] Implement durable HTTP messaging, manager capability, recovery, erasure and outbox inserts on the feature branch.
 - [x] Exercise synthetic authorization, concurrency, failed sends, reconnect and API-process restart on disposable PostgreSQL. See the [evidence ledger](M1_IMPLEMENTATION.md) for commands and limits.
 - [x] Update [architecture](ARCHITECTURE.md), [ADR-0024](../decisions/0024-activity-messaging-domain.md), [blog 002](../../learning/blog-drafts/002-durable-activity-messaging.md) and [Cloud report §3](../reports/CLOUD_REPORT_DRAFT.md).
 - [ ] Owner reviews code, reproduces the evidence, studies the report and revises the draft.
-- [ ] Owner completes teach-back and explicitly accepts or requests revisions to M1.
+- [ ] Owner completes the combined M1–M4 teach-back after M4 and explicitly accepts or requests revisions to M1.
 
 **Scope note (2026-11-21):** UC-06/UC-07 are verified only at the domain/API level (notice kind, attribution, pin action and history response). The user-visible latest-notice banner and notice-history UI are deferred to M5 per the milestone row, so that user-visible acceptance criterion is **not** claimed as met in M1.
 
-**Deferral note (2026-11-21):** the user chose to finish M2 first and perform one combined M1+M2 teach-back and acceptance afterward. The two unchecked owner gates above therefore stay open; M1 is implemented and test-verified but **not accepted**. Trade-off: less review buffer before the 2026-12-08 Cloud submission. The earlier B0-only fallback has been withdrawn by the owner; the gateway is mandatory, so the risk is managed by early gateway work, not by dropping it (see [M2_ASTRA_BRIEF.md](M2_ASTRA_BRIEF.md)).
+**Deferral note (2026-11-21):** the user chose to finish M4 first and perform one combined **M1–M4** teach-back and acceptance afterward, not after M2. The two unchecked owner gates above therefore stay open; M1 is implemented and test-verified but **not accepted**. Trade-off: study, verification and defense of report claims now happen after the 2026-12-08 Cloud submission; drafts remain drafts until the owner reviews them. The earlier B0-only fallback has been withdrawn by the owner; the gateway is mandatory, so the schedule risk is managed by early gateway work, not by dropping it (see [M2_ASTRA_BRIEF.md](M2_ASTRA_BRIEF.md)).
 
 ## M2 authorization record (2026-11-21)
 
-- **Decision:** M2 implementation is authorized with GPT-6.2 Astra as the executing agent; the owner will review and accept M1 and M2 together afterward.
+- **Decision:** M2 implementation is authorized with GPT-6.2 Astra as the executing agent. The owner will review and accept **M1, M2, M3 and M4 together after M4 finishes**, not after M2.
 - **Delegated decisions:** (A) token signing and (B) B0 fanout path are Astra's to make, with rationale recorded in ADR-0025 and the evidence ledger; no owner stop is required.
 - **Closed decision C:** the Go WebSocket gateway **must be runnable**. The B0-only fallback and the Nov 30 "if ready" wording are withdrawn. Any scope reduction needs a new explicit owner decision; a blocked gateway is surfaced as a blocker, not silently dropped.
-- **Acceleration (2026-11-21):** the owner wants M2 → M3 → M4 started as soon as the preceding exit criteria and acceptance are met, not on calendar dates. Target windows remain planning estimates, not waits. The combined M1+M2 teach-back is the gate before M3 unless the owner changes it. This increases pressure on review time before the 2026-12-08 submission; evidence and accuracy are not relaxed.
+- **Acceleration (2026-11-21):** the owner wants M2 → M3 → M4 started as soon as the preceding stage's engineering exit criteria are met, not on calendar dates. Target windows remain planning estimates, not waits. The combined teach-back was moved to after M4, so it is not a gate before M3 or M4.
+- **Recorded deviation:** the per-milestone study/teach-back in `LEARNING_WORKFLOW.md` and `DEFINITION_OF_DONE.md` is replaced for M1–M4 by one post-M4 session. Risk: the student's defense and verification of submitted claims happen after the 2026-12-08 submission. This is an explicit owner decision; drafts are not promoted to final and no milestone is marked accepted before that session.
 - **Constraint:** this is a scope decision, not evidence of completion. M3 benchmarks, deployment, push, publish and Notion changes remain unauthorized at this moment.
-- **Acceptance note:** M2 will be marked accepted only after the combined teach-back and an explicit owner decision.
+- **Acceptance note:** M1–M4 will be marked accepted only after the combined post-M4 teach-back and an explicit owner decision. Until then, record work as implemented/test-verified with acceptance pending.

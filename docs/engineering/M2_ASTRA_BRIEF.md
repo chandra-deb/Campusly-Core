@@ -4,7 +4,7 @@
 
 **Target milestone:** M2 — realtime proof of concept (target window Nov 27–30, 2026).  
 **Branch:** continue on `feature/activity-messaging-m1` unless a separate M2 branch is explicitly approved.  
-**Owner decision (2026-11-21):** M1 owner study, teach-back and acceptance are **deferred until after M2**; one combined M1+M2 teach-back will follow. M1 is implemented and test-verified but **not accepted**. This is an explicit scope decision, not evidence of acceptance.
+**Owner decision (2026-11-21):** owner study, teach-back and acceptance for **M1–M4** are **deferred until after M4 finishes**; one combined teach-back will follow. M1 is implemented and test-verified but **not accepted**. This is an explicit scope decision, not evidence of acceptance.
 
 ## Read first, in order
 
@@ -24,7 +24,7 @@ Repository code outranks these documents where they disagree about implemented A
 
 **Goal:** a real-time fanout baseline, an optional Go gateway with scoped authorization, reconnect/history recovery, and the *instrumentation* that M3 will use.
 
-**Non-goal:** no benchmark numbers, no performance claims, no M1 acceptance, no M2 acceptance until the owner reviews. M2 ends with demonstrable behavior and evidence, not conclusions.
+**Non-goal:** no benchmark numbers, no performance claims, no M1–M4 acceptance until the combined owner review after M4. M2 ends with demonstrable behavior and evidence, not conclusions.
 
 ## Invariants — do not reopen
 
@@ -87,4 +87,4 @@ Bounded channel (e.g. 64 events), non-blocking enqueue, drop or disconnect on ov
 
 ## Explicitly not authorized
 
-No push, deployment, production rollout, Notion changes, M1 acceptance, M3 benchmarks as part of this M2 task, AI worker work, or any claim that a latency/throughput result was measured. M3 will be a separate authorized task once M2 exits and the combined teach-back is done.
+No push, deployment, production rollout, Notion changes, M1 acceptance, M3 benchmarks as part of this M2 task, AI worker work, or any claim that a latency/throughput result was measured. M3 will be a separate authorized task once M2's engineering exit criteria are met; the combined teach-back now happens after M4.

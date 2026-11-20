@@ -11,6 +11,8 @@
 5. **Teach-back:** Student studies both the code and the explanation; agent answers questions from first principles; student explains inputs/outputs, invariants, failure modes and alternatives. Agent asks 2–4 diagnostic questions. Correct misconceptions before calling the milestone learned.
 6. **Approval:** Human reviews and rewrites drafts where helpful, checks citations/figures, and authorizes the next milestone. AI drafts are not automatically final submissions.
 
+**Owner exception (2026-11-21):** for M1–M4 the user moved steps 5 and 6 into one combined study/teach-back and acceptance session **after M4 finishes** (recorded in `MILESTONES.md`). During M1–M4, code and drafts remain drafts with acceptance pending; the combined session happens after the Cloud submission, so the user must still verify sources, figures and claims and be able to defend them at that time. This is an owner-authorized deviation from the per-milestone loop, not evidence that the loop was completed earlier.
+
 ## Report guidance
 
 - **Cloud report now:** `docs/reports/CLOUD_REPORT_DRAFT.md`. Fill introduction and design in M0, persistence in M1, real-time topology in M2, measured experiments in M3, then edit/check final in M4.

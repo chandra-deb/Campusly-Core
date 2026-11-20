@@ -81,7 +81,7 @@ An independent loopback smoke check exercised the following sequence. Read befor
 
 ## Pending owner gates
 
-The owner still needs to inspect the code and diagram, reproduce the checks, review and revise Cloud report §3 and blog 002, complete teach-back and give explicit M1 acceptance. Browser integration, outbox dispatch, multi-worker fanout, load measurements and production rollout have separate gates.
+The owner still needs to inspect the code and diagram, reproduce the checks, review and revise Cloud report §3 and blog 002, complete teach-back and give explicit M1 acceptance. By owner decision on 2026-11-21, this study/teach-back and acceptance is combined with M2–M4 and moved to **after M4 finishes**; it remains pending and is not evidence of acceptance. Browser integration, outbox dispatch, multi-worker fanout, load measurements and production rollout have separate gates.
 
 1. After a lost acknowledgement, which database records distinguish a retry from a second intentional send?
 2. Why can recovery provision an interrupted activity but cannot recreate a deleted discussion?
