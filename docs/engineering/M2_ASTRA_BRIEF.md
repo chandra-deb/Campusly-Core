@@ -1,6 +1,6 @@
 # M2 delegation brief — GPT-6.2 Astra
 
-**Prepared:** 2026-11-21 · **Status:** Authorized for implementation. Decisions A and B delegated to Astra; decision C closed by owner (Go gateway mandatory). Internal timeline windows are ignored; M2 → M3 → M4 run continuously, gated by engineering exit criteria. Commits must be small and contextual — file by file, never one batch commit.
+**Prepared:** 2026-11-21 · **Status:** Authorized for implementation. Decision A is delegated; decisions B and C are closed by the owner. Internal timeline windows are ignored; M2 → M3 → M4 run continuously, gated by engineering exit criteria. Commits must be small, contextual and human-readable — file by file, never one batch commit.
 
 **Target milestone:** M2 — realtime proof of concept (internal Nov 27–30 window ignored by owner decision; work continuously).
 
@@ -41,7 +41,7 @@ Repository code outranks these documents where they disagree about implemented A
 - Registration logic (ADR-0004, `RegistrationStatus`, `UserRegistrationState`, waitlist docs) applies **only** to the registration domain. Do not import it into messaging.
 - Keep president checks in the single `require_organization_manager(activity_id)` capability, not scattered `role == PRESIDENT` checks.
 - Stale `app/**/__pycache__` files are not implemented AI source.
-- Decisions A and B are yours to make; record the rationale in ADR-0025. Stop and ask only for a genuine blocker or any change to decision C (the gateway is mandatory). Otherwise proceed in small steps.
+- Only decision A is yours to make; record its rationale in ADR-0025. Decisions B and C are closed by the owner. Stop and ask only for a genuine blocker or any change to B or C. Otherwise proceed in small steps.
 
 ## Implementation order and exit tests
 
@@ -67,12 +67,12 @@ Bounded channel (e.g. 64 events), non-blocking enqueue, drop or disconnect on ov
 ## Decision points
 
 - **A. Token signing — delegated to Astra.** Choose reuse of `SECRET_KEY` with a distinct `chat_subscribe` type claim or a dedicated symmetric key for gateway tokens. Record the choice, alternatives and trade-offs in ADR-0025; no need to stop for owner approval.
-- **B. B0 fanout — delegated to Astra.** Choose Redis for both B0 and B1 or in-process fanout for B0. State the comparison variable and the controls held constant in ADR-0025 and the evidence ledger; no need to stop for owner approval.
+- **B. B0 fanout — CLOSED by owner (2026-11-21): Redis for both B0 and B1. No in-process fanout for B0.** The only comparison variable is where WebSockets terminate (FastAPI process vs Go process). Record the comparison variable, the controls held constant and the shared Redis topology in ADR-0025 and the evidence ledger; do not stop for approval.
 - **C. Go gateway — CLOSED by owner (2026-11-21): the gateway must be runnable.** Do not narrow to B0-only, do not revise the title/hypothesis around a missing gateway, and do not treat the Nov 30 target window as permission to drop it. If the gateway is blocked, stop and report the concrete blocker; the owner alone may authorize a scope change. Accelerated sequencing does not relax this requirement.
 
 ## Working agreement
 
-- **Commit style (owner requirement 2026-11-21):** commit contextually, file by file — one logical change per commit, normally one file or a tightly related set such as model + migration + its test. Never batch a whole milestone into a single commit. Each commit message says what changed and why; record the commit hashes in the evidence ledger.
+- **Commit style (owner requirement 2026-11-21):** commit contextually, file by file — one logical change per commit, normally one file or a tightly related set such as model + migration + its test. Never batch a whole milestone into a single commit. Commit messages must read as human-written: plain language describing the behavior that changed and why, easy for the owner to follow. **Never mention Codex, Astra, GPT, any AI agent or tool, and never add AI co-author or generated-by trailers.** Example: "Publish committed chat events to Redis" — not "Implement step 1 (Astra)". Record the commit hashes in the evidence ledger.
 - One automated test and one negative test per step; run the focused suite plus the full suite before claiming a step done.
 - **Schedule:** ignore internal target windows; proceed continuously from M2 to M4 as fast as verifiable work allows. The 2026-12-08 course deadline remains a real external constraint.
 - Do not push, deploy, publish, merge, create reminders or edit Notion. No branch push without explicit authorization.
