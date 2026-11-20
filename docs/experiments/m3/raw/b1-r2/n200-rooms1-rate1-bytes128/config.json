@@ -1,0 +1,10 @@
+{
+  "connections": 200,
+  "rooms": 1,
+  "rate": 1,
+  "bytes": 128,
+  "seconds": 3,
+  "warmup": 1,
+  "drain": 2,
+  "seed": 2023696350
+}
