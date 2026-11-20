@@ -1,5 +1,4 @@
 import json
-from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -20,7 +19,7 @@ async def test_deleted_room_retry_and_replayed_ack(db_session, fake_redis):
     assert event.dispatched_at is None and event.attempts == 1
     assert not await dispatch_one(db_session, broken)
     await db_session.refresh(event)
-    event.retry_at = datetime.now(timezone.utc)
+    event.retry_at = event.available_at
     await db_session.commit()
     async with fake_redis.pubsub() as sub:
         await sub.subscribe(f"chat.room.{room}")
