@@ -79,9 +79,29 @@ def write_table(path, records):
         writer.writerows(records)
 
 
+def paired(records):
+    pairs = {}
+    for row in records:
+        key = tuple(row[k] for k in (*GROUP,"repetition","seed"))
+        pairs.setdefault(key,{})[row["topology"]] = row
+    differences = []
+    for key, pair in sorted(pairs.items()):
+        if set(pair) != {"b0","b1"}:
+            continue
+        row = dict(zip((*GROUP,"repetition","seed"),key))
+        for metric in ("api_p95_ms","fanout_p95_ms","cpu_cores","rss_mib","live_delivery"):
+            left, right = pair["b0"][metric], pair["b1"][metric]
+            row[metric+"_b1_minus_b0"] = right-left if None not in (left,right) else None
+        differences.append(row)
+    return differences
+
+
 def collect(raw, output):
     records = [audit(path.parent) for path in sorted(raw.glob("*/*/summary.json"))]
     write_table(output / "trials.csv", records)
+    differences = paired(records)
+    if differences:
+        write_table(output / "paired.csv", differences)
     metrics = ("api_p95_ms","fanout_p95_ms","cpu_cores","rss_mib","rss_kib_per_connection",
                "writes_per_second","reconnect_ms","live_delivery")
     groups = {}
