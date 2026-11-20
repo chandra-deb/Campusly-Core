@@ -34,3 +34,11 @@
 - [x] Explain and answer questions about the room authorization model — covered during the spec review and design discussion; user confirms completion.
 
 **Acceptance note:** the user explicitly accepted M0 on 2026-11-21 despite the gaps above. If any missing artifact exists outside this repository, link it here and these entries can be updated. The gaps should be closed at the start of M1 (ADR-0001, feature branch, recorded test baseline, blog 001), not reported as measured or completed evidence.
+
+## M1 evidence checklist — awaiting owner review
+
+- [x] Implement durable HTTP messaging, manager capability, recovery, erasure and outbox inserts on the feature branch.
+- [x] Exercise synthetic authorization, concurrency, failed sends, reconnect and API-process restart on disposable PostgreSQL. See the [evidence ledger](M1_IMPLEMENTATION.md) for commands and limits.
+- [x] Update [architecture](ARCHITECTURE.md), [ADR-0024](../decisions/0024-activity-messaging-domain.md), [blog 002](../../learning/blog-drafts/002-durable-activity-messaging.md) and [Cloud report §3](../reports/CLOUD_REPORT_DRAFT.md).
+- [ ] Owner reviews code, reproduces the evidence, studies the report and revises the draft.
+- [ ] Owner completes teach-back and explicitly accepts or requests revisions to M1.

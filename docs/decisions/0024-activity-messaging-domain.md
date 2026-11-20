@@ -52,3 +52,9 @@ Forwarding the link admits another authenticated student. Hard deletion ends acc
 ## Revisit condition
 
 Revisit sequence allocation if measured lock contention delays sends. Revisit provisioning and dispatch mechanics if concurrent retries, crashes or a send racing deletion produce duplicates, stale delivery or room recreation. Verify those cases alongside cross-activity denial, replay after a lost acknowledgement and reconnect pagination before accepting an implementation.
+
+## M1 implementation note
+
+The unique activity foreign key identifies the primary room. The activity stores one provisioning-intent bit. It starts false on pre-migration rows and is cleared in the room-creation transaction. Manual recovery cannot recreate a deleted room. The per-member read cursor is a column of the composite membership row, so its lifetime and uniqueness follow from that row's primary key. Pin actions record actor, target sequence (null for unpin) and time. They cascade with the room.
+
+The announcement URL uses a private random nonce and a domain-separated HMAC. The room stores the nonce and a SHA-256 token digest. Retrieval reproduces the original link for the current manager. Redemption compares the digest and works with an already shared token independently of the signing key. Keep the link key stable across workers and restarts. The tests and outstanding client integration are recorded in the [M1 evidence](../engineering/M1_IMPLEMENTATION.md).

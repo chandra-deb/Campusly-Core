@@ -1,6 +1,6 @@
 # Campusly Messaging — Architecture & Event Contracts
 
-**Status:** Proposed architecture; not proof of implemented services. Verify against staging backend before coding.  
+**Status:** The M1 HTTP and PostgreSQL boundary is implemented on the feature branch. The deployment diagram includes proposed consumers.
 **Approved business baseline:** [`Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md`](../specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md) (approved 2026-11-21). This document implements that business contract; where they conflict, the approved spec wins.  
 **Product shape:** One primary activity room for each activity, joined by students through the announcement-post link and managed by the organization president; multiple activities supported, though most organizations have one current activity.
 
@@ -36,28 +36,31 @@ flowchart TD
     W -->|Authorized API calls| A
 ```
 
-## Message creation sequence
+## M1 committed write and reconnect
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    participant U as PWA client
-    participant A as FastAPI
+    participant C as Authenticated student
+    participant A as FastAPI discussion API
     participant P as PostgreSQL
-    participant O as Outbox dispatcher
-    participant R as Redis
-    participant G as Go Gateway
-    U->>A: POST message with client_message_id
-    A->>A: Authenticate, authorize membership and validate text
-    A->>P: BEGIN, insert message and outbox event, COMMIT
-    P-->>A: canonical message ID and room sequence
-    A-->>U: 201 Created or idempotent response
-    O->>P: Read committed pending event
-    O->>R: Broadcast small room event
-    R-->>G: Deliver to current gateway subscribers
-    G-->>U: WebSocket room event (if online)
-    Note over U,P: On reconnect, GET messages after last persisted room sequence
+    C->>A: POST messages with client UUID
+    A->>P: Lock activity's room and check joined membership
+    A->>P: Resolve active presidency and look up sender's key
+    alt Matching retry
+        A-->>C: 200 with original ID and sequence
+    else Key reused for different content
+        A-->>C: 409
+    else New send within limit
+        A->>P: Advance room counter and insert attributed message and event(s)
+        P-->>A: Commit
+        A-->>C: 201 with canonical ID and sequence
+    end
+    C->>A: GET messages after last sequence
+    A->>P: Check membership and page in ascending order
+    A-->>C: Messages, last-seen cursor and current pin action
 ```
+
+Recovery takes an activity-row lock and inspects the durable provisioning intent. Hard deletion takes the room-row lock used by sends, erases dependent records and commits an independent deletion event. Outbox rows are pending work for a future dispatcher. [ADR-0024](../decisions/0024-activity-messaging-domain.md) · [Implementation evidence](M1_IMPLEMENTATION.md)
 
 ## Room lifecycle (approved business baseline)
 
@@ -80,8 +83,7 @@ Only two states exist: **Exists** and **Deleted**. Hard delete permanently remov
 
 ## What is still undecided
 
-- Current repo paths and internal service interfaces; inspect actual code rather than treating proposed paths as existing.
-- How the join link is represented and validated against a still-existing group (approved as bearer-style and non-revocable until group hard-delete).
+- M5 browser integration for the HTTPS fragment link and member navigation. The M1 join API verifies the digest and inserts the membership.
 - Exact scope and data model of the future organizer capability (organization-wide eligibility, president-selected per activity). Not in this release.
 
 **Settled by the approved business spec:** room creation is automatic when the president creates the activity (not at publication); membership is link-based and independent of registration; no moderation, blocking, member removal, status badges or read-only/archive states; group hard-delete is the only deletion policy.

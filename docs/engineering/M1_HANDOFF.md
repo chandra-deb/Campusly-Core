@@ -3,6 +3,8 @@
 **Created:** 2026-11-21. Read this first in a fresh session, before making code changes.
 **Source of truth order:** repository code > approved spec/ADR > engineering docs.
 
+**Subsequent M1 work:** This handoff records the pre-implementation state. See the [implementation and verification record](M1_IMPLEMENTATION.md) for the local feature branch, evidence and pending owner gates.
+
 ## 1. Milestone state
 
 - **M0: accepted by user 2026-11-21**, with recorded evidence gaps (feature branch, test baseline, blog 001, ADR-0024 now drafted). See `docs/engineering/MILESTONES.md`.

@@ -20,20 +20,22 @@ The study examines a conventional persistent messaging baseline and, if implemen
 
 ## 2. Scope and Requirements — Proposed, to verify against code
 
-- Organizers and registered/authorized participants communicate in activity-scoped rooms.
+- Students join by following the activity announcement link. The active organization president manages official notices and deletion.
 - PostgreSQL stores durable, ordered messages; REST APIs validate and persist them.
 - Live updates are delivered over authorized WebSockets; disconnected clients recover via history API.
 - Redis can fan out events between processes; optional Go gateway isolates connection management.
 - Authentication, role validation and room membership are enforced across boundaries.
 - AI agent design is excluded from the core Cloud benchmark; later AI is an event consumer.
 
-## 3. Architecture and Implementation — PENDING actual code verification
+## 3. Architecture and implementation — M1 draft for owner review
 
-Reference the Mermaid diagrams in `docs/engineering/ARCHITECTURE.md`, with explicit version and Git revision. Add storage schema, delivery and reconnect sequence, precise implementation and deployment diagram once verified.
+**IMPLEMENTED.** The persistent baseline uses FastAPI and PostgreSQL. The activity creation transaction records a pending discussion request for a president-created activity. A second transaction creates the unique room and clears the request. Recovery checks these records under a lock, so a failed provisioning attempt leaves an activity available and a repeated request can discover an earlier successful commit.
 
-**To write at M0:** actual Campusly modules, activity and membership models, deployment baseline.  
-**To write at M1:** database schema, idempotent writes, access checks, cursor-based history.  
-**To write at M2:** gateway/Redis design and alternatives; only include implemented configurations.
+A student redeems the opaque token using an authenticated request. A message write checks room membership and allocates its sequence under a lock on that room. The sender supplies a UUID that stays the same across retries. The message, sequence advance and versioned outbox records commit together. A disconnected client can read the next page using its last durable sequence. One cost of this design is serialization of simultaneous writes to a busy room.
+
+**TESTED.** Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. Latency, throughput, crash recovery of PostgreSQL itself and fanout delivery remain unmeasured. [M1 evidence and reproduction](../engineering/M1_IMPLEMENTATION.md) · [Sequence diagram](../engineering/ARCHITECTURE.md)
+
+**PROPOSED.** A dispatcher and live gateway could consume committed events. The comparison protocol and measured results belong in later sections.
 
 ## 4. Methodology — PROPOSED; not run
 
