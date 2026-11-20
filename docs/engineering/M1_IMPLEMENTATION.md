@@ -1,10 +1,10 @@
 # M1 activity messaging — implementation and verification record
 
-**Review status:** Engineering draft for owner review. The approved scope is [v0.4](../specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md) and [ADR-0024](../decisions/0024-activity-messaging-domain.md). The local implementation revision is `7a75c0a3b2403f4dd38160d2ca59316f44b8d406` on `feature/activity-messaging-m1`, based on `02e6682615c413151f8cca5fccc81baf66561f48`.
+**Review status:** Engineering draft for owner review. The approved scope is [v0.4](../specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md) and [ADR-0024](../decisions/0024-activity-messaging-domain.md). The implementation revision is `7a75c0a3b2403f4dd38160d2ca59316f44b8d406`; this evidence record was committed at `757c768738c0e6761751ce4cfff970725a56a0a6` on `feature/activity-messaging-m1`, based on `02e6682615c413151f8cca5fccc81baf66561f48`. Commands below were re-run and verified at the evidence commit on 2026-11-21.
 
 ## Proposed
 
-The future dispatcher will claim pending outbox work, retry delivery, deduplicate by event ID and retire the deletion event after dispatch. The M1 contract supplies durable work items. Browser navigation from a shared link, pending/failed-send presentation, notice banners and the mobile discussion screen belong to the client milestone. The latency and capacity hypotheses remain unmeasured.
+The future dispatcher will claim pending outbox work, retry delivery, deduplicate by event ID and retire the deletion event after dispatch. The M1 contract supplies durable work items. Browser navigation from a shared link, pending/failed-send presentation, notice banners and the mobile discussion screen belong to the client milestone. Notices and pinning (UC-06/UC-07) are implemented and tested at the **domain/API level only**: notice kind, attribution, pin action and history response are verified, but the user-visible banner and notice-history UI are deferred to M5. The latency and capacity hypotheses remain unmeasured.
 
 ## Implemented
 
@@ -64,10 +64,12 @@ On Linux x86-64 the run used Python 3.14.3, pytest 9.0.1, FastAPI 0.121.2, SQLMo
 | Command | Evidence |
 |---|---|
 | `.venv/bin/pytest -q tests/test_teams/test_schedule_and_release.py` | Pre-change activity/team baseline, 9 passed |
-| `.venv/bin/pytest -q` | Full regression sweep during implementation, 617 passed, 1 skipped, 9 warnings. The existing opt-in Chromium writing walkthrough was skipped. The subsequently added historical upgrade test and final provisioning/authorization changes are covered by the final focused run below. |
-| `.venv/bin/pytest -q tests/test_activity_chat` | Final implementation revision, 6 passed. Four serializer warnings originate in the reused legacy migration seed fixture. |
+| `.venv/bin/pytest -q` | Full regression sweep during implementation: 617 passed, 1 skipped, 9 warnings (historical snapshot at that revision). The existing opt-in Chromium writing walkthrough was skipped. The subsequently added historical upgrade test and final provisioning/authorization changes are covered by the final focused run below. Re-run at evidence commit `757c768` on 2026-11-21: **618 passed, 1 skipped, 13 warnings in 594.66 s** (reviewer verification). |
+| `.venv/bin/pytest -q tests/test_activity_chat` | Final implementation revision: 6 passed, 4 serializer warnings from the reused legacy migration seed fixture. Re-run at evidence commit `757c768` on 2026-11-21: **6 passed, 4 warnings in 30.70 s** (reviewer verification). |
 | `.venv/bin/alembic heads` | Single head `d410c76bb321`, parent `b5e9f2a4c7d1` |
 | `.venv/bin/pytest -q tests/test_activity_chat tests/test_teams/test_migration.py tests/test_writing/test_privacy.py` | During implementation, 16 passed, including the neighboring migration and privacy checks |
+
+Both re-runs used the disposable PostgreSQL fixture described above; no development or staging database was used.
 
 An independent loopback smoke check exercised the following sequence. Read before joining returned 404. Join returned 200. The first send returned 201. After shutting down Uvicorn and starting a fresh process, replay returned 200 with the same ID. History contained one record. The automated restart test above reproduces this procedure. In a second manual run, the API was stopped and the disposable PostgreSQL container was restarted with its data volume retained. After TCP readiness, a new API process again returned the original ID on replay and exactly one message in history. This was a graceful restart on a single machine. Power loss, backup restoration and replica failover were outside the experiment.
 

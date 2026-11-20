@@ -6,7 +6,7 @@
 
 | Stage | Target window (2026) | Engineering exit evidence | Required living document update |
 |---|---|---|---|
-| M0 — Inspect and prepare | Nov 20–22 | **User-accepted 2026-11-21.** Partial evidence only: models/auth inspection and aligned diagrams present; feature branch, recorded test baseline and ADR-0001 not found in repo (see checklist) | Cloud: initial motivation/scope draft present; blog 001 not found |
+| M0 — Inspect and prepare | Nov 20–22 | **User-accepted 2026-11-21.** Gaps closed during the M1 review on 2026-11-21: feature branch, recorded test baseline, and the access/lifetime decision (ADR-0024 + spec v0.4; no standalone ADR-0001 file exists). The JWT/migrations/Redis/Compose inspection remains partial. | Cloud: initial motivation/scope draft present; blog 001 drafted during M1 review |
 | M1 — Persistent chat | Nov 23–26 | **Authorized 2026-11-21.** Room ownership/membership, create message/history, paging and idempotency, **notice message type + pin state in the domain/API (banner/notice-history UI deferred to M5)**; authorized/unauthorized tests, persistence across restart | Cloud: persistence architecture, API data model, implementation; blog 002 |
 | M2 — Realtime proof of concept | Nov 27–30 | Real-time fanout baseline and **if ready** Go WebSocket gateway, scoped authorization, reconnect/history sync | Cloud: topology, sequence diagram, alternative evaluation design; blog 003 |
 | M3 — Cloud measurements | Dec 1–3 | Reproducible benchmark scripts, configs/commit, raw runs, graphs; failures and limitations documented | Cloud: methods, observed results, analysis, limitations; blog 004 |
@@ -25,15 +25,15 @@
 
 ## First session checklist (M0) — user-accepted 2026-11-21, gaps recorded
 
-- [ ] Confirm repo branch is staging and create a dedicated feature branch (human-approved) — **gap:** still on `staging`; no feature branch found.
-- [ ] Inspect existing activity, student, registration, role, JWT, DB migration, Redis, tests and Compose configuration — **partial:** enums, org roles/auth dependencies, registration/waitlist docs and models inspected during review; JWT, migrations, Redis and Compose not yet recorded.
-- [ ] Verify safe dev setup and run existing tests; record exact commands and outcomes — **gap:** no recorded commands/outcomes found in the repo docs.
-- [ ] Decide participant access/room lifetime and document trade-offs in ADR-0001 — **partial:** decisions recorded in the approved business spec v0.4; ADR-0001 not found.
+- [x] Confirm repo branch is staging and create a dedicated feature branch (human-approved) — closed: `feature/activity-messaging-m1` exists and tracks its origin branch under the 2026-11-21 M1 authorization. Verified 2026-11-21.
+- [ ] Inspect existing activity, student, registration, role, JWT, DB migration, Redis, tests and Compose configuration — **still partial:** enums, org roles/auth dependencies, registration/waitlist docs and models were inspected; JWT, migrations, Redis and Compose remain unrecorded in these docs.
+- [x] Verify safe dev setup and run existing tests; record exact commands and outcomes — closed: commands and outcomes are in `M1_IMPLEMENTATION.md`; re-verified by reviewer on 2026-11-21 (6 focused, 618 full passed).
+- [x] Decide participant access/room lifetime and document trade-offs — closed by pointer: approved spec v0.4 and ADR-0024 record the decisions. No standalone ADR-0001 was ever committed in this repository; the ADR index's 0001 row is a stale historical reference and is now marked as file-missing rather than back-filled with invented content.
 - [x] Update diagrams based on **actual** code — Mermaid diagrams in `ARCHITECTURE.md` and `CONSTITUTION.md` were updated to match the approved model; they still need verification against every staging module.
-- [ ] Draft report introduction/background and blog 001; distinguish design from implementation — **partial:** `CLOUD_REPORT_DRAFT.md` §1–§2 exist as initial drafts; blog 001 not found.
+- [x] Draft report introduction/background and blog 001; distinguish design from implementation — closed: `CLOUD_REPORT_DRAFT.md` §1–§2 exist and `learning/blog-drafts/001-inspecting-the-authorization-boundary.md` was drafted retrospectively during the M1 review, with no measured results.
 - [x] Explain and answer questions about the room authorization model — covered during the spec review and design discussion; user confirms completion.
 
-**Acceptance note:** the user explicitly accepted M0 on 2026-11-21 despite the gaps above. If any missing artifact exists outside this repository, link it here and these entries can be updated. The gaps should be closed at the start of M1 (ADR-0001, feature branch, recorded test baseline, blog 001), not reported as measured or completed evidence.
+**Acceptance note:** the user explicitly accepted M0 on 2026-11-21 despite the gaps above. Feature branch, recorded test baseline, the access/lifetime decision (by ADR-0024 pointer) and blog 001 were closed during the M1 review on 2026-11-21; the standalone ADR-0001 file was never created and is not back-filled. The JWT/migrations/Redis/Compose inspection item remains partial and is recorded as a limitation, not as completed evidence.
 
 ## M1 evidence checklist — awaiting owner review
 
@@ -42,3 +42,5 @@
 - [x] Update [architecture](ARCHITECTURE.md), [ADR-0024](../decisions/0024-activity-messaging-domain.md), [blog 002](../../learning/blog-drafts/002-durable-activity-messaging.md) and [Cloud report §3](../reports/CLOUD_REPORT_DRAFT.md).
 - [ ] Owner reviews code, reproduces the evidence, studies the report and revises the draft.
 - [ ] Owner completes teach-back and explicitly accepts or requests revisions to M1.
+
+**Scope note (2026-11-21):** UC-06/UC-07 are verified only at the domain/API level (notice kind, attribution, pin action and history response). The user-visible latest-notice banner and notice-history UI are deferred to M5 per the milestone row, so that user-visible acceptance criterion is **not** claimed as met in M1.
