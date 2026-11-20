@@ -7,6 +7,8 @@
 **Branch:** continue on `feature/activity-messaging-m1` unless a separate M2 branch is explicitly approved.  
 **Owner decision (2026-11-21):** owner study, reading of the report and drafts, teach-back and acceptance for **M1–M4** are **deferred until all the work is finished**; one combined review follows. M1 is implemented and test-verified but **not accepted**. This is an explicit scope decision, not evidence of acceptance.
 
+**Next:** when M2's engineering exit criteria are met, continue with [M3_BENCHMARK_BRIEF.md](M3_BENCHMARK_BRIEF.md).
+
 ## Read first, in order
 
 1. [`AGENTS.md`](../../AGENTS.md)
