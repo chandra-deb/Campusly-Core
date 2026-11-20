@@ -32,6 +32,9 @@ from app.models import (
 from app.models.enums import RegistrationStatus, SpecialCheckMethod
 from app.schemas.special_check import (
     ActivateSpecialQrResponse,
+    BulkSpecialMarkRequest,
+    BulkSpecialMarkResponse,
+    BulkSpecialMarkResult,
     ManualSpecialMarkRequest,
     MySpecialCheckInfo,
     MySpecialChecksResponse,
@@ -471,6 +474,201 @@ class SpecialCheckService:
             window_open=window is not None,
             total=len(checks),
             checks=[_check_info(check) for check in checks],
+        )
+
+    # ==================== President: window-independent bulk marking ====================
+
+    @staticmethod
+    async def bulk_mark(
+        session: AsyncSession,
+        activity: Activity,
+        president_student_id: Optional[int],
+        request: BulkSpecialMarkRequest,
+        device_info: Optional[str] = None,
+    ) -> BulkSpecialMarkResponse:
+        """
+        Mark many registered students special in one request (president only).
+
+        Unlike scan/manual marks, this needs NO open window: the president may
+        add people at any time, even before a window has ever been opened. Such
+        rows have window_id=NULL and method=MANUAL, with the president's student
+        id as the auditor. The operation is idempotent: unknown IDs, unregistered
+        students and already-marked students get a per-ID result instead of
+        aborting the whole batch.
+        """
+        assert activity.id is not None, "Activity must have an ID"
+
+        # Normalise and de-duplicate while keeping request order.
+        requested: list[str] = []
+        seen: set[str] = set()
+        for raw in request.student_numbers:
+            number = raw.strip()
+            if not number or number in seen:
+                continue
+            seen.add(number)
+            requested.append(number)
+        if not requested:
+            raise ValidationError("No student IDs were provided")
+
+        students_stmt = (
+            select(Student)
+            .options(selectinload(Student.user))
+            .where(Student.student_id.in_(requested))
+        )
+        students = (await session.exec(students_stmt)).all()
+        by_number = {student.student_id: student for student in students}
+        student_ids = [
+            student.id for student in students if student.id is not None
+        ]
+
+        registered_ids: set[int] = set()
+        existing_by_student: dict[int, SpecialCheck] = {}
+        if student_ids:
+            reg_stmt = select(ActivityRegistration.student_id).where(
+                ActivityRegistration.activity_id == activity.id,
+                ActivityRegistration.student_id.in_(student_ids),
+                ActivityRegistration.status == RegistrationStatus.REGISTERED,
+            )
+            registered_ids = {
+                int(row[0]) if hasattr(row, "__getitem__") else int(row)
+                for row in (await session.exec(reg_stmt)).all()
+            }
+
+            existing_stmt = (
+                select(SpecialCheck)
+                .options(
+                    selectinload(SpecialCheck.student).selectinload(Student.user),
+                    selectinload(SpecialCheck.marked_by).selectinload(Student.user),
+                )
+                .where(
+                    SpecialCheck.activity_id == activity.id,
+                    SpecialCheck.student_id.in_(student_ids),
+                )
+            )
+            existing_by_student = {
+                check.student_id: check
+                for check in (await session.exec(existing_stmt)).all()
+            }
+
+        president_name: Optional[str] = None
+        if president_student_id is not None:
+            president = await _get_student_with_user(session, president_student_id)
+            president_name = president.user.name
+
+        # One INSERT ... ON CONFLICT DO NOTHING for the whole batch so a
+        # concurrent volunteer mark cannot fail the president's request.
+        new_values: list[dict] = []
+        inserted_at_by_student: dict[int, datetime] = {}
+        for number in requested:
+            student = by_number.get(number)
+            if not student or student.id is None:
+                continue
+            if student.id not in registered_ids or student.id in existing_by_student:
+                continue
+            marked_at = _now_utc()
+            inserted_at_by_student[student.id] = marked_at
+            new_values.append(
+                dict(
+                    activity_id=activity.id,
+                    student_id=student.id,
+                    window_id=None,
+                    marked_by_student_id=president_student_id,
+                    method=SpecialCheckMethod.MANUAL,
+                    marked_at=marked_at,
+                    device_info=device_info,
+                )
+            )
+
+        inserted_ids: set[int] = set()
+        if new_values:
+            stmt = (
+                insert(SpecialCheck)
+                .values(new_values)
+                .on_conflict_do_nothing(
+                    constraint="uq_special_checks_activity_student"
+                )
+                .returning(SpecialCheck.student_id)
+            )
+            inserted_ids = {
+                int(row[0]) if hasattr(row, "__getitem__") else int(row)
+                for row in (await session.exec(stmt)).all()
+            }
+        await session.commit()
+
+        results: list[BulkSpecialMarkResult] = []
+        marked = already = failed = 0
+        for number in requested:
+            student = by_number.get(number)
+            if not student or student.id is None:
+                failed += 1
+                results.append(
+                    BulkSpecialMarkResult(
+                        student_number=number,
+                        status="NOT_FOUND",
+                        message=f"No student found with student ID '{number}'",
+                    )
+                )
+                continue
+
+            if student.id not in registered_ids:
+                failed += 1
+                results.append(
+                    BulkSpecialMarkResult(
+                        student_number=number,
+                        status="NOT_REGISTERED",
+                        message=f"{student.user.name} is not registered for this activity",
+                        student=_student_info(student),
+                    )
+                )
+                continue
+
+            if student.id in inserted_ids:
+                marked += 1
+                results.append(
+                    BulkSpecialMarkResult(
+                        student_number=number,
+                        status="MARKED",
+                        message=(
+                            f"{student.user.name} is now marked special "
+                            "for this activity."
+                        ),
+                        student=_student_info(student),
+                        marked_at=inserted_at_by_student[student.id],
+                        marked_by_name=president_name,
+                    )
+                )
+                continue
+
+            # Already marked (possibly inserted by a concurrent request).
+            existing = existing_by_student.get(student.id) or await _get_existing_check(
+                session, activity.id, student.id
+            )
+            already += 1
+            if existing:
+                marked_at, marked_by_name = await _mark_details(session, existing)
+                results.append(
+                    BulkSpecialMarkResult(
+                        student_number=number,
+                        status="ALREADY_MARKED",
+                        message=(
+                            f"{student.user.name} was already marked special "
+                            "for this activity."
+                        ),
+                        student=_student_info(student),
+                        marked_at=marked_at,
+                        marked_by_name=marked_by_name,
+                    )
+                )
+            else:
+                # Defensive: a conflict with no visible row should be retried.
+                raise ConflictError("Could not record the bulk mark. Please try again.")
+
+        return BulkSpecialMarkResponse(
+            total=len(requested),
+            marked=marked,
+            already_marked=already,
+            failed=failed,
+            results=results,
         )
 
     # ==================== Student: rotating QR ====================

@@ -184,6 +184,50 @@ class ManualSpecialMarkRequest(BaseModel):
     )
 
 
+# ==================== President: bulk marking (window-independent) ====================
+
+class BulkSpecialMarkRequest(BaseModel):
+    """President marks many registered students special by university student ID."""
+    student_numbers: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=500,
+        description="University student IDs (e.g. STU-2023-0042); duplicates are ignored",
+    )
+
+
+BulkSpecialMarkStatus = Literal[
+    "MARKED", "ALREADY_MARKED", "NOT_FOUND", "NOT_REGISTERED"
+]
+
+
+class BulkSpecialMarkResult(BaseModel):
+    """Outcome for one requested student ID in a bulk mark."""
+    student_number: str = Field(..., description="The ID exactly as requested")
+    status: BulkSpecialMarkStatus = Field(..., description="Per-ID outcome")
+    message: str = Field(..., description="Human-readable outcome")
+    student: Optional[SpecialStudentInfo] = Field(
+        None, description="Resolved student, when the ID was found"
+    )
+    marked_at: Optional[datetime] = Field(
+        None, description="Existing mark time when ALREADY_MARKED"
+    )
+    marked_by_name: Optional[str] = Field(
+        None, description="Who made the existing mark when ALREADY_MARKED"
+    )
+
+
+class BulkSpecialMarkResponse(BaseModel):
+    """Aggregate + per-ID results for a president bulk mark."""
+    total: int = Field(..., description="Number of distinct IDs processed")
+    marked: int = Field(..., description="New marks created")
+    already_marked: int = Field(..., description="Students already on the list")
+    failed: int = Field(..., description="Unknown or unregistered IDs")
+    results: list[BulkSpecialMarkResult] = Field(
+        ..., description="Per-ID outcomes in request order"
+    )
+
+
 class VolunteerSpecialStatusResponse(BaseModel):
     """
     Volunteer's view of the special check feature for an activity.
