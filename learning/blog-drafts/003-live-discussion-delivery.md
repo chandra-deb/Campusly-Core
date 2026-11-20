@@ -19,3 +19,5 @@ Draft for owner review. A student can disconnect between the database commit and
 A ticket can still have time left when its room is erased. If deletion is published before the socket subscribes, Pub/Sub cannot replay it. **IMPLEMENTED** — both listeners subscribe first and ask FastAPI to check the room again before announcing readiness. The smoke test keeps an unexpired ticket across deletion and tries it on a new socket.
 
 **IMPLEMENTED** — A process-local counter records queue-overflow disconnects without logging the room or its messages. A disconnect on its own cannot establish that the queue filled. A stopped reader may still have operating-system buffer space.
+
+**OBSERVED** — Taking EVAL permission away from the lab worker produced a committed message with one failed publication attempt. After permission was restored, the socket received the same canonical ID and PostgreSQL recorded dispatch on attempt two. [Reproduction and limits](../../docs/engineering/M2_IMPLEMENTATION.md)

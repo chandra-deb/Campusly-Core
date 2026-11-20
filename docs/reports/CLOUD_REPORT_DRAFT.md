@@ -49,6 +49,8 @@ A student redeems the opaque token using an authenticated request. A message wri
 
 **IMPLEMENTED (admission race).** After Redis acknowledges the subscription, both servers recheck the signed ticket with FastAPI. A room erased before the subscription cannot admit a client with an unexpired ticket. A deletion after the recheck arrives on the subscribed channel.
 
+**OBSERVED.** Denying Redis publication left a committed message pending in PostgreSQL. Restoring permission delivered its canonical ID to the connected subscriber on the next attempt. [Reproduction](../engineering/M2_IMPLEMENTATION.md)
+
 ## 4. Methodology — PROPOSED; not run
 
 **Instrumentation note.** Each WebSocket process logs a cumulative counter on queue overflow. A slow-reader experiment must distinguish buffered traffic from an observed overflow.

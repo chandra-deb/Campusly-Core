@@ -21,6 +21,7 @@ Run from the repository root on Linux with the project's Python environment in `
 (cd services/realtime-gateway && go test -race -v ./... && go vet ./...)
 scripts/m2/start-b0.sh .venv/bin/python -m scripts.m2.smoke
 scripts/m2/start-b1.sh .venv/bin/python -m scripts.m2.smoke
+scripts/m2/start-b0.sh .venv/bin/python -m scripts.m2.retry_check
 scripts/m2/start-b1.sh .venv/bin/python -m scripts.m2.instrument docs/experiments/m2-instrumentation.json /tmp/campusly-new-recorder-check
 ```
 
@@ -28,7 +29,7 @@ scripts/m2/start-b1.sh .venv/bin/python -m scripts.m2.instrument docs/experiment
 
 - **OBSERVED** — The initial focused suite returned six passes and one failure. The fixture scheduled a retry using the host's current time while comparing against PostgreSQL's transaction-start clock inside a savepoint. Setting the simulated retry deadline to the row's original availability exercised the intended due-state condition. The two focused dispatcher and ticket tests then passed.
 - **OBSERVED** — Both launch scripts passed the real two-subscriber smoke sequence, including an HTTP retry with the same message key. In an additional manual launch of each script, an unexpired ticket retained across room deletion also failed admission. The independent subscriber checks first acquire the Redis subscription and then verify active membership with FastAPI. This orders subscription against deletion without granting Go database credentials.
-- **LIMITS** — Redis subscriber delivery remains at most once. The dedupe marker expires after 24 hours and Redis data loss can remove it earlier. Out-of-order events across workers or a lost connection require reconciliation from PostgreSQL. The lab runs one worker per process. This exercise uses synthetic accounts and loopback networking. The gateway container image is supplied as build source; the exercised executable used the host Go toolchain.
+- **LIMITS** — Redis subscriber delivery remains at most once. The dedupe marker expires after 24 hours and Redis data loss can remove it earlier. Out-of-order events across workers or a lost connection require reconciliation from PostgreSQL. The lab runs one worker per process. This exercise uses synthetic accounts and loopback networking. The two benchmark launchers use the host executable. A separate container image build and health check also passed.
 - **PENDING** — Comparative workload and failure measurements belong to M3. The instrument check is a file-format and correlation check. M2 makes no performance claim.
 
 ## Owner review prompts
@@ -42,3 +43,7 @@ scripts/m2/start-b1.sh .venv/bin/python -m scripts.m2.instrument docs/experiment
 The focused suite passed **11 tests** with four historical migration-fixture serializer warnings. The Go race-enabled unit suite passed **one test** and Go vet exited successfully. The B0 and B1 smoke scripts each passed their broadcast, duplicate-send, reconnect, deletion and denied-reissue assertions. The [recorder sample](../experiments/m2-recorder-check) was captured at `c4ac500` and committed at `b5bd216`. Its two compressed CSVs share canonical IDs, its JSON retains the observed denominator, and its config reproduces the smoke workload.
 
 Environment: Linux x86-64, Python 3.14.3, pytest 9.0.1, Go 1.24.10, Docker Engine 29.2.1 and Docker Compose v5.0.2. The lab omits the scheduler and other application lifespan workers. Both launchers use the same disposable test database helper as M1.
+
+**OBSERVED** — A manual lab run temporarily denied EVAL using the disposable Redis ACL. PostgreSQL retained the committed message with one failed attempt. Restoring EVAL allowed the second attempt to deliver that ID to the socket and persist the dispatch acknowledgement.
+
+**OBSERVED** — The Docker build initially timed out downloading modules. With the host HTTPS proxy accessible to the build container, the same Dockerfile built image `sha256:d51de105a826c1f117fb1247c5f405e962b7b2581c3adfa48b5938192848a7dd`. A fresh container using that image returned `ok` on /healthz against an isolated Redis container. This check covered container startup and Redis readiness. The full socket tests used the host Go build.
