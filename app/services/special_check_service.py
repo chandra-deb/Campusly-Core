@@ -425,8 +425,15 @@ class SpecialCheckService:
             window = (await session.exec(stmt)).first()
 
         if not window:
-            # No window was ever created - report a synthetic "never opened" state
+            # No window was ever created - report a synthetic "never opened" state,
+            # but still count activity-wide marks (e.g. president bulk marks made
+            # before any window existed) so this response agrees with the marks
+            # list and the bulk-mark result.
             assert activity.id is not None
+            count_stmt = select(func.count(SpecialCheck.id)).where(
+                SpecialCheck.activity_id == activity.id
+            )
+            total = (await session.exec(count_stmt)).first() or 0
             return SpecialCheckWindowResponse(
                 id=0,
                 activity_id=activity.id,
@@ -434,7 +441,7 @@ class SpecialCheckService:
                 opened_at=_now_utc(),
                 closed_at=None,
                 opened_by_user_id=None,
-                total_marked=0,
+                total_marked=total,
             )
 
         count_stmt = select(func.count(SpecialCheck.id)).where(

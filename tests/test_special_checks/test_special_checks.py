@@ -892,3 +892,46 @@ async def test_president_bulk_mark_rejects_blank_ids(client, setup):
         json={"student_numbers": ["   "]},
     )
     assert resp.status_code == 400, resp.text
+
+
+@pytest.mark.asyncio
+async def test_bulk_mark_then_window_status_counts_windowless_marks(
+    client, setup, db_session
+):
+    """With no window ever created, status must agree with bulk result and marks list."""
+    activity = setup["activity"]
+    url = f"/api/activities/{activity.id}/special-checks/window"
+    headers = auth(setup["president"])
+
+    before = await client.get(url, headers=headers)
+    assert before.status_code == 200, before.text
+    assert before.json()["id"] == 0  # synthetic "never opened" sentinel
+    assert before.json()["total_marked"] == 0
+
+    participant = await _student_for_user(db_session, setup["participant"])
+    bulk = await client.post(
+        f"/api/activities/{activity.id}/special-checks/bulk-mark",
+        headers=headers,
+        json={
+            "student_numbers": [
+                participant.student_id,
+                setup["participant2_student"].student_id,
+            ]
+        },
+    )
+    assert bulk.status_code == 200, bulk.text
+    assert bulk.json()["marked"] == 2
+
+    status = await client.get(url, headers=headers)
+    assert status.status_code == 200, status.text
+    body = status.json()
+    assert body["id"] == 0  # sentinel preserved for the frontend
+    assert body["is_open"] is False
+    assert body["total_marked"] == 2
+
+    listing = await client.get(
+        f"/api/activities/{activity.id}/special-checks", headers=headers
+    )
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["total"] == body["total_marked"]
+    assert listing.json()["window_open"] is False
