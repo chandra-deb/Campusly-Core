@@ -1,0 +1,73 @@
+{
+  "api_ms": {
+    "p50": 38.038153,
+    "p95": 81.911986,
+    "p99": 81.911986
+  },
+  "fanout_ms": {
+    "p50": 41.121818,
+    "p95": 144.440314,
+    "p99": 189.566117
+  },
+  "writes": 15,
+  "committed": 15,
+  "history_verified": 15,
+  "expected": 7500,
+  "delivered": 7500,
+  "duplicates": 0,
+  "wrong_room": 0,
+  "errors": [],
+  "reconnect_ms": 28.715003,
+  "seconds": 3.000883324,
+  "before": {
+    "566377": {
+      "role": "API",
+      "cpu_s": 44.85,
+      "rss_bytes": 224231424
+    },
+    "566400": {
+      "role": "GATEWAY",
+      "cpu_s": 9.87,
+      "rss_bytes": 347021312
+    },
+    "566399": {
+      "role": "WORKER",
+      "cpu_s": 29.37,
+      "rss_bytes": 87322624
+    }
+  },
+  "start": {
+    "566377": {
+      "role": "API",
+      "cpu_s": 51.32,
+      "rss_bytes": 224227328
+    },
+    "566400": {
+      "role": "GATEWAY",
+      "cpu_s": 10.73,
+      "rss_bytes": 361046016
+    },
+    "566399": {
+      "role": "WORKER",
+      "cpu_s": 30.87,
+      "rss_bytes": 87191552
+    }
+  },
+  "end": {
+    "566377": {
+      "role": "API",
+      "cpu_s": 51.58,
+      "rss_bytes": 224227328
+    },
+    "566400": {
+      "role": "GATEWAY",
+      "cpu_s": 11.05,
+      "rss_bytes": 361046016
+    },
+    "566399": {
+      "role": "WORKER",
+      "cpu_s": 31.14,
+      "rss_bytes": 87191552
+    }
+  }
+}
