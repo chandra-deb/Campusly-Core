@@ -113,3 +113,4 @@ class OutboxEvent(SQLModel, table=True):
     attempts: int = 0
     available_at: datetime = timestamp()
     dispatched_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    retry_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))

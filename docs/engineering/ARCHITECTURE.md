@@ -91,3 +91,25 @@ Only two states exist: **Exists** and **Deleted**. Hard delete permanently remov
 ## Core benchmark designs
 
 See `docs/engineering/RESEARCH_PROTOCOL.md`. Key measurements: p50/p95/p99 delivery latency, throughput, CPU/memory, disconnected-client recovery, error/duplicate rates, and failure isolation; distinguish API write latency from fanout time.
+
+### M2 outbox and subscription flow
+
+```mermaid
+sequenceDiagram
+    participant C as Member
+    participant A as FastAPI
+    participant D as Outbox worker
+    participant R as Redis
+    participant W as B0 FastAPI or B1 Go
+    C->>A: Request room ticket
+    A-->>C: Scoped ticket after membership check
+    C->>W: Subscribe with ticket
+    W->>R: Subscribe to room
+    D->>R: Publish committed event metadata
+    R-->>W: Event on room channel
+    W-->>C: Sequence for history sync
+    D->>R: Publish committed room deletion
+    R-->>W: Close room subscription
+```
+
+IMPLEMENTED at step 1: dispatcher to Redis. Subscription and socket paths are PROPOSED pending their exit tests.

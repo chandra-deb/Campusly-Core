@@ -35,7 +35,7 @@ A student redeems the opaque token using an authenticated request. A message wri
 
 **TESTED.** Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. Latency, throughput, crash recovery of PostgreSQL itself and fanout delivery remain unmeasured. [M1 evidence and reproduction](../engineering/M1_IMPLEMENTATION.md) · [Sequence diagram](../engineering/ARCHITECTURE.md)
 
-**PROPOSED.** A dispatcher and live gateway could consume committed events. The comparison protocol and measured results belong in later sections.
+**IMPLEMENTED (worker), PROPOSED (socket topology).** Both configurations will use the implemented outbox worker, which publishes committed event metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The comparison protocol and measured results belong in later sections.
 
 ## 4. Methodology — PROPOSED; not run
 

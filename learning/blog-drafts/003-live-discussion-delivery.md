@@ -1,0 +1,7 @@
+# What happens after a discussion message commits?
+
+Draft for owner review. A student can disconnect between the database commit and the live notification. The outbox worker publishes a pointer containing the sequence and entity ID. On return the student can request every message after their last durable sequence. Sending the message text through Redis would duplicate sensitive content without improving recovery.
+
+**IMPLEMENTED** — PostgreSQL retains a deletion event with the old room ID. The worker can publish it without joining the erased room. A Redis outage leaves the row eligible for retry after a delay. The initial one-second delay doubles up to 64 seconds.
+
+[Delivery diagram](../../docs/engineering/ARCHITECTURE.md) · [Decision and retry limits](../../docs/decisions/0025-live-discussion-delivery.md). Performance remains PENDING / NOT MEASURED.
