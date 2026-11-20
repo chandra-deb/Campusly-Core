@@ -59,3 +59,15 @@
 - **Recorded deviation:** the per-milestone study/teach-back in `LEARNING_WORKFLOW.md` and `DEFINITION_OF_DONE.md` is replaced for M1–M4 by one combined session after all work is finished, when the owner reads the report and drafts to understand them. Risk: defense and verification of submitted claims may happen after the 2026-12-08 submission. This is an explicit owner decision; drafts are not promoted to final and no milestone is marked accepted before that session.
 - **Constraint:** this is a scope decision, not evidence of completion. M3 benchmarks, deployment, push, publish and Notion changes remain unauthorized at this moment.
 - **Acceptance note:** M1–M4 will be marked accepted only after the combined post-M4 teach-back and an explicit owner decision. Until then, record work as implemented/test-verified with acceptance pending.
+
+## Current owner authorization and M2 exit evidence, 2026-11-21
+
+This task authorizes M2 and then M3 after M2 evidence is committed. It ends at M3. M4 requires its own authorization.
+
+- [x] TESTED dispatcher retry, redelivery suppression and deletion after erasure.
+- [x] TESTED scoped tickets, active account and current room membership.
+- [x] TESTED B0 and B1 with two live clients, offline history recovery, deletion and stale-ticket denial.
+- [x] TESTED isolated launchers, Go build and real Redis delivery.
+- [x] TESTED timestamp recorder, raw outputs and overwrite protection.
+- [x] VERIFIED focused 11 passed, full 623 passed and one skipped. [Commands and per-step commits](M2_IMPLEMENTATION.md)
+- [ ] PENDING combined owner review and acceptance.
