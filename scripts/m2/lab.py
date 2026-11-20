@@ -82,7 +82,7 @@ def run(topology, command):
         api = "http://127.0.0.1:" + api_port
         base = dict(PATH=os.environ["PATH"], CAMS_ENV_FILE="/dev/null",
                     DATABASE_URL=url.render_as_string(hide_password=False),
-                    REDIS_URL=redis, SECRET_KEY=secrets.token_urlsafe(32),
+                    REDIS_URL=redis, CHAT_ADMISSION_URL=api, SECRET_KEY=secrets.token_urlsafe(32),
                     CHAT_LINK_KEY=secrets.token_urlsafe(32), CHAT_SUBSCRIBE_KEY=secrets.token_urlsafe(32),
                     FRONTEND_BASE_URL="https://cams.example.test")
         def start(args, env):
@@ -97,7 +97,7 @@ def run(topology, command):
         gateway = server
         if topology == "b1":
             addr = "127.0.0.1:" + str(free_port())
-            gateway = start([binary], dict(REDIS_URL=redis, GATEWAY_ADDR=addr,
+            gateway = start([binary], dict(REDIS_URL=redis, GATEWAY_ADDR=addr, CHAT_ADMISSION_URL=api,
                                            CHAT_SUBSCRIBE_KEY=base["CHAT_SUBSCRIBE_KEY"]))
             wait_ready("http://" + addr + "/healthz", gateway)
             ws = "ws://" + addr

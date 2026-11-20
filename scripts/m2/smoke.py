@@ -4,6 +4,7 @@ import os
 from uuid import uuid4
 
 import httpx
+from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from app.services.activity_chat import CONFIRM_DELETE
@@ -31,6 +32,7 @@ async def main():
         history = await http.get(room + "/messages", params={"after_sequence": msg["sequence"]},
                                  headers=actors[1])
         assert history.raise_for_status().json()["messages"] == [missed]
+        old = (await http.post(room + "/subscription-token", headers=actors[0])).json()
         res = await http.request("DELETE", room, headers=actors[0], json={"confirmation": CONFIRM_DELETE})
         res.raise_for_status()
         for ws in (a, b):
@@ -41,6 +43,14 @@ async def main():
                 continue
             raise AssertionError("Deleted room still open")
         assert (await http.post(room + "/subscription-token", headers=actors[0])).status_code == 404
+        async with connect(os.environ["LAB_WS"] + room + "/ws") as stale:
+            await stale.send(json.dumps({"room": old["room_id"], "token": old["token"]}))
+            try:
+                await stale.recv()
+            except ConnectionClosed:
+                pass
+            else:
+                raise AssertionError("A deleted room admitted an unexpired ticket")
         print("PASS: two subscribers, duplicate retry, offline history, deletion and denied reissue")
 
 

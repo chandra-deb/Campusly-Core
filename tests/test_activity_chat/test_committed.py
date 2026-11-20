@@ -25,14 +25,13 @@ from tests.migrations import migrate
 
 
 @asynccontextmanager
-async def api_process(url, extra_env=None):
+async def api_process(url):
     env = {
         "PATH": os.environ["PATH"],
         "CAMS_ENV_FILE": os.devnull,
         "DATABASE_URL": url.render_as_string(hide_password=False),
         "SECRET_KEY": settings.SECRET_KEY,
         "FRONTEND_BASE_URL": "https://cams.example.test",
-        **(extra_env or {}),
     }
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

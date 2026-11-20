@@ -37,6 +37,18 @@ A student redeems the opaque token using an authenticated request. A message wri
 
 **IMPLEMENTED (worker), PROPOSED (socket topology).** Both configurations will use the implemented outbox worker, which publishes committed event metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The comparison protocol and measured results belong in later sections.
 
+**IMPLEMENTED (admission).** FastAPI checks active student identity and room membership before issuing a 60-second subscription ticket. It carries the activity, room and student identifiers. A dedicated signing key isolates gateway verification from login credentials.
+
+**IMPLEMENTED (B0).** FastAPI accepts an initial authentication frame with a five-second deadline, subscribes to Redis, then confirms readiness. Each connection has a 64-event queue. Overflow, a five-second write timeout or a deleted-room event ends the connection. A renewed Redis subscription also ends it because the intervening gap may contain a deletion.
+
+**IMPLEMENTED (B1).** Go verifies the same scoped ticket and subscribes to the same Redis channel as B0. It applies the same per-connection queue capacity and write timeout. Health checks include a bounded Redis ping.
+
+**IMPLEMENTED (reproduction).** The two start scripts allocate a disposable PostgreSQL database and Compose Redis service, then run the same single-worker API and dispatcher. A child command exercises synthetic clients on loopback. Each invocation generates fresh secrets that stay fixed throughout the run.
+
+**IMPLEMENTED (instrumentation).** The generator saves send, acknowledgement and receive timestamps, correlated by the canonical message ID. Percentiles use nearest ranks, and a negative acknowledgement-to-receipt interval is retained. Missing deliveries use an explicit denominator. Before-and-after process samples cover the API, dispatcher and, in B1, the gateway. PostgreSQL and Redis resource costs require separate observation.
+
+**IMPLEMENTED (admission race).** After Redis acknowledges the subscription, both servers recheck the signed ticket with FastAPI. A room erased before the subscription cannot admit a client with an unexpired ticket. A deletion after the recheck arrives on the subscribed channel.
+
 ## 4. Methodology — PROPOSED; not run
 
 See `docs/engineering/RESEARCH_PROTOCOL.md` for baseline conditions, workloads, metrics and failure injection. Add exact code revision, machine specifications, software versions, run commands, warmup, repetitions, variable controls, timing method and measurement uncertainty before running.
@@ -73,13 +85,3 @@ Gather official documentation and academic sources used. For each technical clai
 - [ ] I have inspected implementation, run scripts and raw data for all reported results.
 - [ ] I have revised the text and checked the official template, PDF and printed copy.
 - [ ] No `PENDING` unverified result is presented as a finding.
-
-**IMPLEMENTED (admission).** FastAPI checks active student identity and room membership before issuing a 60-second subscription ticket. It carries the activity, room and student identifiers. A dedicated signing key isolates gateway verification from login credentials.
-
-**IMPLEMENTED (B0).** FastAPI accepts an initial authentication frame with a five-second deadline, subscribes to Redis, then confirms readiness. Each connection has a 64-event queue. Overflow, a five-second write timeout or a deleted-room event ends the connection. A renewed Redis subscription also ends it because the intervening gap may contain a deletion.
-
-**IMPLEMENTED (B1).** Go verifies the same scoped ticket and subscribes to the same Redis channel as B0. It applies the same per-connection queue capacity and write timeout. Health checks include a bounded Redis ping.
-
-**IMPLEMENTED (reproduction).** The two start scripts allocate a disposable PostgreSQL database and Compose Redis service, then run the same single-worker API and dispatcher. A child command exercises synthetic clients on loopback. Each invocation generates fresh secrets that stay fixed throughout the run.
-
-**IMPLEMENTED (instrumentation).** The generator saves send, acknowledgement and receive timestamps, correlated by the canonical message ID. Percentiles use nearest ranks, and a negative acknowledgement-to-receipt interval is retained. Missing deliveries use an explicit denominator. Before-and-after process samples cover the API, dispatcher and, in B1, the gateway. PostgreSQL and Redis resource costs require separate observation.

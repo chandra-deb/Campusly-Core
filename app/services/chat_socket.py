@@ -1,6 +1,7 @@
 """One Redis subscription per socket in both benchmark topologies."""
 import asyncio
 import json
+import httpx
 from uuid import UUID
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
@@ -54,12 +55,21 @@ async def relay(ws: WebSocket, activity_id: int):
                 ack = await sub.get_message(timeout=5)
                 if not ack or ack["type"] != "subscribe":
                     return
+                if not settings.CHAT_ADMISSION_URL:
+                    return
+                async with httpx.AsyncClient(trust_env=False) as http:
+                    check = await http.post(
+                        f"{settings.CHAT_ADMISSION_URL}/api/activities/{activity_id}/discussion/subscription-check",
+                        json={"room": str(room), "token": hello["token"]},
+                    )
+                    if check.status_code != 204:
+                        return
                 await ws.send_json({"type": "ready"})
             tasks = [asyncio.create_task(fn()) for fn in (ingest, deliver, peer)]
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-        except (RedisError, TimeoutError, asyncio.QueueFull, WebSocketDisconnect):
+        except (RedisError, httpx.HTTPError, TimeoutError, asyncio.QueueFull, WebSocketDisconnect):
             pass
         finally:
             for task in tasks:

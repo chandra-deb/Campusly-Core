@@ -21,10 +21,11 @@ def issue(student: int, activity: int, room: UUID) -> str:
     }, key(), algorithm="HS256")
 
 
-def verify(token: str, activity: int, room: UUID) -> None:
+def verify(token: str, activity: int, room: UUID) -> int:
     claims = jwt.decode(token, key(), algorithms=["HS256"],
                         options={"require_sub": True, "require_exp": True})
     if (claims.get("activity") != activity or claims.get("room") != str(room)
             or claims.get("type") != "chat_subscribe" or not claims["sub"].isdigit()
             or claims["exp"] <= datetime.now(timezone.utc).timestamp()):
         raise JWTError("Invalid subscription")
+    return int(claims["sub"])

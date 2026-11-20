@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -60,6 +62,26 @@ func (g gateway) serve(w http.ResponseWriter, r *http.Request) {
 	defer sub.Close()
 	ack, err := sub.ReceiveTimeout(ctx, 5*time.Second)
 	if _, ok := ack.(*redis.Subscription); err != nil || !ok {
+		return
+	}
+	// Subscribe first so a concurrent deletion is either observed here or queued.
+	body, err := json.Marshal(map[string]string{"token": h.Token, "room": h.Room})
+	if err != nil {
+		return
+	}
+	checkCtx, stopCheck := context.WithTimeout(ctx, 5*time.Second)
+	defer stopCheck()
+	req, err := http.NewRequestWithContext(checkCtx, "POST", os.Getenv("CHAT_ADMISSION_URL")+strings.TrimSuffix(r.URL.Path, "/ws")+"/subscription-check", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
 		return
 	}
 	ws.SetWriteDeadline(time.Now().Add(5 * time.Second))

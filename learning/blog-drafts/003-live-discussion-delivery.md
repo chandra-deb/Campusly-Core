@@ -15,3 +15,5 @@ Draft for owner review. A student can disconnect between the database commit and
 **OBSERVED** — The B0 loopback smoke check delivered one ID to both listeners. After the second listener disconnected, its next history request returned the missed message. Deleting the room then closed both sockets and a fresh ticket request returned 404.
 
 **IMPLEMENTED** — The loopback client records each HTTP acknowledgement and each subscriber receipt against the same monotonic clock. A receipt can precede observation of the HTTP acknowledgement. Its signed interval stays in the data.
+
+A ticket can still have time left when its room is erased. If deletion is published before the socket subscribes, Pub/Sub cannot replay it. **IMPLEMENTED** — both listeners subscribe first and ask FastAPI to check the room again before announcing readiness. The smoke test keeps an unexpired ticket across deletion and tries it on a new socket.

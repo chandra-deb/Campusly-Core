@@ -33,3 +33,6 @@ async def test_room_admission(client, db_session, student_profile, test_organiza
     user.is_active = False
     await db_session.commit()
     assert (await client.post(issue, headers=actor)).status_code == 401
+    check = await client.post(path + "/subscription-check",
+                              json={"token": ticket["token"], "room": ticket["room_id"]})
+    assert check.status_code == 403

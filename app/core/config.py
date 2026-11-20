@@ -60,6 +60,7 @@ class Settings(BaseSettings):
     # Keep stable so the president can retrieve the original announcement URL.
     CHAT_LINK_KEY: Optional[str] = None
     CHAT_SUBSCRIBE_KEY: Optional[str] = None
+    CHAT_ADMISSION_URL: Optional[str] = None
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7

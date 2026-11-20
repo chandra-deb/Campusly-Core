@@ -105,6 +105,9 @@ sequenceDiagram
     A-->>C: Scoped ticket after membership check
     C->>W: Subscribe with ticket
     W->>R: Subscribe to room
+    W->>A: Validate ticket and recheck active member after Redis acknowledgement
+    A-->>W: Admission decision
+    W-->>C: Ready on success
     D->>R: Publish committed event metadata
     R-->>W: Event on room channel
     W-->>C: Sequence for history sync

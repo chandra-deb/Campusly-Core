@@ -16,6 +16,8 @@ from app.core.private_sql import private_sql
 from app.models.activity import Activity
 from app.models.chat import ChatMessage, ChatPinAction
 from app.models.student import Student
+from app.models.user import User
+from jose import JWTError
 from app.services import activity_chat as chat
 from app.services import chat_ticket
 from app.services.chat_socket import relay
@@ -162,3 +164,21 @@ async def subscription_token(activity_id: int, db: DB, actor: Actor):
 @router.websocket(DISCUSSION + "/ws")
 async def discussion_ws(websocket: WebSocket, activity_id: int):
     await relay(websocket, activity_id)
+
+
+class AdmissionRequest(BaseModel):
+    room: UUID
+    token: str = Field(max_length=3072)
+
+
+@router.post(DISCUSSION + "/subscription-check", status_code=204)
+async def subscription_check(activity_id: int, data: AdmissionRequest, db: DB):
+    try:
+        student_id = chat_ticket.verify(data.token, activity_id, data.room)
+    except JWTError:
+        raise HTTPException(403, "Invalid subscription") from None
+    room, _ = await chat.member_room(db, activity_id, student_id)
+    active = await db.scalar(select(User.is_active).join(Student, Student.user_id == User.id)
+                             .where(Student.id == student_id))
+    if room.id != data.room or not active:
+        raise HTTPException(403, "Invalid subscription")
