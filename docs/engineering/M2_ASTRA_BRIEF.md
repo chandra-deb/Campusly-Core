@@ -1,10 +1,11 @@
 # M2 delegation brief — GPT-6.2 Astra
 
-**Prepared:** 2026-11-21 · **Status:** Authorized for implementation. Decisions A and B delegated to Astra; decision C closed by owner (Go gateway mandatory). Accelerated sequencing M2 → M3 → M4 authorized, gates still apply.
+**Prepared:** 2026-11-21 · **Status:** Authorized for implementation. Decisions A and B delegated to Astra; decision C closed by owner (Go gateway mandatory). Internal timeline windows are ignored; M2 → M3 → M4 run continuously, gated by engineering exit criteria. Commits must be small and contextual — file by file, never one batch commit.
 
-**Target milestone:** M2 — realtime proof of concept (target window Nov 27–30, 2026).  
+**Target milestone:** M2 — realtime proof of concept (internal Nov 27–30 window ignored by owner decision; work continuously).
+
 **Branch:** continue on `feature/activity-messaging-m1` unless a separate M2 branch is explicitly approved.  
-**Owner decision (2026-11-21):** owner study, teach-back and acceptance for **M1–M4** are **deferred until after M4 finishes**; one combined teach-back will follow. M1 is implemented and test-verified but **not accepted**. This is an explicit scope decision, not evidence of acceptance.
+**Owner decision (2026-11-21):** owner study, reading of the report and drafts, teach-back and acceptance for **M1–M4** are **deferred until all the work is finished**; one combined review follows. M1 is implemented and test-verified but **not accepted**. This is an explicit scope decision, not evidence of acceptance.
 
 ## Read first, in order
 
@@ -71,7 +72,9 @@ Bounded channel (e.g. 64 events), non-blocking enqueue, drop or disconnect on ov
 
 ## Working agreement
 
-- Small reviewable commits; one automated test and one negative test per step; run the focused suite plus the full suite before claiming a step done.
+- **Commit style (owner requirement 2026-11-21):** commit contextually, file by file — one logical change per commit, normally one file or a tightly related set such as model + migration + its test. Never batch a whole milestone into a single commit. Each commit message says what changed and why; record the commit hashes in the evidence ledger.
+- One automated test and one negative test per step; run the focused suite plus the full suite before claiming a step done.
+- **Schedule:** ignore internal target windows; proceed continuously from M2 to M4 as fast as verifiable work allows. The 2026-12-08 course deadline remains a real external constraint.
 - Do not push, deploy, publish, merge, create reminders or edit Notion. No branch push without explicit authorization.
 - Record commands, versions, commit hashes, raw outputs and failures in an `M2_IMPLEMENTATION.md` evidence ledger, mirroring `M1_IMPLEMENTATION.md`.
 - Distinguish `PROPOSED`, `IMPLEMENTED`, `TESTED`, `OBSERVED` and `PENDING` in every document.
