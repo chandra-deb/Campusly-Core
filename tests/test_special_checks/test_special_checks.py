@@ -734,3 +734,204 @@ async def test_preview_deactivated_volunteer_rejected(
         client, setup, auth(setup["volunteer"]), current_qr_payload(qr)
     )
     assert resp.status_code == 403, resp.text  # same as scan for deactivated
+
+
+async def _student_for_user(db_session, user):
+    return (await db_session.exec(select(Student).where(Student.user_id == user.id))).one()
+
+
+@pytest.mark.asyncio
+async def test_president_bulk_mark_without_any_window(client, setup, db_session):
+    """The president can mark students before a window has ever been opened."""
+    activity = setup["activity"]
+    participant = await _student_for_user(db_session, setup["participant"])
+    participant2 = setup["participant2_student"]
+    outsider = setup["outsider_student"]
+    president = await _student_for_user(db_session, setup["president"])
+
+    resp = await client.post(
+        f"/api/activities/{activity.id}/special-checks/bulk-mark",
+        headers=auth(setup["president"]),
+        json={
+            "student_numbers": [
+                participant.student_id,
+                participant2.student_id,
+                outsider.student_id,
+                "STU-DOES-NOT-EXIST",
+            ]
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total"] == 4
+    assert body["marked"] == 2
+    assert body["already_marked"] == 0
+    assert body["failed"] == 2
+    assert [result["status"] for result in body["results"]] == [
+        "MARKED", "MARKED", "NOT_REGISTERED", "NOT_FOUND",
+    ]
+    assert body["results"][0]["student"]["university_id"] == participant.student_id
+    assert body["results"][0]["marked_by_name"] == setup["president"].name
+
+    checks = (await db_session.exec(select(SpecialCheck).where(
+        SpecialCheck.activity_id == activity.id
+    ))).all()
+    assert len(checks) == 2
+    for check in checks:
+        assert check.window_id is None
+        assert check.method.value == "MANUAL"
+        assert check.marked_by_student_id == president.id
+
+
+@pytest.mark.asyncio
+async def test_president_bulk_mark_is_window_independent_and_idempotent(
+    client, setup, open_window, db_session
+):
+    """Closing the scanning window must not block or erase president marks."""
+    activity = setup["activity"]
+    close = await client.post(
+        f"/api/activities/{activity.id}/special-checks/window/close",
+        headers=auth(setup["president"]),
+    )
+    assert close.status_code == 200, close.text
+
+    participant = await _student_for_user(db_session, setup["participant"])
+    url = f"/api/activities/{activity.id}/special-checks/bulk-mark"
+    first = await client.post(
+        url,
+        headers=auth(setup["president"]),
+        json={"student_numbers": [participant.student_id]},
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["marked"] == 1
+    check = (await db_session.exec(select(SpecialCheck).where(
+        SpecialCheck.activity_id == activity.id,
+        SpecialCheck.student_id == participant.id,
+    ))).one()
+    assert check.window_id is None
+
+    again = await client.post(
+        url,
+        headers=auth(setup["president"]),
+        json={"student_numbers": [participant.student_id]},
+    )
+    assert again.status_code == 200, again.text
+    result = again.json()
+    assert result["marked"] == 0
+    assert result["already_marked"] == 1
+    assert result["results"][0]["status"] == "ALREADY_MARKED"
+    assert result["results"][0]["marked_by_name"] == setup["president"].name
+    assert len((await db_session.exec(select(SpecialCheck).where(
+        SpecialCheck.activity_id == activity.id
+    ))).all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_president_bulk_mark_deduplicates_and_keeps_volunteer_marks(
+    client, setup, open_window, db_session
+):
+    """Duplicate input is processed once; volunteer marks stay visible."""
+    activity = setup["activity"]
+    participant = await _student_for_user(db_session, setup["participant"])
+    participant2 = setup["participant2_student"]
+
+    manual = await client.post(
+        f"/api/activities/{activity.id}/special-checks/mark-manual",
+        headers=auth(setup["volunteer"]),
+        json={"student_number": participant.student_id},
+    )
+    assert manual.status_code == 200, manual.text
+
+    resp = await client.post(
+        f"/api/activities/{activity.id}/special-checks/bulk-mark",
+        headers=auth(setup["president"]),
+        json={
+            "student_numbers": [
+                participant.student_id,
+                participant.student_id,
+                participant2.student_id,
+                f"  {participant2.student_id}  ",
+            ]
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["total"] == 2  # whitespace-normalised duplicates collapsed
+    assert body["marked"] == 1
+    assert body["already_marked"] == 1
+    assert body["results"][0]["status"] == "ALREADY_MARKED"
+    assert body["results"][0]["marked_by_name"] == setup["volunteer"].name
+    assert body["results"][1]["status"] == "MARKED"
+
+    checks = (await db_session.exec(select(SpecialCheck).where(
+        SpecialCheck.activity_id == activity.id
+    ))).all()
+    assert len(checks) == 2
+    original = next(c for c in checks if c.student_id == participant.id)
+    assert original.window_id is not None  # volunteer mark keeps its window
+
+
+@pytest.mark.asyncio
+async def test_non_president_cannot_bulk_mark(client, setup, db_session):
+    activity = setup["activity"]
+    participant = await _student_for_user(db_session, setup["participant"])
+    for user in (setup["volunteer"], setup["participant"]):
+        resp = await client.post(
+            f"/api/activities/{activity.id}/special-checks/bulk-mark",
+            headers=auth(user),
+            json={"student_numbers": [participant.student_id]},
+        )
+        assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.asyncio
+async def test_president_bulk_mark_rejects_blank_ids(client, setup):
+    resp = await client.post(
+        f"/api/activities/{setup['activity'].id}/special-checks/bulk-mark",
+        headers=auth(setup["president"]),
+        json={"student_numbers": ["   "]},
+    )
+    assert resp.status_code == 400, resp.text
+
+
+@pytest.mark.asyncio
+async def test_bulk_mark_then_window_status_counts_windowless_marks(
+    client, setup, db_session
+):
+    """With no window ever created, status must agree with bulk result and marks list."""
+    activity = setup["activity"]
+    url = f"/api/activities/{activity.id}/special-checks/window"
+    headers = auth(setup["president"])
+
+    before = await client.get(url, headers=headers)
+    assert before.status_code == 200, before.text
+    assert before.json()["id"] == 0  # synthetic "never opened" sentinel
+    assert before.json()["total_marked"] == 0
+
+    participant = await _student_for_user(db_session, setup["participant"])
+    bulk = await client.post(
+        f"/api/activities/{activity.id}/special-checks/bulk-mark",
+        headers=headers,
+        json={
+            "student_numbers": [
+                participant.student_id,
+                setup["participant2_student"].student_id,
+            ]
+        },
+    )
+    assert bulk.status_code == 200, bulk.text
+    assert bulk.json()["marked"] == 2
+
+    status = await client.get(url, headers=headers)
+    assert status.status_code == 200, status.text
+    body = status.json()
+    assert body["id"] == 0  # sentinel preserved for the frontend
+    assert body["is_open"] is False
+    assert body["total_marked"] == 2
+
+    listing = await client.get(
+        f"/api/activities/{activity.id}/special-checks", headers=headers
+    )
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["total"] == body["total_marked"]
+    assert listing.json()["window_open"] is False
