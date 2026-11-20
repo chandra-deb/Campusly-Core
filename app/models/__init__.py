@@ -18,6 +18,7 @@ from app.models.enums import (
     ActivityRegistrationState,
     AttendanceMode,
     VerificationMode,
+    SpecialCheckMethod,
     BlockStatus,
 )
 
@@ -41,6 +42,11 @@ from app.models.attendance_check import AttendanceCheck
 # Volunteer models
 from app.models.session_volunteer import SessionVolunteer
 from app.models.volunteer_scan_log import VolunteerScanLog
+
+# Special student check models
+from app.models.special_check_window import SpecialCheckWindow
+from app.models.special_qr_key import SpecialQrKey
+from app.models.special_check import SpecialCheck
 
 # Registration models
 from app.models.competition import CompetitionProfile, CompetitionResult
@@ -76,6 +82,7 @@ __all__ = [
     "ActivityRegistrationState",
     "AttendanceMode",
     "VerificationMode",
+    "SpecialCheckMethod",
     "BlockStatus",
     # Base models
     "User",
@@ -93,6 +100,10 @@ __all__ = [
     # Volunteer models
     "SessionVolunteer",
     "VolunteerScanLog",
+    # Special student check models
+    "SpecialCheckWindow",
+    "SpecialQrKey",
+    "SpecialCheck",
     # Registration models
     "ActivityRegistration",
     "RegistrationWaitlist",

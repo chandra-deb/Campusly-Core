@@ -317,3 +317,65 @@ class VolunteerHomeWindowResponse(BaseModel):
         default=None, description="Active or upcoming window"
     )
     message: Optional[str] = Field(default=None, description="User-friendly message")
+
+
+# ==================== Current Volunteer Assignment (Me) ====================
+
+class CurrentAssignmentAttendanceInfo(BaseModel):
+    """Attendance availability for the selected current assignment.
+
+    ``ready``  - an active volunteer-mode window is open (inclusive bounds)
+    ``upcoming`` - an active volunteer-mode window exists but has not opened
+    ``none``   - no usable volunteer window; ``window`` is null
+    """
+
+    status: Literal["ready", "upcoming", "none"] = Field(
+        ..., description="Attendance window state for this session"
+    )
+    window: Optional[VolunteerWindowInfo] = Field(
+        default=None, description="Selected ready/upcoming window (null for 'none')"
+    )
+
+
+class CurrentAssignmentSpecialCheckInfo(BaseModel):
+    """Activity-wide Special Check availability for the selected assignment."""
+
+    window_open: bool = Field(
+        ..., description="Whether an open Special Check window exists for the activity"
+    )
+
+
+class CurrentAssignmentInfo(BaseModel):
+    """The single current assignment discovered for the volunteer.
+
+    Contains both attendance and Special Check context for the *same*
+    activity/session pair. Never carries a shift secret.
+    """
+
+    activity_id: int = Field(..., description="Activity ID")
+    activity_title: str = Field(..., description="Activity title")
+    org_name: str = Field(..., description="Organization name")
+    session_id: int = Field(..., description="Selected session ID")
+    session_number: int = Field(..., description="Selected session sequence number")
+    activity_ends_at: datetime = Field(
+        ..., description="End of the whole activity (UTC), used for the discovery cutoff"
+    )
+    attendance: CurrentAssignmentAttendanceInfo = Field(
+        ..., description="Attendance state for the selected session"
+    )
+    special_check: CurrentAssignmentSpecialCheckInfo = Field(
+        ..., description="Special Check state for the selected activity"
+    )
+
+
+class CurrentAssignmentResponse(BaseModel):
+    """Response for current volunteer assignment discovery.
+
+    ``server_time`` is always present, even when ``assignment`` is null, so the
+    client can base countdowns on server time rather than its device clock.
+    """
+
+    server_time: datetime = Field(..., description="Server time in UTC")
+    assignment: Optional[CurrentAssignmentInfo] = Field(
+        default=None, description="The current assignment, or null when none is eligible"
+    )

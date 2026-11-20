@@ -1,5 +1,12 @@
 # ADR-0007: Atomic Registration "Vending Machine" Pattern
 
+> **Historical record; reviewed 16 November 2026.** The current implementation
+> differs from the receipt TTL and withdrawal model below. Its “absolute
+> fairness,” microsecond-order and performance claims are not established by the
+> current source review. For verified behavior, reproduced limitations and
+> proposed changes, read the
+> [registration consistency review](../reviews/registration-consistency-and-research.md).
+
 ## Status
 Accepted
 

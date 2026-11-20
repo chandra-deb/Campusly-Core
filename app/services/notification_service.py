@@ -1,17 +1,23 @@
 """
 Notification service — decides WHEN and WHAT to tell a student.
 
-Currently supports one event:
+Currently supports two events:
 - Waitlist promotion: a waitlisted student just became REGISTERED.
+- Activity published: broadcast to all Webpushr subscribers (one API call).
 
 Design notes:
 - Notifications are sent AFTER the database transaction commits, so a student
   is never told about a promotion that was rolled back.
 - Sending is fire-and-forget (same idea as `send_email_background`): the
-  withdraw/cancel request never waits for, or fails because of, an SMS.
+  withdraw/cancel request never waits for, or fails because of, an SMS/push.
 - Each notification opens its own DB session, because the request session is
   closed by the time the background task runs.
 - Not every student has a phone number; those students are silently skipped.
+- Browser push is supplementary: students without a Webpushr subscription
+  simply receive nothing. It never affects the SMS result. Pushes are handed
+  to the rate-limited Webpushr queue (one send per second, with retry on
+  rate_limit) rather than sent inline, so a burst of promotions stacks up
+  and drains instead of being dropped by the provider.
 """
 import asyncio
 import logging
@@ -22,10 +28,13 @@ from app.core.database import async_session_maker
 from app.models.activity import Activity
 from app.models.student import Student
 from app.services.sms_service import normalize_phone, send_sms
+from app.services.webpushr_service import enqueue_push, enqueue_broadcast
 
 logger = logging.getLogger(__name__)
 
 _MAX_TITLE_LENGTH = 40
+_PUSH_TITLE = "Registration update"
+_PUBLISH_PUSH_TITLE = "New activity"
 
 # Strong references so background tasks aren't garbage-collected mid-flight.
 _background_tasks: set[asyncio.Task] = set()
@@ -70,12 +79,51 @@ def build_waitlist_promoted_message(activity_title: str) -> str:
     )
 
 
+def build_waitlist_promoted_push(activity_title: str) -> tuple[str, str, str]:
+    """
+    Build (title, message, target_url) for the browser push companion to the
+    promotion SMS. Webpushr enforces 100/255/255 character limits; the service
+    truncates defensively, but this stays short on purpose.
+    """
+    title = activity_title.strip()
+    if len(title) > _MAX_TITLE_LENGTH:
+        title = title[: _MAX_TITLE_LENGTH - 3].rstrip() + "..."
+
+    return (
+        _PUSH_TITLE,
+        f'You were promoted from the waitlist and are now registered for "{title}". '
+        "Open the app if you can attend.",
+        settings.FRONTEND_BASE_URL,
+    )
+
+
+def build_activity_published_push(activity_title: str) -> tuple[str, str, str]:
+    """
+    Build (title, message, target_url) for the broadcast sent when a new
+    activity goes live. Kept short for Webpushr's 100/255/255 limits.
+    """
+    title = activity_title.strip()
+    if len(title) > _MAX_TITLE_LENGTH:
+        title = title[: _MAX_TITLE_LENGTH - 3].rstrip() + "..."
+
+    return (
+        _PUBLISH_PUSH_TITLE,
+        f'New activity: "{title}" is now published. Open the app to check details.',
+        settings.FRONTEND_BASE_URL,
+    )
+
+
 async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
     """
-    SMS a student that they were promoted from the waitlist to registered.
+    Notify a student that they were promoted from the waitlist to registered.
+
+    Sends an SMS (when they have a valid phone number) and, independently, a
+    one-by-one browser push to their CAMS user id (when Webpushr is enabled and
+    the frontend has tagged that subscriber).
 
     Returns True if an SMS was accepted by the gateway. Returns False when the
-    student has no (valid) phone number or sending failed. Never raises.
+    student has no (valid) phone number or SMS sending failed. Push results do
+    not affect this value. Never raises.
     """
     try:
         async with async_session_maker() as session:
@@ -89,14 +137,26 @@ async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
             return False
 
         phone = normalize_phone(student.phone)
-        if not phone:
+        if phone:
+            message = build_waitlist_promoted_message(activity.title)
+            sms_sent = await send_sms(phone, message)
+        else:
             logger.info(
                 f"Promotion SMS skipped for student {student_id}: no valid phone number"
             )
-            return False
+            sms_sent = False
 
-        message = build_waitlist_promoted_message(activity.title)
-        return await send_sms(phone, message)
+        # Browser push goes to the CAMS user id the frontend tagged in Webpushr.
+        # It is best-effort and independent of the SMS (a student with no phone
+        # should still get the push), so it never changes the SMS-based return.
+        # enqueue_push is fast (no network I/O here): the Webpushr worker drains
+        # the queue at one send per second, retrying rate-limited sends.
+        user_id = getattr(student, "user_id", None)
+        if user_id:
+            title, message, target_url = build_waitlist_promoted_push(activity.title)
+            await enqueue_push(str(user_id), title, message, target_url)
+
+        return sms_sent
 
     except Exception as e:
         logger.error(
@@ -109,3 +169,37 @@ async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
 def notify_waitlist_promoted_background(student_id: int, activity_id: int) -> None:
     """Fire-and-forget version of `notify_waitlist_promoted`. Call AFTER commit."""
     _run_in_background(notify_waitlist_promoted(student_id, activity_id))
+
+
+async def notify_activity_published(activity_id: int, activity_title: str) -> bool:
+    """
+    Broadcast a browser push when an activity is published.
+
+    Uses Webpushr's `/notification/send/all` endpoint: ONE API call reaches
+    every subscriber, so there is no recipient query and no per-student
+    send. Note this includes all Webpushr subscribers (not only students);
+    targeting students only would require segments or per-user sends.
+
+    Returns True if the broadcast was queued. Never raises.
+    """
+    if not settings.WEBPUSHR_ENABLED:
+        logger.info("Webpushr disabled; skipping published-activity push broadcast")
+        return False
+
+    try:
+        title, message, target_url = build_activity_published_push(activity_title)
+        queued = await enqueue_broadcast(title, message, target_url)
+        if queued:
+            logger.info(f"Activity {activity_id} published: broadcast push queued")
+        return queued
+    except Exception as e:
+        logger.error(
+            f"Failed to queue published-activity broadcast (activity={activity_id}): {e}",
+            exc_info=True,
+        )
+        return False
+
+
+def notify_activity_published_background(activity_id: int, activity_title: str) -> None:
+    """Fire-and-forget broadcast. Call AFTER the publish transaction commits."""
+    _run_in_background(notify_activity_published(activity_id, activity_title))

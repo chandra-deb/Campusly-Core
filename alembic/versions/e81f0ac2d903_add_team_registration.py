@@ -1,12 +1,12 @@
 """Add synchronous team registration, history, audit, retries and DB backstops.
 
 Revision ID: e81f0ac2d903
-Revises: d41c82f790ab
+Revises: b8c4f2d9a6e1
 """
 from alembic import op
 
 revision = 'e81f0ac2d903'
-down_revision = 'f24a7b9c103e'
+down_revision = 'b8c4f2d9a6e1'
 branch_labels = None
 depends_on = None
 
