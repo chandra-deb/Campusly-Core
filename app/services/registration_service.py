@@ -81,6 +81,9 @@ def is_student_priority(student_department: str, priority_departments: list[str]
     return student_department.upper() in [d.upper() for d in priority_departments]
 
 
+from app.services.registration_policy import require_individual, withdrawal_deadline
+
+
 class RegistrationService:
     """Service for managing activity registrations."""
     
@@ -95,6 +98,10 @@ class RegistrationService:
         student_id: int
     ) -> Optional[ActivityRegistration]:
         """Fetch a specific student's application (registration record)."""
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError("Activity not found")
+        require_individual(activity)
         statement = select(ActivityRegistration).where(
             (ActivityRegistration.activity_id == activity_id) &
             (ActivityRegistration.student_id == student_id)
@@ -198,6 +205,7 @@ class RegistrationService:
         )
         if not activity:
             raise NotFoundError("Activity not found")
+        require_individual(activity)
         
         if activity.is_priority_activity:
             raise ValidationError("Priority allocation cannot be combined with manual approval.")
@@ -256,6 +264,10 @@ class RegistrationService:
         student_id: int
     ) -> Optional[dict]:
         """Get the questionnaire answers submitted by a student for an activity."""
+        activity = await session.get(Activity, activity_id)
+        if not activity:
+            raise NotFoundError("Activity not found")
+        require_individual(activity)
         # Check active registration first
         registration = await session.scalar(
             select(ActivityRegistration)
@@ -288,6 +300,7 @@ class RegistrationService:
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError("Activity not found")
+        require_individual(activity)
             
         if not activity.requires_approval:
             raise ValidationError("This activity does not require a questionnaire.")
@@ -339,6 +352,7 @@ class RegistrationService:
         )
         if not activity:
             raise NotFoundError("Activity not found")
+        require_individual(activity)
         if activity.is_priority_activity:
             raise ValidationError("Priority allocation cannot be combined with manual approval.")
 
@@ -461,6 +475,9 @@ class RegistrationService:
             if not config:
                 raise ValidationError("Failed to initialize registration configuration.")
             
+        if config.get("registration_mode", "INDIVIDUAL") == "TEAM":
+            raise ValidationError("Use the team registration endpoint.", details={"code": "TEAM_REGISTRATION_REQUIRED"})
+
         # Parse Config (Stored as strings)
         max_p = int(config["max_participants"])
         wl_max = int(config["waitlist_max"])
@@ -690,7 +707,7 @@ class RegistrationService:
         try:
             activity = (await session.exec(select(Activity).where(
                 Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-            if not activity:
+            if not activity or activity.registration_mode == "TEAM":
                 await session.rollback()
                 return False
             existing = (await session.exec(select(ActivityRegistration).where(
@@ -803,6 +820,7 @@ class RegistrationService:
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+        require_individual(activity)
         
         if activity.is_priority_activity:
             raise ValidationError("Priority activities must use the shared atomic registration endpoint.")
@@ -983,10 +1001,11 @@ class RegistrationService:
             Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+        require_individual(activity)
         if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
             raise ValidationError(f"Cannot withdraw from activity with status '{activity.status.value}'.")
         now = datetime.now(timezone.utc)
-        if activity.start_date and now >= ensure_timezone_aware(activity.start_date) - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS):
+        if activity.start_date and now >= withdrawal_deadline(activity.start_date):
             raise ValidationError("Withdrawal deadline has passed.")
         participants_key = f"activity:{activity_id}:participants"
         receipt_json = await redis_client.hget(participants_key, str(student_id))
@@ -1050,6 +1069,7 @@ class RegistrationService:
             Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+        require_individual(activity)
 
         # 1. FAST PATH: Check Redis first
         participants_key = f"activity:{activity_id}:participants"
@@ -1097,7 +1117,7 @@ class RegistrationService:
         # Validate deadline (same as withdrawal)
         if activity.start_date:
             now = datetime.now(timezone.utc)
-            deadline = activity.start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
+            deadline = withdrawal_deadline(activity.start_date)
             
             if now >= ensure_timezone_aware(deadline):
                 raise ValidationError(
@@ -1178,7 +1198,11 @@ class RegistrationService:
         Raises:
             NotFoundError: No active registration found
         """
-        await session.exec(select(Activity).where(Activity.id == activity_id).with_for_update())
+        activity = (await session.exec(select(Activity).where(Activity.id == activity_id).with_for_update()
+            .execution_options(populate_existing=True))).first()
+        if not activity:
+            raise NotFoundError("Activity not found")
+        require_individual(activity)
         # Find active registration
         stmt = select(ActivityRegistration).where(
             ActivityRegistration.activity_id == activity_id,
@@ -1269,6 +1293,10 @@ class RegistrationService:
         ACQUIRES LOCK: Locks the Activity row to serialize promotions
         and prevent race conditions with concurrent registrations/withdrawals.
         """
+        guarded_activity = await session.get(Activity, activity_id)
+        if guarded_activity:
+            require_individual(guarded_activity)
+
         # Lock activity to serialize promotions
         stmt = select(Activity).where(Activity.id == activity_id).with_for_update()
         result = await session.exec(stmt)
@@ -1389,6 +1417,9 @@ class RegistrationService:
         Returns:
             MyRegistrationsResponse with registrations and waitlist entries
         """
+        from app.services.team_registration_service import TeamRegistrationService
+        team_history = await TeamRegistrationService.student_teams(session, student_id, include_withdrawn)
+
         # Fetch registrations with activity info
         reg_stmt = (
             select(ActivityRegistration)
@@ -1464,6 +1495,7 @@ class RegistrationService:
             )
         
         return MyRegistrationsResponse(
+            team_registrations=team_history,
             registrations=registration_responses,
             waitlist_entries=waitlist_responses,
             total_registered=len([r for r in registration_responses 
@@ -1489,6 +1521,9 @@ class RegistrationService:
         Returns:
             ActivityRegistrationsResponse with all registrations and stats
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         # Fetch activity
         activity = await session.get(Activity, activity_id)
         if not activity:
@@ -1586,6 +1621,7 @@ class RegistrationService:
             available_spots = max(0, activity.max_participants - registered_count)
         
         return ActivityRegistrationsResponse(
+            registration_mode=activity.registration_mode,
             activity_id=activity_id,
             activity_title=activity.title,
             max_participants=activity.max_participants,
@@ -1636,6 +1672,9 @@ class RegistrationService:
         Raises:
             NotFoundError: Activity doesn't exist
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         # Fetch activity
         activity = await session.get(Activity, activity_id)
         if not activity:
@@ -1727,7 +1766,14 @@ class RegistrationService:
             available_spots = max(0, activity.max_participants - participant_count)
             is_full = participant_count >= activity.max_participants
         
+        team_counts = {}
+        if activity.registration_mode == "TEAM":
+            from app.services.activity_service import ActivityService
+            await ActivityService._team_counts(session, activity)
+            team_counts = {k: getattr(activity, k) for k in ("confirmed_team_count", "waitlisted_team_count", "registered_member_count", "capacity_unit", "max_teams", "max_waitlisted_teams")}
         return ActivityParticipantsResponse(
+            **team_counts,
+            registration_mode=activity.registration_mode,
             activity_id=activity_id,
             activity_title=activity.title,
             max_participants=activity.max_participants,
@@ -1858,6 +1904,10 @@ class RegistrationService:
         Position is calculated dynamically based on joined_at ordering (FIFO).
         No position field is stored - it's computed on-demand when needed.
         """
+        guarded_activity = await session.get(Activity, activity_id)
+        if guarded_activity:
+            require_individual(guarded_activity)
+
         waitlist_entry = RegistrationWaitlist(
             activity_id=activity_id,
             student_id=student_id,

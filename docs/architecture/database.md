@@ -2,7 +2,9 @@
 
 ## Summary
 
-CAMS uses a relational database with 13 core tables. The schema supports user management, organization hierarchy, activity lifecycle, attendance tracking, and stamp/certificate issuance.
+CAMS uses a relational database with 13 core tables plus four team-registration
+tables. The schema supports user management, organization hierarchy, activity
+lifecycle, attendance tracking, team registration, and stamp/certificate issuance.
 
 ---
 
@@ -209,6 +211,38 @@ CAMS uses a relational database with 13 core tables. The schema supports user ma
 | promoted_at | DATETIME | NULL | When promoted |
 | expired_at | DATETIME | NULL | When expired |
 | created_at | DATETIME | NOT NULL | Record creation |
+
+### Team Registration Tables
+
+Team registration is additive and opt-in (`TEAM_REGISTRATION_ENABLED`);
+migrations `e81f0ac2d903`, `f271a6c84e90` and `b5e9f2a4c7d1` add these objects
+without changing individual-mode rows.
+
+**`activities` additions:** `registration_mode` (`VARCHAR(10)` NOT NULL DEFAULT
+`INDIVIDUAL`), nullable `team_size_min`, `team_size_max`, `max_teams`,
+`max_waitlisted_teams`, `team_grace_seconds`, `team_boundary_resolved_at` and
+`team_boundary_effective_at`. `ck_activity_registration_mode` restricts the mode;
+`ck_activity_team_settings` requires all team settings to be NULL in individual
+mode and a positive minimum size/grace with no individual capacity in team mode;
+`ck_activity_team_capacity` requires positive limits and `has_waitlist` when a
+waitlist limit is set. **`activity_registrations.team_id`** is a nullable FK to
+`activity_teams (id, activity_id)`, indexed by `ix_activity_registrations_team_id`.
+
+| Table | Key columns | Key constraints |
+|-------|-------------|-----------------|
+| `activity_teams` | `id`, `activity_id`, `name`, `leader_student_id`, `status`, `waitlist_sequence`, `grace_started_at`/`grace_expires_at`, `minimum_size_waiver_event_id`, `version` | PK `id`; UNIQUE `(id, activity_id)` and `(activity_id, waitlist_sequence)`; status/name/queue/grace checks; FKs to `activities`, `students` and the waiver event |
+| `activity_team_memberships` | `id`, `activity_id`, `team_id`, `student_id`, `joined_at`, `left_at`, `departure_kind` | Composite FK `(team_id, activity_id)`; partial UNIQUE `(activity_id, student_id) WHERE left_at IS NULL`; date/departure checks |
+| `team_registration_events` | `id` (VARCHAR), `activity_id`, nullable `team_id`, `event_type`, `actor_snapshot`, `before_state`/`after_state`, `reason`, `event_sequence` | Composite FK `(team_id, activity_id)`; `event_sequence` BIGINT NOT NULL from `team_registration_event_sequence` (UNIQUE, backfilled by `f271a6c84e90`); append-only trigger `team_audit_append_only`; administrative overrides require a non-blank reason |
+| `team_registration_requests` | `id`, `actor_user_id`, `activity_id`, `idempotency_key`, `request_hash`, `response` | UNIQUE `(actor_user_id, activity_id, idempotency_key)`; stores the receipt hash/response for retries |
+
+Deferred constraint trigger `check_team_invariants()` validates final
+leader/size/terminal/capacity state on `activity_teams` and
+`activity_team_memberships`, and on `activities` only for
+`registration_mode = 'TEAM'` (via `WHEN` clauses on separate INSERT/UPDATE and
+DELETE triggers, since PostgreSQL forbids `NEW` in a DELETE trigger's `WHEN`).
+A confirmed team below the
+minimum needs a waiver event with a reason that is non-blank after trimming
+spaces, tabs, newlines and carriage returns.
 
 ### Stamp & Certificate Tables
 

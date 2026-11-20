@@ -105,6 +105,10 @@ async def conflict_exception_handler(request: Request, exc: Exception):
     return create_exception_response(status.HTTP_409_CONFLICT, "Conflict Error", exc)
 
 
+async def service_unavailable_exception_handler(request: Request, exc: Exception):
+    return create_exception_response(status.HTTP_503_SERVICE_UNAVAILABLE, "Service Unavailable", exc)
+
+
 async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIError):
     """
     Handles database errors from SQLAlchemy (500 → 400).
@@ -144,3 +148,9 @@ async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIErro
         status_code=status.HTTP_400_BAD_REQUEST,
         content={k: v for k, v in content.items() if v is not None}
     )
+
+
+async def rate_limit_exception_handler(request: Request, exc: CAMSException):
+    response = create_exception_response(status.HTTP_429_TOO_MANY_REQUESTS, "Rate Limited", exc)
+    response.headers['Retry-After'] = str((exc.details or {}).get('retry_after', 60))
+    return response

@@ -1449,6 +1449,9 @@ class VolunteerService:
         Returns:
             StudentSearchResponse with matching registered students
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
         search_pattern = f"%{query}%"
 
         stmt = (

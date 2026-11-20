@@ -14,7 +14,10 @@ from app.models.enums import UserType, Department
 from tests.database import temporary_postgres
 
 BASE = "d41c82f790ab"
-REVISION = "f24a7b9c103e"
+REVISION = "f24a7b9c103e"  # writing revision under test
+# Resolve the head instead of guessing its id: additive team migrations extend
+# the chain without changing what this writing-migration test needs to verify.
+HEAD = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()[0]
 
 
 def _verify_representative_index_plans(connection):
@@ -65,7 +68,10 @@ def _verify_representative_index_plans(connection):
 def test_single_head_and_parent():
     scripts = ScriptDirectory.from_config(Config("alembic.ini"))
     heads = scripts.get_heads()
-    assert len(heads) == 1
+    assert heads == [HEAD]
+    # New team migrations may extend the chain beyond the old head; require only
+    # that the team registration revision is still an ancestor of the head.
+    assert "e81f0ac2d903" in {revision.revision for revision in scripts.walk_revisions(head=HEAD)}
     # Later features may extend the chain beyond the writing migrations.
     assert REVISION in {revision.revision for revision in scripts.walk_revisions(head=heads[0])}
     assert scripts.get_revision(REVISION).down_revision == "e93f1a6b2c04"

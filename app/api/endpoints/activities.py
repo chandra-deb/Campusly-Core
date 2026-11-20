@@ -14,13 +14,13 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
-from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
+from app.services.registration_policy import withdrawal_deadline
 from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
-from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState
+from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState, RegistrationMode
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.scheduler_service import schedule_priority_finalization
@@ -33,6 +33,7 @@ from app.schemas.competition import CompetitionResultItemResponse
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
+    ActivityRegistrationSettingsRequest,
     ActivitySessionCreateRequest,
     ActivitySessionUpdateRequest,
     RegistrationStatusActions,
@@ -362,8 +363,15 @@ async def get_activity_for_student(
     """
     Get activity details along with the current student's registration status.
     """
+    mode = (await session.exec(select(Activity.registration_mode).where(Activity.id == activity_id))).first()
+    if mode == "TEAM":
+        activity = await ActivityService.get_activity_with_details(session, activity_id)
+        response = ActivityDetailResponse.model_validate(activity).model_dump()
+        response["registration_status"] = await ActivityService.get_student_registration_status(session, activity_id, student_id, activity)
+        return response
+
     now = datetime.now(timezone.utc)
-    
+
     # ---------------------------------------------------------
     # PHASE 1: Try Optimized Redis-First Path
     # ---------------------------------------------------------
@@ -555,7 +563,7 @@ async def get_activity_for_student(
         if activity.start_date:
             start_date = ensure_timezone_aware(activity.start_date)
             if start_date:  # Type guard for Optional return
-                deadline = start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
+                deadline = withdrawal_deadline(start_date)
                 within_deadline = datetime.now(timezone.utc) < deadline
         
         if registration_status_response.user_state in (UserRegistrationState.REGISTERED, UserRegistrationState.PENDING_PRIORITY):
@@ -1190,13 +1198,21 @@ async def update_registration_close(
     """Update close time and reschedule unfinished priority allocation (president/admin)."""
     activity = await verifier.verify_modification_permission(activity_id)
 
+    if activity.registration_mode == "TEAM":
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
+
     # Serialize deadline changes with allocation. Preferences remain immutable.
     activity = (await session.exec(select(Activity).where(Activity.id == activity_id)
         .with_for_update().execution_options(populate_existing=True))).one()
     if activity.is_priority_activity and activity.priority_finalized_at:
         raise ValidationError("Cannot change registration close after priority allocation has finalized.")
+    if activity.registration_mode == "TEAM":
+        if activity.status != ActivityStatus.DRAFT:
+            raise ValidationError("Published team registration settings are frozen.")
     old_time = activity.registration_close
     activity.registration_close = ensure_timezone_aware(request.registration_close)
+    ActivityService.validate_team_settings(activity)
     ActivityService.validate_priority_settings(activity)
     session.add(activity)
     await session.commit()
@@ -1251,3 +1267,74 @@ async def check_eligibility_from_file(
         min_sessions=min_sessions,
         min_score=min_score
     )
+
+
+@router.patch("/{activity_id}/registration-settings", response_model=ActivityResponse)
+async def update_registration_settings(
+    activity_id: int,
+    request: ActivityRegistrationSettingsRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """Update admission settings for a DRAFT activity.
+
+    Changing ``registration_mode`` clears settings owned exclusively by the
+    previous mode, so a caller does not have to submit explicit nulls for every
+    now-inapplicable field. In particular, switching to TEAM clears individual
+    capacity, approval, questionnaire and priority settings (team mode cannot
+    combine with them), including a member invite token that this endpoint
+    cannot otherwise clear.
+    """
+    await verifier.verify_modification_permission(activity_id)
+    activity = (await session.exec(select(Activity).where(Activity.id == activity_id).with_for_update()
+        .execution_options(populate_existing=True))).one()
+    if activity.status != ActivityStatus.DRAFT:
+        raise ValidationError("Published registration settings are frozen.")
+    previous_mode = activity.registration_mode
+    updates = request.model_dump(exclude_unset=True)
+    target_mode = updates.get("registration_mode", previous_mode)
+    for key, value in updates.items():
+        setattr(activity, key, value)
+    # The request type marks these Optional, but their columns are NOT NULL with
+    # empty defaults; normalize an explicit null to the empty value.
+    for field, factory in (("questionnaire_schema", dict), ("priority_departments", list),
+                           ("priority_academic_levels", list)):
+        if getattr(activity, field) is None:
+            setattr(activity, field, factory())
+    if activity.requires_approval is None:
+        activity.requires_approval = False
+
+    if target_mode != previous_mode:
+        if target_mode == RegistrationMode.TEAM:
+            # These columns are NOT NULL with empty defaults, so reset to the
+            # empty value rather than None before validating/committing.
+            individual_only = {
+                "max_participants": None,
+                "waitlist_max": None,
+                "requires_approval": False,
+                "questionnaire_schema": {},
+                "priority_departments": [],
+                "priority_academic_levels": [],
+                "member_invite_token": None,
+            }
+        else:
+            individual_only = {
+                "team_size_min": None,
+                "team_size_max": None,
+                "max_teams": None,
+                "max_waitlisted_teams": None,
+            }
+        for field, cleared in individual_only.items():
+            setattr(activity, field, cleared)
+
+    if activity.registration_mode != RegistrationMode.TEAM:
+        activity.team_grace_seconds = None
+    elif previous_mode != RegistrationMode.TEAM or activity.team_grace_seconds is None:
+        activity.team_grace_seconds = settings.TEAM_MEMBERSHIP_GRACE_MINUTES * 60 if settings.TEAM_MEMBERSHIP_GRACE_MINUTES else None
+    ActivityService.validate_team_settings(activity, enabling=True)
+    ActivityService.validate_priority_settings(activity)
+    session.add(activity)
+    response = ActivityResponse.model_validate(activity)
+    await session.commit()
+    return response

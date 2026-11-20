@@ -48,7 +48,9 @@ from app.services.scheduler_service import (
 )
 from app.services.block_service import BlockService
 from app.services.priority_policy import final_position_at
+from app.services.registration_policy import withdrawal_deadline
 from app.services.notification_service import notify_activity_published_background
+from app.core.config import settings
 
 
 class ActivityService:
@@ -87,6 +89,11 @@ class ActivityService:
             requires_approval=request.requires_approval,
             reviewer_emails=request.reviewer_emails,
             questionnaire_schema=request.questionnaire_schema,
+            registration_mode=request.registration_mode,
+            team_size_min=request.team_size_min, team_size_max=request.team_size_max,
+            max_teams=request.max_teams, max_waitlisted_teams=request.max_waitlisted_teams,
+            team_grace_seconds=(settings.TEAM_MEMBERSHIP_GRACE_MINUTES * 60 if
+                request.registration_mode == "TEAM" and settings.TEAM_MEMBERSHIP_GRACE_MINUTES else None),
             max_participants=request.max_participants,
             has_waitlist=request.has_waitlist,
             waitlist_max=request.waitlist_max,
@@ -102,6 +109,7 @@ class ActivityService:
             updated_at=datetime.now(timezone.utc)
         )
         
+        ActivityService.validate_team_settings(activity, enabling=True)
         ActivityService.validate_priority_settings(activity)
         session.add(activity)
         await session.commit()
@@ -140,6 +148,8 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        activity = await ActivityService._prepare_team_schedule_edit(session, activity)
+
         # Check for duplicate session on same date
         stmt = select(ActivitySession).where(
             ActivitySession.activity_id == activity_id,
@@ -155,7 +165,7 @@ class ActivityService:
             )
         
         # Validate registration_close is at least N days before earliest session start datetime
-        if activity.registration_close:
+        if activity.registration_close and activity.registration_mode != "TEAM":
             min_start_stmt = select(func.min(ActivitySession.start_time)).where(
                 ActivitySession.activity_id == activity_id
             )
@@ -215,6 +225,13 @@ class ActivityService:
         await ActivityService._sync_activity_dates(session, activity_id)
         await session.commit()
         await session.refresh(activity_session)
+        if activity.registration_mode == "TEAM":
+            from app.services.team_scheduler import schedule_team_activity
+            try:
+                await schedule_team_activity(activity_id)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
         
         return activity_session
 
@@ -302,6 +319,8 @@ class ActivityService:
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        activity = await ActivityService._prepare_team_schedule_edit(session, activity)
+
         # Fetch session
         activity_session = await session.get(ActivitySession, session_id)
         if not activity_session:
@@ -334,7 +353,7 @@ class ActivityService:
             )
 
         # Validate registration_close is at least N days before earliest session start datetime
-        if activity.registration_close:
+        if activity.registration_close and activity.registration_mode != "TEAM":
             min_start_stmt = select(func.min(ActivitySession.start_time)).where(
                 ActivitySession.activity_id == activity_id,
                 ActivitySession.id != session_id
@@ -371,6 +390,13 @@ class ActivityService:
         await ActivityService._sync_activity_dates(session, activity_id)
         await session.commit()
         await session.refresh(activity_session)
+        if activity.registration_mode == "TEAM":
+            from app.services.team_scheduler import schedule_team_activity
+            try:
+                await schedule_team_activity(activity_id)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
         
         return activity_session
     
@@ -401,6 +427,8 @@ class ActivityService:
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        activity = await ActivityService._prepare_team_schedule_edit(session, activity)
+
         # Fetch session
         activity_session = await session.get(ActivitySession, session_id)
         if not activity_session:
@@ -423,6 +451,14 @@ class ActivityService:
         await ActivityService._sync_activity_dates(session, activity_id)
         await session.commit()
         
+        if activity.registration_mode == "TEAM":
+            from app.services.team_scheduler import schedule_team_activity
+            try:
+                await schedule_team_activity(activity_id)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
+
         return {
             "session_id": session_id,
             "activity_id": activity_id,
@@ -721,6 +757,21 @@ class ActivityService:
         result = await session.exec(stmt)
         min_start, max_end = result.first()
         
+        if activity.registration_mode == "TEAM" and activity.status != ActivityStatus.DRAFT:
+            from app.models.team_registration import ActivityTeam
+            old = ensure_timezone_aware(activity.start_date)
+            new = ensure_timezone_aware(min_start)
+            decision = (await session.exec(select(func.clock_timestamp()))).one()
+            if new is None:
+                raise ValidationError("A published team activity must retain its first session.")
+            if new != old and (activity.team_boundary_resolved_at or decision >= withdrawal_deadline(old)):
+                raise ValidationError("The team cutoff is effective; use an audited schedule correction.", details={"code": "MEMBERSHIP_LOCKED"})
+            if new != old and withdrawal_deadline(new) <= decision:
+                raise ValidationError("A schedule change cannot move the membership deadline into the past.")
+            ActivityService.validate_team_settings(activity, first_session_start=new, publishing=True)
+            for team in (await session.exec(select(ActivityTeam).where(ActivityTeam.activity_id == activity_id, ActivityTeam.status == "GRACE"))).all():
+                team.grace_expires_at = min(team.grace_expires_at, withdrawal_deadline(new))
+                session.add(team)
         activity.start_date = min_start
         activity.end_date = max_end
         session.add(activity)
@@ -765,12 +816,11 @@ class ActivityService:
             NotFoundError: If activity doesn't exist
             ValidationError: If activity can't be published (no sessions, etc.)
         """
-        # Fetch activity if not provided
+        # Publication shares the team activity serialization point.
+        activity = (await session.exec(select(Activity).where(Activity.id == activity_id)
+            .with_for_update().execution_options(populate_existing=True))).first()
         if not activity:
-            activity = await session.get(Activity, activity_id)
-            if not activity:
-                raise NotFoundError(f"Activity with id {activity_id} not found")
-        
+            raise NotFoundError("Activity not found")
         # Validate current status
         if activity.status != ActivityStatus.DRAFT:
             raise ValidationError(
@@ -789,7 +839,13 @@ class ActivityService:
                 "Cannot publish activity without any sessions. Add at least one session first."
             )
         
+        ActivityService.validate_team_settings(activity, first_session_start=min(s.start_time for s in sessions), publishing=True, enabling=True)
         ActivityService.validate_priority_settings(activity, min(s.start_time for s in sessions))
+
+        if activity.registration_mode == "TEAM":
+            # Publish a mode-aware guard before exposing the activity. Failure
+            # leaves the draft unexposed; no individual Lua admission is possible.
+            await redis_client.hset(f"activity:{activity_id}:config", mapping={"registration_mode": "TEAM"})
 
         # Update status
         activity.status = ActivityStatus.PUBLISHED
@@ -800,6 +856,23 @@ class ActivityService:
         await session.commit()
         await session.refresh(activity)
         
+        if activity.registration_mode == "TEAM":
+            from app.services.team_scheduler import schedule_team_activity
+            try:
+                if activity.registration_close:
+                    schedule_block_consumption(activity_id, activity.registration_close)
+                await schedule_team_activity(activity_id)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
+            # Team state and occupancy are read directly from PostgreSQL.
+            try:
+                await ActivityService.warm_activity_cache(session, redis_client, activity_id)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("Optional team metadata cache warm failed")
+            return activity
+
         # Schedule waitlist expiration job
         # This job runs 1 hour before start to expire all WAITING entries
         assert activity.id is not None, "Activity must have an ID after commit"
@@ -865,6 +938,11 @@ class ActivityService:
         if not activity:
             return
 
+        if activity.registration_mode == "TEAM":
+            await redis_client.hset(f"activity:{activity_id}:config", mapping={"registration_mode": "TEAM"})
+            await redis_client.delete(f"activity:{activity_id}:details", f"activity:{activity_id}:warmed")
+            return
+
         # Fetch current registrations and waitlist entries
         reg_stmt = select(ActivityRegistration.student_id).where(
             ActivityRegistration.activity_id == activity_id,
@@ -891,6 +969,7 @@ class ActivityService:
 
         await redis_client.hset(config_key, mapping={
             "org_id": activity.org_id,
+            "registration_mode": activity.registration_mode,
             "max_participants": max_p,
             "waitlist_max": wl_max,
             "has_waitlist": 1 if activity.has_waitlist else 0,
@@ -958,6 +1037,7 @@ class ActivityService:
             "description": activity.description,
             "category": activity.category,
             "type": activity.type.value,
+            "registration_mode": activity.registration_mode,
             "max_participants": activity.max_participants,
             "has_waitlist": activity.has_waitlist,
             "waitlist_max": activity.waitlist_max,
@@ -1098,6 +1178,8 @@ class ActivityService:
         Returns:
             Activity object with relationships loaded, or None
         """
+        from app.services.team_registration_service import ensure_team_registration_current
+        await ensure_team_registration_current(session, activity_id)
         # Use selectinload to eagerly load relationships in an async-friendly way
         stmt = (
             select(Activity)
@@ -1117,6 +1199,7 @@ class ActivityService:
         # (SQLAlchemy doesn't easily support ordering within selectinload without extra config)
         activity.sessions.sort(key=lambda s: s.session_number)
         activity.stamp_rules.sort(key=lambda r: r.display_order)
+        await ActivityService._team_counts(session, activity)
         
         return activity
     
@@ -1154,8 +1237,14 @@ class ActivityService:
         stmt = stmt.offset(skip).limit(limit)
         
         result = await session.exec(stmt)
-        return list(result.all())
-    
+        activities = list(result.all())
+        from app.services.team_registration_service import ensure_team_registration_current
+        for activity in activities:
+            if activity.registration_mode == "TEAM":
+                await ensure_team_registration_current(session, activity.id)
+                await ActivityService._team_counts(session, activity)
+        return activities
+
     # =========================================================================
     # Student Registration Status
     # =========================================================================
@@ -1202,8 +1291,30 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        if activity.registration_mode == "TEAM":
+            from app.services.team_registration_service import TeamRegistrationService
+            student = await session.get(Student, student_id)
+            from app.models.user import User
+            user = await session.get(User, student.user_id) if student else None
+            if not user:
+                raise NotFoundError("Student not found")
+            team_status = await TeamRegistrationService(session, user).me(activity_id)
+            team = team_status.team
+            user_state = (UserRegistrationState.WAITLISTED if team and team.status == "WAITLISTED" else
+                UserRegistrationState.REGISTERED if team else UserRegistrationState.NOT_REGISTERED)
+            now = team_status.server_time
+            state = (ActivityRegistrationState.NOT_AVAILABLE if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE) else
+                ActivityRegistrationState.REGISTRATION_NOT_STARTED if activity.registration_open and now < ensure_timezone_aware(activity.registration_open) else
+                ActivityRegistrationState.REGISTRATION_CLOSED if team_status.membership_locked or (activity.registration_close and now >= ensure_timezone_aware(activity.registration_close)) else
+                ActivityRegistrationState.REGISTRATION_OPEN)
+            return StudentRegistrationStatusResponse(user_state=user_state, activity_state=state,
+                actions=RegistrationStatusActions(can_register=False, can_join_waitlist=False, can_withdraw=False, can_leave_waitlist=False),
+                deadlines=RegistrationStatusDeadlines(withdrawal_deadline=team_status.withdrawal_deadline),
+                waitlist_position=team.queue_position if team else None,
+                team_registration=team_status.model_dump(mode="json"))
+
         now = datetime.now(timezone.utc)
-        
+
         # =====================================================================
         # Step 1: Check if activity is available (PUBLISHED or ACTIVE)
         # =====================================================================
@@ -1475,11 +1586,7 @@ class ActivityService:
             The deadline datetime (start_date - WITHDRAWAL_LOCKDOWN_HOURS),
             or None if the activity doesn't have a start_date.
         """
-        if activity.start_date is None:
-            return None
-        
-        start_date = ensure_timezone_aware(activity.start_date)
-        return start_date - timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
+        return withdrawal_deadline(activity.start_date)
     
     @staticmethod
     async def _has_waitlist_space(
@@ -1576,3 +1683,60 @@ class ActivityService:
         result = await session.exec(stmt)
         count = result.one()
         return count or 0
+
+
+    @staticmethod
+    def validate_team_settings(activity, *, first_session_start=None, publishing=False, enabling=False):
+        fields = (activity.team_size_min, activity.team_size_max, activity.max_teams,
+                  activity.max_waitlisted_teams, activity.team_grace_seconds)
+        if activity.registration_mode != "TEAM":
+            if any(v is not None for v in fields):
+                raise ValidationError("Individual activities cannot have team settings.")
+            return
+        if enabling and not settings.TEAM_REGISTRATION_ENABLED:
+            raise ValidationError("Team creation/publication is disabled.", details={"code": "TEAM_REGISTRATION_DISABLED"})
+        if not activity.team_size_min or not activity.team_size_max or not 1 <= activity.team_size_min <= activity.team_size_max or not activity.team_grace_seconds or activity.team_grace_seconds <= 0:
+            raise ValidationError("Team activity requires valid min/max size and a configured positive grace duration.")
+        if any(v is not None and v <= 0 for v in (activity.max_teams, activity.max_waitlisted_teams)):
+            raise ValidationError("Team capacity limits must be positive or unlimited.")
+        if activity.max_participants is not None or activity.waitlist_max is not None:
+            raise ValidationError("Team mode uses team capacity limits; individual limits must be null.")
+        if not activity.has_waitlist and activity.max_waitlisted_teams is not None:
+            raise ValidationError("Enable the waitlist before setting its team limit.")
+        if activity.requires_approval or activity.questionnaire_schema or activity.priority_departments or activity.priority_academic_levels or activity.member_invite_token:
+            raise ValidationError("Team mode cannot combine approval, questionnaires, priority allocation or member invites.")
+        opening, closing = ensure_timezone_aware(activity.registration_open), ensure_timezone_aware(activity.registration_close)
+        if opening and closing and opening >= closing:
+            raise ValidationError("Registration opening must be before closing.")
+        if publishing:
+            start = first_session_start or activity.start_date
+            if not opening or not closing or not start or closing > withdrawal_deadline(start):
+                raise ValidationError("Team publication requires registration_open < registration_close <= withdrawal deadline and a first session.")
+
+    @staticmethod
+    async def _prepare_team_schedule_edit(session, activity):
+        from app.services.team_registration_service import TeamRegistrationService, ensure_team_registration_current
+        # The standalone owner finishes due work before this command locks rows.
+        await ensure_team_registration_current(session, activity.id)
+        activity = (await session.exec(select(Activity).where(Activity.id == activity.id)
+            .with_for_update().execution_options(populate_existing=True))).one()
+        if activity.registration_mode != "TEAM":
+            return activity
+        service = TeamRegistrationService(session)
+        await service._lock(activity.id)
+        await service.reconcile()
+        return service.activity
+
+    @staticmethod
+    async def _team_counts(session, activity):
+        if activity.registration_mode != "TEAM":
+            return
+        from app.models.team_registration import ActivityTeam
+        counts = dict((await session.exec(select(ActivityTeam.status, func.count(ActivityTeam.id))
+            .where(ActivityTeam.activity_id == activity.id).group_by(ActivityTeam.status))).all())
+        members = (await session.exec(select(func.count(ActivityRegistration.id)).where(
+            ActivityRegistration.activity_id == activity.id, ActivityRegistration.status == RegistrationStatus.REGISTERED))).one()
+        for name, value in {"confirmed_team_count": counts.get("CONFIRMED", 0)+counts.get("GRACE", 0),
+                            "waitlisted_team_count": counts.get("WAITLISTED", 0),
+                            "registered_member_count": members, "capacity_unit": "TEAM"}.items():
+            object.__setattr__(activity, name, value)

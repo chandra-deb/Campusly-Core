@@ -17,7 +17,9 @@ from app.exceptions import (
     NotFoundError,
     AuthorizationError,
     AuthenticationError,
-    ConflictError
+    ConflictError,
+    ServiceUnavailableError,
+    RateLimitError,
 )
 from app.api.exception_handlers import (
     validation_exception_handler,
@@ -25,6 +27,8 @@ from app.api.exception_handlers import (
     authorization_exception_handler,
     authentication_exception_handler,
     conflict_exception_handler,
+    service_unavailable_exception_handler,
+    rate_limit_exception_handler,
     database_error_handler
 )
 from sqlalchemy import exc as sa_exc
@@ -113,6 +117,8 @@ app.add_exception_handler(NotFoundError, not_found_exception_handler)
 app.add_exception_handler(AuthorizationError, authorization_exception_handler)
 app.add_exception_handler(AuthenticationError, authentication_exception_handler)
 app.add_exception_handler(ConflictError, conflict_exception_handler)
+app.add_exception_handler(ServiceUnavailableError, service_unavailable_exception_handler)
+app.add_exception_handler(RateLimitError, rate_limit_exception_handler)
 # Handle SQLAlchemy LookupError for Enum mismatches (e.g., DB has unexpected enum values)
 app.add_exception_handler(LookupError, sqlalchemy_enum_lookup_handler)
 # Handle database errors (data truncation, constraint violations, etc.)

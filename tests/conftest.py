@@ -1,7 +1,8 @@
 """PostgreSQL transactions, FakeRedis, and HTTP fixtures shared by the suite.
 
-Database tests get a throwaway database. Every test owns an outer transaction;
-application commits/rollbacks use savepoints and cannot leak into another test.
+Database tests get a throwaway database. Most tests use outer transactions and
+savepoints. Team recovery/concurrency tests use real committed transactions and
+independent connections, with explicit cleanup inside the disposable database.
 """
 import json
 import os
@@ -16,7 +17,6 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
-from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 # Establish test settings BEFORE importing any application modules. Clear env
@@ -53,12 +53,13 @@ def postgres_url():
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def test_engine(postgres_url):
     # NullPool prevents asyncpg connections crossing pytest event loops. The
-    # session fixture creates the schema; tests use their own function loop.
+    # session fixture migrates the schema; tests use their own function loop.
     engine = create_async_engine(postgres_url, poolclass=NullPool)
     try:
         from app import models  # noqa: F401
-        async with engine.begin() as connection:
-            await connection.run_sync(SQLModel.metadata.create_all)
+        from tests.migrations import migrate
+        async with engine.connect() as connection:
+            await connection.run_sync(migrate)
         yield engine
     finally:
         await engine.dispose()

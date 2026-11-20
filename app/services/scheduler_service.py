@@ -36,6 +36,8 @@ from app.models.enums import ActivityStatus, WaitlistStatus, RegistrationStatus
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.services.block_service import BlockService
 from app.services.priority_policy import PRIORITY_ALLOCATION_DELAY, final_position_at, application_sort_key
+from app.services.registration_policy import require_individual
+from app.exceptions import ValidationError
 
 BLOCK_SWEEPER_JOB_ID = "block_sweeper"
 BLOCK_SWEEPER_INTERVAL_MINUTES = 5
@@ -322,6 +324,9 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
                 Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
             if not activity:
                 return {"error": "Activity not found", "activity_id": activity_id}
+            # Defence in depth: individual priority allocation must never run on
+            # a team-mode activity, even if a stale job was scheduled for one.
+            require_individual(activity)
             if not activity.is_priority_activity or activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
                 return {"skipped": True, "reason": "Not an active priority activity"}
             if activity.priority_finalized_at:
@@ -373,6 +378,11 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
                     "final_registered": confirmed + registered,
                     "final_waitlist": len(existing_waitlist) + waiting,
                     "final_not_selected": not_selected}
+    except ValidationError as exc:
+        if (exc.details or {}).get("code") == "TEAM_REGISTRATION_REQUIRED":
+            # A stale job on a team-mode activity must not retry forever.
+            return {"skipped": True, "reason": "Team-mode activity"}
+        raise
     except Exception:
         # The session context rolls back both outcomes and marker. Use the same
         # scheduler/job identity for retry; startup also recovers unfinished work.
@@ -418,6 +428,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     waitlist_stmt = (
         select(Activity)
         .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
+        .where(Activity.registration_mode == "INDIVIDUAL")
         .where(Activity.start_date > future_threshold)  # type: ignore[arg-type]
     )
     
@@ -482,6 +493,9 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
             continue
         if schedule_block_consumption(activity.id, activity.registration_close):
             block_scheduled += 1
+
+    from app.services.team_scheduler import recover_team_jobs
+    await recover_team_jobs(session)
 
     schedule_block_sweeper()
 

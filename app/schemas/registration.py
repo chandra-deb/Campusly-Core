@@ -185,6 +185,7 @@ class RegistrationQueuedResponse(BaseModel):
 
 
 class MyRegistrationsResponse(BaseModel):
+    team_registrations: list[dict] = Field(default_factory=list)
     """
     Response for /me/registrations endpoint.
     Contains both confirmed registrations and waitlist entries.
@@ -251,6 +252,7 @@ class ActivityWaitlistInfo(BaseModel):
 
 
 class ActivityRegistrationsResponse(BaseModel):
+    registration_mode: str = "INDIVIDUAL"
     """
     Response for GET /activities/{id}/registrations (president/admin view).
     Lists all registrations and waitlist entries for an activity.
@@ -350,6 +352,13 @@ class PublicWaitlistEntry(BaseModel):
 
 
 class ActivityParticipantsResponse(BaseModel):
+    registration_mode: str = "INDIVIDUAL"
+    capacity_unit: str = "PERSON"
+    max_teams: Optional[int] = None
+    max_waitlisted_teams: Optional[int] = None
+    confirmed_team_count: int = 0
+    waitlisted_team_count: int = 0
+    registered_member_count: int = 0
     """
     Public-facing participants list for any authenticated user.
     
