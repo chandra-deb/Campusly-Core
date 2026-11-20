@@ -1,17 +1,25 @@
 # Campusly Messaging — Architecture & Event Contracts
 
 **Status:** Proposed architecture; not proof of implemented services. Verify against staging backend before coding.  
-**Product shape:** One primary activity room for each activity, linked to organizers and participating students; multiple activities supported, though most organizations have one current activity.
+**Approved business baseline:** [`Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md`](../specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md) (approved 2026-11-21). This document implements that business contract; where they conflict, the approved spec wins.  
+**Product shape:** One primary activity room for each activity, joined by students through the announcement-post link and managed by the organization president; multiple activities supported, though most organizations have one current activity.
 
 ## Boundaries
 
-- **FastAPI messaging domain (first):** existing authentication, activity/member authorization, room lifecycle, durable message writes and paged history, organizer controls.
+- **FastAPI messaging domain (first):** existing authentication, link-based member authorization, room lifecycle, durable message writes and paged history, president-only controls.
 - **PostgreSQL:** source of truth for chat and transactional outbox; room sequence/cursor to recover offline messages.
 - **Outbox dispatcher (after persistence):** reliable dispatch after commit, retries, idempotency, redacted event payloads.
 - **Redis Pub/Sub:** ephemeral live fanout across processes; not the only durable path.
 - **Go gateway (later):** authenticated WebSocket connections, scoped room subscriptions, heartbeat, slow-client handling and fanout. No direct writes to business tables.
 - **Future AI worker:** separate durable work consumption, read-only authorized tools first, post replies through FastAPI; messaging continues if AI fails.
 - **Notifications:** existing provider retained behind replaceable interface; do not redesign now.
+
+## Access model (approved business baseline)
+
+- A group member is any authenticated student who followed that activity's group link in the Activity Announcement post. No registration, waitlist, participation status or allocation is consulted, and joining creates no registration record.
+- Group access ends **only** when the president hard-deletes the group. There is no member removal, suspension, blocking or read-only room state in this release.
+- Management capability (notice publishing/pinning and group deletion) is president-only. Future organizers are eligible at organization level but are selected per activity by the president; that capability is explicitly not in this release.
+- Therefore the gateway authorizes a subscription against "is this user a joined member of a still-existing group?", **not** against registration status. A group-deleted event must close active subscriptions for that room.
 
 ## Logical deployment
 
@@ -51,33 +59,32 @@ sequenceDiagram
     Note over U,P: On reconnect, GET messages after last persisted room sequence
 ```
 
-## Room lifecycle proposal
+## Room lifecycle (approved business baseline)
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Provisioned
-    Provisioned --> Open: Activity published / organizer opens
-    Open --> ReadOnly: Completion and support window end
-    ReadOnly --> Archived: Retention policy
-    ReadOnly --> Open: Authorized reopening
+    [*] --> Exists: President creates activity
+    Exists --> Deleted: President hard-deletes group
 ```
 
-These states must be reconciled with the actual Campusly activity statuses, cancellation behavior, waitlist/registration rules and organizer authorization.
+Only two states exist: **Exists** and **Deleted**. Hard delete permanently removes the group, its membership records and its messages; there is no restore path and no automatic recreation. Activity status changes (publish, complete, cancel, archive), registration windows and waitlist changes do **not** move the room state and never create, close or remove a group. There are no read-only or archived room states in this release.
 
 ## Non-negotiable message contracts
 
 - `SendMessage(room_id, user_id, client_message_id, body)`: authorize current member, validate, rate-limit, deduplicate, persist, return canonical ID/sequence.
 - `GetHistory(room_id, user_id, after_sequence or cursor, limit)`: authorize and return stable ordering/pagination.
-- Events: `chat.message.created`, `chat.room.created`, `chat.member.revoked`, `chat.announcement.published` with `event_id`, version, tenant/organization, room and entity IDs. Minimize event contents.
-- WebSocket subscriptions are short-lived and independently authorized; revoke access after membership changes. Do not treat a room identifier as an authorization token.
+- Events: `chat.message.created`, `chat.room.created`, `chat.room.deleted`, `chat.announcement.published` with `event_id`, version, tenant/organization, room and entity IDs. Minimize event contents. There is no `chat.member.revoked` event in this release because there is no member removal.
+- WebSocket subscriptions are short-lived and independently authorized; close them when the group is hard-deleted, since that is the only access-terminating event in this release. Do not treat a room identifier as an authorization token.
 - Acknowledgements and message delivery are different: successfully committed message does **not** guarantee everyone received it live.
 - All message consumers retry/deduplicate; monitor failures. The event bus and AI worker cannot bypass the FastAPI authorization service.
 
 ## What is still undecided
 
-- Exact representation of organizers, approved/registered/waitlisted membership, activity cancellations, room creation trigger, retention and moderation policy.
-- Whether room provisioning is automatic at activity publication or enabled explicitly; confirm against staging models before migrations.
 - Current repo paths and internal service interfaces; inspect actual code rather than treating proposed paths as existing.
+- How the join link is represented and validated against a still-existing group (approved as bearer-style and non-revocable until group hard-delete).
+- Exact scope and data model of the future organizer capability (organization-wide eligibility, president-selected per activity). Not in this release.
+
+**Settled by the approved business spec:** room creation is automatic when the president creates the activity (not at publication); membership is link-based and independent of registration; no moderation, blocking, member removal, status badges or read-only/archive states; group hard-delete is the only deletion policy.
 
 ## Core benchmark designs
 

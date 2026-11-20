@@ -9,7 +9,7 @@
 
 ## A. Project intent and explicit boundaries
 
-**Mission.** Build an activity-aware messaging capability for Campusly which lets organizers run official communications, answer student questions and eventually delegate repetitive operations to a governed AI assistant. Produce measurable, reproducible engineering evidence as we build.
+**Mission.** Build an activity-aware messaging capability for Campusly which lets the president (and later, approved organizers) run official communications, answer student questions and eventually delegate repetitive operations to a governed AI assistant. Produce measurable, reproducible engineering evidence as we build.
 
 **Why one project / three questions:**
 
@@ -20,16 +20,18 @@
 A successful engineering project does not automatically constitute a publishable paper. Research value requires a precise hypothesis, baselines, honest measurements, limitations and reproducibility.
 
 **Fixed decisions (agreed):**
-- Organizer-first product; activities originate in existing Campusly backend.
+- President-first product for this release (additional organizers are a **[Future]** extension); activities originate in existing Campusly backend.
 - One principal discussion room per activity; multiple rooms supported, but concurrent activities per organization are uncommon. Optimize UI for one prominent current activity.
 - Custom, purpose-limited messaging logic, not a managed third-party chat SDK.
 - FastAPI owns authentication, authorization, activity and message business rules; PostgreSQL owns persistent messages; Redis helps with real-time fanout; a Go WebSocket gateway can be introduced as an independent deployment after the messaging domain is stable.
 - Future AI is a separate consumer and *authorized participant*, never a direct privileged database writer.
 - Existing notifications continue; provider integration is an adapter boundary, **not** a current feature-development track.
 
-**Scope of messaging MVP:** group provisioned for activity, authenticated membership, text sending, paginated message history, ordered room sequence, announcements and pinning, soft deletion/moderation, basic reconnect and missed-history sync, minimal mobile PWA discussion view, organizer controls, observability, security tests.
+**Scope of messaging MVP:** group auto-created when the president creates an activity, link-based joining by any authenticated student, text sending, paginated message history, ordered room sequence, announcements and pinning, basic reconnect and missed-history sync, minimal mobile PWA discussion view, president-only controls, manual hard delete of a group, observability, security tests.
 
-**Explicitly excluded from initial MVP:** voice/video, complex media, social feed, arbitrary nested group hierarchies, read receipts per message for every person, sophisticated reactions, new notification integrations, full autonomous agents, multi-region deployment, Kubernetes, premature microservices.
+**Explicitly excluded from initial MVP:** voice/video, complex media, social feed, arbitrary nested group hierarchies, read receipts per message for every person, sophisticated reactions, new notification integrations, full autonomous agents, multi-region deployment, Kubernetes, premature microservices; also participation-status badges, registration/attempt-based auto-join, member removal/blocking/moderation, message editing/deletion, per-session rooms, and read-only/archive room states (all per the approved business spec).
+
+**Approved business baseline (2026-11-21):** `docs/specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md` — where this constitution or `ARCHITECTURE.md` conflicts with that spec on product behavior, the spec wins.
 
 ## B. System architecture and boundaries
 
@@ -50,9 +52,9 @@ flowchart TD
 **Important architectural nuance:** In initial tests, a FastAPI WebSocket implementation *may be used as the baseline*; the Go gateway is a subsequent implementation rather than a prerequisite. Redis Pub/Sub is at-most-once live fanout only. Offline delivery is recovered through PostgreSQL history. Durable AI jobs use a persisted outbox plus an acknowledged queue/worker mechanism and idempotent consumers. Avoid presenting Pub/Sub alone as reliable AI job delivery.
 
 **Service ownership rules:**
-1. FastAPI controls role- and activity-based permissions and validates all writes.
+1. FastAPI controls link-based membership and president-scoped management permissions, and validates all writes.
 2. The Go gateway manages connections, room subscriptions, heartbeat/ping, slow clients and broadcast; it never edits business tables.
-3. The gateway must validate short-lived, scoped authorization on subscribe and react to revocations; room IDs are not access credentials.
+3. The gateway must validate short-lived, scoped authorization on subscribe and close subscriptions on group hard-delete, which is the only access-terminating event in this release; room IDs are not access credentials.
 4. PostgreSQL commits a message and outbox event in one transaction; dispatchers retry. Consumers deduplicate by `event_id`.
 5. Clients use `client_message_id`/idempotency keys; the API returns canonical server IDs and sequence numbers. Rooms have monotonically increasing server-side sequence numbers; reconnect uses `after_sequence` or another stable cursor.
 6. No LLM invocation may sit in message persistence or live-broadcast critical paths.
@@ -88,26 +90,22 @@ sequenceDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Provisioned: Activity created / enabled
-    Provisioned --> Open: Organizer publishes activity
-    Open --> ReadOnly: Activity concluded + support window ends
-    ReadOnly --> Archived: Retention/archive policy
-    Open --> ReadOnly: Organizer closes discussions
-    ReadOnly --> Open: Authorized reopen
+    [*] --> Exists: President creates activity
+    Exists --> Deleted: President hard-deletes group
 ```
 
-Note: actual room transitions must be reconciled against Campusly activity status semantics (draft, published, active, completed, cancelled, archived); don't assume the two status machines are identical.
+Only two room states: **Exists** and **Deleted**. Hard delete permanently removes the group, membership records and messages; no restore path and no automatic recreation. Activity status (draft/published/active/completed/cancelled/archived), registration windows and waitlist changes do not move room state and never create, close or remove a group. There are no read-only or archived room states in this release.
 
 ## C. Data contracts and security invariants
 
-**Proposed conceptual tables** (schema details belong in repository migrations): `chat_rooms` (`activity_id`, status, metadata), `chat_members` (user, role, joined/revoked at), `chat_messages` (room, sender identity, type, text, sequence, created_at, deleted_at, client_message_id), `chat_read_state` (per-user last seen sequence), `outbox_events` (event ID, type/version, aggregate, delivery status/retry). Use actual Campusly user/organization/activity IDs via existing models.
+**Proposed conceptual tables** (schema details belong in repository migrations): `chat_rooms` (`activity_id`, status, metadata), `chat_members` (user, joined_at), `chat_messages` (room, sender identity, type, text, sequence, created_at, client_message_id), `chat_read_state` (per-user last seen sequence), `outbox_events` (event ID, type/version, aggregate, delivery status/retry). Use actual Campusly user/organization/activity IDs via existing models. No member role or revoked-at column is needed in this release because there is no member removal or in-group organizer role.
 
 **Hard requirements:**
-- A user can access only rooms permitted by current activity roles and registration policy; organizer abilities are separately authorized.
-- The server enforces maximum message size, rate limits, pagination caps, moderation controls, and audit logs of privileged actions.
+- A user can access only rooms they joined via the group link, and only while that room exists; management abilities are president-only in this release.
+- The server enforces maximum message size, rate limits, pagination caps, and audit logs of privileged actions (notice publishing/pinning and group deletion). There are no moderation controls in this release.
 - Distinguish regular messages, bot messages and official announcements with validated identities and types.
 - Do not expose student data or real conversations to external LLM vendors without a reviewed privacy/consent policy. Begin evaluations with synthetic or approved anonymized cases.
-- Chat history has a documented retention and deletion policy; no silent infinite retention assumption.
+- The documented history policy is: messages are retained until the president hard-deletes the room, which permanently removes them. There is no other retention, archive or soft-delete state and no silent infinite-retention assumption.
 - WebSocket availability is **not** a guarantee of notification delivery or offline delivery.
 - Test broken permissions, disconnections, duplicate sends, slow clients and failed services before pilot use.
 
@@ -169,7 +167,7 @@ Note: actual room transitions must be reconciled against Campusly activity statu
 **Deliverables:** finalize the continuously updated AI-assisted report draft with student-led study, editing and evidence verification; follow official template (minimum five body pages); citations; figures from real experiments; PDF; printed copy; submit by **Dec 8**. Reserve Dec 7 for printing/verification. **Gate:** student can defend claims and experiment details; the report meets course rules and PDF/print are ready.
 
 ### Phase 5 — Production-ready activity discussion (after Cloud report)
-**Deliverables:** responsive PWA room UI, announcements, room archive and organizer moderation, monitoring, production-safe rollout, organization pilot, real feedback. **Gate:** organizers can operate one actual activity safely without requiring unofficial chat for routine updates (provided notification delivery is separately validated).
+**Deliverables:** responsive PWA room UI, announcements, monitoring, production-safe rollout, organization pilot, real feedback. Room archive, moderation and additional organizers are **not** in the approved baseline and would need a separate scope decision. **Gate:** the president can operate one actual activity safely without requiring unofficial chat for routine updates (provided notification delivery is separately validated).
 
 ### Phase 6 — ML / LLM agent engineering (after messaging interfaces stabilize)
 **Deliverables:** approved activity-FAQ evaluation set; controlled baseline implementations; explicit `@CampuslyAI` or ask-assistant workflow; authorized read tools; citations/evidence in responses; escalation; logs, usage and cost metrics; ML report written under class rules. **Gate:** held-out evaluation and ablation results support specific conclusions, including failure cases. **Deadline:** to be determined from course syllabus.
@@ -214,7 +212,7 @@ Note: actual room transitions must be reconciled against Campusly activity statu
 
 **Evaluation:** correctness, groundedness, abstention appropriateness, escalation precision/recall, sensitive-data leakage checks, hallucination rate, p50/p95 response latency and per-question model cost. Report confusion matrices and concrete error examples. Control prompt/model/config versions and use repeated trials when stochasticity matters. Never interpret a successful demo as an ML evaluation.
 
-**Governance:** AI doesn't self-approve record modifications; write tools are separate and require organizer authorization, confirmations, audit trails and retries/idempotency. A human should handle serious disputes and safety-critical matters.
+**Governance:** AI doesn't self-approve record modifications; write tools are separate and require authorization through the organization-manager capability (president-only in this release), confirmations, audit trails and retries/idempotency. A human should handle serious disputes and safety-critical matters.
 
 ## H. Repository structure (illustrative; the actual existing staging tree must be inspected first)
 
@@ -276,7 +274,7 @@ Next smallest test:
 ## K. First actionable engineering session
 
 1. Inspect existing staging branch and activity/registration permissions; do **not** change the production schema yet.
-2. Record exactly how activity users and organizers are authorized. Define `chat_rooms` and messages contract in one ADR.
+2. Record exactly how activity users and the president are authorized (and the future organizer extension). Define `chat_rooms` and messages contract in one ADR.
 3. Create one synthetic activity and two authorized plus one unauthorized test account.
 4. Draft one diagram of send-message and reconnect flows and commit it.
 5. Implement only the simplest persistent chat HTTP round-trip after the contracts are agreed.
@@ -288,6 +286,7 @@ Next smallest test:
 ## L. Living documents and agent entry points
 
 - Agent entry: `AGENTS.md`. Canonical rules: `docs/engineering/CONSTITUTION.md`.
+- Approved business/UX baseline: `docs/specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md` (2026-11-21).
 - Current milestones: `docs/engineering/MILESTONES.md`. Technical boundaries: `docs/engineering/ARCHITECTURE.md`.
 - Cloud and ML report drafts: `docs/reports/CLOUD_REPORT_DRAFT.md` and `docs/reports/ML_REPORT_DRAFT.md`.
 - Milestone/learning gates: `docs/engineering/DEFINITION_OF_DONE.md`, `docs/engineering/LEARNING_WORKFLOW.md`.
