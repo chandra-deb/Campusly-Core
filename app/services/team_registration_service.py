@@ -91,10 +91,12 @@ class TeamRegistrationService:
         return self.now >= self.deadline or self.activity.team_boundary_resolved_at is not None
 
     def _ordinary_open(self):
-        if self.locked:
-            fail("MEMBERSHIP_LOCKED", "Team memberships are locked.", conflict=True)
+        # Check status before the deadline: self.locked needs start_date, so an
+        # unscheduled DRAFT activity must not report TEAM_SCHEDULE_REQUIRED.
         if self.activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
             fail("TEAM_ACTIVITY_UNAVAILABLE", "Activity is not accepting membership changes.")
+        if self.locked:
+            fail("MEMBERSHIP_LOCKED", "Team memberships are locked.", conflict=True)
 
     def _creation_open(self):
         self._ordinary_open()
@@ -534,8 +536,10 @@ class TeamRegistrationService:
             await self._lock(activity_id)
 
     async def command(self, activity_id, action, body, key, *, path, method="POST", team_id=None, target_id=None, redis_client=None):
-        if not key or not key.strip() or len(key) > 200:
+        if not key or not key.strip() or len(key.strip()) > 200:
             fail("IDEMPOTENCY_KEY_REQUIRED", "Supply a nonempty Idempotency-Key of at most 200 characters.")
+        # Normalize once so retries with surrounding whitespace share a receipt.
+        key = key.strip()
         await self._identity(activity_id, administrative=action in ("admin", "cancel_activity", "schedule_correction"))
         fingerprint = hashlib.sha256(json.dumps({"method": method, "path": path,
             "body": body.model_dump(mode="json")}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -561,6 +565,11 @@ class TeamRegistrationService:
                         await self._reconcile_for_cancellation(activity_id)
                     else:
                         await self.reconcile()
+                        # Reconciliation writes live in the outer transaction;
+                        # verify they did not leave a stale projection before
+                        # running the command that depends on it.
+                        if await self.consistency():
+                            fail("TEAM_PROJECTION_CONFLICT", "Team records require administrative repair.", conflict=True)
                 error = None
                 response = None
                 promotion_count = len(self.promotions)
@@ -587,10 +596,27 @@ class TeamRegistrationService:
                     error = exc
                     self.promotions = self.promotions[:promotion_count]
                 except IntegrityError:
+                    # Expose the candidate IDs from this request so the caller
+                    # can refresh exactly the rosters that raced.
+                    students = []
+                    for attr in ("student_ids", "member_student_ids"):
+                        students.extend(getattr(body, attr, None) or [])
+                    for attr in ("student_id", "leader_student_id"):
+                        value = getattr(body, attr, None)
+                        if value is not None:
+                            students.append(value)
                     error = ConflictError("Team membership or capacity changed. Refresh and retry.",
-                        details={"code": "TEAM_MEMBERSHIP_CONFLICT", "refetch": True})
+                        details={"code": "TEAM_MEMBERSHIP_CONFLICT", "refetch": True,
+                                 "student_ids": sorted(set(students))})
                     self.promotions = self.promotions[:promotion_count]
-                await self.session.commit()
+                try:
+                    await self.session.commit()
+                except IntegrityError:
+                    # A deferred invariant failed on housekeeping writes in the
+                    # outer transaction. The whole transaction is rolled back;
+                    # surface a typed conflict instead of a redacted 503.
+                    await self.session.rollback()
+                    fail("TEAM_PROJECTION_CONFLICT", "Team state requires administrative repair.", conflict=True, retriable=True)
                 await self.after_commit(activity_id, redis_client)
                 if error:
                     raise error
@@ -628,7 +654,12 @@ class TeamRegistrationService:
                 await redis_client.delete(f"activity:{activity_id}:details")
             except Exception:
                 logger.exception("Team metadata invalidation failed activity=%s", activity_id)
-        from app.services.notification_service import notify_waitlist_promoted_background
+        try:
+            from app.services.notification_service import notify_waitlist_promoted_background
+        except Exception:
+            logger.exception("Team promotion notifier unavailable; sweep will retry activity=%s", activity_id)
+            self.promotions.clear()
+            return
         for sid, aid in self.promotions:
             try:
                 notify_waitlist_promoted_background(sid, aid)
@@ -783,23 +814,91 @@ class TeamRegistrationService:
         return TeamEventsResponse(events=[TeamEventResponse.model_validate(e) for e in rows[:limit]],
             next_cursor=rows[limit-1].event_sequence if len(rows)>limit else None)
 
+    # Cheap, unlocked state probe. It intentionally does NOT take FOR UPDATE:
+    # most consuming reads have nothing to reconcile, and serializing all of
+    # them on the activity row caused spurious 5s lock-timeout 503s on scans.
+    READY_CHECK_SQL = text("""
+        SELECT a.registration_mode, a.status, a.start_date,
+               a.team_boundary_resolved_at, a.max_teams,
+               EXISTS (SELECT 1 FROM activity_teams t
+                       WHERE t.activity_id = a.id AND t.status = 'GRACE'),
+               EXISTS (SELECT 1 FROM activity_teams t
+                       WHERE t.activity_id = a.id AND t.status IN ('CONFIRMED','GRACE')
+                         AND t.grace_expires_at IS NOT NULL AND t.grace_expires_at <= :now),
+               EXISTS (SELECT 1 FROM activity_teams t
+                       WHERE t.activity_id = a.id AND t.status = 'WAITLISTED'
+                         AND (SELECT count(*) FROM activity_team_memberships m
+                              WHERE m.team_id = t.id AND m.left_at IS NULL) >= a.team_size_min),
+               (SELECT count(*) FROM activity_teams t
+                WHERE t.activity_id = a.id AND t.status IN ('CONFIRMED','GRACE'))
+        FROM activities a WHERE a.id = :activity_id
+    """)
+
+    # Same rules as consistency(), but one unlocked query. A committed
+    # projection cannot be transiently inconsistent to a READ COMMITTED read.
+    MISMATCH_CHECK_SQL = text("""
+        WITH expected AS (
+            SELECT m.student_id AS sid, t.id AS tid
+            FROM activity_team_memberships m
+            JOIN activity_teams t ON t.id = m.team_id
+            WHERE t.activity_id = :activity_id AND m.left_at IS NULL
+              AND t.status IN ('CONFIRMED','GRACE')
+        ), actual AS (
+            SELECT student_id AS sid, team_id AS tid
+            FROM activity_registrations
+            WHERE activity_id = :activity_id AND status = 'REGISTERED'
+        ), bad AS (
+            (SELECT sid FROM expected EXCEPT SELECT sid FROM actual)
+            UNION
+            (SELECT sid FROM actual EXCEPT SELECT sid FROM expected)
+            UNION
+            SELECT e.sid FROM expected e JOIN actual a ON a.sid = e.sid
+                  WHERE e.tid IS DISTINCT FROM a.tid
+        )
+        SELECT count(*) FROM bad
+    """)
+
     @classmethod
     async def current(cls, activity_id, *, clock=None, session_factory=None):
         """Commit due work in an owned session, never a consuming caller's session.
 
-        Command transactions use _lock()/reconcile() directly. The separate
-        factory is injectable for independent-connection recovery tests.
+        A cheap unlocked pre-check handles the common "nothing due" case: it
+        still fails closed on projection mismatches, but avoids taking FOR
+        UPDATE on the activity and every team (and re-adding scheduler jobs)
+        for reads that have no state to settle. Command transactions use
+        _lock()/reconcile() directly. The separate factory is injectable for
+        independent-connection recovery tests.
         """
         if session_factory is None:
             from app.core.database import async_session_maker
             session_factory = async_session_maker
         async with session_factory() as session:
             service = cls(session, clock=clock)
+            now = ensure_timezone_aware(await service._time())
+            state = (await session.exec(cls.READY_CHECK_SQL.bindparams(
+                activity_id=activity_id, now=now))).first()
+            if state is None:
+                return False
+            (mode, status, start_date, boundary_resolved, max_teams,
+             any_grace, due_grace, waiting_ready, confirmed) = state
+            if mode != RegistrationMode.TEAM:
+                return False
+            boundary_due = (start_date is not None and
+                            now >= ensure_timezone_aware(withdrawal_deadline(start_date)))
+            work_due = status == ActivityStatus.CANCELLED or (
+                status != ActivityStatus.DRAFT and boundary_resolved is None and
+                (boundary_due or any_grace or due_grace or
+                 (waiting_ready and (max_teams is None or confirmed < max_teams)))
+            )
+            if not work_due:
+                mismatch = (await session.exec(cls.MISMATCH_CHECK_SQL.bindparams(
+                    activity_id=activity_id))).scalar_one()
+                if mismatch:
+                    fail("TEAM_PROJECTION_CONFLICT", "Team registrations require repair. Please retry later.",
+                         conflict=True, retriable=True)
+                return False
             mismatch = False
             try:
-                mode = (await session.exec(select(Activity.registration_mode).where(Activity.id == activity_id))).first()
-                if mode != RegistrationMode.TEAM:
-                    return False
                 await service._lock(activity_id)
                 await service.reconcile()
                 mismatches = await service.consistency()

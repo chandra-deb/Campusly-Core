@@ -17,7 +17,7 @@ from app.schemas.team_registration import (
 from app.services.team_registration_service import TeamRegistrationService
 from app.services.team_activity_commands import TeamActivityCommandService
 from app.schemas.activity import ActivityResponse
-from app.exceptions import ServiceUnavailableError
+from app.exceptions import ConflictError, ServiceUnavailableError
 
 
 class TeamRoute(APIRoute):
@@ -47,13 +47,33 @@ def service(session, actor):
 
 @router.get('/team-candidates', response_model=TeamCandidatesResponse)
 async def candidates(activity_id: int, session: Session, actor: Actor,
-                     q: str = Query(min_length=2, max_length=100), limit: int = Query(20, ge=1, le=50), cache=Depends(get_redis)):
+                     q: str = Query(...), limit: int = Query(20, ge=1, le=50), cache=Depends(get_redis)):
     from app.exceptions import ValidationError
-    if len(q.strip()) < 2:
+    # Unify all query-content validation on one custom 400 envelope. FastAPI is
+    # left to reject only a missing `q` (422); dropping min_length/max_length
+    # makes a one-character or over-long query take the same path as a
+    # whitespace-only query.
+    stripped = q.strip()
+    if len(stripped) < 2:
         raise ValidationError('Enter at least two characters.', details={'code': 'TEAM_SEARCH_QUERY_INVALID'})
+    if len(stripped) > 100:
+        raise ValidationError('Enter at most 100 characters.', details={'code': 'TEAM_SEARCH_QUERY_INVALID'})
+    svc = service(session, actor)
+    # Validate identity/activity access before spending the account-wide search
+    # budget, so callers without access cannot consume or probe the rate limit.
+    # load_read() is the same idempotent preflight every team read performs and
+    # candidates() reloads clean state internally, so this only repeats a
+    # read-only authorization check (no writes or events are duplicated).
+    try:
+        await svc.load_read(activity_id, administrative=actor.user_type == "ADMIN")
+    except ConflictError as exc:
+        if (exc.details or {}).get('code') != 'TEAM_PROJECTION_CONFLICT':
+            raise
+        raise ServiceUnavailableError('Student search is temporarily unavailable.',
+            details={'code': 'TEAM_SEARCH_UNAVAILABLE', 'retriable': True}) from None
     from app.services.team_search_rate_limit import limit_candidate_search
     await limit_candidate_search(cache, actor.id)
-    return await service(session, actor).candidates(activity_id, q, limit)
+    return await svc.candidates(activity_id, q, limit)
 
 
 @router.post('/teams', response_model=TeamResponse, status_code=201)

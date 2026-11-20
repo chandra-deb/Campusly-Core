@@ -50,6 +50,12 @@ when `team_boundary_resolved_at` is set and no team is in `GRACE` with
 `consistency()` and `after_commit()` when nothing changed. This still meets the
 spec requirement that due work is committed before a read is served.
 
+**FIXED:** `current()` now runs `READY_CHECK_SQL` (one unlocked query) first. When
+no boundary, grace, promotion, or cancellation work is due it runs
+`MISMATCH_CHECK_SQL` (one unlocked query equivalent to `consistency()`) and
+returns without taking any `FOR UPDATE` lock, committing, or re-adding jobs.
+The fail-closed projection check is preserved.
+
 ## 2. `student_teams()` reconciles every historical activity
 
 `TeamRegistrationService.student_teams()` runs `current()` for every activity the
@@ -69,12 +75,16 @@ migration) is `FOR EACH ROW` and deferred, and each execution scans all teams of
 the activity. A transaction that touches N membership rows therefore does about
 N full scans of that activity's teams (for example boundary resolution).
 
-It is also attached to `activities`, so it fires and takes `FOR UPDATE` on every
-write to any activity, including individual-mode activities.
+It is also attached to `activities`, where it used to fire and take `FOR UPDATE`
+on every write to any activity, including individual-mode activities. Migration
+`b5e9f2a4c7d1` added
+`WHEN (COALESCE(NEW.registration_mode, OLD.registration_mode) = 'TEAM')`, so the
+`activities` trigger now fires only for team-mode rows.
 
 Suggested fixes (measure first):
 
-- Add a `WHEN` clause so the `activities` trigger only fires for team-mode rows.
+- ~~Add a `WHEN` clause so the `activities` trigger only fires for team-mode rows.~~
+  **Done** in `b5e9f2a4c7d1`, mirrored in `app/models/team_constraints.py`.
 - Reduce repeated work per transaction, for example by checking only the teams
   touched by the changed row.
 
@@ -118,20 +128,21 @@ before taking any row lock in the caller's transaction. If the caller already ho
 `lock_timeout` and then fails with a 503. `update_registration_close` and
 `ActivityService._prepare_team_schedule_edit` already follow this order.
 
-Test-harness caveat: `db_session` in `tests/conftest.py` binds
-`async_session_maker` to one shared connection, so most tests cannot reveal a
-lock conflict between the caller's session and the owned session. Only tests that
-pass their own `session_factory` (for example
-`test_current_commits_only_its_owned_session`) exercise real separate connections.
+Test-harness caveat (resolved): `db_session` in `tests/conftest.py` still binds
+`async_session_maker` to one shared connection for the general suite, but
+`tests/test_teams/conftest.py` now overrides `db_session` with an engine-bound,
+real-commit fixture. All team tests therefore use real separate connections, so
+caller/owned-session lock conflicts are exercised directly without injecting a
+custom `session_factory`.
 
-Suggested fix: the fast path from item 1 removes most of these calls. Also consider
-refreshing only objects the caller will read, and add a test that holds a lock in
-the caller's session and then calls a read hook.
+**FIXED (partly):** the fast path from item 1 removes most of these calls. Still
+worth refreshing only objects the caller will read. A test now holds a lock in the
+caller's session and then calls the read hook.
 
 ## 7. Small items to fix together with the above
 
-- `retry_after` from the candidate-search limiter is always 60 or 3600, not the
-  actual seconds left in the window (`app/services/team_search_rate_limit.py`).
+- ~~`retry_after` from the candidate-search limiter is always 60 or 3600~~ —
+  **FIXED:** sliding-window sorted sets with exact seconds-to-expiry.
 - `POST /activities/{id}/cancel` only works for team activities; individual
   activities get `TEAM_MODE_REQUIRED`. Consider a team-specific path such as
   `/team-cancellation` so a future individual cancel does not conflict.
@@ -154,22 +165,21 @@ timestamps) are **not** listed here.
   reject priority allocation, but every other individual allocation path has the
   guard. Add it for defence in depth (spec §9).
 
-- **Normalize the idempotency key before hashing/storing** — `app/services/team_registration_service.py:508,538`
-  validates `key.strip()` but stores the raw value, so `" abc "` and `"abc"` are
-  distinct receipts. Strip once and use the normalized value for hashing,
-  lookup, and storage.
+- **Normalize the idempotency key before hashing/storing** — **FIXED.** The key is
+  stripped once and the normalized value is used for validation, receipt lookup,
+  hashing and storage, so `" abc "` and `"abc"` resolve to the same receipt.
 
 - **Check activity status before the lock deadline in `_ordinary_open()`** —
   `app/services/team_registration_service.py:93-97`. `self.locked` needs
   `start_date`, so an unscheduled DRAFT team activity returns
   `TEAM_SCHEDULE_REQUIRED` instead of `TEAM_ACTIVITY_UNAVAILABLE`.
 
-- **Audit reasons: DB whitespace check is ASCII-only** —
-  `alembic/versions/e81f0ac2d903_add_team_registration.py:34,41` and
-  `app/models/team_constraints.py:31,48`. `length(btrim(reason)) > 0` lets a
-  tab/newline-only reason qualify a minimum-size waiver when written directly
-  in SQL. The API's `strip_whitespace` already prevents this; harden with
-  `btrim(reason, E' \t\n\r')` if direct SQL is ever supported.
+- **Audit reasons: DB whitespace check is ASCII-only** — **FIXED.** The deferred
+  waiver check now uses `btrim(e.reason, E' \t\n\r')` in both
+  `app/models/team_constraints.py` and the migrations, including the additive
+  `b5e9f2a4c7d1` for databases that already installed the old function. The
+  `ck_team_event_admin_reason` column constraint still uses plain
+  `btrim(reason)`; the API's `strip_whitespace` covers normal writes.
 
 - **Admin with no student profile can break `me()` response validation** —
   `app/services/team_registration_service.py:651-667`. `MyTeamResponse.student_id`
@@ -180,19 +190,18 @@ timestamps) are **not** listed here.
   redeclare `retain_confirmed_under_minimum` / `cancel_if_under_minimum`, already
   inherited from `MinimumSizePolicy`.
 
-- **Duplicate import** — `app/api/routes.py:5` and `:10` import the same router
-  list; delete the second line.
+- **Duplicate import (FIXED)** — `app/api/routes.py` no longer imports the
+  endpoint router list twice.
 
-- **Misleading migration header** — `alembic/versions/e81f0ac2d903_add_team_registration.py:4`
-  says `Revises: d41c82f790ab`; the actual `down_revision` is `f24a7b9c103e`.
-  Runtime is correct, but fix the docstring.
+- **Misleading migration header (FIXED)** — `e81f0ac2d903` was originally reparented
+  onto staging's head (`b8c4f2d9a6e1`) and its docstring corrected. This also
+  removed the multiple-head conflict that made the branch unmergable.
 
-- **Downgrade guard misses audit/receipt history** —
-  `alembic/versions/e81f0ac2d903_add_team_registration.py:51` checks only
-  `activity_teams` and TEAM-mode activities before dropping
-  `team_registration_events` / `team_registration_requests`. Extend it to reject
-  when either table has rows (activity-wide `team_id = NULL` events can survive
-  a partial manual cleanup).
+- **Downgrade guard misses audit/receipt history** — **FIXED.** The guard in
+  `e81f0ac2d903`'s `downgrade()` now also refuses when `team_registration_events`,
+  `team_registration_requests` or `activity_team_memberships` have rows, in
+  addition to `activity_teams` and TEAM-mode activities (activity-wide
+  `team_id = NULL` events can survive a partial manual cleanup).
 
 - **Reconciliation side effects hidden in discarded results** —
   `app/services/student_service.py:113,246` call `student_teams()` only to
@@ -201,23 +210,21 @@ timestamps) are **not** listed here.
 
 ### 8.2 Operational and deployment
 
-- **Hot-path reconciliation overhead can return spurious 503s** — see sections 1
-  and 6. Attendance scans call the hook twice per scan, activity lists once per
-  team activity, and each call takes `FOR UPDATE` with a 5s `lock_timeout`. Under
-  concurrency these reads serialize or fail with `TEAM_SERVICE_UNAVAILABLE`.
-  The separate owned session is correct; keep the rule that the hook runs before
-  any row lock in the caller's transaction.
+- **Hot-path reconciliation overhead can return spurious 503s** — **MITIGATED**
+  by the unlocked fast path in sections 1 and 6. Attendance scans still call the
+  hook twice per scan, but when no work is due no row lock or commit is taken.
+  Keep the rule that the hook runs before any row lock in the caller's transaction.
 
 - **Candidate-search limits are fixed-window and report a coarse `Retry-After`** —
-  see section 7, `app/services/team_search_rate_limit.py:9-21`. Up to ~2× the
-  nominal budget across a minute boundary; `retry_after` is always 60/3600.
-  Use a sliding window and compute seconds remaining if a strict budget matters.
+  **FIXED:** `team_search_rate_limit.py` now uses sliding-window sorted sets and
+  returns exact seconds until the oldest request expires; rejected requests do
+  not consume the other budget.
 
-- **Audit grants are a manual deployment dependency** —
-  `ops/team-audit-permissions.sql` is not applied by the migration. If the
-  runtime role is not the owner it needs `USAGE` on `team_waitlist_sequence` and
-  `team_registration_event_sequence`, or every team write fails. Add the grants
-  to the deployment runbook and verify before enabling the feature flag.
+- **Audit grants are a manual deployment dependency** — **ADDRESSED:** the rollout
+  guide now makes applying `ops/team-audit-permissions.sql` an explicit step, and
+  `python -m app.migrations verify` checks the runtime role's sequence/table
+  privileges when `TEAM_REGISTRATION_ENABLED=True` and fails fast with the exact
+  remedy instead of letting the first team write fail.
 
 ### 8.3 Test coverage still missing
 

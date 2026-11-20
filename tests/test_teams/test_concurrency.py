@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import pytest
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.pool import NullPool
 from sqlmodel import select
@@ -92,38 +92,47 @@ async def test_independent_connections_capacity_uniqueness_retries_and_lock_cloc
         capacity = await asyncio.gather(create([0,1], 'capacity-a', other_aid), create([2,3], 'capacity-b', other_aid))
         assert sorted(result.status for result in capacity) == ['CONFIRMED','WAITLISTED']
 
-        # Hold the activity row until the real withdrawal boundary has passed.
-        # The requesting transaction starts before L and must read its decision
-        # clock only AFTER the lock, not PostgreSQL's transaction-start now().
+        # Hold the activity row, start the withdrawal, and only move the real
+        # boundary L into the past *while the lock is held*. The requesting
+        # transaction starts before L; it must read its decision clock after the
+        # lock is released, otherwise PostgreSQL's transaction-start now() would
+        # let it through. The lock wait is observed through pg_blocking_pids, so
+        # no wall-clock sleep decides when the assertion runs.
         async with maker() as blocker:
             locked = (await blocker.exec(select(Activity).where(Activity.id==aid).with_for_update())).one()
-            cutoff = datetime.now(timezone.utc)+timedelta(milliseconds=350)
-            locked.start_date = cutoff+timedelta(hours=1)
-            locked.registration_close = cutoff
-            await blocker.commit()
-            await blocker.exec(select(Activity).where(Activity.id==aid).with_for_update())
+            blocker_pid = (await blocker.exec(select(func.pg_backend_pid()))).one()
+            waiter_pid = None
+            pid_ready = asyncio.Event()
             leader_user = next(uid for sid,uid in students if sid==confirmed.leader_student_id)
-            started = asyncio.Event()
             async def withdraw():
+                nonlocal waiter_pid
                 async with maker() as session:
+                    waiter_pid = (await session.exec(select(func.pg_backend_pid()))).one()
+                    pid_ready.set()
                     actor = await session.get(User, leader_user)
-                    started.set()
                     try:
                         return await Service(session, actor).command(aid, 'withdraw', TeamVersion(expected_version=confirmed.version),
                             'late-withdraw', path=f'/activities/{aid}/teams/{confirmed.team_id}/withdraw', team_id=confirmed.team_id)
                     except CAMSException as exc:
                         return exc
             task = asyncio.create_task(withdraw())
-            await started.wait()
-            await asyncio.sleep(max(0,(cutoff-datetime.now(timezone.utc)).total_seconds())+0.05)
+            async with asyncio.timeout(5):
+                await pid_ready.wait()
+                async with maker() as observer:
+                    while blocker_pid not in (await observer.exec(select(func.pg_blocking_pids(waiter_pid)))).one():
+                        await asyncio.sleep(0.01)
+            # The request is parked in PostgreSQL's lock queue, not merely scheduled.
             assert not task.done()
+            boundary = datetime.now(timezone.utc)-timedelta(minutes=1)
+            locked.start_date = boundary+timedelta(hours=1)
+            locked.registration_close = boundary
             await blocker.commit()
-            outcome = await task
+            outcome = await asyncio.wait_for(task, timeout=5)
             assert isinstance(outcome,CAMSException)
             assert outcome.details['code'] in ('MEMBERSHIP_LOCKED','TEAM_VERSION_CONFLICT')
         async with maker() as session:
             activity = await session.get(Activity,aid)
-            assert activity.team_boundary_effective_at == cutoff
+            assert activity.team_boundary_effective_at == boundary
             assert (await session.get(ActivityTeam,confirmed.team_id)).status == 'CONFIRMED'
         async def duplicate_boundary():
             async with maker() as session:

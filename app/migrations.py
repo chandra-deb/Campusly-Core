@@ -78,6 +78,43 @@ def check_database(
     return current
 
 
+def check_team_permissions(connection: Connection) -> None:
+    """Fail fast when the runtime role cannot write team audit/receipt history.
+
+    The migration owner is not necessarily the API/worker role. Without this
+    check a missing grant surfaces as a 500 on the first team write instead of
+    at deploy time. See ops/team-audit-permissions.sql.
+    """
+    from app.core.config import settings
+
+    if connection.dialect.name != "postgresql" or not settings.TEAM_REGISTRATION_ENABLED:
+        return
+    sequences = (
+        "team_waitlist_sequence", "team_registration_event_sequence",
+        "activity_teams_id_seq", "activity_team_memberships_id_seq",
+        "team_registration_requests_id_seq",
+    )
+    tables = (
+        "activity_teams", "activity_team_memberships",
+        "team_registration_events", "team_registration_requests",
+    )
+    missing = [
+        f"USAGE ON SEQUENCE {name}" for name in sequences
+        if not connection.scalar(text("SELECT has_sequence_privilege(current_user, :name, 'USAGE')"),
+                                 {"name": name})
+    ]
+    missing += [
+        "INSERT, UPDATE ON TABLE " + name for name in tables
+        if not connection.scalar(text("SELECT has_table_privilege(current_user, :name, 'INSERT')"),
+                                 {"name": name})
+    ]
+    if missing:
+        raise CommandError(
+            "Runtime role lacks team registration privileges: " + ", ".join(missing) +
+            ". Apply ops/team-audit-permissions.sql as the migration owner before enabling TEAM_REGISTRATION_ENABLED."
+        )
+
+
 def upgrade_database(connection: Connection, config: Config, graph: MigrationGraph) -> None:
     """Own the connection and keep a session lock across migration commits."""
     locked = False
@@ -126,6 +163,8 @@ async def run_database_command(action: str, config: Config, graph: MigrationGrap
                 current = await connection.run_sync(
                     lambda conn: check_database(conn, graph, require_head=action == "verify"),
                 )
+                if action == "verify":
+                    await connection.run_sync(check_team_permissions)
                 print(f"Database revision: {', '.join(current) or 'base'}; image head: {graph.head}")
     finally:
         await engine.dispose()

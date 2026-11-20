@@ -71,7 +71,7 @@ class TeamRegistrationEvent(SQLModel, table=True):
     __tablename__ = "team_registration_events"
     __table_args__ = (
         ForeignKeyConstraint(["team_id", "activity_id"], ["activity_teams.id", "activity_teams.activity_id"], name="fk_event_team_activity", ondelete="RESTRICT"),
-        CheckConstraint("NOT is_administrative_override OR length(btrim(reason)) > 0 AND reason IS NOT NULL", name="ck_team_event_admin_reason"),
+        CheckConstraint("NOT is_administrative_override OR length(btrim(reason, E' \\t\\n\\r')) > 0 AND reason IS NOT NULL", name="ck_team_event_admin_reason"),
         Index("idx_team_events_activity_team", "activity_id", "team_id", "recorded_at"),
         Index("idx_team_events_activity_sequence", "activity_id", "event_sequence"),
         UniqueConstraint("event_sequence", name="uq_team_event_sequence"),

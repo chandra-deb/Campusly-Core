@@ -76,11 +76,14 @@ def test_real_alembic_chain_matches_team_models(postgres_url, upgrade_existing):
                 before = connection.execute(text('SELECT id,activity_id,student_id,status,registered_at FROM activity_registrations')).one()
                 connection.commit()
             migrate(connection)
-            assert MigrationContext.configure(connection).get_current_revision() == 'f271a6c84e90'
+            assert MigrationContext.configure(connection).get_current_revision() == 'b5e9f2a4c7d1'
             if upgrade_existing:
                 assert connection.execute(text('SELECT id,activity_id,student_id,status,registered_at FROM activity_registrations')).one() == before
                 assert connection.execute(text('SELECT registration_mode FROM activities')).scalar_one() == 'INDIVIDUAL'
                 assert connection.execute(text('SELECT team_id FROM activity_registrations')).scalar_one() is None
+            # Alembic's full autogenerate comparison issues `json = json` for
+            # pre-existing JSON columns, which PostgreSQL rejects; scope the
+            # comparison to team objects and compare the whole catalog below.
             context = MigrationContext.configure(connection, opts={'include_object':include_team_object, 'compare_type':True, 'compare_server_default':True})
             assert compare_metadata(context,SQLModel.metadata) == []
             actual_catalog = catalog(connection,deployed)
@@ -127,6 +130,8 @@ def test_audit_sequence_upgrade_preserves_history_and_immutability(postgres_url)
             with pytest.raises(Exception,match='Retain ordered team audit history'):
                 downgrade(connection,'e81f0ac2d903')
             connection.rollback()
+            # The downgrade to e81f0 is rejected by f271's history guard after
+            # b5e9's own downgrade has already committed; the DB stays at f271.
             assert MigrationContext.configure(connection).get_current_revision()=='f271a6c84e90'
 
     finally:

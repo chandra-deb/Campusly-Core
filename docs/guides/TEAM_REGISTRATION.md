@@ -8,16 +8,34 @@ student through `ActivityRegistration` projections.
 
 ## Deployment and rollback
 
-1. Apply additive migrations through `f271a6c84e90` after `d41c82f790ab`. It defaults all
-   existing activities to `INDIVIDUAL`, preserving registration statuses/history.
+1. Apply the additive team migrations in order:
+   `d41c82f790ab → e93f1a6b2c04 → f24a7b9c103e → b8c4f2d9a6e1 → e81f0ac2d903 → f271a6c84e90 → b5e9f2a4c7d1`.
+   The first team migration defaults all existing activities to `INDIVIDUAL`,
+   preserving registration statuses/history. `b5e9f2a4c7d1` re-creates the hardened
+   invariant function and restricts the `activities` trigger to team-mode rows on
+   databases that already installed the earlier definition.
 2. Deploy this backend **and worker** everywhere before exposing team activities.
    Older binaries cannot safely serve team-mode activities.
 3. Deploy the coordinated H5 changes from the separate `cams-h5` repository.
-4. Set `TEAM_MEMBERSHIP_GRACE_MINUTES` to an explicitly chosen positive integer,
+4. As the table owner, apply
+   [`ops/team-audit-permissions.sql`](../../ops/team-audit-permissions.sql) with
+   `psql -v runtime_role=your_api_role`. Then connect **as the actual runtime
+   API/worker role** and verify sequence `USAGE` and the audit table grants before
+   enabling the feature flag: without `USAGE` on `team_waitlist_sequence` and
+   `team_registration_event_sequence`, every team write fails. See
+   [Database-role release gate](#database-role-release-gate) for the full check.
+
+   ```sql
+   SELECT has_sequence_privilege(current_user, 'team_registration_event_sequence', 'USAGE') AS event_seq,
+          has_sequence_privilege(current_user, 'team_waitlist_sequence', 'USAGE') AS waitlist_seq;
+   ```
+
+   Expected: both `true`.
+5. Set `TEAM_MEMBERSHIP_GRACE_MINUTES` to an explicitly chosen positive integer,
    then set `TEAM_REGISTRATION_ENABLED=True`. The default flag is false and there
    is deliberately no default grace duration. Each activity snapshots the duration
    when configured for teams; later deployment changes do not alter that snapshot.
-5. Start with a small set of activities and inspect reconciliation/projection
+6. Start with a small set of activities and inspect reconciliation/projection
    errors, due-work lag, lock timeouts, capacity, and notification failures.
 
 Disabling the flag prevents new team creation and publication. It preserves

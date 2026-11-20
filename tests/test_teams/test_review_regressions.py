@@ -9,7 +9,7 @@ from app.core.security import create_access_token
 from app.core.config import settings
 from app.exceptions import ValidationError,NotFoundError,ConflictError,RateLimitError,ServiceUnavailableError
 from app.models import Activity,ActivityRegistration,User
-from app.models.enums import RegistrationStatus
+from app.models.enums import ActivityStatus, ActivityType, RegistrationStatus
 from app.models.team_registration import ActivityTeam,ActivityTeamMembership,TeamRegistrationEvent,TeamRegistrationRequest
 from app.schemas.team_registration import AdminRemove,TeamVersion,TeamScheduleCorrection,TeamAddMembers
 from app.services.team_registration_service import TeamRegistrationService as Service,ensure_team_registration_current
@@ -147,15 +147,28 @@ async def test_candidate_search_masks_operational_codes(db_session,team_activity
     assert 'TEAM_PROJECTION_CONFLICT' not in matches.model_dump_json()
 
 
-async def test_candidate_limits_shared_across_activities_and_workers(client,db_session,team_activity,roster,monkeypatch,fake_redis):
+async def test_candidate_limits_shared_across_activities_and_workers(client,db_session,team_activity,test_organization,admin_user,roster,monkeypatch,fake_redis):
     monkeypatch.setattr(settings,'TEAM_CANDIDATE_SEARCH_PER_MINUTE',2)
     monkeypatch.setattr(settings,'TEAM_CANDIDATE_SEARCH_PER_HOUR',3)
     url=f'/api/activities/{team_activity.id}/team-candidates?q=Test'
     assert (await client.get(url,headers=auth(roster[0].user))).status_code==200
     assert (await client.get(url,headers=auth(roster[0].user))).status_code==200
-    # A different activity cannot bypass an account-wide budget.
-    response=await client.get('/api/activities/999999/team-candidates?q=Test',headers=auth(roster[0].user))
-    assert response.status_code==429 and response.headers['Retry-After']=='60'
+    # A different but otherwise valid activity cannot bypass an account-wide
+    # budget. Authorization preflight runs before the limiter, so use a real
+    # second team activity instead of a nonexistent id (which would return 404).
+    now=datetime.now(timezone.utc)
+    other=Activity(org_id=test_organization.id,created_by=admin_user.id,title='Second team competition',
+        type=ActivityType.GENERAL,registration_mode='TEAM',team_size_min=2,team_size_max=4,
+        max_teams=1,max_waitlisted_teams=3,team_grace_seconds=1800,has_waitlist=True,
+        registration_open=now-timedelta(days=1),registration_close=now+timedelta(hours=1),
+        start_date=now+timedelta(hours=2),end_date=now+timedelta(hours=3),status=ActivityStatus.PUBLISHED)
+    db_session.add(other)
+    await db_session.commit()
+    response=await client.get(f'/api/activities/{other.id}/team-candidates?q=Test',headers=auth(roster[0].user))
+    assert response.status_code==429
+    # Sliding windows report the actual seconds until a slot frees.
+    retry_after=int(response.headers['Retry-After'])
+    assert 1 <= retry_after <= 60
     assert response.json()['details']['code']=='TEAM_SEARCH_RATE_LIMITED'
     assert (await client.get(url,headers=auth(roster[1].user))).status_code==200
 
@@ -167,7 +180,11 @@ async def test_hourly_budget_and_redis_outage_fail_closed(fake_redis,monkeypatch
     await limit_candidate_search(fake_redis,'actor',clock=lambda:3660)
     with pytest.raises(RateLimitError) as caught:
         await limit_candidate_search(fake_redis,'actor',clock=lambda:3720)
-    assert caught.value.details['retry_after']==3600
+    # Sliding windows report seconds until the oldest slot expires, not a fixed
+    # window length (the two hour-budget hits are at 3600 and 3660).
+    assert caught.value.details['code']=='TEAM_SEARCH_RATE_LIMITED'
+    retry_after = caught.value.details['retry_after']
+    assert isinstance(retry_after,int) and 1 <= retry_after <= 3600
     async def unavailable(*args):raise RedisConnectionError('private Redis diagnostic')
     monkeypatch.setattr(fake_redis,'eval',unavailable)
     with pytest.raises(ServiceUnavailableError) as caught:

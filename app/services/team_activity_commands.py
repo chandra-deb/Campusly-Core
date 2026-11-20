@@ -43,6 +43,8 @@ class TeamActivityCommandService(TeamRegistrationService):
                 start, end = ensure_timezone_aware(body.start_time), ensure_timezone_aware(body.end_time)
                 if not start or not end or not body.session_date or end <= start:
                     fail('TEAM_SCHEDULE_INVALID', 'Supply a session date and valid start/end times.')
+                if body.session_date != start.date():
+                    fail('TEAM_SCHEDULE_INVALID', 'session_date must match the date of start_time.')
                 if any(s.id != body.session_id and s.session_date == body.session_date for s in sessions):
                     fail('TEAM_SCHEDULE_INVALID', 'A session already exists on this date.')
                 if body.operation == 'create':

@@ -44,8 +44,6 @@ class MinimumSizePolicy(AdminBase):
 class AdminRemove(MinimumSizePolicy):
     action: Literal["remove_member"]
     student_id: StudentID
-    retain_confirmed_under_minimum: bool = False
-    cancel_if_under_minimum: bool = False
 
 
 class AdminAdd(AdminBase):
@@ -57,8 +55,6 @@ class AdminReplaceLeader(MinimumSizePolicy):
     action: Literal["replace_leader"]
     leader_student_id: StudentID
     remove_old_leader: bool = False
-    retain_confirmed_under_minimum: bool = False
-    cancel_if_under_minimum: bool = False
 
 
 class AdminCancel(AdminBase):
