@@ -60,7 +60,8 @@ class ActivityService:
     async def create_activity(
         session: AsyncSession,
         request: ActivityCreateRequest,
-        created_by_user_id: str
+        created_by_user_id: str,
+        *, request_discussion: bool = False,
     ) -> Activity:
        
         """
@@ -81,6 +82,7 @@ class ActivityService:
 
         activity = Activity(
             org_id=request.org_id,
+            discussion_pending=request_discussion,
             created_by=created_by_user_id,
             title=request.title,
             description=request.description,

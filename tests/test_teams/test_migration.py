@@ -5,6 +5,8 @@ import pytest
 from sqlalchemy import create_engine, text, MetaData, Table
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from alembic.config import Config
 from sqlmodel import SQLModel
 from app.models import User, Student, Organization, Activity, ActivityRegistration
 from app.models.team_registration import TeamRegistrationEvent
@@ -76,7 +78,7 @@ def test_real_alembic_chain_matches_team_models(postgres_url, upgrade_existing):
                 before = connection.execute(text('SELECT id,activity_id,student_id,status,registered_at FROM activity_registrations')).one()
                 connection.commit()
             migrate(connection)
-            assert MigrationContext.configure(connection).get_current_revision() == 'b5e9f2a4c7d1'
+            assert MigrationContext.configure(connection).get_current_revision() == ScriptDirectory.from_config(Config('alembic.ini')).get_current_head()
             if upgrade_existing:
                 assert connection.execute(text('SELECT id,activity_id,student_id,status,registered_at FROM activity_registrations')).one() == before
                 assert connection.execute(text('SELECT registration_mode FROM activities')).scalar_one() == 'INDIVIDUAL'

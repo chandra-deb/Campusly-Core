@@ -20,9 +20,10 @@ from app.api.dependencies.activities import get_activity_verifier, ActivityPermi
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
-from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState, RegistrationMode
+from app.models.enums import UserType, ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState, RegistrationMode
 from app.schemas import registration
 from app.services.activity_service import ActivityService
+from app.services import activity_chat
 from app.services.scheduler_service import schedule_priority_finalization
 from app.services.registration_service import RegistrationService
 from app.services.attendance_service import AttendanceService
@@ -33,6 +34,7 @@ from app.schemas.competition import CompetitionResultItemResponse
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
+    CreatedActivityResponse,
     ActivityRegistrationSettingsRequest,
     ActivitySessionCreateRequest,
     ActivitySessionUpdateRequest,
@@ -105,7 +107,7 @@ async def list_activities(
     return activities
 
 
-@router.post("", response_model=ActivityResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=CreatedActivityResponse, status_code=status.HTTP_201_CREATED)
 async def create_activity(
     request: ActivityCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
@@ -124,9 +126,15 @@ async def create_activity(
     activity = await ActivityService.create_activity(
         session=session,
         request=request,
-        created_by_user_id=current_user.id
+        created_by_user_id=current_user.id,
+        request_discussion=current_user.user_type == UserType.STUDENT,
     )
-    return activity
+    result = CreatedActivityResponse.model_validate(activity)
+    if activity.discussion_pending:
+        # Preserve the committed activity response even if the discussion database
+        # connection fails and rolling back expires the ORM instance.
+        result.discussion_status = await activity_chat.provision_after_creation(session, result.id)
+    return result
 
 
 @router.post("/{activity_id}/sessions", response_model=ActivitySessionResponse, status_code=status.HTTP_201_CREATED)

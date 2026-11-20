@@ -382,6 +382,10 @@ class ActivityResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class CreatedActivityResponse(ActivityResponse):
+    discussion_status: str | None = None
+
+
 class ActivityDetailResponse(ActivityResponse):
     """Detailed activity response including sessions and rules."""
     

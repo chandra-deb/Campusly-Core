@@ -1,0 +1,151 @@
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+from sqlalchemy.exc import SQLAlchemyError
+from pydantic import BaseModel, Field, StringConstraints
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.api.dependencies.auth import get_student_profile
+from app.api.dependencies.core import get_session
+from app.core.config import settings
+from app.core.private_sql import private_sql
+from app.models.activity import Activity
+from app.models.chat import ChatMessage, ChatPinAction
+from app.models.student import Student
+from app.services import activity_chat as chat
+
+
+class DiscussionRoute(APIRoute):
+    """Do not expose message text, invite secrets or bound SQL parameters on failure."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def guarded(request):
+            try:
+                with private_sql():
+                    response = await handle(request)
+            except SQLAlchemyError:
+                raise HTTPException(503, chat.UNAVAILABLE) from None
+            except RequestValidationError:
+                raise HTTPException(422, "Invalid discussion request") from None
+            response.headers["Cache-Control"] = "private, no-store"
+            return response
+
+        return guarded
+
+
+router = APIRouter(tags=["Activity discussions"], route_class=DiscussionRoute)
+DISCUSSION = "/activities/{activity_id}/discussion"
+DB = Annotated[AsyncSession, Depends(get_session)]
+Actor = Annotated[Student, Depends(get_student_profile)]
+
+
+class HistoryResponse(BaseModel):
+    room_id: UUID
+    messages: list[ChatMessage]
+    pin: ChatPinAction | None
+    last_seen_sequence: int
+
+
+class JoinRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=128)
+
+
+class SendRequest(BaseModel):
+    client_message_id: UUID
+    body: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True, min_length=1, max_length=4000, pattern=r"^[^\x00]+$"
+        ),
+    ]
+    kind: Literal["text", "notice"] = "text"
+
+
+class PinRequest(BaseModel):
+    sequence: int | None = Field(ge=1, le=2**63 - 1)
+
+
+class CursorRequest(BaseModel):
+    sequence: int = Field(ge=0, le=2**63 - 1)
+
+
+class DeleteRequest(BaseModel):
+    confirmation: str
+
+
+async def manager(activity_id: int, db: DB, actor: Actor):
+    await chat.require_organization_manager(db, activity_id, actor.id)
+
+
+@router.get(DISCUSSION + "/announcement-link", dependencies=[Depends(manager)])
+async def announcement_link(activity_id: int, db: DB, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if await db.scalar(select(Activity.discussion_pending).where(Activity.id == activity_id)):
+        raise HTTPException(503, chat.UNAVAILABLE)
+    room = await chat.get_room(db, activity_id)
+    token = chat.token_for(room.link_nonce)
+    if chat.digest(token) != room.token_digest:
+        raise HTTPException(503, chat.UNAVAILABLE)
+    base = settings.FRONTEND_BASE_URL.rstrip("/")
+    if not base.startswith("https://"):
+        raise HTTPException(503, "HTTPS discussion URL required")
+    url = f"{base}/#/pages/discussion/join?token={token}"
+    return {"url": url, "announcement_line": f"Join the activity discussion {url}"}
+
+
+@router.post(DISCUSSION + "/recover", dependencies=[Depends(manager)])
+async def recover(activity_id: int, db: DB):
+    room = await chat.provision(db, activity_id)
+    return {"room_id": room.id}
+
+
+@router.post("/discussions/join")
+async def join(request: JoinRequest, actor: Actor, db: DB):
+    return await chat.join(db, actor.id, request.token)
+
+
+@router.post(DISCUSSION + "/messages", response_model=ChatMessage, status_code=201)
+async def send(activity_id: int, request: SendRequest, actor: Actor, db: DB, response: Response):
+    message, created = await chat.send(
+        db, activity_id, actor.id, request.client_message_id, request.body, request.kind
+    )
+    if not created:
+        response.status_code = 200
+    return message
+
+
+@router.get(DISCUSSION + "/messages", response_model=HistoryResponse)
+async def history(
+    activity_id: int,
+    actor: Actor,
+    db: DB,
+    after_sequence: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    return await chat.history(db, activity_id, actor.id, after_sequence, limit)
+
+
+@router.put(DISCUSSION + "/read-state")
+async def read_state(activity_id: int, request: CursorRequest, actor: Actor, db: DB):
+    room, member = await chat.member_room(db, activity_id, actor.id, write=True)
+    if request.sequence > room.sequence:
+        raise HTTPException(422, "Cursor exceeds room history")
+    member.last_seen_sequence = max(member.last_seen_sequence, request.sequence)
+    await db.commit()
+    return {"last_seen_sequence": member.last_seen_sequence}
+
+
+@router.put(DISCUSSION + "/pin", response_model=ChatPinAction)
+async def pin(activity_id: int, request: PinRequest, actor: Actor, db: DB):
+    return await chat.pin_notice(db, activity_id, actor.id, request.sequence)
+
+
+@router.delete(DISCUSSION, status_code=204)
+async def delete(activity_id: int, request: DeleteRequest, actor: Actor, db: DB):
+    await chat.delete_group(db, activity_id, actor.id, request.confirmation)

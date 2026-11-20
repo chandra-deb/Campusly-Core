@@ -30,6 +30,8 @@ from app.models.organization import Organization
 from app.models.student import Student
 from app.models.organization_role import OrganizationRole
 
+from app.models.chat import ChatRoom, ChatMember, ChatMessage, ChatPinAction, ChatDeletion, OutboxEvent
+
 # Activity models
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
@@ -67,6 +69,7 @@ from app.models.writing import (
 
 
 __all__ = [
+    "ChatRoom", "ChatMember", "ChatMessage", "ChatPinAction", "ChatDeletion", "OutboxEvent",
     # Enums
     "UserType",
     "OrgRole",

@@ -45,10 +45,7 @@ class ActivityPermissionVerifier:
 
         # 3. Check Organization Role
         stmt = select(OrganizationRole).where(
-            OrganizationRole.student_id == student.id,
-            OrganizationRole.org_id == org_id,
-            OrganizationRole.role == OrgRole.PRESIDENT,
-            OrganizationRole.is_active == True
+            OrganizationRole.active_presidency(student.id, org_id)
         )
         result = await self.session.exec(stmt)
         role = result.first()

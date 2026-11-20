@@ -1,5 +1,5 @@
 """Writing-scoped privacy boundary, including dependency/auth failures."""
-from contextvars import ContextVar
+from app.core.private_sql import private_sql
 from datetime import datetime, timezone
 import logging
 
@@ -12,28 +12,6 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.exceptions import CAMSException
 
-_writing_request = ContextVar("writing_request", default=False)
-
-
-class _WritingSQLFilter(logging.Filter):
-    def filter(self, record):
-        return not (_writing_request.get() and record.name.startswith("sqlalchemy."))
-
-
-_sql_filter = _WritingSQLFilter()
-
-
-def install_writing_sql_log_filter():
-    # Logger filters are not inherited. Engine emits on this child (including
-    # auth queries); root handlers cover named engines and application handlers.
-    logging.getLogger("sqlalchemy.engine.Engine").addFilter(_sql_filter)
-    for name in list(logging.Logger.manager.loggerDict):
-        if name.startswith("sqlalchemy."):
-            logging.getLogger(name).addFilter(_sql_filter)
-    for handler in logging.getLogger().handlers:
-        handler.addFilter(_sql_filter)
-
-
 def _error(status, code, message):
     return JSONResponse(status_code=status, content={"error": {
         413: "Request Too Large", 500: "Internal Server Error", 503: "Service Unavailable",
@@ -45,8 +23,10 @@ class WritingRoute(APIRoute):
         original = super().get_route_handler()
 
         async def handler(request):
-            install_writing_sql_log_filter()
-            token = _writing_request.set(True)
+            with private_sql():
+                return await private_handler(request)
+
+        async def private_handler(request):
             try:
                 # Stream with a strict cap rather than first loading arbitrary
                 # JSON into memory. Cache for FastAPI's normal body parser.
@@ -90,8 +70,6 @@ class WritingRoute(APIRoute):
             except Exception:
                 logging.getLogger(__name__).error("Writing request failed: WRITING_INTERNAL_ERROR")
                 response = _error(500, "WRITING_INTERNAL_ERROR", "Writing request could not be completed.")
-            finally:
-                _writing_request.reset(token)
             response.headers["Cache-Control"] = "private, no-store"
             return response
 

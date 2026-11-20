@@ -1,0 +1,268 @@
+"""M1 PostgreSQL operations. Writers take the room lock before inspecting mutable state."""
+
+import hashlib
+import hmac
+import logging
+from datetime import timedelta
+from uuid import UUID
+
+from fastapi import HTTPException
+from sqlalchemy import func, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.dialects.postgresql import insert
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.core.config import settings
+from app.core.private_sql import private_sql
+from app.models.activity import Activity
+from app.models.chat import (
+    ChatDeletion,
+    ChatMember,
+    ChatMessage,
+    ChatPinAction,
+    ChatRoom,
+    OutboxEvent,
+)
+from app.models.organization_role import OrganizationRole
+
+CONFIRM_DELETE = (
+    "Permanently delete this group, its membership and all message history? "
+    "The activity and its registration and attendance records will stay intact. "
+    "This cannot be undone."
+)
+UNAVAILABLE = "Discussion temporarily unavailable"
+
+
+def token_for(nonce: UUID) -> str:
+    # Domain separation from JWT signing. The private nonce is random per discussion.
+    return hmac.new(
+        (settings.CHAT_LINK_KEY or settings.SECRET_KEY).encode(),
+        b"cams/chat/join/v1/" + nonce.bytes,
+        "sha256",
+    ).hexdigest()
+
+
+def digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def _manager_org(db: AsyncSession, activity_id: int, student_id: int) -> int | None:
+    return (
+        await db.exec(
+            select(Activity.org_id)
+            .join(OrganizationRole, OrganizationRole.active_presidency(student_id, Activity.org_id))
+            .where(Activity.id == activity_id)
+            .with_for_update(read=True, of=OrganizationRole)
+        )
+    ).first()
+
+
+async def require_organization_manager(db: AsyncSession, activity_id: int, student_id: int) -> int:
+    org_id = await _manager_org(db, activity_id, student_id)
+    if org_id is None:
+        raise HTTPException(403, "Activity manager required")
+    return org_id
+
+
+def enqueue_event(
+    db: AsyncSession, kind: str, room: ChatRoom, org_id: int, message: ChatMessage | None = None
+) -> None:
+    db.add(
+        OutboxEvent(
+            event_type=kind,
+            org_id=org_id,
+            room_id=room.id,
+            owning_room_id=None if kind == "chat.room.deleted" else room.id,
+            entity_id=message.id if message else room.id,
+            sequence=message.sequence if message else None,
+        )
+    )
+
+
+async def provision(db: AsyncSession, activity_id: int) -> ChatRoom:
+    """Called after authorized creation, or explicitly by the current manager for recovery."""
+    activity = (
+        await db.exec(
+            select(Activity.org_id, Activity.discussion_pending)
+            .where(Activity.id == activity_id)
+            .with_for_update()
+        )
+    ).one()
+    room = (
+        await db.exec(select(ChatRoom).where(ChatRoom.activity_id == activity_id).with_for_update())
+    ).first()
+    if room:
+        return room
+    if not activity.discussion_pending:
+        raise HTTPException(404, "Discussion unavailable")
+    room = ChatRoom(activity_id=activity_id)
+    room.token_digest = digest(token_for(room.link_nonce))
+    db.add(room)
+    await db.flush()
+    enqueue_event(db, "chat.room.created", room, activity.org_id)
+    await db.exec(
+        update(Activity).where(Activity.id == activity_id).values(discussion_pending=False)
+    )
+    await db.commit()
+    return room
+
+
+async def provision_after_creation(db: AsyncSession, activity_id: int) -> str | None:
+    with private_sql():
+        try:
+            await provision(db, activity_id)
+        except SQLAlchemyError:
+            await db.rollback()
+            logging.getLogger(__name__).warning("Discussion provisioning interrupted for activity %s", activity_id)
+            return UNAVAILABLE
+    return None
+
+
+async def get_room(db: AsyncSession, activity_id: int, *, write: bool = False) -> ChatRoom:
+    room = (
+        await db.exec(
+            select(ChatRoom)
+            .where(ChatRoom.activity_id == activity_id)
+            .with_for_update(read=not write)
+            .execution_options(populate_existing=True)
+        )
+    ).first()
+    if room is None:
+        raise HTTPException(404, "Discussion unavailable")
+    return room
+
+
+async def member_room(
+    db: AsyncSession, activity_id: int, student_id: int, *, write: bool = False
+) -> tuple[ChatRoom, ChatMember]:
+    room = await get_room(db, activity_id, write=write)
+    member = await db.get(ChatMember, (room.id, student_id))
+    if member is None:
+        raise HTTPException(404, "Discussion unavailable")
+    return room, member
+
+
+async def join(db: AsyncSession, student_id: int, token: str):
+    room = (
+        await db.exec(
+            select(ChatRoom)
+            .where(ChatRoom.token_digest == digest(token))
+            .with_for_update(read=True)
+        )
+    ).first()
+    if room is None:
+        raise HTTPException(404, "Discussion unavailable")
+    await db.exec(
+        insert(ChatMember).values(room_id=room.id, student_id=student_id).on_conflict_do_nothing()
+    )
+    await db.commit()
+    return {"activity_id": room.activity_id, "room_id": room.id}
+
+
+async def send(
+    db: AsyncSession,
+    activity_id: int,
+    student_id: int,
+    client_message_id: UUID,
+    body: str,
+    kind: str,
+) -> tuple[ChatMessage, bool]:
+    room, _ = await member_room(db, activity_id, student_id, write=True)
+    if kind == "notice":
+        org_id = await require_organization_manager(db, activity_id, student_id)
+        president_post = True
+    else:
+        president_post = await _manager_org(db, activity_id, student_id) is not None
+        org_id = await db.scalar(select(Activity.org_id).where(Activity.id == activity_id))
+    sender_messages = select(ChatMessage).where(
+        ChatMessage.room_id == room.id, ChatMessage.sender_id == student_id
+    )
+    previous = (
+        await db.exec(sender_messages.where(ChatMessage.client_message_id == client_message_id))
+    ).first()
+    if previous:
+        if previous.body != body or previous.kind != kind:
+            raise HTTPException(409, "Message key already used for different content")
+        return previous, False
+    recent = sender_messages.where(ChatMessage.created_at >= func.now() - timedelta(minutes=1))
+    if await db.scalar(select(func.count()).select_from(recent.subquery())) >= 60:
+        raise HTTPException(429, "Message limit reached")
+    room.sequence += 1
+    message = ChatMessage(
+        room_id=room.id,
+        sender_id=student_id,
+        sequence=room.sequence,
+        president_post=president_post,
+        client_message_id=client_message_id,
+        body=body,
+        kind=kind,
+    )
+    db.add(message)
+    await db.flush()
+    enqueue_event(db, "chat.message.created", room, org_id, message)
+    if kind == "notice":
+        enqueue_event(db, "chat.announcement.published", room, org_id, message)
+    await db.commit()
+    return message, True
+
+
+async def history(db: AsyncSession, activity_id: int, student_id: int, after: int, limit: int):
+    room, member = await member_room(db, activity_id, student_id)
+    messages = (
+        await db.exec(
+            select(ChatMessage)
+            .where(ChatMessage.room_id == room.id, ChatMessage.sequence > after)
+            .order_by(ChatMessage.sequence)
+            .limit(limit)
+        )
+    ).all()
+    pin = (
+        await db.exec(
+            select(ChatPinAction)
+            .where(ChatPinAction.room_id == room.id)
+            .order_by(ChatPinAction.id.desc())
+            .limit(1)
+        )
+    ).first()
+    return {
+        "room_id": room.id,
+        "messages": messages,
+        "pin": pin,
+        "last_seen_sequence": member.last_seen_sequence,
+    }
+
+
+async def pin_notice(
+    db: AsyncSession, activity_id: int, student_id: int, sequence: int | None
+) -> ChatPinAction:
+    await require_organization_manager(db, activity_id, student_id)
+    room = await get_room(db, activity_id, write=True)
+    if sequence is not None:
+        notice = await db.scalar(
+            select(ChatMessage.id).where(
+                ChatMessage.room_id == room.id,
+                ChatMessage.sequence == sequence,
+                ChatMessage.kind == "notice",
+            )
+        )
+        if notice is None:
+            raise HTTPException(404, "Notice unavailable")
+    action = ChatPinAction(room_id=room.id, sequence=sequence, actor_id=student_id)
+    db.add(action)
+    await db.commit()
+    return action
+
+
+async def delete_group(
+    db: AsyncSession, activity_id: int, student_id: int, confirmation: str
+) -> None:
+    org_id = await require_organization_manager(db, activity_id, student_id)
+    room = await get_room(db, activity_id, write=True)
+    if confirmation != CONFIRM_DELETE:
+        raise HTTPException(422, "Explicit confirmation required")
+    await db.delete(room)
+    await db.flush()
+    db.add(ChatDeletion(activity_id=activity_id, actor_id=student_id))
+    enqueue_event(db, "chat.room.deleted", room, org_id)
+    await db.commit()

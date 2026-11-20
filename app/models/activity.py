@@ -58,6 +58,7 @@ class Activity(SQLModel, table=True):
     )
     
     # Activity Info
+    discussion_pending: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     title: str = Field(max_length=255)
     description: Optional[str] = Field(default=None)
     category: Optional[str] = Field(default=None, max_length=100)  # e.g., "Technology", "Business"

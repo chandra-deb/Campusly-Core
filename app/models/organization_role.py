@@ -92,5 +92,15 @@ class OrganizationRole(SQLModel, table=True):
         }
     )
     
+    @classmethod
+    def active_presidency(cls, student_id, org_id):
+        """Predicate shared by organization authorization and activity management."""
+        return (
+            (cls.student_id == student_id)
+            & (cls.org_id == org_id)
+            & (cls.role == OrgRole.PRESIDENT)
+            & cls.is_active
+        )
+
     def __repr__(self) -> str:
         return f"<OrganizationRole(id={self.id}, student_id={self.student_id}, org_id={self.org_id}, role={self.role.value}, active={self.is_active})>"

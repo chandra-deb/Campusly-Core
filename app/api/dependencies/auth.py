@@ -374,10 +374,7 @@ async def require_president_of_org(
     
     result = await session.exec(
         select(OrganizationRole).where(
-            OrganizationRole.student_id == student.id,
-            OrganizationRole.org_id == org_id,
-            OrganizationRole.role == OrgRole.PRESIDENT,
-            OrganizationRole.is_active == True,
+            OrganizationRole.active_presidency(student.id, org_id)
         )
     )
     role = result.first()
