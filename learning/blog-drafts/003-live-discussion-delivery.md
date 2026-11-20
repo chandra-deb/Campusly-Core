@@ -5,3 +5,5 @@ Draft for owner review. A student can disconnect between the database commit and
 **IMPLEMENTED** — PostgreSQL retains a deletion event with the old room ID. The worker can publish it without joining the erased room. A Redis outage leaves the row eligible for retry after a delay. The initial one-second delay doubles up to 64 seconds.
 
 [Delivery diagram](../../docs/engineering/ARCHITECTURE.md) · [Decision and retry limits](../../docs/decisions/0025-live-discussion-delivery.md). Performance remains PENDING / NOT MEASURED.
+
+**IMPLEMENTED** — The invitation is used to join. A joined student then asks FastAPI for a fresh subscription ticket. Sharing the login signing key would give the gateway unnecessary authority, so the two ticket types use independent keys.

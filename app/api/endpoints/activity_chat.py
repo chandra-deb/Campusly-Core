@@ -17,6 +17,7 @@ from app.models.activity import Activity
 from app.models.chat import ChatMessage, ChatPinAction
 from app.models.student import Student
 from app.services import activity_chat as chat
+from app.services import chat_ticket
 
 
 class DiscussionRoute(APIRoute):
@@ -149,3 +150,9 @@ async def pin(activity_id: int, request: PinRequest, actor: Actor, db: DB):
 @router.delete(DISCUSSION, status_code=204)
 async def delete(activity_id: int, request: DeleteRequest, actor: Actor, db: DB):
     await chat.delete_group(db, activity_id, actor.id, request.confirmation)
+
+
+@router.post(DISCUSSION + "/subscription-token")
+async def subscription_token(activity_id: int, db: DB, actor: Actor):
+    room, _ = await chat.member_room(db, activity_id, actor.id)
+    return {"token": chat_ticket.issue(actor.id, activity_id, room.id), "room_id": room.id}

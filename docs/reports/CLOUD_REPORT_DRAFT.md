@@ -73,3 +73,5 @@ Gather official documentation and academic sources used. For each technical clai
 - [ ] I have inspected implementation, run scripts and raw data for all reported results.
 - [ ] I have revised the text and checked the official template, PDF and printed copy.
 - [ ] No `PENDING` unverified result is presented as a finding.
+
+**IMPLEMENTED (admission).** FastAPI checks active student identity and room membership before issuing a 60-second subscription ticket. It carries the activity, room and student identifiers. A dedicated signing key isolates gateway verification from login credentials.
