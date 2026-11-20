@@ -1,0 +1,23 @@
+{
+  "status":"FROZEN before comparative trials",
+  "m2_gate":"d2bbcbc",
+  "workload_revision":"6e5b5b9",
+  "connections":[50,200,500], "rooms":[1,2], "rates":[1,5,20], "payload_bytes":[128,1024],
+  "repetitions":3, "seconds":3, "warmup":1, "drain":2, "seeds":[22401,22402,22403],
+  "minimum_available_mib":1200,
+  "order":["b0-r1","b1-r1","b1-r2","b0-r2","b0-r3","b1-r3"],
+  "design":"Full crossed design. Matching shuffled group and condition order within each paired repetition. Fresh lab each repetition. Retain setup failures. Skip a group below the host MemAvailable safety floor.",
+  "system":"Pop!_OS 24.04 LTS, Linux 7.2.6-76070206-generic x86_64. AMD Ryzen 3 3200G, 4 cores / 4 logical CPUs, 14193004 KiB host RAM.",
+  "background":"Shared desktop with existing applications and Docker services. No quiet-host guarantee. No other benchmark or pytest suite scheduled during trials. Editor and evidence preparation on host. Available memory immediately before freeze 2637796 KiB.",
+  "docker":"Engine 29.2.1, Compose v5.0.2, Desktop VM 4 CPUs and 3450589184 bytes RAM shared with existing containers. No additional per-container CPU or memory quota.",
+  "postgres":"15.16, postgres:15-alpine sha256:5fe8ca7fc662071188c30271cb870d1ce9a6ec4578c934b064697ae77a9241e1, disposable tmpfs via tests/database.py",
+  "redis":"8.6.1, redis:alpine sha256:2afba59292f25f5d1af200496db41bea2c6c816b059f57ae74703a50a03a27d0, persistence disabled",
+  "python":"3.14.3, httpx 0.28.1, websockets 15.0.1, FastAPI 0.121.2, uvicorn 0.38.0, SQLAlchemy 2.0.44, asyncpg 0.31.0, redis-py 7.1.0",
+  "go":"1.24.10, gorilla/websocket v1.5.3, go-redis/v9 v9.12.1, jwt/v5 v5.3.0",
+  "topology":"One host API process, one host Python dispatcher, one Redis and one PostgreSQL container, loopback port mapping. Same auth recheck, Redis subscription per active WS, no WS compression negotiation, queue 64, write timeout 5s. B0 terminates WS in FastAPI. B1 adds one host Go process. Both run with OS default scheduling.",
+  "workload":"24 synthetic senders per connection-count/room-count group. Connections split round robin across rooms. A warmup write per room precedes each trial. ASCII x bodies. Independent scheduled HTTP sends at each room's target rate. Existing M1 rate limit remains enabled.",
+  "metrics":"Single client host perf_counter_ns for send/ack/receipt. Signed ack-to-receipt; nearest-rank percentiles. Successful writes matched to canonical IDs and sequence history. Unique room-correct receipts divided by expected deliveries for successful writes. Fixed drain after writes and pacing complete. Linux process CPU ticks and resident pages from /proc at interval boundaries; deduplicate B0 API/gateway PID. RSS cost is incremental versus baseline before admission. Container and client CPU/RSS are outside this process metric.",
+  "failure_protocol":"Separate fresh lab per topology. Kill/restart the socket process, stop/start Redis around a committed write, disconnect and sync history, retry a duplicate key, and stall one reader beside a healthy reader. Preserve errors, recovery time, duplicates and delivery outcomes. No latency-sample pooling with steady trials.",
+  "command":"docs/experiments/m3/run-all.sh docs/experiments/m3/raw",
+  "limits":"Three-second bursts, two-second drain, one machine, fixed payload content, reused synthetic identities, shared group subscriptions. At low rates tail ranks can coincide with the maximum. No steady-state scalability or production inference."
+}

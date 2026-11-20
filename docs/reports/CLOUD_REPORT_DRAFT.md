@@ -91,3 +91,5 @@ Gather official documentation and academic sources used. For each technical clai
 - [ ] I have inspected implementation, run scripts and raw data for all reported results.
 - [ ] I have revised the text and checked the official template, PDF and printed copy.
 - [ ] No `PENDING` unverified result is presented as a finding.
+
+**PROPOSED M3 trial protocol (frozen before collection).** The paired experiment crosses connection count, per-room rate, payload size and room count. It uses three repetitions, identical scheduling on the two topologies and single-client monotonic timestamps. A 1,200 MiB available-memory floor applies before each group. [Frozen environment, workload, resource boundaries and run order](../experiments/m3/manifest.json)
