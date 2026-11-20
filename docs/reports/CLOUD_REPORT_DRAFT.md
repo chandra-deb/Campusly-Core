@@ -79,3 +79,5 @@ Gather official documentation and academic sources used. For each technical clai
 **IMPLEMENTED (B0).** FastAPI accepts an initial authentication frame with a five-second deadline, subscribes to Redis, then confirms readiness. Each connection has a 64-event queue. Overflow, a five-second write timeout or a deleted-room event ends the connection. A renewed Redis subscription also ends it because the intervening gap may contain a deletion.
 
 **IMPLEMENTED (B1).** Go verifies the same scoped ticket and subscribes to the same Redis channel as B0. It applies the same per-connection queue capacity and write timeout. Health checks include a bounded Redis ping.
+
+**IMPLEMENTED (reproduction).** The two start scripts allocate a disposable PostgreSQL database and Compose Redis service, then run the same single-worker API and dispatcher. A child command exercises synthetic clients on loopback. Each invocation generates fresh secrets that stay fixed throughout the run.

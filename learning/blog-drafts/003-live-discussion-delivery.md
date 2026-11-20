@@ -11,3 +11,5 @@ Draft for owner review. A student can disconnect between the database commit and
 **IMPLEMENTED** — Each FastAPI socket subscribes to its room through Redis. The client waits for a ready frame before requesting missed history. A slow writer has a bounded queue so that the dispatcher can keep publishing.
 
 **IMPLEMENTED** — The Go process uses the same wire protocol as FastAPI. Its health endpoint pings Redis. Both disconnect a client whose queue fills. A short-lived credential limits admission, while the room deletion event closes an existing subscription.
+
+**OBSERVED** — The B0 loopback smoke check delivered one ID to both listeners. After the second listener disconnected, its next history request returned the missed message. Deleting the room then closed both sockets and a fresh ticket request returned 404.

@@ -1,0 +1,7 @@
+# Pass explicitly with -f in an isolated project. No staging services or volumes.
+services:
+  chat-redis:
+    image: redis:alpine
+    ports:
+      - "127.0.0.1::6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
