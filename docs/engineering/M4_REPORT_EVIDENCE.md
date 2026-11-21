@@ -16,7 +16,7 @@
 | 6 | `92cba12` | Built the A4 HTML and PDF, the build script, and the `.gitignore` exception for those artifacts |
 | 7 | `9e8206a` | Linked the draft to the prepared print files |
 
-This ledger and the `MILESTONES.md` M4 checklist are the remaining contextual commits; their hashes are recorded in the checklist and in the final report to the owner.
+The `MILESTONES.md` M4 checklist was committed at `aa4cf2d`. The final commit that records this note is the last M4 commit; its hash is reported to the owner in the completion summary because a commit cannot record its own hash.
 
 ## Verification performed (read-only)
 
