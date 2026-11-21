@@ -1,16 +1,16 @@
 # Campusly Messaging & AI — Milestones and Gates
 
-**Status:** M0 accepted by the user 2026-11-21 (evidence gaps recorded below). **M1 implementation verified 2026-11-21; owner study, reading, teach-back and acceptance of M1–M4 deferred by user decision to one combined session after all work is finished.** **M2 authorized for implementation 2026-11-21** using GPT-6.2 Astra; decision A (token signing) delegated to the implementer, decisions B and C closed by the owner: Redis fanout for both B0 and B1 and a runnable Go gateway. See [M2_ASTRA_BRIEF.md](M2_ASTRA_BRIEF.md).
+**Status.** The owner accepted M0 on 2026-11-21. M1 and M2 have verified engineering records. M3 measurements, faults and drafts are recorded below. The combined owner review, teach-back and acceptance of M1–M4 remain pending.
 
 **Course deadline:** Cloud Computing report: 2026-12-08 (PDF and printed copy). **ML report:** deadline to be confirmed.  
-**Current authorized focus:** M2 — realtime proof of concept only. The owner instructed on 2026-11-21 to **ignore the internal timeline entirely**: M2 → M3 → M4 proceed continuously as fast as verifiable agent work allows, gated only by each stage's engineering exit criteria. The 2026-12-08 course deadline remains a real external constraint; internal Nov 27 / Dec 1 / Dec 4 windows are not waits. The owner moved the combined M1–M4 reading, teach-back and acceptance to **after all work is finished**, so it is not a gate before M3 or M4. No deployment, publish, push or Notion action is authorized.
+**Current authorization.** Complete M2, then M3, on the local feature branch. M2's committed engineering gate precedes M3 collection. Internal target windows are historical. This task ends at M3.
 
 | Stage | Target window (2026) | Engineering exit evidence | Required living document update |
 |---|---|---|---|
 | M0 — Inspect and prepare | Nov 20–22 | **User-accepted 2026-11-21.** Gaps closed during the M1 review on 2026-11-21: feature branch, recorded test baseline, and the access/lifetime decision (ADR-0024 + spec v0.4; no standalone ADR-0001 file exists). The JWT/migrations/Redis/Compose inspection remains partial. | Cloud: initial motivation/scope draft present; blog 001 drafted during M1 review |
 | M1 — Persistent chat | Nov 23–26 | **Authorized 2026-11-21.** Room ownership/membership, create message/history, paging and idempotency, **notice message type + pin state in the domain/API (banner/notice-history UI deferred to M5)**; authorized/unauthorized tests, persistence across restart | Cloud: persistence architecture, API data model, implementation; blog 002 |
-| M2 — Realtime proof of concept | Nov 27–30 | **Authorized for implementation 2026-11-21** via GPT-6.2 Astra; decisions in [M2 brief](M2_ASTRA_BRIEF.md). Exit evidence: real-time fanout baseline and a **runnable Go WebSocket gateway (mandatory; no B0-only fallback without new owner authorization)**, scoped authorization, reconnect/history sync | Cloud: topology, sequence diagram, alternative evaluation design; blog 003 |
-| M3 — Cloud measurements | Dec 1–3 (internal window ignored) | **Brief:** [M3_BENCHMARK_BRIEF.md](M3_BENCHMARK_BRIEF.md). Reproducible benchmark scripts, configs/commit, raw runs, graphs; failures and limitations documented | Cloud: methods, observed results, analysis, limitations; blog 004 |
+| M2 — Realtime proof of concept | Nov 27–30 | **Engineering gate verified.** [M2 evidence](M2_IMPLEMENTATION.md) covers real-time fanout baseline and a **runnable Go WebSocket gateway (mandatory; no B0-only fallback without new owner authorization)**, scoped authorization, reconnect/history sync | Cloud: topology, sequence diagram, alternative evaluation design; blog 003 |
+| M3 — Cloud measurements | Dec 1–3 (internal window ignored) | [M3 evidence](M3_IMPLEMENTATION.md) includes the frozen configuration, 216 trials, five fault scenarios, graphs and limitations | Cloud: methods, observed results, analysis, limitations; blog 004 |
 | M4 — Course submission | Dec 4–8 (internal window ignored; Dec 8 external deadline stands) | **Brief:** [M4_REPORT_BRIEF.md](M4_REPORT_BRIEF.md). Final student-reviewed report in official template, PDF, printed copy, source/figure check, submission. Student-owned study, revision, defense and submission are not delegated | Cloud: finalized after understanding/accuracy review |
 | M5 — Production UI/pilot | After Dec 8 | PWA discussion, announcements, link-based joining, president-only controls and group hard-delete, test organization and monitoring. Moderation, room archive and additional organizers require a separate scope decision. | Product blog and postmortem, retrospective |
 | M6 — ML agent evaluation | After stable messaging | Read-only tools, FAQ/LLM/tool baseline, benchmark cases and results, escalation | ML: incrementally written evaluation/report |
@@ -21,7 +21,7 @@
 - One active milestone at a time. If delayed, record scope reduction and revised target **before** starting another stage.
 - Each milestone ends with: runnable/replicable artifact, tests, security checks, Mermaid diagram if architecture changed, decision/failure log, blog draft, corresponding **course report draft update**, and study/teach-back check. Use `DEFINITION_OF_DONE.md`. **Owner exception (2026-11-21):** for M1–M4 the study/teach-back and acceptance check is deferred to one combined session after M4; all other completion evidence still applies at each milestone.
 - No activity/data model assumptions: inspect real staging code, then update this file and `ARCHITECTURE.md`.
-- The Cloud report does **not** depend on a fully functional multi-service product. If M2 overruns, evaluate a smaller FastAPI baseline and label all omissions.
+- The owner requires both Redis-backed configurations and a runnable Go gateway. See the closed decisions in ADR-0025.
 - Do not mark dates in this plan as commitments or evidence of completion. No automation/reminder is authorized by this plan.
 
 ## First session checklist (M0) — user-accepted 2026-11-21, gaps recorded
@@ -48,7 +48,7 @@
 
 **Deferral note (2026-11-21):** the user chose to finish all the work first and then read the report and drafts, perform one combined **M1–M4** teach-back and accept or request revisions afterward — not after M2. The two unchecked owner gates above therefore stay open; M1 is implemented and test-verified but **not accepted**. Trade-off: study, verification and defense of report claims happen after the work is complete (potentially after the 2026-12-08 Cloud submission); drafts remain drafts until the owner reviews them. The earlier B0-only fallback has been withdrawn by the owner; the gateway is mandatory, so the schedule risk is managed by early gateway work, not by dropping it (see [M2_ASTRA_BRIEF.md](M2_ASTRA_BRIEF.md)).
 
-## M2 authorization record (2026-11-21)
+## Historical M2 authorization record (2026-11-21)
 
 - **Decision:** M2 implementation is authorized with GPT-6.2 Astra as the executing agent. The owner will review and accept **M1, M2, M3 and M4 together after M4 finishes**, not after M2.
 - **Decisions:** (A) token signing is delegated to the implementer, with rationale in ADR-0025 and the evidence ledger. (B) B0 fanout is closed by the owner: Redis for both B0 and B1, no in-process fanout; the only comparison variable is where WebSockets terminate (FastAPI process vs Go process). (C) the Go gateway is mandatory. No owner stop is needed for A; B and C may not change without a new owner decision.
@@ -70,4 +70,13 @@ This task authorizes M2 and then M3 after M2 evidence is committed. It ends at M
 - [x] TESTED isolated launchers, Go build and real Redis delivery.
 - [x] TESTED timestamp recorder, raw outputs and overwrite protection.
 - [x] VERIFIED focused 11 passed, full 623 passed and one skipped. [Commands and per-step commits](M2_IMPLEMENTATION.md)
+- [ ] PENDING combined owner review and acceptance.
+
+## M3 engineering evidence, 2026-11-21
+
+- [x] VERIFIED the committed M2 gate and runnable B0/B1 prerequisites before collection.
+- [x] OBSERVED 36 crossed conditions per topology, three repetitions of each, with the same generator and identical seeds across 108 pairs. The manifest was frozen first.
+- [x] TESTED gateway-process restart, Redis restart, disconnect and history recovery, duplicate sends and a stalled reader in disposable labs. Earlier failed or contaminated attempts remain alongside the final observations.
+- [x] VERIFIED all 216 raw summaries against their write and receipt CSVs. The audit regenerated the three derived CSV tables and both graphs byte-for-byte in a separate directory.
+- [x] UPDATED Cloud report §§4–8, blog 004 and the evidence ledger with failure observations, scope and limitations. [Commands, revisions and results](M3_IMPLEMENTATION.md)
 - [ ] PENDING combined owner review and acceptance.
