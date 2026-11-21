@@ -80,3 +80,5 @@ This task authorizes M2 and then M3 after M2 evidence is committed. It ends at M
 - [x] VERIFIED all 216 raw summaries against their write and receipt CSVs. The audit regenerated the three derived CSV tables and both graphs byte-for-byte in a separate directory.
 - [x] UPDATED Cloud report §§4–8, blog 004 and the evidence ledger with failure observations, scope and limitations. [Commands, revisions and results](M3_IMPLEMENTATION.md)
 - [ ] PENDING combined owner review and acceptance.
+
+Final M3 checks: `.venv/bin/pytest -q tests/test_activity_chat` passed 14 tests. `.venv/bin/pytest -q` passed 626 with one existing opt-in skip. The Go race-enabled unit test passed and vet returned zero. The M3 engineering gate is verified. Owner acceptance remains pending.

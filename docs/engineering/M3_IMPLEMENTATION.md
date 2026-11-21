@@ -69,3 +69,14 @@ Each entry records six trials collected using the same admitted socket pool. Col
 **Commands run.** For steady collection the output argument to `run-all.sh` was `docs/experiments/m3/raw`. The five invocations of the fault command above used their respective directories in `docs/experiments/m3/failures/`. The plotting command without path overrides read the committed raw trials. The negative audit test deliberately altered a copied denominator; the other audit tests checked Redis lab identity and rejected mismatched pairing seeds.
 
 **Owner review prompts.** Why can fanout timestamps precede the HTTP acknowledgement? Why does moving the socket endpoint change the restart boundary? Which processes are absent from the RSS comparison?
+
+## Verified engineering exit
+
+| Command | Final result |
+|---|---|
+| `.venv/bin/pytest -q tests/test_activity_chat` | 14 passed, four historical serializer warnings, 45.12 s |
+| `.venv/bin/pytest -q` | 626 passed, one opt-in writing browser walkthrough skipped, 13 warnings, 544.17 s |
+| `(cd services/realtime-gateway && go test -race -count=1 -v ./... && go vet ./...)` | One Go test passed, race detector clean for that test, vet exited zero |
+| `uv run --isolated --no-project --with matplotlib==3.10.8 python -m docs.experiments.m3.analyze --plot --raw docs/experiments/m3/raw --output /tmp/cams-m3-audit-reproduction` followed by `diff -qr /tmp/cams-m3-audit-reproduction docs/experiments/m3/results` | Recomputed all three tables and both figures from the recorded raw files. All five matched byte-for-byte. |
+
+Revision `4c09681` diagrams both tested endpoints. Revision `b6b52af` records the final reproducible CSV format. Revision `9a116f9` links the report figures and `9ce52b2` records the engineering checklist. All M3 engineering exit criteria are met. The combined owner review, teach-back and acceptance remain PENDING.
