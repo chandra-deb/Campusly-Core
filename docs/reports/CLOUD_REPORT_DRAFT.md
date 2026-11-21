@@ -4,7 +4,7 @@
 
 **Status:** DRAFT / NOT SUBMITTED / M4 DRAFT ASSEMBLED FROM MEASURED M1–M3 EVIDENCE / OWNER REVIEW, TEACH-BACK AND ACCEPTANCE PENDING
 
-**Deadline:** 2026-12-08 (PDF and printed copy). **PENDING — page-count rule unverified:** earlier notes mention at least five body pages excluding cover, abstract and references, but no course instruction or rubric file is present in this repository. The student-owner must confirm the actual rule from the course instructions before submission; it is not asserted here as confirmed.  
+**Deadline:** 2026-12-08 (PDF and printed copy). **PENDING — page-count rule unverified:** earlier notes mention at least twenty five body pages excluding cover, abstract and references, but no course instruction or rubric file is present in this repository. The student-owner must confirm the actual rule from the course instructions before submission; it is not asserted here as confirmed.  
 **AI use:** Instructor reportedly withdrew the previous prohibition; user must study, verify, revise and follow remaining assignment requirements.  
 The figures use the [architecture diagram](../engineering/ARCHITECTURE.md) and [audited M3 results](../experiments/m3/results). Sections 4–7 derive from the [frozen manifest](../experiments/m3/manifest.json) and the [M3 evidence ledger](../engineering/M3_IMPLEMENTATION.md). The [reproducibility manifest](M4_REPRODUCIBILITY_MANIFEST.md) and [M4 evidence ledger](../engineering/M4_REPORT_EVIDENCE.md) collect commits, commands and artifact paths.
 

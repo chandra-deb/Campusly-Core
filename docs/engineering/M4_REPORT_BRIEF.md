@@ -35,7 +35,7 @@ Commit contextually, file by file — one logical change per commit (for example
 
 1. **Assemble the full draft.** Resolve every `PENDING` marker that now has measured evidence from M1–M3. Any marker still lacking evidence stays `PENDING` with a reason; do not fill it with prose that reads like a result.
 2. **Verify traceability.** Each claimed number links to a Git revision, script, raw data file, configuration and figure. Check that diagrams in `ARCHITECTURE.md` match the implemented topology and that blog 002/003/004 reference the same evidence.
-3. **Official template.** Transfer the Markdown draft into the university's official template only when the actual template is available. If it is not, keep Markdown as the source and record `PENDING — template not obtained`. Verify the page-count rule against the actual course instructions; do not assert "five body pages" as confirmed if only remembered.
+3. **Official template.** Transfer the Markdown draft into the university's official template only when the actual template is available. If it is not, keep Markdown as the source and record `PENDING — template not obtained`. Verify the page-count rule against the actual course instructions; do not assert "twenty five body pages" as confirmed if only remembered.
 4. **References.** Collect real titles, organizations/authors, URLs or DOIs, and access/publication dates. Verify each link resolves. Remove any citation that cannot be checked.
 5. **Figures.** Use only figures generated from real runs, plus the committed Mermaid diagrams. Store source files and raw data paths next to the report.
 6. **Reproducibility manifest.** One file listing commit hashes, OS/hardware, versions, commands, scripts, seeds, topology, raw outputs and known confounders.

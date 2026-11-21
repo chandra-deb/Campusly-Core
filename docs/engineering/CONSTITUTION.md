@@ -4,7 +4,7 @@
 **Amended:** 2026-11-20 — parallel living course reports and instructor AI permission  
 **Project type:** product engineering + reproducible research  
 **Current phase:** Planning; no implementation claimed  
-**Near-term external deadline:** Cloud Computing final report, **2026-12-08** (PDF + printed copy, minimum five body pages excluding cover/abstract/references per previously supplied requirements).  
+**Near-term external deadline:** Cloud Computing final report, **2026-12-08** (PDF + printed copy, minimum twenty five body pages(more would be better) excluding cover/abstract/references per previously supplied requirements).  
 **Machine Learning report deadline:** Not yet established. Instructor approved *LLM-agent engineering as a topic*; confirm other submission requirements and deadlines.
 
 ## A. Project intent and explicit boundaries
@@ -164,7 +164,7 @@ Only two room states: **Exists** and **Deleted**. Hard delete permanently remove
 **Deliverables:** workload generator; benchmark protocol; test 1 and 2 deployment configurations if feasible; failure injection; raw CSV/JSON outputs, graphs and reproducibility manifest; summary of limitations. **Gate:** repeated trials with valid comparisons; no fabricated performance metrics.
 
 ### Phase 4 — Cloud course submission (Dec 4–8)
-**Deliverables:** finalize the continuously updated AI-assisted report draft with student-led study, editing and evidence verification; follow official template (minimum five body pages); citations; figures from real experiments; PDF; printed copy; submit by **Dec 8**. Reserve Dec 7 for printing/verification. **Gate:** student can defend claims and experiment details; the report meets course rules and PDF/print are ready.
+**Deliverables:** finalize the continuously updated AI-assisted report draft with student-led study, editing and evidence verification; follow official template (minimum twenty five body pages, more would be better); citations; figures from real experiments; PDF; printed copy; submit by **Dec 8**. Reserve Dec 7 for printing/verification. **Gate:** student can defend claims and experiment details; the report meets course rules and PDF/print are ready.
 
 ### Phase 5 — Production-ready activity discussion (after Cloud report)
 **Deliverables:** responsive PWA room UI, announcements, monitoring, production-safe rollout, organization pilot, real feedback. Room archive, moderation and additional organizers are **not** in the approved baseline and would need a separate scope decision. **Gate:** the president can operate one actual activity safely without requiring unofficial chat for routine updates (provided notification delivery is separately validated).

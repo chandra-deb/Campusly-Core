@@ -1,250 +1,488 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"/><title>Cloud Computing Course Report — Living Draft</title><style>
-@page { size: A4; margin: 18mm; }
-body { font-family: "DejaVu Sans", sans-serif; font-size: 10.5pt; line-height: 1.35; color: #202020; }
-h1 { font-size: 18pt; }
-h2 { font-size: 13pt; margin-top: 1.6em; }
-h3 { font-size: 11pt; }
-table { border-collapse: collapse; width: 100%; margin: 0.8em 0; font-size: 9pt; }
-th, td { border: 1px solid #888; padding: 4px 6px; vertical-align: top; }
-th { background: #f0f0f0; }
-img { max-width: 100%; }
-figure { margin: 1em 0; page-break-inside: avoid; }
-figcaption { font-size: 9pt; color: #444; margin-top: 0.3em; }
-.appendix { page-break-before: always; }
-.appendix-figure { text-align: center; }
-code { font-family: "DejaVu Sans Mono", monospace; font-size: 9pt; }
-a { color: #1a4f8b; }
-</style></head><body>
-<h1>Cloud Computing Course Report — Living Draft</h1>
-<p><strong>Working title:</strong> Design and Experimental Evaluation of an Activity-Aware Messaging Architecture Using FastAPI, PostgreSQL, Redis and a Go WebSocket Gateway.</p>
-<p><strong>Status:</strong> DRAFT / NOT SUBMITTED / M4 DRAFT ASSEMBLED FROM MEASURED M1–M3 EVIDENCE / OWNER REVIEW, TEACH-BACK AND ACCEPTANCE PENDING</p>
-<p><strong>Deadline:</strong> 2026-12-08 (PDF and printed copy). <strong>PENDING — page-count rule unverified:</strong> earlier notes mention at least five body pages excluding cover, abstract and references, but no course instruction or rubric file is present in this repository. The student-owner must confirm the actual rule from the course instructions before submission; it is not asserted here as confirmed.<br>
-<strong>AI use:</strong> Instructor reportedly withdrew the previous prohibition; user must study, verify, revise and follow remaining assignment requirements.<br>
-The figures use the <a href="../engineering/ARCHITECTURE.md">architecture diagram</a> and <a href="../experiments/m3/results">audited M3 results</a>. Sections 4–7 derive from the <a href="../experiments/m3/manifest.json">frozen manifest</a> and the <a href="../engineering/M3_IMPLEMENTATION.md">M3 evidence ledger</a>. The <a href="M4_REPRODUCIBILITY_MANIFEST.md">reproducibility manifest</a> and <a href="../engineering/M4_REPORT_EVIDENCE.md">M4 evidence ledger</a> collect commits, commands and artifact paths.</p>
-<p><strong>Template: PENDING — template not obtained.</strong> The university's official report template is not present in the repository. Markdown remains the source of truth; the student-owner must obtain the template and transfer the verified text before submission. No page count or template rule is claimed as confirmed.</p>
-<p><strong>Print-ready files (prepared, not submitted or printed):</strong> <a href="build/CLOUD_REPORT_DRAFT.html">A4 HTML</a> and <a href="build/CLOUD_REPORT_DRAFT.pdf">PDF</a>, rebuilt from this Markdown by <code>docs/reports/build/build.sh</code>. The print build appends the committed Mermaid diagrams from <a href="figures/README.md">figures/</a>. The student-owner must still check the template, PDF and any printed copy.</p>
-<h2>Abstract — DRAFT / OBSERVED M3 RESULTS</h2>
-<p>This draft reports a controlled comparison of two ways to terminate WebSockets for an activity-aware messaging prototype built with FastAPI, PostgreSQL, Redis and a Go gateway. Both configurations committed messages and outbox events transactionally in PostgreSQL and fanned out committed event metadata through Redis; the only changed variable was the WebSocket termination process (FastAPI in B0, a separate Go process in B1). A frozen crossed design covered 50, 200 and 500 sockets, one or two rooms, 1, 5 and 20 messages per second per room, and 128-byte and 1-KiB bodies, repeated three times per topology: 216 trials and 108 matched pairs. Per topology, all 4,212 writes were committed and verified in history and all 702,000 expected subscriber receipts were recorded, with zero duplicate or wrong-room receipts. At the heaviest two-room, 1-KiB condition, median HTTP acknowledgement p95 was 4.98 s for B0 and 3.51 s for B1, while median acknowledgement-to-receipt fanout p95 was 125.86 ms and 125.79 ms. Across matched pairs, B1 had lower fanout p95 in 75 of 108 pairs (median paired difference −12.08 ms) and lower summed application-process RSS in 108 of 108 pairs (median paired difference −249.60 MiB). These are three-second loopback bursts on one shared host; sustained capacity, queue saturation, production tail latency and statistical significance were NOT MEASURED. <a href="../experiments/m3/results/cells.csv">Results</a> · <a href="../experiments/m3/results/paired.csv">Paired differences</a> · <a href="../experiments/m3/manifest.json">Manifest</a></p>
-<h2>1. Background and Motivation — Initial draft (review and personalize)</h2>
-<p>Campus activity organizers need reliable communication around registration, attendance, announcements and student questions. General-purpose group chat makes activity data and communications difficult to coordinate. An activity-aware messaging system can integrate authorization, message history and future AI support with the existing Campusly activity management platform. The cloud-computing challenge is to support concurrent clients and recover from disconnections while separating durable state from ephemeral real-time delivery.</p>
-<p>The study examines a conventional persistent messaging baseline and an independently runnable Go real-time gateway. It focuses on measured latency, resource use, failure recovery and engineering complexity rather than assuming microservice separation is intrinsically faster.</p>
-<h2>2. Scope and requirements of the prototype</h2>
-<ul>
-<li>Students join by following the activity announcement link. The active organization president manages official notices and deletion.</li>
-<li>PostgreSQL stores durable, ordered messages; REST APIs validate and persist them.</li>
-<li>Live updates are delivered over authorized WebSockets; disconnected clients recover via history API.</li>
-<li>Redis fans out events in both configurations. The Go gateway isolates connection management in B1.</li>
-<li>Authentication, role validation and room membership are enforced across boundaries.</li>
-<li>AI agent design is excluded from the core Cloud benchmark; later AI is an event consumer.</li>
-</ul>
-<h2>3. Architecture and implementation — M1 and M2 draft for owner review</h2>
-<p><strong>IMPLEMENTED.</strong> The persistent baseline uses FastAPI and PostgreSQL. The activity creation transaction records a pending discussion request for a president-created activity. A second transaction creates the unique room and clears the request. Recovery checks these records under a lock, so a failed provisioning attempt leaves an activity available and a repeated request can discover an earlier successful commit.</p>
-<p>A student redeems the opaque token using an authenticated request. A message write checks room membership and allocates its sequence under a lock on that room. The sender supplies a UUID that stays the same across retries. The message, sequence advance and versioned outbox records commit together. A disconnected client can read the next page using its last durable sequence. One cost of this design is serialization of simultaneous writes to a busy room.</p>
-<p><strong>TESTED.</strong> Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. At M1, latency, throughput and fanout were still pending; those were measured later and are reported in §§4–6. PostgreSQL crash recovery remains unmeasured. <a href="../engineering/M1_IMPLEMENTATION.md">M1 evidence and reproduction</a> · <a href="../engineering/ARCHITECTURE.md">Sequence diagram</a></p>
-<p><strong>IMPLEMENTED.</strong> Both configurations use the same outbox worker, which publishes committed event metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The comparison protocol and measured results belong in later sections.</p>
-<p><strong>IMPLEMENTED (admission).</strong> FastAPI checks active student identity and room membership before issuing a 60-second subscription ticket. It carries the activity, room and student identifiers. A dedicated signing key isolates gateway verification from login credentials.</p>
-<p><strong>IMPLEMENTED (B0).</strong> FastAPI accepts an initial authentication frame with a five-second deadline, subscribes to Redis, then confirms readiness. Each connection has a 64-event queue. Overflow, a five-second write timeout or a deleted-room event ends the connection. A renewed Redis subscription also ends it because the intervening gap may contain a deletion.</p>
-<p><strong>IMPLEMENTED (B1).</strong> Go verifies the same scoped ticket and subscribes to the same Redis channel as B0. It applies the same per-connection queue capacity and write timeout. Health checks include a bounded Redis ping.</p>
-<p><strong>IMPLEMENTED (reproduction).</strong> The two start scripts allocate a disposable PostgreSQL database and Compose Redis service, then run the same single-worker API and dispatcher. A child command exercises synthetic clients on loopback. Each invocation generates fresh secrets that stay fixed throughout the run.</p>
-<p><strong>IMPLEMENTED (instrumentation).</strong> The generator saves send, acknowledgement and receive timestamps, correlated by the canonical message ID. Percentiles use nearest ranks, and a negative acknowledgement-to-receipt interval is retained. Missing deliveries use an explicit denominator. Before-and-after process samples cover the API, dispatcher and, in B1, the gateway. PostgreSQL and Redis resource costs require separate observation.</p>
-<p><strong>IMPLEMENTED (admission race).</strong> After Redis acknowledges the subscription, both servers recheck the signed ticket with FastAPI. A room erased before the subscription cannot admit a client with an unexpired ticket. A deletion after the recheck arrives on the subscribed channel.</p>
-<p><strong>OBSERVED.</strong> Denying Redis publication left a committed message pending in PostgreSQL. Restoring permission delivered its canonical ID to the connected subscriber on the next attempt. <a href="../engineering/M2_IMPLEMENTATION.md">Reproduction</a></p>
-<h2>4. Methodology — IMPLEMENTED and TESTED</h2>
-<p>We compared WebSocket termination in FastAPI (B0) with termination in a separate Go process (B1). Both used the same FastAPI REST writes and membership checks, PostgreSQL instance type, Python outbox dispatcher and Redis Pub/Sub topology. In each trial a socket subscribed to one room. Its Redis notification contained the canonical entity ID and sequence. The 128-byte and 1-KiB payload sizes refer to the text sent over HTTP. <a href="../engineering/ARCHITECTURE.md">Architecture</a> · <a href="../decisions/0025-live-discussion-delivery.md">ADR-0025</a></p>
-<p>The frozen design crossed 50, 200 and 500 sockets with 1, 5 and 20 scheduled messages per second per room, two payload sizes, and one or two active rooms. Each topology ran all 36 conditions three times. Order within a repetition was shuffled using matched seeds. Topology order alternated between repetitions as specified in the manifest. A repetition started a fresh disposable lab. Its six connection-count and room-count groups each enrolled 24 synthetic accounts. Conditions within a group reused its admitted sockets. <a href="../experiments/m3/manifest.json">Frozen manifest, commit e2a4049</a> · <a href="../experiments/m3/run.py">Generator, revision 6e5b5b9</a></p>
-<p>A warmup write per room and a one-second pause preceded each three-second burst. The generator allowed outstanding writes to finish and waited a further two seconds for deliveries. One client clock recorded send, HTTP acknowledgement and WebSocket receipt. API latency is acknowledgement minus send. Fanout latency is receipt minus acknowledgement for the same canonical ID and can be negative. Each expected delivery is one successful write paired with one subscriber in its room. A history read checked the canonical IDs against the durable record. The audit reconstructed nearest-rank p50, p95 and p99 from raw CSVs and matched trials by condition, repetition and seed. <a href="../experiments/m3/raw">Raw data</a> · <a href="../experiments/m3/analyze.py">Independent audit</a></p>
-<p>CPU is host process CPU time divided by elapsed time. Memory is resident set size (RSS) summed across the API, dispatcher and Go process when present. Incremental KiB per socket uses a baseline taken before admission. The shared Docker VM provided PostgreSQL and Redis. The manifest records versions, image IDs, host and VM limits, workload timing and the predeclared memory floor. <a href="../experiments/m3/manifest.json">Manifest</a></p>
-<h2>5. Experimental results — OBSERVED</h2>
-<p>Each topology completed 4,212 of 4,212 writes, recovered all 4,212 IDs from PostgreSQL and recorded 702,000 of 702,000 expected subscriber receipts during the measurement windows. The audit counted zero duplicate receipts, wrong-room receipts and write errors. All 108 pairs had matching configurations and seeds. <a href="../experiments/m3/results/trials.csv">Per-trial results</a> · <a href="../experiments/m3/results/paired.csv">Matched differences</a></p>
-<p>The table reports medians across the three repetitions of each illustrated condition. Rate is the offered load <strong>per room</strong>. Completed writes/s uses the actual elapsed write interval across all rooms. The full 72-cell table includes the minimum and maximum for each metric. <a href="../experiments/m3/results/cells.csv">Cell summaries</a></p>
-<table>
-<thead>
-<tr>
-<th>Sockets / rooms / rate / bytes</th>
-<th>Endpoint</th>
-<th style="text-align: right;">API p95 ms</th>
-<th style="text-align: right;">Fanout p95 ms</th>
-<th style="text-align: right;">Completed writes/s</th>
-<th style="text-align: right;">CPU cores</th>
-<th style="text-align: right;">RSS MiB</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>50 / 1 / 1 / 128</td>
-<td>FastAPI</td>
-<td style="text-align: right;">83.34</td>
-<td style="text-align: right;">42.14</td>
-<td style="text-align: right;">1.00</td>
-<td style="text-align: right;">0.13</td>
-<td style="text-align: right;">517.00</td>
-</tr>
-<tr>
-<td>50 / 1 / 1 / 128</td>
-<td>Go</td>
-<td style="text-align: right;">46.88</td>
-<td style="text-align: right;">27.28</td>
-<td style="text-align: right;">1.00</td>
-<td style="text-align: right;">0.13</td>
-<td style="text-align: right;">336.16</td>
-</tr>
-<tr>
-<td>200 / 2 / 5 / 1024</td>
-<td>FastAPI</td>
-<td style="text-align: right;">72.12</td>
-<td style="text-align: right;">65.16</td>
-<td style="text-align: right;">10.00</td>
-<td style="text-align: right;">0.40</td>
-<td style="text-align: right;">543.66</td>
-</tr>
-<tr>
-<td>200 / 2 / 5 / 1024</td>
-<td>Go</td>
-<td style="text-align: right;">94.85</td>
-<td style="text-align: right;">49.16</td>
-<td style="text-align: right;">10.00</td>
-<td style="text-align: right;">0.33</td>
-<td style="text-align: right;">414.57</td>
-</tr>
-<tr>
-<td>500 / 2 / 20 / 1024</td>
-<td>FastAPI</td>
-<td style="text-align: right;">4,979.73</td>
-<td style="text-align: right;">125.86</td>
-<td style="text-align: right;">15.17</td>
-<td style="text-align: right;">0.80</td>
-<td style="text-align: right;">856.33</td>
-</tr>
-<tr>
-<td>500 / 2 / 20 / 1024</td>
-<td>Go</td>
-<td style="text-align: right;">3,506.98</td>
-<td style="text-align: right;">125.79</td>
-<td style="text-align: right;">19.59</td>
-<td style="text-align: right;">0.76</td>
-<td style="text-align: right;">564.32</td>
-</tr>
-</tbody>
-</table>
-<p><img alt="HTTP send to acknowledgement, with a logarithmic latency axis" src="../figures/api_p95_ms.png" width="100%"></p>
-<p><img alt="Acknowledgement to receipt, with a linear latency axis" src="../figures/fanout_p95_ms.png" width="100%"></p>
-<p><strong>Fault injection.</strong> In the final fresh labs, resubscribing after killing the socket process took 3,465 ms for FastAPI and 125 ms for Go. B0 also restarted its REST process. B1 kept REST running while its gateway restarted. Both subsequently delivered the probe and recovered its durable ID. Restarting Redis at a stable address allowed a write during the interruption in both topologies. From issuing the stop to confirming history recovery took 1,301 ms for B0 and 1,250 ms for B1. Each duration is one observation from the final procedure. <a href="../experiments/m3/failures/b0-attempt3">B0 fault records</a> · <a href="../experiments/m3/failures/b1-attempt2">B1 fault records</a></p>
-<p>An offline client recovered its missed ID in 59 ms on B0 and 67 ms on B1, including ticket issuance, resubscription and history read. Duplicate REST sends returned 201 then 200, one canonical ID, one history record and one live event. In a fresh room, a paused application reader subsequently received all 24 target IDs in both configurations. The continuously reading peer also received all 24. Queue saturation and the disconnect threshold remain unmeasured. The retained attempts document a changed Redis port and a delayed prior-phase event that affected the first slow-reader count. <a href="../experiments/m3/faults.py">Fault driver</a> · <a href="../engineering/M3_IMPLEMENTATION.md">Attempt history</a></p>
-<h2>6. Analysis and discussion — OBSERVED</h2>
-<p>Go had a lower fanout p95 in 75 of 108 matched pairs. The median paired difference, Go minus FastAPI, was −12.08 ms. API p95 was lower in 58 pairs. At 500 sockets, two rooms, 20 messages/s/room and 1 KiB, both median fanout p95s rounded to 126 ms. Meanwhile the median HTTP p95 reached several seconds in both configurations. At the 40 writes/s aggregate offered rate, completed writes took longer than the three-second scheduling window. The timing split shows where the client waited. Identifying the cause within the API, database or shared host would require profiling. <a href="../experiments/m3/results/paired.csv">Paired differences</a> · <a href="../experiments/m3/results/cells.csv">Cell ranges</a></p>
-<p>Go had lower combined application-process RSS in all 108 pairs, with a median paired difference of −249.60 MiB. At the 500-socket condition above, incremental RSS per connection was 647.68 KiB for B0 and 219.40 KiB for B1, using the medians across repetitions. Go adds a process to build, start, configure, health-check and restart. B0 shares its process lifetime with REST. Both use a dedicated subscription signing key and consult the same admission endpoint. <a href="../experiments/m3/results/trials.csv">Per-trial samples</a> · <a href="../engineering/M3_IMPLEMENTATION.md">Deployment and recovery record</a></p>
-<h2>7. Limitations — OBSERVED and PENDING</h2>
-<p>All trials ran on one shared four-core desktop through loopback, with a Docker Desktop VM for Redis and PostgreSQL. Each burst lasted three seconds and the three repetitions share hardware and software. At one message/s in one room there are only three HTTP acknowledgements per trial, so its p95 equals its maximum. Figures show observed ranges. Production tail latency, sustained capacity, mobile networks and statistical significance remain unmeasured. <a href="../experiments/m3/manifest.json">Design and environment</a></p>
-<p>Resource samples exclude the database, Redis, client, VM and kernel network buffers. Earlier groups can affect allocator state. RSS deltas are therefore sensitive to run order and memory reclamation. Delivery success describes the recorded window and its admitted synthetic clients. Redis remains at-most-once live fanout, while PostgreSQL history enables recovery. <a href="../experiments/m3/raw">Raw evidence</a> · <a href="../decisions/0025-live-discussion-delivery.md">Delivery contract</a></p>
-<h2>8. Conclusion — draft for owner review</h2>
-<p>Both configurations met the measured delivery and persistence checks. The separate gateway typically used less application-process memory and often reduced the post-acknowledgement fanout tail. Under the heaviest two-room, 1-KiB condition, most of the observed delay was already present by HTTP acknowledgement. These results support treating durable writes, live delivery and reconnect recovery as separate operational measurements. <a href="../experiments/m3/results/cells.csv">Results</a></p>
-<h2>References</h2>
-<p>These are background and terminology sources for the technologies used. Measured results in this draft come only from the repository artifacts linked in each section, not from these references. Every URL below was checked on 2026-11-21 and returned HTTP 200 with a page title matching the entry. Access date for all entries: <strong>2026-11-21</strong>. No citation is listed that could not be checked.</p>
-<table>
-<thead>
-<tr>
-<th>Ref</th>
-<th>Title</th>
-<th>Organization / author</th>
-<th>URL</th>
-<th>Used for</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>R1</td>
-<td>FastAPI documentation</td>
-<td>FastAPI contributors</td>
-<td>https://fastapi.tiangolo.com/</td>
-<td>§§2–4 REST writes, WebSocket endpoints</td>
-</tr>
-<tr>
-<td>R2</td>
-<td>PostgreSQL Documentation</td>
-<td>PostgreSQL Global Development Group</td>
-<td>https://www.postgresql.org/docs/</td>
-<td>§3 durable messages and outbox</td>
-</tr>
-<tr>
-<td>R3</td>
-<td>Redis Pub/sub</td>
-<td>Redis</td>
-<td>https://redis.io/docs/latest/develop/pubsub/</td>
-<td>§§3–4 at-most-once live fanout</td>
-</tr>
-<tr>
-<td>R4</td>
-<td>RFC 6455: The WebSocket Protocol (published December 2011)</td>
-<td>IETF</td>
-<td>https://www.rfc-editor.org/rfc/rfc6455</td>
-<td>§§2–4 WebSocket terminology</td>
-</tr>
-<tr>
-<td>R5</td>
-<td>The Go Programming Language</td>
-<td>Go authors</td>
-<td>https://go.dev/</td>
-<td>§3 B1 gateway runtime</td>
-</tr>
-<tr>
-<td>R6</td>
-<td>websocket package — github.com/gorilla/websocket</td>
-<td>Gorilla web toolkit</td>
-<td>https://pkg.go.dev/github.com/gorilla/websocket</td>
-<td>§3 B1 socket implementation</td>
-</tr>
-<tr>
-<td>R7</td>
-<td>Docker Docs</td>
-<td>Docker, Inc.</td>
-<td>https://docs.docker.com/</td>
-<td>§4 reproducible disposable lab</td>
-</tr>
-<tr>
-<td>R8</td>
-<td>time — Time access and conversions</td>
-<td>Python Software Foundation</td>
-<td>https://docs.python.org/3/library/time.html</td>
-<td>§4 single-clock <code>perf_counter_ns</code> timing</td>
-</tr>
-<tr>
-<td>R9</td>
-<td>pytest documentation</td>
-<td>pytest developers</td>
-<td>https://docs.pytest.org/</td>
-<td>verification commands and counts</td>
-</tr>
-<tr>
-<td>R10</td>
-<td>Matplotlib — Visualization with Python</td>
-<td>Matplotlib developers</td>
-<td>https://matplotlib.org/</td>
-<td>§5 generated figures</td>
-</tr>
-<tr>
-<td>R11</td>
-<td>SQLAlchemy 2.0 Documentation</td>
-<td>SQLAlchemy authors</td>
-<td>https://docs.sqlalchemy.org/en/20/</td>
-<td>§3 persistence layer</td>
-</tr>
-<tr>
-<td>R12</td>
-<td>Alembic documentation</td>
-<td>SQLAlchemy authors</td>
-<td>https://alembic.sqlalchemy.org/</td>
-<td>§3 schema migrations</td>
-</tr>
-</tbody>
-</table>
-<h2>Student review / comprehension gate</h2>
-<ul>
-<li>[ ] I can explain why persistent messaging needs durable state, an outbox and reconnection protocol.</li>
-<li>[ ] I can interpret every diagram and metric included in the final report.</li>
-<li>[ ] I have inspected implementation, run scripts and raw data for all reported results.</li>
-<li>[ ] I have revised the text and checked the official template, PDF and printed copy.</li>
-<li>[ ] No <code>PENDING</code> unverified result is presented as a finding.</li>
-</ul>
-<section class="appendix"><h2>Appendix A — Committed architecture diagrams</h2><p>Rendered from the Mermaid blocks in <code>docs/engineering/ARCHITECTURE.md</code>. The diagram sources and PNG renders are kept in <code>docs/reports/figures/</code>; no diagram was redrawn for this report.</p><div class="appendix-figure"><p><img src="../figures/png/print/logical-deployment.png" alt="Figure A1 — Logical deployment: B0 terminates WebSockets in FastAPI, B1 adds one Go process; Redis fanout in both." width="100%"/></p><p><b>Figure A1 — Logical deployment: B0 terminates WebSockets in FastAPI, B1 adds one Go process; Redis fanout in both.</b></p></div><div class="appendix-figure"><p><img src="../figures/png/print/m1-write-and-reconnect.png" alt="Figure A2 — M1 committed write and reconnect flow." width="100%"/></p><p><b>Figure A2 — M1 committed write and reconnect flow.</b></p></div><div class="appendix-figure"><p><img src="../figures/png/print/room-lifecycle.png" alt="Figure A3 — Room lifecycle: Exists and Deleted only." width="100%"/></p><p><b>Figure A3 — Room lifecycle: Exists and Deleted only.</b></p></div><div class="appendix-figure"><p><img src="../figures/png/print/m2-outbox-and-subscription.png" alt="Figure A4 — M2 outbox and subscription flow, including the admission recheck after Redis acknowledgement." width="100%"/></p><p><b>Figure A4 — M2 outbox and subscription flow, including the admission recheck after Redis acknowledgement.</b></p></div></section>
-</body></html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <title>Cloud Computing Course Report — Living Draft</title>
+    <style>
+        @page {
+            size: A4;
+            margin: 18mm;
+        }
+
+        body {
+            font-family: "DejaVu Sans", sans-serif;
+            font-size: 10.5pt;
+            line-height: 1.35;
+            color: #202020;
+        }
+
+        h1 {
+            font-size: 18pt;
+        }
+
+        h2 {
+            font-size: 13pt;
+            margin-top: 1.6em;
+        }
+
+        h3 {
+            font-size: 11pt;
+        }
+
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            margin: 0.8em 0;
+            font-size: 9pt;
+        }
+
+        th,
+        td {
+            border: 1px solid #888;
+            padding: 4px 6px;
+            vertical-align: top;
+        }
+
+        th {
+            background: #f0f0f0;
+        }
+
+        img {
+            max-width: 100%;
+        }
+
+        figure {
+            margin: 1em 0;
+            page-break-inside: avoid;
+        }
+
+        figcaption {
+            font-size: 9pt;
+            color: #444;
+            margin-top: 0.3em;
+        }
+
+        .appendix {
+            page-break-before: always;
+        }
+
+        .appendix-figure {
+            text-align: center;
+        }
+
+        code {
+            font-family: "DejaVu Sans Mono", monospace;
+            font-size: 9pt;
+        }
+
+        a {
+            color: #1a4f8b;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Cloud Computing Course Report — Living Draft</h1>
+    <p><strong>Working title:</strong> Design and Experimental Evaluation of an Activity-Aware Messaging Architecture
+        Using FastAPI, PostgreSQL, Redis and a Go WebSocket Gateway.</p>
+    <p><strong>Status:</strong> DRAFT / NOT SUBMITTED / M4 DRAFT ASSEMBLED FROM MEASURED M1–M3 EVIDENCE / OWNER REVIEW,
+        TEACH-BACK AND ACCEPTANCE PENDING</p>
+    <p><strong>Deadline:</strong> 2026-12-08 (PDF and printed copy). <strong>PENDING — page-count rule
+            unverified:</strong> earlier notes mention at least twenty five body pages excluding cover, abstract and
+        references, but no course instruction or rubric file is present in this repository. The student-owner must
+        confirm the actual rule from the course instructions before submission; it is not asserted here as
+        confirmed.<br>
+        <strong>AI use:</strong> Instructor reportedly withdrew the previous prohibition; user must study, verify,
+        revise and follow remaining assignment requirements.<br>
+        The figures use the <a href="../engineering/ARCHITECTURE.md">architecture diagram</a> and <a
+            href="../experiments/m3/results">audited M3 results</a>. Sections 4–7 derive from the <a
+            href="../experiments/m3/manifest.json">frozen manifest</a> and the <a
+            href="../engineering/M3_IMPLEMENTATION.md">M3 evidence ledger</a>. The <a
+            href="M4_REPRODUCIBILITY_MANIFEST.md">reproducibility manifest</a> and <a
+            href="../engineering/M4_REPORT_EVIDENCE.md">M4 evidence ledger</a> collect commits, commands and artifact
+        paths.
+    </p>
+    <p><strong>Template: PENDING — template not obtained.</strong> The university's official report template is not
+        present in the repository. Markdown remains the source of truth; the student-owner must obtain the template and
+        transfer the verified text before submission. No page count or template rule is claimed as confirmed.</p>
+    <p><strong>Print-ready files (prepared, not submitted or printed):</strong> <a
+            href="build/CLOUD_REPORT_DRAFT.html">A4 HTML</a> and <a href="build/CLOUD_REPORT_DRAFT.pdf">PDF</a>, rebuilt
+        from this Markdown by <code>docs/reports/build/build.sh</code>. The print build appends the committed Mermaid
+        diagrams from <a href="figures/README.md">figures/</a>. The student-owner must still check the template, PDF and
+        any printed copy.</p>
+    <h2>Abstract — DRAFT / OBSERVED M3 RESULTS</h2>
+    <p>This draft reports a controlled comparison of two ways to terminate WebSockets for an activity-aware messaging
+        prototype built with FastAPI, PostgreSQL, Redis and a Go gateway. Both configurations committed messages and
+        outbox events transactionally in PostgreSQL and fanned out committed event metadata through Redis; the only
+        changed variable was the WebSocket termination process (FastAPI in B0, a separate Go process in B1). A frozen
+        crossed design covered 50, 200 and 500 sockets, one or two rooms, 1, 5 and 20 messages per second per room, and
+        128-byte and 1-KiB bodies, repeated three times per topology: 216 trials and 108 matched pairs. Per topology,
+        all 4,212 writes were committed and verified in history and all 702,000 expected subscriber receipts were
+        recorded, with zero duplicate or wrong-room receipts. At the heaviest two-room, 1-KiB condition, median HTTP
+        acknowledgement p95 was 4.98 s for B0 and 3.51 s for B1, while median acknowledgement-to-receipt fanout p95 was
+        125.86 ms and 125.79 ms. Across matched pairs, B1 had lower fanout p95 in 75 of 108 pairs (median paired
+        difference −12.08 ms) and lower summed application-process RSS in 108 of 108 pairs (median paired difference
+        −249.60 MiB). These are three-second loopback bursts on one shared host; sustained capacity, queue saturation,
+        production tail latency and statistical significance were NOT MEASURED. <a
+            href="../experiments/m3/results/cells.csv">Results</a> · <a
+            href="../experiments/m3/results/paired.csv">Paired differences</a> · <a
+            href="../experiments/m3/manifest.json">Manifest</a></p>
+    <h2>1. Background and Motivation — Initial draft (review and personalize)</h2>
+    <p>Campus activity organizers need reliable communication around registration, attendance, announcements and student
+        questions. General-purpose group chat makes activity data and communications difficult to coordinate. An
+        activity-aware messaging system can integrate authorization, message history and future AI support with the
+        existing Campusly activity management platform. The cloud-computing challenge is to support concurrent clients
+        and recover from disconnections while separating durable state from ephemeral real-time delivery.</p>
+    <p>The study examines a conventional persistent messaging baseline and an independently runnable Go real-time
+        gateway. It focuses on measured latency, resource use, failure recovery and engineering complexity rather than
+        assuming microservice separation is intrinsically faster.</p>
+    <h2>2. Scope and requirements of the prototype</h2>
+    <ul>
+        <li>Students join by following the activity announcement link. The active organization president manages
+            official notices and deletion.</li>
+        <li>PostgreSQL stores durable, ordered messages; REST APIs validate and persist them.</li>
+        <li>Live updates are delivered over authorized WebSockets; disconnected clients recover via history API.</li>
+        <li>Redis fans out events in both configurations. The Go gateway isolates connection management in B1.</li>
+        <li>Authentication, role validation and room membership are enforced across boundaries.</li>
+        <li>AI agent design is excluded from the core Cloud benchmark; later AI is an event consumer.</li>
+    </ul>
+    <h2>3. Architecture and implementation — M1 and M2 draft for owner review</h2>
+    <p><strong>IMPLEMENTED.</strong> The persistent baseline uses FastAPI and PostgreSQL. The activity creation
+        transaction records a pending discussion request for a president-created activity. A second transaction creates
+        the unique room and clears the request. Recovery checks these records under a lock, so a failed provisioning
+        attempt leaves an activity available and a repeated request can discover an earlier successful commit.</p>
+    <p>A student redeems the opaque token using an authenticated request. A message write checks room membership and
+        allocates its sequence under a lock on that room. The sender supplies a UUID that stays the same across retries.
+        The message, sequence advance and versioned outbox records commit together. A disconnected client can read the
+        next page using its last durable sequence. One cost of this design is serialization of simultaneous writes to a
+        busy room.</p>
+    <p><strong>TESTED.</strong> Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a
+        fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate
+        manual run restarted the PostgreSQL container with its volume retained and recovered the same single message
+        after restarting the API. The tests covered access and persistence correctness. At M1, latency, throughput and
+        fanout were still pending; those were measured later and are reported in §§4–6. PostgreSQL crash recovery
+        remains unmeasured. <a href="../engineering/M1_IMPLEMENTATION.md">M1 evidence and reproduction</a> · <a
+            href="../engineering/ARCHITECTURE.md">Sequence diagram</a></p>
+    <p><strong>IMPLEMENTED.</strong> Both configurations use the same outbox worker, which publishes committed event
+        metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The
+        comparison protocol and measured results belong in later sections.</p>
+    <p><strong>IMPLEMENTED (admission).</strong> FastAPI checks active student identity and room membership before
+        issuing a 60-second subscription ticket. It carries the activity, room and student identifiers. A dedicated
+        signing key isolates gateway verification from login credentials.</p>
+    <p><strong>IMPLEMENTED (B0).</strong> FastAPI accepts an initial authentication frame with a five-second deadline,
+        subscribes to Redis, then confirms readiness. Each connection has a 64-event queue. Overflow, a five-second
+        write timeout or a deleted-room event ends the connection. A renewed Redis subscription also ends it because the
+        intervening gap may contain a deletion.</p>
+    <p><strong>IMPLEMENTED (B1).</strong> Go verifies the same scoped ticket and subscribes to the same Redis channel as
+        B0. It applies the same per-connection queue capacity and write timeout. Health checks include a bounded Redis
+        ping.</p>
+    <p><strong>IMPLEMENTED (reproduction).</strong> The two start scripts allocate a disposable PostgreSQL database and
+        Compose Redis service, then run the same single-worker API and dispatcher. A child command exercises synthetic
+        clients on loopback. Each invocation generates fresh secrets that stay fixed throughout the run.</p>
+    <p><strong>IMPLEMENTED (instrumentation).</strong> The generator saves send, acknowledgement and receive timestamps,
+        correlated by the canonical message ID. Percentiles use nearest ranks, and a negative acknowledgement-to-receipt
+        interval is retained. Missing deliveries use an explicit denominator. Before-and-after process samples cover the
+        API, dispatcher and, in B1, the gateway. PostgreSQL and Redis resource costs require separate observation.</p>
+    <p><strong>IMPLEMENTED (admission race).</strong> After Redis acknowledges the subscription, both servers recheck
+        the signed ticket with FastAPI. A room erased before the subscription cannot admit a client with an unexpired
+        ticket. A deletion after the recheck arrives on the subscribed channel.</p>
+    <p><strong>OBSERVED.</strong> Denying Redis publication left a committed message pending in PostgreSQL. Restoring
+        permission delivered its canonical ID to the connected subscriber on the next attempt. <a
+            href="../engineering/M2_IMPLEMENTATION.md">Reproduction</a></p>
+    <h2>4. Methodology — IMPLEMENTED and TESTED</h2>
+    <p>We compared WebSocket termination in FastAPI (B0) with termination in a separate Go process (B1). Both used the
+        same FastAPI REST writes and membership checks, PostgreSQL instance type, Python outbox dispatcher and Redis
+        Pub/Sub topology. In each trial a socket subscribed to one room. Its Redis notification contained the canonical
+        entity ID and sequence. The 128-byte and 1-KiB payload sizes refer to the text sent over HTTP. <a
+            href="../engineering/ARCHITECTURE.md">Architecture</a> · <a
+            href="../decisions/0025-live-discussion-delivery.md">ADR-0025</a></p>
+    <p>The frozen design crossed 50, 200 and 500 sockets with 1, 5 and 20 scheduled messages per second per room, two
+        payload sizes, and one or two active rooms. Each topology ran all 36 conditions three times. Order within a
+        repetition was shuffled using matched seeds. Topology order alternated between repetitions as specified in the
+        manifest. A repetition started a fresh disposable lab. Its six connection-count and room-count groups each
+        enrolled 24 synthetic accounts. Conditions within a group reused its admitted sockets. <a
+            href="../experiments/m3/manifest.json">Frozen manifest, commit e2a4049</a> · <a
+            href="../experiments/m3/run.py">Generator, revision 6e5b5b9</a></p>
+    <p>A warmup write per room and a one-second pause preceded each three-second burst. The generator allowed
+        outstanding writes to finish and waited a further two seconds for deliveries. One client clock recorded send,
+        HTTP acknowledgement and WebSocket receipt. API latency is acknowledgement minus send. Fanout latency is receipt
+        minus acknowledgement for the same canonical ID and can be negative. Each expected delivery is one successful
+        write paired with one subscriber in its room. A history read checked the canonical IDs against the durable
+        record. The audit reconstructed nearest-rank p50, p95 and p99 from raw CSVs and matched trials by condition,
+        repetition and seed. <a href="../experiments/m3/raw">Raw data</a> · <a
+            href="../experiments/m3/analyze.py">Independent audit</a></p>
+    <p>CPU is host process CPU time divided by elapsed time. Memory is resident set size (RSS) summed across the API,
+        dispatcher and Go process when present. Incremental KiB per socket uses a baseline taken before admission. The
+        shared Docker VM provided PostgreSQL and Redis. The manifest records versions, image IDs, host and VM limits,
+        workload timing and the predeclared memory floor. <a href="../experiments/m3/manifest.json">Manifest</a></p>
+    <h2>5. Experimental results — OBSERVED</h2>
+    <p>Each topology completed 4,212 of 4,212 writes, recovered all 4,212 IDs from PostgreSQL and recorded 702,000 of
+        702,000 expected subscriber receipts during the measurement windows. The audit counted zero duplicate receipts,
+        wrong-room receipts and write errors. All 108 pairs had matching configurations and seeds. <a
+            href="../experiments/m3/results/trials.csv">Per-trial results</a> · <a
+            href="../experiments/m3/results/paired.csv">Matched differences</a></p>
+    <p>The table reports medians across the three repetitions of each illustrated condition. Rate is the offered load
+        <strong>per room</strong>. Completed writes/s uses the actual elapsed write interval across all rooms. The full
+        72-cell table includes the minimum and maximum for each metric. <a
+            href="../experiments/m3/results/cells.csv">Cell summaries</a></p>
+    <table>
+        <thead>
+            <tr>
+                <th>Sockets / rooms / rate / bytes</th>
+                <th>Endpoint</th>
+                <th style="text-align: right;">API p95 ms</th>
+                <th style="text-align: right;">Fanout p95 ms</th>
+                <th style="text-align: right;">Completed writes/s</th>
+                <th style="text-align: right;">CPU cores</th>
+                <th style="text-align: right;">RSS MiB</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td>50 / 1 / 1 / 128</td>
+                <td>FastAPI</td>
+                <td style="text-align: right;">83.34</td>
+                <td style="text-align: right;">42.14</td>
+                <td style="text-align: right;">1.00</td>
+                <td style="text-align: right;">0.13</td>
+                <td style="text-align: right;">517.00</td>
+            </tr>
+            <tr>
+                <td>50 / 1 / 1 / 128</td>
+                <td>Go</td>
+                <td style="text-align: right;">46.88</td>
+                <td style="text-align: right;">27.28</td>
+                <td style="text-align: right;">1.00</td>
+                <td style="text-align: right;">0.13</td>
+                <td style="text-align: right;">336.16</td>
+            </tr>
+            <tr>
+                <td>200 / 2 / 5 / 1024</td>
+                <td>FastAPI</td>
+                <td style="text-align: right;">72.12</td>
+                <td style="text-align: right;">65.16</td>
+                <td style="text-align: right;">10.00</td>
+                <td style="text-align: right;">0.40</td>
+                <td style="text-align: right;">543.66</td>
+            </tr>
+            <tr>
+                <td>200 / 2 / 5 / 1024</td>
+                <td>Go</td>
+                <td style="text-align: right;">94.85</td>
+                <td style="text-align: right;">49.16</td>
+                <td style="text-align: right;">10.00</td>
+                <td style="text-align: right;">0.33</td>
+                <td style="text-align: right;">414.57</td>
+            </tr>
+            <tr>
+                <td>500 / 2 / 20 / 1024</td>
+                <td>FastAPI</td>
+                <td style="text-align: right;">4,979.73</td>
+                <td style="text-align: right;">125.86</td>
+                <td style="text-align: right;">15.17</td>
+                <td style="text-align: right;">0.80</td>
+                <td style="text-align: right;">856.33</td>
+            </tr>
+            <tr>
+                <td>500 / 2 / 20 / 1024</td>
+                <td>Go</td>
+                <td style="text-align: right;">3,506.98</td>
+                <td style="text-align: right;">125.79</td>
+                <td style="text-align: right;">19.59</td>
+                <td style="text-align: right;">0.76</td>
+                <td style="text-align: right;">564.32</td>
+            </tr>
+        </tbody>
+    </table>
+    <p><img alt="HTTP send to acknowledgement, with a logarithmic latency axis" src="../figures/api_p95_ms.png"
+            width="100%"></p>
+    <p><img alt="Acknowledgement to receipt, with a linear latency axis" src="../figures/fanout_p95_ms.png"
+            width="100%"></p>
+    <p><strong>Fault injection.</strong> In the final fresh labs, resubscribing after killing the socket process took
+        3,465 ms for FastAPI and 125 ms for Go. B0 also restarted its REST process. B1 kept REST running while its
+        gateway restarted. Both subsequently delivered the probe and recovered its durable ID. Restarting Redis at a
+        stable address allowed a write during the interruption in both topologies. From issuing the stop to confirming
+        history recovery took 1,301 ms for B0 and 1,250 ms for B1. Each duration is one observation from the final
+        procedure. <a href="../experiments/m3/failures/b0-attempt3">B0 fault records</a> · <a
+            href="../experiments/m3/failures/b1-attempt2">B1 fault records</a></p>
+    <p>An offline client recovered its missed ID in 59 ms on B0 and 67 ms on B1, including ticket issuance,
+        resubscription and history read. Duplicate REST sends returned 201 then 200, one canonical ID, one history
+        record and one live event. In a fresh room, a paused application reader subsequently received all 24 target IDs
+        in both configurations. The continuously reading peer also received all 24. Queue saturation and the disconnect
+        threshold remain unmeasured. The retained attempts document a changed Redis port and a delayed prior-phase event
+        that affected the first slow-reader count. <a href="../experiments/m3/faults.py">Fault driver</a> · <a
+            href="../engineering/M3_IMPLEMENTATION.md">Attempt history</a></p>
+    <h2>6. Analysis and discussion — OBSERVED</h2>
+    <p>Go had a lower fanout p95 in 75 of 108 matched pairs. The median paired difference, Go minus FastAPI, was −12.08
+        ms. API p95 was lower in 58 pairs. At 500 sockets, two rooms, 20 messages/s/room and 1 KiB, both median fanout
+        p95s rounded to 126 ms. Meanwhile the median HTTP p95 reached several seconds in both configurations. At the 40
+        writes/s aggregate offered rate, completed writes took longer than the three-second scheduling window. The
+        timing split shows where the client waited. Identifying the cause within the API, database or shared host would
+        require profiling. <a href="../experiments/m3/results/paired.csv">Paired differences</a> · <a
+            href="../experiments/m3/results/cells.csv">Cell ranges</a></p>
+    <p>Go had lower combined application-process RSS in all 108 pairs, with a median paired difference of −249.60 MiB.
+        At the 500-socket condition above, incremental RSS per connection was 647.68 KiB for B0 and 219.40 KiB for B1,
+        using the medians across repetitions. Go adds a process to build, start, configure, health-check and restart. B0
+        shares its process lifetime with REST. Both use a dedicated subscription signing key and consult the same
+        admission endpoint. <a href="../experiments/m3/results/trials.csv">Per-trial samples</a> · <a
+            href="../engineering/M3_IMPLEMENTATION.md">Deployment and recovery record</a></p>
+    <h2>7. Limitations — OBSERVED and PENDING</h2>
+    <p>All trials ran on one shared four-core desktop through loopback, with a Docker Desktop VM for Redis and
+        PostgreSQL. Each burst lasted three seconds and the three repetitions share hardware and software. At one
+        message/s in one room there are only three HTTP acknowledgements per trial, so its p95 equals its maximum.
+        Figures show observed ranges. Production tail latency, sustained capacity, mobile networks and statistical
+        significance remain unmeasured. <a href="../experiments/m3/manifest.json">Design and environment</a></p>
+    <p>Resource samples exclude the database, Redis, client, VM and kernel network buffers. Earlier groups can affect
+        allocator state. RSS deltas are therefore sensitive to run order and memory reclamation. Delivery success
+        describes the recorded window and its admitted synthetic clients. Redis remains at-most-once live fanout, while
+        PostgreSQL history enables recovery. <a href="../experiments/m3/raw">Raw evidence</a> · <a
+            href="../decisions/0025-live-discussion-delivery.md">Delivery contract</a></p>
+    <h2>8. Conclusion — draft for owner review</h2>
+    <p>Both configurations met the measured delivery and persistence checks. The separate gateway typically used less
+        application-process memory and often reduced the post-acknowledgement fanout tail. Under the heaviest two-room,
+        1-KiB condition, most of the observed delay was already present by HTTP acknowledgement. These results support
+        treating durable writes, live delivery and reconnect recovery as separate operational measurements. <a
+            href="../experiments/m3/results/cells.csv">Results</a></p>
+    <h2>References</h2>
+    <p>These are background and terminology sources for the technologies used. Measured results in this draft come only
+        from the repository artifacts linked in each section, not from these references. Every URL below was checked on
+        2026-11-21 and returned HTTP 200 with a page title matching the entry. Access date for all entries:
+        <strong>2026-11-21</strong>. No citation is listed that could not be checked.</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Ref</th>
+                <th>Title</th>
+                <th>Organization / author</th>
+                <th>URL</th>
+                <th>Used for</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td>R1</td>
+                <td>FastAPI documentation</td>
+                <td>FastAPI contributors</td>
+                <td>https://fastapi.tiangolo.com/</td>
+                <td>§§2–4 REST writes, WebSocket endpoints</td>
+            </tr>
+            <tr>
+                <td>R2</td>
+                <td>PostgreSQL Documentation</td>
+                <td>PostgreSQL Global Development Group</td>
+                <td>https://www.postgresql.org/docs/</td>
+                <td>§3 durable messages and outbox</td>
+            </tr>
+            <tr>
+                <td>R3</td>
+                <td>Redis Pub/sub</td>
+                <td>Redis</td>
+                <td>https://redis.io/docs/latest/develop/pubsub/</td>
+                <td>§§3–4 at-most-once live fanout</td>
+            </tr>
+            <tr>
+                <td>R4</td>
+                <td>RFC 6455: The WebSocket Protocol (published December 2011)</td>
+                <td>IETF</td>
+                <td>https://www.rfc-editor.org/rfc/rfc6455</td>
+                <td>§§2–4 WebSocket terminology</td>
+            </tr>
+            <tr>
+                <td>R5</td>
+                <td>The Go Programming Language</td>
+                <td>Go authors</td>
+                <td>https://go.dev/</td>
+                <td>§3 B1 gateway runtime</td>
+            </tr>
+            <tr>
+                <td>R6</td>
+                <td>websocket package — github.com/gorilla/websocket</td>
+                <td>Gorilla web toolkit</td>
+                <td>https://pkg.go.dev/github.com/gorilla/websocket</td>
+                <td>§3 B1 socket implementation</td>
+            </tr>
+            <tr>
+                <td>R7</td>
+                <td>Docker Docs</td>
+                <td>Docker, Inc.</td>
+                <td>https://docs.docker.com/</td>
+                <td>§4 reproducible disposable lab</td>
+            </tr>
+            <tr>
+                <td>R8</td>
+                <td>time — Time access and conversions</td>
+                <td>Python Software Foundation</td>
+                <td>https://docs.python.org/3/library/time.html</td>
+                <td>§4 single-clock <code>perf_counter_ns</code> timing</td>
+            </tr>
+            <tr>
+                <td>R9</td>
+                <td>pytest documentation</td>
+                <td>pytest developers</td>
+                <td>https://docs.pytest.org/</td>
+                <td>verification commands and counts</td>
+            </tr>
+            <tr>
+                <td>R10</td>
+                <td>Matplotlib — Visualization with Python</td>
+                <td>Matplotlib developers</td>
+                <td>https://matplotlib.org/</td>
+                <td>§5 generated figures</td>
+            </tr>
+            <tr>
+                <td>R11</td>
+                <td>SQLAlchemy 2.0 Documentation</td>
+                <td>SQLAlchemy authors</td>
+                <td>https://docs.sqlalchemy.org/en/20/</td>
+                <td>§3 persistence layer</td>
+            </tr>
+            <tr>
+                <td>R12</td>
+                <td>Alembic documentation</td>
+                <td>SQLAlchemy authors</td>
+                <td>https://alembic.sqlalchemy.org/</td>
+                <td>§3 schema migrations</td>
+            </tr>
+        </tbody>
+    </table>
+    <h2>Student review / comprehension gate</h2>
+    <ul>
+        <li>[ ] I can explain why persistent messaging needs durable state, an outbox and reconnection protocol.</li>
+        <li>[ ] I can interpret every diagram and metric included in the final report.</li>
+        <li>[ ] I have inspected implementation, run scripts and raw data for all reported results.</li>
+        <li>[ ] I have revised the text and checked the official template, PDF and printed copy.</li>
+        <li>[ ] No <code>PENDING</code> unverified result is presented as a finding.</li>
+    </ul>
+    <section class="appendix">
+        <h2>Appendix A — Committed architecture diagrams</h2>
+        <p>Rendered from the Mermaid blocks in <code>docs/engineering/ARCHITECTURE.md</code>. The diagram sources and
+            PNG renders are kept in <code>docs/reports/figures/</code>; no diagram was redrawn for this report.</p>
+        <div class="appendix-figure">
+            <p><img src="../figures/png/print/logical-deployment.png"
+                    alt="Figure A1 — Logical deployment: B0 terminates WebSockets in FastAPI, B1 adds one Go process; Redis fanout in both."
+                    width="100%" /></p>
+            <p><b>Figure A1 — Logical deployment: B0 terminates WebSockets in FastAPI, B1 adds one Go process; Redis
+                    fanout in both.</b></p>
+        </div>
+        <div class="appendix-figure">
+            <p><img src="../figures/png/print/m1-write-and-reconnect.png"
+                    alt="Figure A2 — M1 committed write and reconnect flow." width="100%" /></p>
+            <p><b>Figure A2 — M1 committed write and reconnect flow.</b></p>
+        </div>
+        <div class="appendix-figure">
+            <p><img src="../figures/png/print/room-lifecycle.png"
+                    alt="Figure A3 — Room lifecycle: Exists and Deleted only." width="100%" /></p>
+            <p><b>Figure A3 — Room lifecycle: Exists and Deleted only.</b></p>
+        </div>
+        <div class="appendix-figure">
+            <p><img src="../figures/png/print/m2-outbox-and-subscription.png"
+                    alt="Figure A4 — M2 outbox and subscription flow, including the admission recheck after Redis acknowledgement."
+                    width="100%" /></p>
+            <p><b>Figure A4 — M2 outbox and subscription flow, including the admission recheck after Redis
+                    acknowledgement.</b></p>
+        </div>
+    </section>
+</body>
+
+</html>
