@@ -1,0 +1,13 @@
+flowchart TD
+    U[Campusly PWA or Android] -->|REST: send, fetch, authorize| A[FastAPI Messaging Module]
+    U <-->|B0 WebSocket| A
+    U <-->|B1 WebSocket| G[Go Gateway]
+    A --> P[(PostgreSQL messages and outbox)]
+    P --> D[Outbox Dispatcher]
+    D --> R[(Redis Pub Sub)]
+    R -->|B0 room subscription| A
+    R -->|B1 room subscription| G
+    G -->|Admission recheck| A
+    D -.-> Q[Future durable work queue]
+    Q -.-> W[Future AI Worker]
+    W -.-> A

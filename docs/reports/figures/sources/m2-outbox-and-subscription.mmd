@@ -1,0 +1,18 @@
+sequenceDiagram
+    participant C as Member
+    participant A as FastAPI
+    participant D as Outbox worker
+    participant R as Redis
+    participant W as B0 FastAPI or B1 Go
+    C->>A: Request room ticket
+    A-->>C: Scoped ticket after membership check
+    C->>W: Subscribe with ticket
+    W->>R: Subscribe to room
+    W->>A: Validate ticket and recheck active member after Redis acknowledgement
+    A-->>W: Admission decision
+    W-->>C: Ready on success
+    D->>R: Publish committed event metadata
+    R-->>W: Event on room channel
+    W-->>C: Sequence for history sync
+    D->>R: Publish committed room deletion
+    R-->>W: Close room subscription

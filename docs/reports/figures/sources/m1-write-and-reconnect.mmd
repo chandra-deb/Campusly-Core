@@ -1,0 +1,19 @@
+sequenceDiagram
+    participant C as Authenticated student
+    participant A as FastAPI discussion API
+    participant P as PostgreSQL
+    C->>A: POST messages with client UUID
+    A->>P: Lock activity's room and check joined membership
+    A->>P: Resolve active presidency and look up sender's key
+    alt Matching retry
+        A-->>C: 200 with original ID and sequence
+    else Key reused for different content
+        A-->>C: 409
+    else New send within limit
+        A->>P: Advance room counter and insert attributed message and event(s)
+        P-->>A: Commit
+        A-->>C: 201 with canonical ID and sequence
+    end
+    C->>A: GET messages after last sequence
+    A->>P: Check membership and page in ascending order
+    A-->>C: Messages, last-seen cursor and current pin action
