@@ -102,9 +102,24 @@ Resource samples exclude the database, Redis, client, VM and kernel network buff
 
 Both configurations met the measured delivery and persistence checks. The separate gateway typically used less application-process memory and often reduced the post-acknowledgement fanout tail. Under the heaviest two-room, 1-KiB condition, most of the observed delay was already present by HTTP acknowledgement. These results support treating durable writes, live delivery and reconnect recovery as separate operational measurements. [Results](../experiments/m3/results/cells.csv)
 
-## References — TO COLLECT
+## References
 
-Gather official documentation and academic sources used. For each technical claim, record title, author/organization, URL or DOI, access/publication date and citation location. Verify references before submission.
+These are background and terminology sources for the technologies used. Measured results in this draft come only from the repository artifacts linked in each section, not from these references. Every URL below was checked on 2026-11-21 and returned HTTP 200 with a page title matching the entry. Access date for all entries: **2026-11-21**. No citation is listed that could not be checked.
+
+| Ref | Title | Organization / author | URL | Used for |
+|---|---|---|---|---|
+| R1 | FastAPI documentation | FastAPI contributors | https://fastapi.tiangolo.com/ | §§2–4 REST writes, WebSocket endpoints |
+| R2 | PostgreSQL Documentation | PostgreSQL Global Development Group | https://www.postgresql.org/docs/ | §3 durable messages and outbox |
+| R3 | Redis Pub/sub | Redis | https://redis.io/docs/latest/develop/pubsub/ | §§3–4 at-most-once live fanout |
+| R4 | RFC 6455: The WebSocket Protocol (published December 2011) | IETF | https://www.rfc-editor.org/rfc/rfc6455 | §§2–4 WebSocket terminology |
+| R5 | The Go Programming Language | Go authors | https://go.dev/ | §3 B1 gateway runtime |
+| R6 | websocket package — github.com/gorilla/websocket | Gorilla web toolkit | https://pkg.go.dev/github.com/gorilla/websocket | §3 B1 socket implementation |
+| R7 | Docker Docs | Docker, Inc. | https://docs.docker.com/ | §4 reproducible disposable lab |
+| R8 | time — Time access and conversions | Python Software Foundation | https://docs.python.org/3/library/time.html | §4 single-clock `perf_counter_ns` timing |
+| R9 | pytest documentation | pytest developers | https://docs.pytest.org/ | verification commands and counts |
+| R10 | Matplotlib — Visualization with Python | Matplotlib developers | https://matplotlib.org/ | §5 generated figures |
+| R11 | SQLAlchemy 2.0 Documentation | SQLAlchemy authors | https://docs.sqlalchemy.org/en/20/ | §3 persistence layer |
+| R12 | Alembic documentation | SQLAlchemy authors | https://alembic.sqlalchemy.org/ | §3 schema migrations |
 
 ## Student review / comprehension gate
 
