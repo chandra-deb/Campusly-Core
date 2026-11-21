@@ -74,7 +74,7 @@ def audit(path, root=ROOT):
 
 def write_table(path, records):
     with path.open("w",newline="") as stream:
-        writer = csv.DictWriter(stream,fieldnames=records[0].keys())
+        writer = csv.DictWriter(stream,fieldnames=records[0].keys(),lineterminator="\n")
         writer.writeheader()
         writer.writerows(records)
 
