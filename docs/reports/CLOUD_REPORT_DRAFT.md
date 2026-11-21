@@ -1,11 +1,13 @@
 # Cloud Computing Course Report — Living Draft
 
-**Working title:** Design and Experimental Evaluation of an Activity-Aware Messaging Architecture Using FastAPI, PostgreSQL, Redis and a Go WebSocket Gateway. **Subject to change if experiments are narrower.**
+**Working title:** Design and Experimental Evaluation of an Activity-Aware Messaging Architecture Using FastAPI, PostgreSQL, Redis and a Go WebSocket Gateway.
 
-**Status:** DRAFT / NOT SUBMITTED / M3 MEASUREMENTS RECORDED / OWNER REVIEW PENDING  
+**Status:** DRAFT / NOT SUBMITTED / M3 MEASUREMENTS RECORDED / OWNER REVIEW PENDING
+
 **Deadline:** 2026-12-08 (PDF and printed copy, at least five body pages excluding cover, abstract and references per prior course instructions).  
 **AI use:** Instructor reportedly withdrew the previous prohibition; user must study, verify, revise and follow remaining assignment requirements.  
-**Source of figures:** `docs/engineering/ARCHITECTURE.md` and reproducible `docs/experiments/` records.  
+The figures use the [architecture diagram](../engineering/ARCHITECTURE.md) and [audited M3 results](../experiments/m3/results).
+
 **Template:** Transfer to the university's official report template during final preparation.
 
 ## Abstract — PENDING
@@ -18,7 +20,7 @@ Campus activity organizers need reliable communication around registration, atte
 
 The study examines a conventional persistent messaging baseline and an independently runnable Go real-time gateway. It focuses on measured latency, resource use, failure recovery and engineering complexity rather than assuming microservice separation is intrinsically faster.
 
-## 2. Scope and Requirements — Proposed, to verify against code
+## 2. Scope and requirements of the prototype
 
 - Students join by following the activity announcement link. The active organization president manages official notices and deletion.
 - PostgreSQL stores durable, ordered messages; REST APIs validate and persist them.
