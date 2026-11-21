@@ -2,10 +2,10 @@
 
 **Working title:** Design and Experimental Evaluation of an Activity-Aware Messaging Architecture Using FastAPI, PostgreSQL, Redis and a Go WebSocket Gateway. **Subject to change if experiments are narrower.**
 
-**Status:** DRAFT / NOT SUBMITTED / ALL MEASUREMENTS PENDING  
+**Status:** DRAFT / NOT SUBMITTED / M3 MEASUREMENTS RECORDED / OWNER REVIEW PENDING  
 **Deadline:** 2026-12-08 (PDF and printed copy, at least five body pages excluding cover, abstract and references per prior course instructions).  
 **AI use:** Instructor reportedly withdrew the previous prohibition; user must study, verify, revise and follow remaining assignment requirements.  
-**Source of figures:** `docs/engineering/ARCHITECTURE.md` and reproducible `docs/experiments/` records (to be created when experiments run).  
+**Source of figures:** `docs/engineering/ARCHITECTURE.md` and reproducible `docs/experiments/` records.  
 **Template:** Transfer to the university's official report template during final preparation.
 
 ## Abstract — PENDING
@@ -33,7 +33,7 @@ The study examines a conventional persistent messaging baseline and an independe
 
 A student redeems the opaque token using an authenticated request. A message write checks room membership and allocates its sequence under a lock on that room. The sender supplies a UUID that stays the same across retries. The message, sequence advance and versioned outbox records commit together. A disconnected client can read the next page using its last durable sequence. One cost of this design is serialization of simultaneous writes to a busy room.
 
-**TESTED.** Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. Latency, throughput, crash recovery of PostgreSQL itself and fanout delivery remain unmeasured. [M1 evidence and reproduction](../engineering/M1_IMPLEMENTATION.md) · [Sequence diagram](../engineering/ARCHITECTURE.md)
+**TESTED.** Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. At M1, latency, throughput and fanout were still pending. PostgreSQL crash recovery remains unmeasured. [M1 evidence and reproduction](../engineering/M1_IMPLEMENTATION.md) · [Sequence diagram](../engineering/ARCHITECTURE.md)
 
 **IMPLEMENTED.** Both configurations use the same outbox worker, which publishes committed event metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The comparison protocol and measured results belong in later sections.
 
@@ -51,34 +51,50 @@ A student redeems the opaque token using an authenticated request. A message wri
 
 **OBSERVED.** Denying Redis publication left a committed message pending in PostgreSQL. Restoring permission delivered its canonical ID to the connected subscriber on the next attempt. [Reproduction](../engineering/M2_IMPLEMENTATION.md)
 
-## 4. Methodology — PROPOSED; not run
+## 4. Methodology — IMPLEMENTED and TESTED
 
-**Instrumentation note.** Each WebSocket process logs a cumulative counter on queue overflow. A slow-reader experiment must distinguish buffered traffic from an observed overflow.
+We compared WebSocket termination in FastAPI (B0) with termination in a separate Go process (B1). Both used the same FastAPI REST writes and membership checks, PostgreSQL instance type, Python outbox dispatcher and Redis Pub/Sub topology. In each trial a socket subscribed to one room. Its Redis notification contained the canonical entity ID and sequence. The 128-byte and 1-KiB payload sizes refer to the text sent over HTTP. [Architecture](../engineering/ARCHITECTURE.md) · [ADR-0025](../decisions/0025-live-discussion-delivery.md)
 
-The workload client measures send-to-ack and ack-to-WebSocket receipt separately. Both use the same host monotonic clock. The raw recorder check exercises the CSV and JSON outputs. [M2 evidence](../engineering/M2_IMPLEMENTATION.md)
+The frozen design crossed 50, 200 and 500 sockets with 1, 5 and 20 scheduled messages per second per room, two payload sizes, and one or two active rooms. Each topology ran all 36 conditions three times. Order within a repetition was shuffled using matched seeds. Topology order alternated between repetitions as specified in the manifest. A repetition started a fresh disposable lab. Its six connection-count and room-count groups each enrolled 24 synthetic accounts. Conditions within a group reused its admitted sockets. [Frozen manifest, commit e2a4049](../experiments/m3/manifest.json) · [Generator, revision 6e5b5b9](../experiments/m3/run.py)
 
-See `docs/engineering/RESEARCH_PROTOCOL.md` for baseline conditions, workloads, metrics and failure injection. Add exact code revision, machine specifications, software versions, run commands, warmup, repetitions, variable controls, timing method and measurement uncertainty before running.
+A warmup write per room and a one-second pause preceded each three-second burst. The generator allowed outstanding writes to finish and waited a further two seconds for deliveries. One client clock recorded send, HTTP acknowledgement and WebSocket receipt. API latency is acknowledgement minus send. Fanout latency is receipt minus acknowledgement for the same canonical ID and can be negative. Each expected delivery is one successful write paired with one subscriber in its room. A history read checked the canonical IDs against the durable record. The audit reconstructed nearest-rank p50, p95 and p99 from raw CSVs and matched trials by condition, repetition and seed. [Raw data](../experiments/m3/raw) · [Independent audit](../experiments/m3/analyze.py)
 
-## 5. Experimental Results — PENDING / NOT MEASURED
+CPU is host process CPU time divided by elapsed time. Memory is resident set size (RSS) summed across the API, dispatcher and Go process when present. Incremental KiB per socket uses a baseline taken before admission. The shared Docker VM provided PostgreSQL and Redis. The manifest records versions, image IDs, host and VM limits, workload timing and the predeclared memory floor. [Manifest](../experiments/m3/manifest.json)
 
-| Condition | Trial count | API p95 (ms) | Fanout p95 (ms) | Delivery success | CPU/RAM | Notes |
-|---|---:|---:|---:|---:|---|---|
-| B0: FastAPI baseline | — | — | — | — | — | Not run |
-| B1: Go gateway + Redis | — | — | — | — | — | Not run |
+## 5. Experimental results — OBSERVED
 
-Add chart source files and raw-data path before interpreting results. Never put estimated numbers in this table as if observed.
+Each topology completed 4,212 of 4,212 writes, recovered all 4,212 IDs from PostgreSQL and recorded 702,000 of 702,000 expected subscriber receipts during the measurement windows. The audit counted zero duplicate receipts, wrong-room receipts and write errors. All 108 pairs had matching configurations and seeds. [Per-trial results](../experiments/m3/results/trials.csv) · [Matched differences](../experiments/m3/results/paired.csv)
 
-## 6. Analysis and Discussion — PENDING
+The table reports medians across the three repetitions of each illustrated condition. Rate is the offered load **per room**. Completed writes/s uses the actual elapsed write interval across all rooms. The full 72-cell table includes the minimum and maximum for each metric. [Cell summaries](../experiments/m3/results/cells.csv)
 
-Analyze changes relative to baseline, tradeoffs, failure behavior, scalability limits, permissions and deployment burden. Explicitly distinguish correlation from causality and state variability across runs.
+| Sockets / rooms / rate / bytes | Endpoint | API p95 ms | Fanout p95 ms | Completed writes/s | CPU cores | RSS MiB |
+|---|---|---:|---:|---:|---:|---:|
+| 50 / 1 / 1 / 128 | FastAPI | 83.34 | 42.14 | 1.00 | 0.13 | 517.00 |
+| 50 / 1 / 1 / 128 | Go | 46.88 | 27.28 | 1.00 | 0.13 | 336.16 |
+| 200 / 2 / 5 / 1024 | FastAPI | 72.12 | 65.16 | 10.00 | 0.40 | 543.66 |
+| 200 / 2 / 5 / 1024 | Go | 94.85 | 49.16 | 10.00 | 0.33 | 414.57 |
+| 500 / 2 / 20 / 1024 | FastAPI | 4,979.73 | 125.86 | 15.17 | 0.80 | 856.33 |
+| 500 / 2 / 20 / 1024 | Go | 3,506.98 | 125.79 | 19.59 | 0.76 | 564.32 |
 
-## 7. Limitations — PENDING
+![HTTP send to acknowledgement, with a logarithmic latency axis](../experiments/m3/results/api_p95_ms.png)
 
-Address hardware/network scope, synthetic workloads, short run lengths, measurement bias, small sample sizes, missing production tests and any unimplemented comparison.
+![Acknowledgement to receipt, with a linear latency axis](../experiments/m3/results/fanout_p95_ms.png)
 
-## 8. Conclusion — PENDING
+## 6. Analysis and discussion — OBSERVED
 
-Summarize only what the implemented system and data support.
+Go had a lower fanout p95 in 75 of 108 matched pairs. The median paired difference, Go minus FastAPI, was −12.08 ms. API p95 was lower in 58 pairs. At 500 sockets, two rooms, 20 messages/s/room and 1 KiB, both median fanout p95s rounded to 126 ms. Meanwhile the median HTTP p95 reached several seconds in both configurations. At the 40 writes/s aggregate offered rate, completed writes took longer than the three-second scheduling window. The timing split shows where the client waited. Identifying the cause within the API, database or shared host would require profiling. [Paired differences](../experiments/m3/results/paired.csv) · [Cell ranges](../experiments/m3/results/cells.csv)
+
+Go had lower combined application-process RSS in all 108 pairs, with a median paired difference of −249.60 MiB. At the 500-socket condition above, incremental RSS per connection was 647.68 KiB for B0 and 219.40 KiB for B1, using the medians across repetitions. Go adds a process to build, start, configure, health-check and restart. B0 shares its process lifetime with REST. Both use a dedicated subscription signing key and consult the same admission endpoint. [Per-trial samples](../experiments/m3/results/trials.csv) · [Deployment and recovery record](../engineering/M3_IMPLEMENTATION.md)
+
+## 7. Limitations — OBSERVED and PENDING
+
+All trials ran on one shared four-core desktop through loopback, with a Docker Desktop VM for Redis and PostgreSQL. Each burst lasted three seconds and the three repetitions share hardware and software. At one message/s in one room there are only three HTTP acknowledgements per trial, so its p95 equals its maximum. Figures show observed ranges. Production tail latency, sustained capacity, mobile networks and statistical significance remain unmeasured. [Design and environment](../experiments/m3/manifest.json)
+
+Resource samples exclude the database, Redis, client, VM and kernel network buffers. Earlier groups can affect allocator state. RSS deltas are therefore sensitive to run order and memory reclamation. Delivery success describes the recorded window and its admitted synthetic clients. Redis remains at-most-once live fanout, while PostgreSQL history enables recovery. [Raw evidence](../experiments/m3/raw) · [Delivery contract](../decisions/0025-live-discussion-delivery.md)
+
+## 8. Conclusion — draft for owner review
+
+Both configurations met the measured delivery and persistence checks. The separate gateway typically used less application-process memory and often reduced the post-acknowledgement fanout tail. Under the heaviest two-room, 1-KiB condition, most of the observed delay was already present by HTTP acknowledgement. These results support treating durable writes, live delivery and reconnect recovery as separate operational measurements. [Results](../experiments/m3/results/cells.csv)
 
 ## References — TO COLLECT
 
@@ -91,7 +107,3 @@ Gather official documentation and academic sources used. For each technical clai
 - [ ] I have inspected implementation, run scripts and raw data for all reported results.
 - [ ] I have revised the text and checked the official template, PDF and printed copy.
 - [ ] No `PENDING` unverified result is presented as a finding.
-
-**PROPOSED M3 trial protocol (frozen before collection).** The paired experiment crosses connection count, per-room rate, payload size and room count. It uses three repetitions, identical scheduling on the two topologies and single-client monotonic timestamps. A 1,200 MiB available-memory floor applies before each group. [Frozen environment, workload, resource boundaries and run order](../experiments/m3/manifest.json)
-
-**IMPLEMENTED (failure protocol).** Each topology gets a separate fresh lab for faults. The driver retains HTTP retry status, history equality, unique and duplicate deliveries, and monotonic recovery intervals. It kills only the socket process confirmed to be a sibling created by its launcher. It verifies the Compose labels and loopback port before restarting the disposable Redis container. A slow application reader pauses while a second subscriber keeps reading.
