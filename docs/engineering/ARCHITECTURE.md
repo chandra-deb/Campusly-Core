@@ -1,6 +1,6 @@
 # Campusly Messaging — Architecture & Event Contracts
 
-**Status:** The M1 HTTP and PostgreSQL boundary is implemented on the feature branch. The deployment diagram includes proposed consumers.
+**Status:** M1 persistence and M2 live delivery are implemented on the feature branch. M3 exercised both loopback deployments. Dotted links show proposed future consumers.
 **Approved business baseline:** [`Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md`](../specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md) (approved 2026-11-21). This document implements that business contract; where they conflict, the approved spec wins.  
 **Product shape:** One primary activity room for each activity, joined by students through the announcement-post link and managed by the organization president; multiple activities supported, though most organizations have one current activity.
 
@@ -9,7 +9,7 @@
 - **FastAPI messaging domain (first):** existing authentication, link-based member authorization, room lifecycle, durable message writes and paged history, president-only controls.
 - **PostgreSQL:** source of truth for chat and transactional outbox; room sequence/cursor to recover offline messages.
 - **Outbox dispatcher (after persistence):** reliable dispatch after commit, retries, idempotency, redacted event payloads.
-- **Redis Pub/Sub:** ephemeral live fanout across processes; not the only durable path.
+- **Redis Pub/Sub:** at-most-once live fanout across processes. PostgreSQL owns durable history.
 - **Go gateway (M2, mandatory):** authenticated WebSocket connections, scoped room subscriptions, heartbeat, slow-client handling and fanout. No direct writes to business tables.
 - **Future AI worker:** separate durable work consumption, read-only authorized tools first, post replies through FastAPI; messaging continues if AI fails.
 - **Notifications:** existing provider retained behind replaceable interface; do not redesign now.
@@ -26,14 +26,17 @@
 ```mermaid
 flowchart TD
     U[Campusly PWA or Android] -->|REST: send, fetch, authorize| A[FastAPI Messaging Module]
-    U <-->|WebSocket: live events| G[Go Gateway - M2, mandatory]
+    U <-->|B0 WebSocket| A
+    U <-->|B1 WebSocket| G[Go Gateway]
     A --> P[(PostgreSQL messages and outbox)]
     P --> D[Outbox Dispatcher]
     D --> R[(Redis Pub Sub)]
-    R --> G
-    D --> Q[Durable work queue]
-    Q --> W[Future AI Worker]
-    W -->|Authorized API calls| A
+    R -->|B0 room subscription| A
+    R -->|B1 room subscription| G
+    G -->|Admission recheck| A
+    D -.-> Q[Future durable work queue]
+    Q -.-> W[Future AI Worker]
+    W -.-> A
 ```
 
 ## M1 committed write and reconnect
@@ -117,4 +120,4 @@ sequenceDiagram
 
 IMPLEMENTED: dispatcher to Redis, membership tickets and FastAPI delivery. Go delivery is described below.
 
-**IMPLEMENTED** — B1 uses the same first-frame ticket, per-socket Redis subscription and readiness acknowledgement. The Go process needs a Redis URL and the dedicated subscription key. It has no PostgreSQL dependency.
+**IMPLEMENTED** — B1 uses the same first-frame ticket, per-socket Redis subscription and readiness acknowledgement. The Go process needs a Redis URL, the dedicated subscription key and the FastAPI admission URL. It has no PostgreSQL dependency.
