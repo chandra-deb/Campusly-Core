@@ -3,7 +3,7 @@
 **Status.** The owner accepted M0 on 2026-11-21. M1 and M2 have verified engineering records. M3 measurements, faults and drafts are recorded below. The combined owner review, teach-back and acceptance of M1–M4 remain pending.
 
 **Course deadline:** Cloud Computing report: 2026-12-08 (PDF and printed copy). **ML report:** deadline to be confirmed.  
-**Current authorization.** Complete M2, then M3, on the local feature branch. M2's committed engineering gate precedes M3 collection. Internal target windows are historical. This task ends at M3.
+**Current authorization.** M2 and M3 engineering work is complete on the local feature branch; M4 draft preparation was authorized and is recorded below. Internal target windows are historical. No milestone is accepted and no submission is authorized.
 
 | Stage | Target window (2026) | Engineering exit evidence | Required living document update |
 |---|---|---|---|
@@ -82,3 +82,22 @@ This task authorizes M2 and then M3 after M2 evidence is committed. It ends at M
 - [ ] PENDING combined owner review and acceptance.
 
 Final M3 checks: `.venv/bin/pytest -q tests/test_activity_chat` passed 14 tests. `.venv/bin/pytest -q` passed 626 with one existing opt-in skip. The Go race-enabled unit test passed and vet returned zero. The M3 engineering gate is verified. Owner acceptance remains pending.
+
+## M4 report preparation, 2026-11-21
+
+**Scope:** draft assembly and print preparation only. See the [M4 brief](M4_REPORT_BRIEF.md) and the [M4 evidence ledger](M4_REPORT_EVIDENCE.md). No push, submission, physical printing or Notion edit; no milestone accepted.
+
+- [x] PREPARED the full living draft from measured M1–M3 evidence: the abstract placeholder was replaced with observed results, measured limitations were kept, and no unrun result was added (`837568d`).
+- [x] VERIFIED traceability of each reported number to a Git revision, script, raw data file, configuration and figure; ARCHITECTURE.md diagrams match the implemented topology and blogs 002/003/004 cite the same evidence. No mismatch was found, so no diagram or blog was changed (`7b0d2ba`, `60fb161`).
+- [x] PREPARED the references section with real titles, organizations, checked URLs and access date 2026-11-21 (`0f2e533`).
+- [x] PREPARED figure sources and raw-data paths beside the report: two audited PNGs plus four committed Mermaid sources and their renders (`3297c77`, `3fd79ad`).
+- [x] PREPARED the reproducibility manifest with commit hashes, OS/hardware, versions, commands, scripts, seeds, topology, raw outputs and confounders (`7b0d2ba`).
+- [x] PREPARED A4 print-ready HTML and PDF in `docs/reports/build/`, stored but not submitted or printed (`92cba12`, `9e8206a`).
+- [x] RECORDED the commit ledger and read-only verification results (`60fb161`).
+- [ ] PENDING — official template not obtained; Markdown remains the source of truth.
+- [ ] PENDING — page-count rule unverified; no course instruction or rubric file is in the repository.
+- [ ] PENDING — student reads and revises the report and drafts, verifies sources and figures, and completes the combined M1–M4 teach-back.
+- [ ] PENDING — explicit owner acceptance of M1–M4 after the teach-back.
+- [ ] PENDING — owner checks the official template, PDF and printed copy and submits to the course.
+
+The 12-page A4 output is an observed property of this build, not a confirmed course requirement. All study, teach-back and acceptance boxes stay unchecked by owner decision; drafts are not promoted to final.
