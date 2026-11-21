@@ -2,17 +2,17 @@
 
 **Working title:** Design and Experimental Evaluation of an Activity-Aware Messaging Architecture Using FastAPI, PostgreSQL, Redis and a Go WebSocket Gateway.
 
-**Status:** DRAFT / NOT SUBMITTED / M3 MEASUREMENTS RECORDED / OWNER REVIEW PENDING
+**Status:** DRAFT / NOT SUBMITTED / M4 DRAFT ASSEMBLED FROM MEASURED M1–M3 EVIDENCE / OWNER REVIEW, TEACH-BACK AND ACCEPTANCE PENDING
 
-**Deadline:** 2026-12-08 (PDF and printed copy, at least five body pages excluding cover, abstract and references per prior course instructions).  
+**Deadline:** 2026-12-08 (PDF and printed copy). **PENDING — page-count rule unverified:** earlier notes mention at least five body pages excluding cover, abstract and references, but no course instruction or rubric file is present in this repository. The student-owner must confirm the actual rule from the course instructions before submission; it is not asserted here as confirmed.  
 **AI use:** Instructor reportedly withdrew the previous prohibition; user must study, verify, revise and follow remaining assignment requirements.  
-The figures use the [architecture diagram](../engineering/ARCHITECTURE.md) and [audited M3 results](../experiments/m3/results).
+The figures use the [architecture diagram](../engineering/ARCHITECTURE.md) and [audited M3 results](../experiments/m3/results). Sections 4–7 derive from the [frozen manifest](../experiments/m3/manifest.json) and the [M3 evidence ledger](../engineering/M3_IMPLEMENTATION.md). The [reproducibility manifest](M4_REPRODUCIBILITY_MANIFEST.md) and [M4 evidence ledger](../engineering/M4_REPORT_EVIDENCE.md) collect commits, commands and artifact paths.
 
-**Template:** Transfer to the university's official report template during final preparation.
+**Template: PENDING — template not obtained.** The university's official report template is not present in the repository. Markdown remains the source of truth; the student-owner must obtain the template and transfer the verified text before submission. No page count or template rule is claimed as confirmed.
 
-## Abstract — PENDING
+## Abstract — DRAFT / OBSERVED M3 RESULTS
 
-Complete only after implementation and evaluation. Include research problem, implemented configuration, controlled comparisons, actual findings and limitations. **Do not supply numbers before experiments.**
+This draft reports a controlled comparison of two ways to terminate WebSockets for an activity-aware messaging prototype built with FastAPI, PostgreSQL, Redis and a Go gateway. Both configurations committed messages and outbox events transactionally in PostgreSQL and fanned out committed event metadata through Redis; the only changed variable was the WebSocket termination process (FastAPI in B0, a separate Go process in B1). A frozen crossed design covered 50, 200 and 500 sockets, one or two rooms, 1, 5 and 20 messages per second per room, and 128-byte and 1-KiB bodies, repeated three times per topology: 216 trials and 108 matched pairs. Per topology, all 4,212 writes were committed and verified in history and all 702,000 expected subscriber receipts were recorded, with zero duplicate or wrong-room receipts. At the heaviest two-room, 1-KiB condition, median HTTP acknowledgement p95 was 4.98 s for B0 and 3.51 s for B1, while median acknowledgement-to-receipt fanout p95 was 125.86 ms and 125.79 ms. Across matched pairs, B1 had lower fanout p95 in 75 of 108 pairs (median paired difference −12.08 ms) and lower summed application-process RSS in 108 of 108 pairs (median paired difference −249.60 MiB). These are three-second loopback bursts on one shared host; sustained capacity, queue saturation, production tail latency and statistical significance were NOT MEASURED. [Results](../experiments/m3/results/cells.csv) · [Paired differences](../experiments/m3/results/paired.csv) · [Manifest](../experiments/m3/manifest.json)
 
 ## 1. Background and Motivation — Initial draft (review and personalize)
 
@@ -35,7 +35,7 @@ The study examines a conventional persistent messaging baseline and an independe
 
 A student redeems the opaque token using an authenticated request. A message write checks room membership and allocates its sequence under a lock on that room. The sender supplies a UUID that stays the same across retries. The message, sequence advance and versioned outbox records commit together. A disconnected client can read the next page using its last durable sequence. One cost of this design is serialization of simultaneous writes to a busy room.
 
-**TESTED.** Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. At M1, latency, throughput and fanout were still pending. PostgreSQL crash recovery remains unmeasured. [M1 evidence and reproduction](../engineering/M1_IMPLEMENTATION.md) · [Sequence diagram](../engineering/ARCHITECTURE.md)
+**TESTED.** Synthetic HTTP requests exercised two senders, concurrent retries, outbox failure and a fresh API process reading committed history. The automated restart test kept PostgreSQL running. A separate manual run restarted the PostgreSQL container with its volume retained and recovered the same single message after restarting the API. The tests covered access and persistence correctness. At M1, latency, throughput and fanout were still pending; those were measured later and are reported in §§4–6. PostgreSQL crash recovery remains unmeasured. [M1 evidence and reproduction](../engineering/M1_IMPLEMENTATION.md) · [Sequence diagram](../engineering/ARCHITECTURE.md)
 
 **IMPLEMENTED.** Both configurations use the same outbox worker, which publishes committed event metadata to a room-specific Redis channel. Retry scheduling preserves the original event timestamp. The comparison protocol and measured results belong in later sections.
 
