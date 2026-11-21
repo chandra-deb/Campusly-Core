@@ -61,7 +61,7 @@ async def drain(ws, expected, timeout=4):
     seen = []
     try:
         async with asyncio.timeout(timeout):
-            while set(seen) != expected:
+            while not expected.issubset(seen):
                 event = json.loads(await ws.recv())
                 if event["event_type"] == "chat.message.created":
                     seen.append(event["entity_id"])
@@ -147,6 +147,11 @@ async def run(out):
                            "history_matches":recovered == [orphan["id"]],
                            "live_after":await drain(ws,{check["id"]})})
             phase = "slow-client"
+            # A deferred publish from the Redis restart can arrive on its old room
+            # later. Isolate this independent fault in a newly provisioned room.
+            await ws.close()
+            (path,), actors = await rooms(http, 1)
+            ws = await listen()
             slow = await listen()
             ids = set()
             async def healthy_reader():
