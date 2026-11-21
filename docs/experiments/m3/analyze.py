@@ -97,7 +97,7 @@ def paired(records):
 
 
 def collect(raw, output):
-    records = [audit(path.parent) for path in sorted(raw.glob("*/*/summary.json"))]
+    records = [audit(path.parent,raw.parent) for path in sorted(raw.glob("*/*/summary.json"))]
     write_table(output / "trials.csv", records)
     differences = paired(records)
     if differences:
@@ -126,7 +126,7 @@ def plot(cells, output):
     import matplotlib.pyplot as plt
     for metric,label in (("api_p95_ms","HTTP send to acknowledgement"),
                          ("fanout_p95_ms","Acknowledgement to subscriber receipt")):
-        fig, axes = plt.subplots(2,2,figsize=(10,7),sharex=True,layout="constrained")
+        fig, axes = plt.subplots(2,2,figsize=(10,7),sharex=True,sharey=True,layout="constrained")
         for ax, (rooms,size) in zip(axes.flat,[(1,128),(1,1024),(2,128),(2,1024)]):
             for rate,color in [(1,"#17628a"),(5,"#bb521b"),(20,"#417546")]:
                 for topo,marker,line in [("b0","o","-"),("b1","s","--")]:
@@ -143,6 +143,9 @@ def plot(cells, output):
             ax.set_xticks([50,200,500])
             ax.grid(alpha=0.2)
             ax.set_ylabel("Trial p95 (ms)")
+            if metric == "api_p95_ms":
+                ax.set_yscale("log")
+                ax.set_ylabel("Trial p95 (ms, log scale)")
         for ax in axes[-1]:
             ax.set_xlabel("Connected sockets")
         fig.legend(*axes[0,0].get_legend_handles_labels(),loc="outside lower center",ncol=6)
@@ -154,9 +157,11 @@ def plot(cells, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--plot",action="store_true")
+    parser.add_argument("--raw", type=Path, default=ROOT / "raw")
+    parser.add_argument("--output", type=Path, default=ROOT / "results")
     args = parser.parse_args()
-    output = ROOT / "results"
+    output = args.output
     output.mkdir(exist_ok=True)
-    _, cells = collect(ROOT/"raw",output)
+    _, cells = collect(args.raw,output)
     if args.plot:
         plot(cells,output)
