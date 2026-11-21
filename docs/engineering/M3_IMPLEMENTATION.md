@@ -20,3 +20,5 @@ scripts/m2/start-b1.sh .venv/bin/python -m docs.experiments.m3.faults /tmp/campu
 ```
 
 **PENDING** — collection, audit, failure results and engineering checklist. Combined owner reading, teach-back and acceptance are deferred.
+
+**OBSERVED failure in the restart fixture.** During B0 attempt 1, Docker Desktop changed the published Redis endpoint from port 44991 to port 46221 after stop/start. The services retained the original URL and could not readmit clients within the 30-second recovery deadline. Earlier phases of that attempt remain in the raw evidence. The launcher now selects an available loopback port and requests that exact mapping for the life of each lab. Steady trials used the frozen pre-change launcher. Neither the dispatcher nor either subscriber implementation changed for the repeat.

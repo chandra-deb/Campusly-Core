@@ -5,3 +5,5 @@
 **PENDING / NOT MEASURED** — trial and failure outcomes.
 
 **IMPLEMENTED** — Restart trials have different operational meaning. Killing B0's socket process also kills its REST listener. B1 can lose the Go listener while the same REST process continues. A separate Redis interruption tests whether a committed write can be recovered through history. [Fault driver](../../docs/experiments/m3/faults.py)
+
+**OBSERVED** — The first B0 Redis restart also changed its host port. Clients kept dialing the old address. The failed attempt is retained. Pinning the disposable port for each lab makes a repeated trial exercise Redis process loss at a stable address.

@@ -3,5 +3,5 @@ services:
   chat-redis:
     image: redis:alpine
     ports:
-      - "127.0.0.1::6379"
+      - "127.0.0.1:${CHAT_LAB_REDIS_PORT}:6379"
     command: ["redis-server", "--save", "", "--appendonly", "no"]
