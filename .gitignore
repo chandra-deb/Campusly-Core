@@ -55,3 +55,7 @@ logs/
 
 .github/agents/docs-writer.md
 .github/agents/learning-recorder.md
+
+# The Cloud report print files are committed review artifacts
+!docs/reports/build/
+!docs/reports/build/**
