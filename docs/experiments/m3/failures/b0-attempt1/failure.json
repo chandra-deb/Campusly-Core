@@ -1,0 +1,4 @@
+{
+  "phase": "redis-restart",
+  "exception": "TimeoutError"
+}
