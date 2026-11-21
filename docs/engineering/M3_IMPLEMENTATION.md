@@ -16,11 +16,56 @@ Use the [M2 launcher prerequisites](M2_IMPLEMENTATION.md). The committed raw dir
 docs/experiments/m3/run-all.sh /tmp/campusly-new-steady
 scripts/m2/start-b0.sh .venv/bin/python -m docs.experiments.m3.faults /tmp/campusly-new-b0-faults
 scripts/m2/start-b1.sh .venv/bin/python -m docs.experiments.m3.faults /tmp/campusly-new-b1-faults
-.venv/bin/python -m docs.experiments.m3.analyze
+uv run --isolated --no-project --with matplotlib==3.10.8 python -m docs.experiments.m3.analyze --plot --raw /tmp/campusly-new-steady --output /tmp/campusly-new-results
 ```
 
-**PENDING** — collection, audit, failure results and engineering checklist. Combined owner reading, teach-back and acceptance are deferred.
+**PENDING** — combined owner reading, teach-back and acceptance.
 
 **OBSERVED failure in the restart fixture.** During B0 attempt 1, Docker Desktop changed the published Redis endpoint from port 44991 to port 46221 after stop/start. The services retained the original URL and could not readmit clients within the 30-second recovery deadline. Earlier phases of that attempt remain in the raw evidence. The launcher now selects an available loopback port and requests that exact mapping for the life of each lab. Steady trials used the frozen pre-change launcher. Neither the dispatcher nor either subscriber implementation changed for the repeat.
 
 **OBSERVED measurement issue.** B0 attempt 2's slow listener received all 24 target IDs plus one additional ID in the room used for the preceding Redis failure. The healthy-reader loop stopped at 24 distinct IDs, so it counted only 23 target IDs. That count cannot establish message loss. The repeated slow-reader phase uses a fresh room. The receiver permits additional IDs while waiting for its expected set.
+
+
+## Observations and artifact revisions
+
+| Step | Revision | Verification |
+|---|---|---|
+| Prerequisites | `d2bbcbc` | Committed M2 gate covers both real sockets, scoped access, real Redis, reconnect and recording. |
+| Freeze | `6e5b5b9`, `e2a4049` | Shared generator and input manifest committed before collection. |
+| Steady workload | group commits below | 216 completed trials, 36 conditions per topology, three repetitions of each, 108 matched pairs. Every expected raw configuration, summary and pair of compressed CSVs exists. No group skipped or discarded. |
+| Failure injection | `6563231`, `3583925`, `4e8fdc6`, `dc51690` | Injected socket-process loss, Redis stop/start, offline history, duplicate POST and stalled application reader. Attempt evidence includes failures. |
+| Raw audit and graphs | `aa2482e`, `d8ffb22`, `4b0a4bf`, `ac61872` | Exact p50/p95/p99, unique receipts and errors audited against raw rows. Two graphs inspected. HTTP uses a logarithmic latency axis. |
+| Course and learning drafts | `d032172`, `bcbbb30`, `f0ad31e` | Cloud §§4–8 and blog 004 use the measured data and distinguish limitations. |
+
+Each topology completed 4,212 writes with 4,212 durable IDs and 702,000 unique room-correct receipts out of 702,000 expected. Both had zero measured duplicate receipts and write errors. The median paired difference in fanout p95 (B1 minus B0) was −12.08 ms. B1 had lower fanout p95 in 75/108 pairs and lower summed application-process RSS in 108/108 pairs. These are paired observations on a shared desktop. The complete p50/p95/p99, resource snapshots, throughput and reconnect results are linked below.
+
+[Raw trial outputs](../experiments/m3/raw) · [Per-trial audit](../experiments/m3/results/trials.csv) · [Condition medians and ranges](../experiments/m3/results/cells.csv) · [Paired differences](../experiments/m3/results/paired.csv) · [HTTP graph](../experiments/m3/results/api_p95_ms.png) · [Fanout graph](../experiments/m3/results/fanout_p95_ms.png)
+
+### Commits for each raw workload group
+
+Each entry records six trials collected using the same admitted socket pool. Column headers give socket count and number of rooms.
+
+| Topology / repetition | 50 / 1 | 50 / 2 | 200 / 1 | 200 / 2 | 500 / 1 | 500 / 2 |
+|---|---|---|---|---|---|---|
+| B0 / 1 | `0095098` | `fdb2afe` | `9a35764` | `0b118af` | `4e785d7` | `07da851` |
+| B0 / 2 | `3c625ea` | `d641ff9` | `21a05fa` | `34f5b14` | `b508420` | `c24f27f` |
+| B0 / 3 | `202e208` | `d8cabdc` | `e71e554` | `5fe0ce5` | `37b5a0d` | `036fcee` |
+| B1 / 1 | `de021dc` | `e27ca74` | `5519f2a` | `fe15f3a` | `130818b` | `db9f13c` |
+| B1 / 2 | `4aaaf7b` | `5757003` | `85fd57a` | `09d7f1b` | `b60c046` | `010eb0e` |
+| B1 / 3 | `9ee882d` | `7ffbdbf` | `78674c2` | `e20ac04` | `7299a62` | `4fc02e2` |
+
+### Fault attempts
+
+| Raw directory | Revision | Observed outcome |
+|---|---|---|
+| [B0 attempt 1](../experiments/m3/failures/b0-attempt1) | `d19d22d` | Three phases recorded before Redis endpoint change. Restart recovery timed out. Slow-reader phase did not run. |
+| [B0 attempt 2](../experiments/m3/failures/b0-attempt2) | `aace5ac` | Redis stable-port recovery succeeded. A prior-phase event affected the observer count in the shared room. |
+| [B1 attempt 1](../experiments/m3/failures/b1-attempt1) | `b888ba7` | All five phases recorded with the original shared-room procedure. |
+| [B0 attempt 3](../experiments/m3/failures/b0-attempt3) | `7560170` | Isolated slow room. Both readers received 24/24. Socket restart to ready took 3,465 ms. |
+| [B1 attempt 2](../experiments/m3/failures/b1-attempt2) | `549bc91` | Same isolated procedure. Both readers received 24/24. Socket restart to ready took 125 ms. |
+
+**Final fault procedure.** Both deployments allowed a write during Redis unavailability and recovered it through history. Offline clients recovered the missed ID. A duplicate write returned 201 then 200 with one durable record and one live delivery. A full queue, a production outage and sustained throughput remain NOT MEASURED. Single final recovery times do not estimate a distribution. The analysis environment downloaded plotting dependencies during the initial B0 fault attempt, after the steady matrix had finished.
+
+**Commands run.** For steady collection the output argument to `run-all.sh` was `docs/experiments/m3/raw`. The five invocations of the fault command above used their respective directories in `docs/experiments/m3/failures/`. The plotting command without path overrides read the committed raw trials. The negative audit test deliberately altered a copied denominator; the other audit tests checked Redis lab identity and rejected mismatched pairing seeds.
+
+**Owner review prompts.** Why can fanout timestamps precede the HTTP acknowledgement? Why does moving the socket endpoint change the restart boundary? Which processes are absent from the RSS comparison?
