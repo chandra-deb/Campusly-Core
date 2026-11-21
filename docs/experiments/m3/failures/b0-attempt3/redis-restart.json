@@ -1,0 +1,11 @@
+{
+  "write_while_down": true,
+  "recovery_ms": 1300.9704419964692,
+  "history_matches": true,
+  "live_after": {
+    "expected": 1,
+    "received": 1,
+    "duplicates": 0,
+    "unexpected": 0
+  }
+}

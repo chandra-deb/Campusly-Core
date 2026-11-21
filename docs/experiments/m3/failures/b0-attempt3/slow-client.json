@@ -1,0 +1,11 @@
+{
+  "stalled_read_ms": 2215.61960499821,
+  "healthy_unique": 24,
+  "healthy_duplicates": 0,
+  "slow_after_read_resumed": {
+    "expected": 24,
+    "received": 24,
+    "duplicates": 0,
+    "unexpected": 0
+  }
+}
