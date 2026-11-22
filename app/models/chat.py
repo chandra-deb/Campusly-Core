@@ -41,6 +41,16 @@ class ChatMember(SQLModel, table=True):
     last_seen_sequence: int = Field(default=0, sa_type=BigInteger)
 
 
+class ChatResponderChange(SQLModel, table=True):
+    __tablename__ = "chat_responder_changes"
+    id: int | None = Field(default=None, primary_key=True)
+    room_id: UUID = Field(foreign_key="chat_rooms.id", ondelete="CASCADE")
+    student_id: int
+    actor_id: int
+    enabled: bool
+    created_at: datetime = timestamp()
+
+
 class ChatMessage(SQLModel, table=True):
     __tablename__ = "chat_messages"
     __table_args__ = (

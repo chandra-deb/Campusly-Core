@@ -47,6 +47,13 @@ def test_inquiry_upgrade_and_guarded_downgrade():
                 for update in ("private_owner_id=77", "reply_to_message_id=gen_random_uuid()"):
                     with pytest.raises(IntegrityError), db.begin_nested():
                         db.execute(text("UPDATE chat_messages SET " + update))
+                db.execute(text("INSERT INTO chat_responder_changes(room_id, student_id, actor_id, enabled) "
+                                "SELECT id,1,1,true FROM chat_rooms"))
+                db.commit()
+                with pytest.raises(RuntimeError, match="assignment history"):
+                    downgrade(db, "f013ac420002")
+                db.rollback()
+                db.execute(text("DELETE FROM chat_responder_changes"))
                 db.execute(text("UPDATE chat_messages SET private_owner_id=1"))
                 db.commit()
                 with pytest.raises(RuntimeError, match="Downgrade would discard"):

@@ -22,6 +22,7 @@ from app.models.chat import (
     ChatMember,
     ChatMessage,
     ChatPinAction,
+    ChatResponderChange,
     ChatRoom,
     OutboxEvent,
 )
@@ -152,7 +153,11 @@ async def can_handle_activity_inquiries(db, room: ChatRoom, member: ChatMember) 
 async def set_responder(db, activity_id: int, actor_id: int, student_id: int, enabled: bool):
     await require_organization_manager(db, activity_id, actor_id)
     _, member = await member_room(db, activity_id, student_id, write=True)
+    if (member.responder_assigned_by is not None) == enabled:
+        return
     member.responder_assigned_by = actor_id if enabled else None
+    db.add(ChatResponderChange(room_id=member.room_id, actor_id=actor_id,
+                               student_id=student_id, enabled=enabled))
     await db.commit()
 
 

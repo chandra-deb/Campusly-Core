@@ -23,6 +23,9 @@ async def discussion(client, db_session, student_profile, test_organization):
 
 
 async def test_responder_scope(client, discussion, db_session):
+    from app.models.chat import ChatResponderChange
+    from sqlmodel import select
+
     path, actors = discussion
     aid = int(path.split("/")[3])
 
@@ -34,10 +37,14 @@ async def test_responder_scope(client, discussion, db_session):
     url = path + f"/responders/{actors[2].id}"
     for actor in actors[1:]:
         assert (await client.put(url, headers=auth(actor), json={"enabled": True})).status_code == 403
-    for enabled in (True, False):
+    for enabled in (True, True, False, False):
         assert (await client.put(url, headers=auth(actors[0]), json={"enabled": enabled})).status_code == 204
         assert await allowed(actors[2]) == enabled
         assert (await client.put(path + "/pin", headers=auth(actors[2]), json={"sequence": None})).status_code == 403
+
+    changes = (await db_session.exec(select(ChatResponderChange).order_by(ChatResponderChange.id))).all()
+    assert [(c.student_id, c.actor_id, c.enabled) for c in changes] == [
+        (actors[2].id, actors[0].id, True), (actors[2].id, actors[0].id, False)]
 
 
 async def test_private_send_and_reply(client, discussion):
