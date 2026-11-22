@@ -143,6 +143,18 @@ async def member_room(
     return room, member
 
 
+async def can_handle_activity_inquiries(db, room: ChatRoom, member: ChatMember) -> bool:
+    return (member.responder_assigned_by is not None or
+            await _manager_org(db, room.activity_id, member.student_id) is not None)
+
+
+async def set_responder(db, activity_id: int, actor_id: int, student_id: int, enabled: bool):
+    await require_organization_manager(db, activity_id, actor_id)
+    _, member = await member_room(db, activity_id, student_id, write=True)
+    member.responder_assigned_by = actor_id if enabled else None
+    await db.commit()
+
+
 async def join(db: AsyncSession, student_id: int, token: str):
     room = (
         await db.exec(

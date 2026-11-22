@@ -35,6 +35,7 @@ class ChatMember(SQLModel, table=True):
     __tablename__ = "chat_members"
     room_id: UUID = Field(foreign_key="chat_rooms.id", ondelete="CASCADE", primary_key=True)
     student_id: int = Field(foreign_key="students.id", primary_key=True)
+    responder_assigned_by: int | None = Field(default=None, foreign_key="students.id")
     joined_at: datetime = timestamp()
     # Exactly one cursor per membership, removed with the membership.
     last_seen_sequence: int = Field(default=0, sa_type=BigInteger)

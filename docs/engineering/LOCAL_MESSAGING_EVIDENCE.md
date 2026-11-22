@@ -11,3 +11,7 @@ Reviewed v0.4 sections on exclusions, notice authority and future organization r
 ## L11 — ENGINEERING_VERIFIED
 
 Loopback startup and two-client functional smoke passed with scripts/m2/start-b0.sh .venv/bin/python -m scripts.m2.smoke and the identical start-b1.sh command. Each used temporary PostgreSQL 15 and Redis, migrated schema, REST and dispatcher. Go 1.24.10 was absent on PATH and recovered from the cached gateway builder image. Set PATH=/tmp/cams-local-toolchain/go/bin:$PATH and GOPROXY=off for this session. In ../cams-h5, npm run dev:h5 -- --host 127.0.0.1 --port 39261 served the entry HTML (2812 bytes); discussion UI integration belongs to L4.
+
+## L20 — ENGINEERING_VERIFIED
+
+Migration f013ac420001 stores the assigning president on the joined membership. PUT responders/{student_id} changes only that room. The centralized capability checks current presidency or assignment. Initial check failed before the endpoint edit had been applied. After correction, .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py passed (1), covering assignment, denial for unrelated president/member, revocation and pin separation.

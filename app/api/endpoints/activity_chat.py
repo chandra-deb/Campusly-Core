@@ -155,6 +155,15 @@ async def delete(activity_id: int, request: DeleteRequest, actor: Actor, db: DB)
     await chat.delete_group(db, activity_id, actor.id, request.confirmation)
 
 
+class ResponderRequest(BaseModel):
+    enabled: bool
+
+
+@router.put(DISCUSSION + "/responders/{student_id}", status_code=204)
+async def set_responder(activity_id: int, student_id: int, request: ResponderRequest, actor: Actor, db: DB):
+    await chat.set_responder(db, activity_id, actor.id, student_id, request.enabled)
+
+
 @router.post(DISCUSSION + "/subscription-token")
 async def subscription_token(activity_id: int, db: DB, actor: Actor):
     room, _ = await chat.member_room(db, activity_id, actor.id)
