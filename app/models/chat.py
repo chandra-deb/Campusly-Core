@@ -49,6 +49,10 @@ class ChatMessage(SQLModel, table=True):
             ["chat_members.room_id", "chat_members.student_id"],
             ondelete="CASCADE",
         ),
+        UniqueConstraint("room_id", "id", name="uq_chat_message_room_id"),
+        ForeignKeyConstraint(["room_id", "reply_to_message_id"], ["chat_messages.room_id", "chat_messages.id"], name="fk_chat_parent"),
+        ForeignKeyConstraint(["room_id", "private_owner_id"], ["chat_members.room_id", "chat_members.student_id"], name="fk_chat_owner"),
+        CheckConstraint("private_owner_id IS NULL OR kind = 'text'", name="ck_chat_private_text"),
         UniqueConstraint("room_id", "sender_id", "client_message_id"),
         UniqueConstraint("room_id", "sequence"),
         CheckConstraint("kind IN ('text', 'notice')"),
@@ -57,6 +61,8 @@ class ChatMessage(SQLModel, table=True):
     id: UUID = Field(default_factory=uuid4, primary_key=True)
     room_id: UUID = Field(foreign_key="chat_rooms.id", ondelete="CASCADE")
     sender_id: int = Field(foreign_key="students.id")
+    private_owner_id: int | None = None
+    reply_to_message_id: UUID | None = None
     president_post: bool
     client_message_id: UUID
     sequence: int = Field(sa_type=BigInteger)

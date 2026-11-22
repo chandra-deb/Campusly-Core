@@ -15,3 +15,7 @@ Loopback startup and two-client functional smoke passed with scripts/m2/start-b0
 ## L20 — ENGINEERING_VERIFIED
 
 Migration f013ac420001 stores the assigning president on the joined membership. PUT responders/{student_id} changes only that room. The centralized capability checks current presidency or assignment. Initial check failed before the endpoint edit had been applied. After correction, .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py passed (1), covering assignment, denial for unrelated president/member, revocation and pin separation.
+
+## L21 — ENGINEERING_VERIFIED
+
+Migration f013ac420002 adds nullable private owner and parent with same-room foreign keys and a public-notice constraint. .venv/bin/pytest -q tests/test_activity_chat/test_migration.py passed both disposable PostgreSQL upgrade/downgrade tests, including a populated legacy message, invalid references and refusal to downgrade with private data.
