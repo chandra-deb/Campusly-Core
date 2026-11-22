@@ -35,3 +35,9 @@ Private message outbox events resolve joined active owner, assigned responders a
 ## L31 — ENGINEERING_VERIFIED
 
 Both gateways derive the private channel from the verified ticket subject, subscribe before admission, and recheck current room, account and message authorization before a private frame. An expired ticket closes on the next private delivery attempt; the client needs a fresh ticket and history sync. In services/realtime-gateway, go test ./... passed. .venv/bin/pytest -q tests/test_activity_chat/{test_ticket,test_socket}.py passed (2); .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py::test_private_frame_check passed (1); scripts/m2/start-b1.sh .venv/bin/python -m scripts.m2.smoke passed.
+
+## L32 — ENGINEERING_VERIFIED
+
+Ran scripts/m2/start-b0.sh .venv/bin/python -m scripts.m2.inquiry_smoke and scripts/m2/start-b1.sh .venv/bin/python -m scripts.m2.inquiry_smoke. Both passed with distinct synthetic accounts, actual Redis and PostgreSQL, live subscriptions, revocation including replay of an already routed event, bounded-queue overflow with stalled delivery, recovery through history, deletion and denied stale ticket. The slow path used a held PostgreSQL lock to stall authorization, not a network bandwidth simulation. The lab now authenticates Redis and both runs verified that a Redis account limited to public channels cannot subscribe to private traffic. The four-actor smoke supplements the original two-actor smoke. Go package race test and vet were also run locally. Full repository tests and external deployment are outside scope.
+
+The next ready task is L40. Local PWA conversation flows and owner acceptance remain pending.

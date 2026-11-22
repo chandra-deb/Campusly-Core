@@ -10,6 +10,7 @@ from sqlalchemy import func, or_
 from sqlmodel import select
 
 from app.core.config import settings
+from app.core.private_sql import private_sql
 from app.core.database import async_session_maker
 from app.models.chat import ChatMember, ChatMessage, OutboxEvent
 from app.models.organization_role import OrganizationRole
@@ -34,7 +35,7 @@ async def event_channels(db, event):
     president = select(OrganizationRole.id).where(
         OrganizationRole.active_presidency(ChatMember.student_id, event.org_id)
     ).exists()
-    recipients = await db.scalars(
+    recipients = await db.exec(
         select(ChatMember.student_id)
         .join(Student, Student.id == ChatMember.student_id)
         .join(User, User.id == Student.user_id)
@@ -78,7 +79,8 @@ async def main():
     async with Redis.from_url(settings.REDIS_URL, socket_timeout=2) as redis:
         while True:
             async with async_session_maker() as db:
-                published = await dispatch_one(db, redis)
+                with private_sql():
+                    published = await dispatch_one(db, redis)
             if not published:
                 await asyncio.sleep(0.025)
 

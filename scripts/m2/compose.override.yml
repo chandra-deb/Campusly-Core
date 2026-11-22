@@ -4,4 +4,4 @@ services:
     image: redis:alpine
     ports:
       - "127.0.0.1:${CHAT_LAB_REDIS_PORT}:6379"
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--requirepass", "${CHAT_LAB_REDIS_PASSWORD:?set by local launcher}"]

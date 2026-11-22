@@ -195,3 +195,5 @@ The assistant must not infer or display participation status: that concept is ou
 6. **Group provisioning failure UX:** wording and recovery behavior when automatic group creation fails.
 
 **Document is approved as the business/UX baseline for the messaging MVP (2026-11-21).** This approval covers the document only; it does not authorize code, schema, deployment, Notion, or milestone-completion changes.
+
+The local v0.5 amendment defines private activity inquiries, inherited reply audiences and responder permissions. [Amendment and ADR 0026](../decisions/0026-activity-inquiries.md)

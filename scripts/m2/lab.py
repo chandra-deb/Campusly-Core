@@ -67,12 +67,14 @@ def run(topology, command):
         compose = ["docker", "compose", "--env-file", "/dev/null", "-p", project,
                    "-f", str(ROOT / "scripts/m2/compose.override.yml")]
         # Docker may reassign an automatically published port after stop/start.
-        compose_env = dict(os.environ, CHAT_LAB_REDIS_PORT=str(free_port()))
+        redis_password = secrets.token_urlsafe(32)
+        compose_env = dict(os.environ, CHAT_LAB_REDIS_PORT=str(free_port()),
+                           CHAT_LAB_REDIS_PASSWORD=redis_password)
         stack.callback(subprocess.run, compose + ["down", "-v"], check=True, env=compose_env)
         subprocess.run(compose + ["up", "-d"], check=True, env=compose_env)
         container = subprocess.check_output(compose + ["ps", "-q", "chat-redis"], text=True, env=compose_env).strip()
         port = subprocess.check_output(compose + ["port", "chat-redis", "6379"], text=True, env=compose_env)
-        redis = "redis://127.0.0.1:" + port.strip().rsplit(":", 1)[1]
+        redis = f"redis://:{redis_password}@127.0.0.1:" + port.strip().rsplit(":", 1)[1]
         url = stack.enter_context(temporary_postgres())
         engine = create_engine(url.set(drivername="postgresql+psycopg2"))
         try:
