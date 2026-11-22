@@ -23,3 +23,7 @@ Migration f013ac420002 adds nullable private owner and parent with same-room for
 ## L22 — ENGINEERING_VERIFIED
 
 Private sends and inherited replies are authorized inside the locked write transaction. Normalized retries must match parent and audience. Shipped the basic history predicate and held private dispatcher rows here to keep this intermediate commit safe. Changed sequence assertions to require ordered unique cursors. .venv/bin/pytest -q tests/test_activity_chat/{test_inquiries,test_http,test_committed}.py passed all 7, including six simultaneous retries and committed restart recovery.
+
+## L23 — ENGINEERING_VERIFIED
+
+History filters in PostgreSQL before pagination. Read-state validates visible messages and projects an old cursor onto visible history after revocation. No search or direct message GET exists. .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py::test_scoped_history_and_cursor passed (1), including cross-room parent denial and indistinguishable invalid read cursors.

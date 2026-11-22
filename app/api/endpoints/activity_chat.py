@@ -145,8 +145,9 @@ async def read_state(activity_id: int, request: CursorRequest, actor: Actor, db:
     if request.sequence and not await db.scalar(query.where(ChatMessage.sequence == request.sequence)):
         raise HTTPException(422, "Invalid history cursor")
     member.last_seen_sequence = max(member.last_seen_sequence, request.sequence)
+    visible = await chat.visible_cursor(db, query, member.last_seen_sequence)
     await db.commit()
-    return {"last_seen_sequence": member.last_seen_sequence}
+    return {"last_seen_sequence": visible}
 
 
 @router.put(DISCUSSION + "/pin", response_model=ChatPinAction)

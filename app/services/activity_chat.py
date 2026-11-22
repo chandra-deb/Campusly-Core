@@ -252,6 +252,13 @@ async def send(
     return message, True
 
 
+async def visible_cursor(db, query, stored: int) -> int:
+    if not stored:
+        return 0
+    return await db.scalar(query.with_only_columns(func.max(ChatMessage.sequence)).where(
+        ChatMessage.sequence <= stored)) or 0
+
+
 async def history(db: AsyncSession, activity_id: int, student_id: int, after: int, limit: int):
     room, member = await member_room(db, activity_id, student_id)
     query = await visible_messages(db, room, member)
@@ -274,7 +281,7 @@ async def history(db: AsyncSession, activity_id: int, student_id: int, after: in
         "room_id": room.id,
         "messages": messages,
         "pin": pin,
-        "last_seen_sequence": member.last_seen_sequence,
+        "last_seen_sequence": await visible_cursor(db, query, member.last_seen_sequence),
     }
 
 

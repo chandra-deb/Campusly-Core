@@ -66,3 +66,37 @@ async def test_private_send_and_reply(client, discussion):
     assert reply["private_owner_id"] == student.id
     await client.put(assignment, headers=auth(manager), json={"enabled": False})
     assert (await post(responder, client_message_id=reply["client_message_id"], **parent)).status_code == 404
+
+
+async def test_scoped_history_and_cursor(client, discussion, test_organization):
+    path, (manager, student, responder, outsider) = discussion
+
+    async def send(actor, **fields):
+        return (await client.post(path + "/messages", headers=auth(actor),
+                                  json=dict(body="synthetic", client_message_id=str(uuid4())) | fields)).json()
+
+    async def history(actor, **params):
+        return (await client.get(path + "/messages", headers=auth(actor), params=params)).json()
+
+    first = await send(student)
+    hidden = await send(student, visibility="private")
+    last = await send(outsider)
+    for cursor in (0, first["sequence"], hidden["sequence"]):
+        page = await history(outsider, after_sequence=cursor, limit=1)
+        assert page["messages"] == ([first] if cursor == 0 else [last])
+    assert (await history(student))["messages"] == [first, hidden, last]
+    assign = path + f"/responders/{responder.id}"
+    await client.put(assign, headers=auth(manager), json={"enabled": True})
+    assert (await history(responder))["messages"] == [first, hidden, last]
+    read = path + "/read-state"
+    assert (await client.put(read, headers=auth(responder), json={"sequence": hidden["sequence"]})).status_code == 200
+    await client.put(assign, headers=auth(manager), json={"enabled": False})
+    assert (await history(responder))["last_seen_sequence"] == first["sequence"]
+    for cursor in (hidden["sequence"], last["sequence"] + 1):
+        assert (await client.put(read, headers=auth(outsider), json={"sequence": cursor})).status_code == 422
+    second = await create(client, test_organization, auth(manager))
+    other = f"/api/activities/{second['id']}/discussion"
+    token = (await client.get(other + "/announcement-link", headers=auth(manager))).json()["url"].split("token=")[1]
+    await client.post("/api/discussions/join", headers=auth(student), json={"token": token})
+    assert (await client.post(other + "/messages", headers=auth(student), json=dict(
+        body="reply", client_message_id=str(uuid4()), reply_to_message_id=hidden["id"]))).status_code == 404
