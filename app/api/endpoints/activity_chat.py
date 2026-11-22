@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.api.dependencies.auth import get_student_profile
+from app.api.dependencies.auth import get_student_profile, require_student
 from app.api.dependencies.core import get_session
 from app.core.config import settings
 from app.core.private_sql import private_sql
@@ -17,6 +17,7 @@ from app.models.activity import Activity
 from app.models.chat import ChatMessage, ChatPinAction
 from app.models.student import Student
 from app.models.user import User
+from app.schemas.activity_chat import MessageResponse
 from jose import JWTError
 from app.services import activity_chat as chat
 from app.services import chat_ticket
@@ -51,7 +52,7 @@ Actor = Annotated[Student, Depends(get_student_profile)]
 
 class HistoryResponse(BaseModel):
     room_id: UUID
-    messages: list[ChatMessage]
+    messages: list[MessageResponse]
     pin: ChatPinAction | None
     last_seen_sequence: int
 
@@ -116,15 +117,22 @@ async def join(request: JoinRequest, actor: Actor, db: DB):
     return await chat.join(db, actor.id, request.token)
 
 
-@router.post(DISCUSSION + "/messages", response_model=ChatMessage, status_code=201)
-async def send(activity_id: int, request: SendRequest, actor: Actor, db: DB, response: Response):
+@router.post(DISCUSSION + "/messages", response_model=MessageResponse, status_code=201)
+async def send(
+    activity_id: int,
+    request: SendRequest,
+    actor: Actor,
+    db: DB,
+    response: Response,
+    user: Annotated[User, Depends(require_student)],
+):
     message, created = await chat.send(
         db, activity_id, actor.id, request.client_message_id, request.body, request.kind,
         request.visibility, request.reply_to_message_id,
     )
     if not created:
         response.status_code = 200
-    return message
+    return MessageResponse.from_message(message, user.name)
 
 
 @router.get(DISCUSSION + "/messages", response_model=HistoryResponse)

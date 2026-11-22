@@ -2,6 +2,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.models.user import User
 from app.services import activity_chat as chat
 from tests.factories import assign_president, create_student, create_organization
 from tests.test_activity_chat.test_http import auth, create
@@ -75,7 +76,7 @@ async def test_private_send_and_reply(client, discussion):
     assert (await post(responder, client_message_id=reply["client_message_id"], **parent)).status_code == 404
 
 
-async def test_scoped_history_and_cursor(client, discussion, test_organization):
+async def test_scoped_history_and_cursor(client, discussion, test_organization, db_session):
     path, (manager, student, responder, outsider) = discussion
 
     async def send(actor, **fields):
@@ -107,6 +108,22 @@ async def test_scoped_history_and_cursor(client, discussion, test_organization):
     await client.post("/api/discussions/join", headers=auth(student), json={"token": token})
     assert (await client.post(other + "/messages", headers=auth(student), json=dict(
         body="reply", client_message_id=str(uuid4()), reply_to_message_id=hidden["id"]))).status_code == 404
+
+    student_user = await db_session.get(User, student.user_id)
+    manager_user = await db_session.get(User, manager.user_id)
+    public_reply = await send(manager, reply_to_message_id=first["id"])
+    private_reply = await send(manager, reply_to_message_id=hidden["id"])
+    assert first["sender_name"] == hidden["sender_name"] == student_user.name
+    assert public_reply["sender_name"] == private_reply["sender_name"] == manager_user.name
+    assert (await history(student, after_sequence=last["sequence"]))["messages"] == [
+        public_reply, private_reply,
+    ]
+    assert (await history(outsider, after_sequence=last["sequence"]))["messages"] == [public_reply]
+
+    # An older message resolves the current profile and gracefully handles blank names.
+    student_user.name = "  "
+    await db_session.commit()
+    assert (await history(outsider, limit=1))["messages"] == [dict(first, sender_name=None)]
 
 
 async def test_private_dispatch(client, discussion, db_session, fake_redis):

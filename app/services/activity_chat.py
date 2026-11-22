@@ -27,6 +27,9 @@ from app.models.chat import (
     OutboxEvent,
 )
 from app.models.organization_role import OrganizationRole
+from app.models.student import Student
+from app.models.user import User
+from app.schemas.activity_chat import MessageResponse
 
 CONFIRM_DELETE = (
     "Permanently delete this group, its membership and all message history? "
@@ -274,6 +277,14 @@ async def history(db: AsyncSession, activity_id: int, student_id: int, after: in
             .limit(limit)
         )
     ).all()
+    names: dict[int, str] = {}
+    if messages:
+        sender_rows = await db.exec(
+            select(Student.id, User.name)
+            .join(User, User.id == Student.user_id)
+            .where(Student.id.in_({message.sender_id for message in messages}))
+        )
+        names = dict(sender_rows.all())
     pin = (
         await db.exec(
             select(ChatPinAction)
@@ -284,7 +295,10 @@ async def history(db: AsyncSession, activity_id: int, student_id: int, after: in
     ).first()
     return {
         "room_id": room.id,
-        "messages": messages,
+        "messages": [
+            MessageResponse.from_message(message, names.get(message.sender_id))
+            for message in messages
+        ],
         "pin": pin,
         "last_seen_sequence": await visible_cursor(db, query, member.last_seen_sequence),
     }

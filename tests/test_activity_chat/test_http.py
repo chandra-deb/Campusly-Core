@@ -20,6 +20,7 @@ from app.models.chat import (
     OutboxEvent,
 )
 from app.models.enums import ActivityStatus
+from app.models.user import User
 from app.services import activity_chat as chat
 from tests.factories import assign_president, create_registration, create_student
 
@@ -43,7 +44,7 @@ async def test_activity_discussion(
 ):
     org = test_organization
     manager = auth(student_profile)
-    student = await create_student(db_session)
+    student = await create_student(db_session, name="Alice Student")
     reader = auth(student)
     await assign_president(db_session, student=student_profile, organization=org)
     activity = await create(client, org, manager)
@@ -91,6 +92,8 @@ async def test_activity_discussion(
     assert await db_session.scalar(select(func.count()).select_from(ActivityRegistration)) == 0
     text = (await client.post(messages, headers=reader, json=payload)).json()
     assert text["sequence"] > 0 and not text["president_post"]
+    assert (text["sender_id"], text["sender_name"]) == (student.id, "Alice Student")
+    assert {"email", "phone", "student_id", "user_id"}.isdisjoint(text)
     assert (await client.post(messages, headers=reader, json=payload)).json() == text
     assert (
         await client.post(messages, headers=reader, json=dict(payload, body="Changed"))
@@ -99,6 +102,7 @@ async def test_activity_discussion(
     assert (await client.post(messages, headers=reader, json=notice)).status_code == 403
     official = (await client.post(messages, headers=manager, json=notice)).json()
     assert official["sequence"] > text["sequence"] and official["president_post"]
+    assert official["sender_name"] == (await db_session.get(User, student_profile.user_id)).name
     for headers, seq, status in [(reader, official["sequence"], 403), (manager, text["sequence"], 404), (manager, official["sequence"], 200)]:
         assert (
             await client.put(path + "/pin", headers=headers, json={"sequence": seq})
