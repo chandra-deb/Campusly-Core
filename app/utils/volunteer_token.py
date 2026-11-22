@@ -19,11 +19,12 @@ from typing import Optional
 
 # Fixed rotation interval - not configurable per design doc
 # 5-second intervals: frontend refreshes QR every 5 seconds,
-# backend accepts current + 1 previous interval = max ~10 second token lifetime
+# backend accepts current + 2 previous interval = max ~10 second token lifetime
 ROTATION_INTERVAL_SECONDS = 5
 
-# Accept 1 previous interval for grace period (backward clock drift only)
-GRACE_INTERVALS = 1
+
+# Accept 2 previous intervals for grace period (backward clock drift only)
+GRACE_INTERVALS = 2
 
 
 def generate_secret_key() -> str:
@@ -106,8 +107,8 @@ def validate_token(
     Checks the current interval and previous GRACE_INTERVALS intervals
     to handle backward clock drift between volunteer and student devices.
     
-    With ROTATION_INTERVAL_SECONDS=5 and GRACE_INTERVALS=1, this gives
-    a maximum token lifetime of ~10 seconds (current 5s + previous 5s).
+    With ROTATION_INTERVAL_SECONDS=5 and GRACE_INTERVALS=2, this gives
+    a maximum token lifetime of ~15 seconds (current 5s + previous 10s).
     
     Uses timing-safe comparison to prevent timing attacks.
     
