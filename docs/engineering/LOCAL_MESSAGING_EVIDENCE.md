@@ -27,3 +27,7 @@ Private sends and inherited replies are authorized inside the locked write trans
 ## L23 — ENGINEERING_VERIFIED
 
 History filters in PostgreSQL before pagination. Read-state validates visible messages and projects an old cursor onto visible history after revocation. No search or direct message GET exists. .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py::test_scoped_history_and_cursor passed (1), including cross-room parent denial and indistinguishable invalid read cursors.
+
+## L30 — ENGINEERING_VERIFIED
+
+Private message outbox events resolve joined active owner, assigned responders and president when dispatched. A single Redis Lua operation deduplicates all recipient publications. Public traffic keeps its original channel and payload. A test fixture initially touched expired ORM actors after an idle worker rollback; limited the fixture drain to its one creation event. .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py::test_private_dispatch tests/test_activity_chat/test_dispatcher.py passed both channel isolation and retry tests.

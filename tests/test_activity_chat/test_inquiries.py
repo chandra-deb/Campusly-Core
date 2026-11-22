@@ -100,3 +100,37 @@ async def test_scoped_history_and_cursor(client, discussion, test_organization):
     await client.post("/api/discussions/join", headers=auth(student), json={"token": token})
     assert (await client.post(other + "/messages", headers=auth(student), json=dict(
         body="reply", client_message_id=str(uuid4()), reply_to_message_id=hidden["id"]))).status_code == 404
+
+
+async def test_private_dispatch(client, discussion, db_session, fake_redis):
+    import json
+    from app.services.chat_dispatcher import dispatch_one
+    from app.models.chat import OutboxEvent
+    from sqlmodel import select
+
+    path, (manager, student, responder, unrelated) = discussion
+    await client.put(path + f"/responders/{responder.id}", headers=auth(manager), json={"enabled": True})
+    assert await dispatch_one(db_session, fake_redis)  # room creation
+    result = await client.post(path + "/messages", headers=auth(student), json=dict(
+        body="/private synthetic", client_message_id=str(uuid4())))
+    message = result.json()
+    room = message["room_id"]
+    async with fake_redis.pubsub() as sub:
+        await sub.psubscribe("chat.*")
+        await sub.get_message()
+        assert await dispatch_one(db_session, fake_redis)
+        recipients = set()
+        for _ in range(3):
+            # Redis does not guarantee recipient iteration order.
+            frame = await sub.get_message(timeout=1)
+            channel = frame["channel"].decode() if isinstance(frame["channel"], bytes) else frame["channel"]
+            assert channel.startswith(f"chat.private.{room}.")
+            recipients.add(int(channel.rsplit(".", 1)[1]))
+            assert json.loads(frame["data"])["entity_id"] == message["id"]
+        assert recipients == {manager.id, student.id, responder.id}
+        row = (await db_session.exec(select(OutboxEvent).where(
+            OutboxEvent.event_type == "chat.private.created"))).one()
+        row.dispatched_at = None
+        await db_session.commit()
+        assert await dispatch_one(db_session, fake_redis)
+        assert await sub.get_message(timeout=.1) is None
