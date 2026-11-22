@@ -16,12 +16,16 @@ func TestRoomTicket(t *testing.T) {
 		}
 		return s
 	}
+	authorized := func(h hello, activity int) bool {
+		_, ok := g.student(h, activity)
+		return ok
+	}
 	token := sign()
-	if !g.authorized(hello{c.Room, token}, 1) || g.authorized(hello{"other", token}, 1) || g.authorized(hello{c.Room, token}, 2) {
+	if !authorized(hello{c.Room, token}, 1) || authorized(hello{"other", token}, 1) || authorized(hello{c.Room, token}, 2) {
 		t.Fatal("room or activity scope")
 	}
 	c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Minute))
-	if g.authorized(hello{c.Room, sign()}, 1) {
+	if authorized(hello{c.Room, sign()}, 1) {
 		t.Fatal("expired token accepted")
 	}
 }

@@ -134,3 +134,20 @@ async def test_private_dispatch(client, discussion, db_session, fake_redis):
         await db_session.commit()
         assert await dispatch_one(db_session, fake_redis)
         assert await sub.get_message(timeout=.1) is None
+
+
+async def test_private_frame_check(client, discussion, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "CHAT_SUBSCRIBE_KEY", "synthetic-subscription-key".ljust(32, "!"))
+    path, (manager, student, responder, outsider) = discussion
+    ticket = (await client.post(path + "/subscription-token", headers=auth(responder))).json()
+    message = (await client.post(path + "/messages", headers=auth(student), json=dict(
+        body="/private question", client_message_id=str(uuid4())))).json()
+    check = dict(token=ticket["token"], room=ticket["room_id"], private_message_id=message["id"])
+    async def verify():
+        return (await client.post(path + "/subscription-check", json=check)).status_code
+    assert await verify() == 404
+    for enabled in (True, False):
+        await client.put(path + f"/responders/{responder.id}", headers=auth(manager), json={"enabled": enabled})
+        assert await verify() == (204 if enabled else 404)

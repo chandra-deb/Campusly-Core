@@ -31,3 +31,7 @@ History filters in PostgreSQL before pagination. Read-state validates visible me
 ## L30 — ENGINEERING_VERIFIED
 
 Private message outbox events resolve joined active owner, assigned responders and president when dispatched. A single Redis Lua operation deduplicates all recipient publications. Public traffic keeps its original channel and payload. A test fixture initially touched expired ORM actors after an idle worker rollback; limited the fixture drain to its one creation event. .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py::test_private_dispatch tests/test_activity_chat/test_dispatcher.py passed both channel isolation and retry tests.
+
+## L31 — ENGINEERING_VERIFIED
+
+Both gateways derive the private channel from the verified ticket subject, subscribe before admission, and recheck current room, account and message authorization before a private frame. An expired ticket closes on the next private delivery attempt; the client needs a fresh ticket and history sync. In services/realtime-gateway, go test ./... passed. .venv/bin/pytest -q tests/test_activity_chat/{test_ticket,test_socket}.py passed (2); .venv/bin/pytest -q tests/test_activity_chat/test_inquiries.py::test_private_frame_check passed (1); scripts/m2/start-b1.sh .venv/bin/python -m scripts.m2.smoke passed.

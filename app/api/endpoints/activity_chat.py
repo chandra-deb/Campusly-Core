@@ -180,7 +180,8 @@ async def discussion_ws(websocket: WebSocket, activity_id: int):
     await relay(websocket, activity_id)
 
 
-class AdmissionRequest(BaseModel):
+class AdmissionRequest(BaseModel, extra="forbid"):
+    private_message_id: UUID | None = None
     room: UUID
     token: str = Field(max_length=3072)
 
@@ -191,8 +192,14 @@ async def subscription_check(activity_id: int, data: AdmissionRequest, db: DB):
         student_id = chat_ticket.verify(data.token, activity_id, data.room)
     except JWTError:
         raise HTTPException(403, "Invalid subscription") from None
-    room, _ = await chat.member_room(db, activity_id, student_id)
+    room, member = await chat.member_room(db, activity_id, student_id)
     active = await db.scalar(select(User.is_active).join(Student, Student.user_id == User.id)
                              .where(Student.id == student_id))
     if room.id != data.room or not active:
         raise HTTPException(403, "Invalid subscription")
+    if data.private_message_id is not None:
+        query = await chat.visible_messages(db, room, member)
+        message_id = await db.scalar(query.with_only_columns(ChatMessage.id).where(
+            ChatMessage.id == data.private_message_id, ChatMessage.private_owner_id.is_not(None)))
+        if message_id is None:
+            raise HTTPException(404, "Message unavailable")

@@ -34,13 +34,38 @@ type gateway struct {
 	key   []byte
 }
 
-func (g gateway) authorized(h hello, activity int) bool {
+func (g gateway) student(h hello, activity int) (string, bool) {
 	var c claims
 	_, err := jwt.ParseWithClaims(h.Token, &c, func(t *jwt.Token) (any, error) { return g.key, nil },
 		jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 	student, e := strconv.Atoi(c.Subject)
-	return err == nil && e == nil && student > 0 && c.Activity == activity && c.Room == h.Room && c.Room != "" && c.Type == "chat_subscribe"
+	return c.Subject, err == nil && e == nil && student > 0 && c.Activity == activity && c.Room == h.Room && c.Room != "" && c.Type == "chat_subscribe"
 }
+func subscriptionCheck(ctx context.Context, url string, h hello, message string) int {
+	payload := map[string]string{"room": h.Room, "token": h.Token}
+	if message != "" {
+		payload["private_message_id"] = message
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(checkCtx, "POST", url, bytes.NewReader(body))
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
 func (g gateway) serve(w http.ResponseWriter, r *http.Request) {
 	activity, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
@@ -56,36 +81,25 @@ func (g gateway) serve(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(4096)
 	ws.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var h hello
-	if err := ws.ReadJSON(&h); err != nil || !g.authorized(h, activity) {
+	err = ws.ReadJSON(&h)
+	student, valid := g.student(h, activity)
+	if err != nil || !valid {
 		ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1008, "subscription denied"), time.Now().Add(time.Second))
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	sub := g.redis.Subscribe(ctx, "chat.room."+h.Room)
+	privateChannel := "chat.private." + h.Room + "." + student
+	sub := g.redis.Subscribe(ctx, "chat.room."+h.Room, privateChannel)
 	defer sub.Close()
-	ack, err := sub.ReceiveTimeout(ctx, 5*time.Second)
-	if _, ok := ack.(*redis.Subscription); err != nil || !ok {
-		return
+	for i := 0; i < 2; i++ {
+		ack, err := sub.ReceiveTimeout(ctx, 5*time.Second)
+		if _, ok := ack.(*redis.Subscription); err != nil || !ok {
+			return
+		}
 	}
-	// Subscribe first so a concurrent deletion is either observed here or queued.
-	body, err := json.Marshal(map[string]string{"token": h.Token, "room": h.Room})
-	if err != nil {
-		return
-	}
-	checkCtx, stopCheck := context.WithTimeout(ctx, 5*time.Second)
-	defer stopCheck()
-	req, err := http.NewRequestWithContext(checkCtx, "POST", os.Getenv("CHAT_ADMISSION_URL")+strings.TrimSuffix(r.URL.Path, "/ws")+"/subscription-check", bytes.NewReader(body))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 204 {
+	checkURL := os.Getenv("CHAT_ADMISSION_URL") + strings.TrimSuffix(r.URL.Path, "/ws") + "/subscription-check"
+	if subscriptionCheck(ctx, checkURL, h, "") != 204 {
 		return
 	}
 	ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -95,7 +109,7 @@ func (g gateway) serve(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadDeadline(time.Now().Add(40 * time.Second))
 	ws.SetPongHandler(func(string) error { return ws.SetReadDeadline(time.Now().Add(40 * time.Second)) })
 	go func() { defer cancel(); ws.ReadMessage() }()
-	queue := make(chan string, 64)
+	queue := make(chan *redis.Message, 64)
 	go func() {
 		defer cancel()
 		for {
@@ -108,7 +122,7 @@ func (g gateway) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			select {
-			case queue <- msg.Payload:
+			case queue <- msg:
 			default:
 				log.Printf("socket queue overflow, total %d", overflowDisconnects.Add(1))
 				return
@@ -125,15 +139,34 @@ func (g gateway) serve(w http.ResponseWriter, r *http.Request) {
 			if ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)) != nil {
 				return
 			}
-		case data := <-queue:
-			ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if ws.WriteMessage(websocket.TextMessage, []byte(data)) != nil {
+		case msg := <-queue:
+			var event struct {
+				Kind   string `json:"event_type"`
+				Entity string `json:"entity_id"`
+			}
+			data := []byte(msg.Payload)
+			if json.Unmarshal(data, &event) != nil {
 				return
 			}
-			var event struct {
-				Kind string `json:"event_type"`
+			if msg.Channel == privateChannel {
+				if event.Kind != "chat.private.created" || event.Entity == "" {
+					return
+				}
+				status := subscriptionCheck(ctx, checkURL, h, event.Entity)
+				if status == 404 {
+					continue
+				}
+				if status != 204 {
+					return
+				}
+			} else if event.Kind == "chat.private.created" {
+				return
 			}
-			if json.Unmarshal([]byte(data), &event) != nil || event.Kind == "chat.room.deleted" {
+			ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if ws.WriteMessage(websocket.TextMessage, data) != nil {
+				return
+			}
+			if event.Kind == "chat.room.deleted" {
 				ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
 				return
 			}
