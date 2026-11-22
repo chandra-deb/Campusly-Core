@@ -167,7 +167,7 @@ async def test_committed_races_and_restart():
                     )
                     assert sorted(r.status_code for r in retries) == [200] * 5 + [201]
                     first = retries[0].json()
-                    assert first["sequence"] == 1 and all(r.json() == first for r in retries)
+                    assert first["sequence"] > 0 and all(r.json() == first for r in retries)
                     posted = await asyncio.gather(
                         *(
                             client.post(
@@ -182,15 +182,16 @@ async def test_committed_races_and_restart():
                             for _ in range(6)
                         )
                     )
-                    assert sorted(r.json()["sequence"] for r in posted) == list(range(2, 8))
+                    sequences = sorted(r.json()["sequence"] for r in posted)
+                    assert len(set(sequences)) == 6 and sequences[0] > first["sequence"]
                 async with api_process(url) as client:
                     assert (
                         await client.post(messages, headers=reader, json=payload)
                     ).json() == first
                     recovered = (
-                        await client.get(messages + "?after_sequence=1", headers=reader)
+                        await client.get(messages, params={"after_sequence": first["sequence"]}, headers=reader)
                     ).json()
-                    assert [m["sequence"] for m in recovered["messages"]] == list(range(2, 8))
+                    assert [m["sequence"] for m in recovered["messages"]] == sequences
                     # The other organization's president is only an ordinary member here.
                     await client.post("/api/discussions/join", headers=other, json=token)
                     assert (

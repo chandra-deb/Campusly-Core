@@ -19,3 +19,7 @@ Migration f013ac420001 stores the assigning president on the joined membership. 
 ## L21 — ENGINEERING_VERIFIED
 
 Migration f013ac420002 adds nullable private owner and parent with same-room foreign keys and a public-notice constraint. .venv/bin/pytest -q tests/test_activity_chat/test_migration.py passed both disposable PostgreSQL upgrade/downgrade tests, including a populated legacy message, invalid references and refusal to downgrade with private data.
+
+## L22 — ENGINEERING_VERIFIED
+
+Private sends and inherited replies are authorized inside the locked write transaction. Normalized retries must match parent and audience. Shipped the basic history predicate and held private dispatcher rows here to keep this intermediate commit safe. Changed sequence assertions to require ordered unique cursors. .venv/bin/pytest -q tests/test_activity_chat/{test_inquiries,test_http,test_committed}.py passed all 7, including six simultaneous retries and committed restart recovery.

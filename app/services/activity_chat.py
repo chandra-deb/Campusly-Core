@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import logging
+import time
 from datetime import timedelta
 from uuid import UUID
 
@@ -172,6 +173,14 @@ async def join(db: AsyncSession, student_id: int, token: str):
     return {"activity_id": room.activity_id, "room_id": room.id}
 
 
+async def visible_messages(db, room: ChatRoom, member: ChatMember):
+    query = select(ChatMessage).where(ChatMessage.room_id == room.id)
+    if not await can_handle_activity_inquiries(db, room, member):
+        query = query.where(ChatMessage.private_owner_id.is_(None) |
+                            (ChatMessage.private_owner_id == member.student_id))
+    return query
+
+
 async def send(
     db: AsyncSession,
     activity_id: int,
@@ -179,8 +188,28 @@ async def send(
     client_message_id: UUID,
     body: str,
     kind: str,
+    visibility: str | None = None,
+    reply_to_message_id: UUID | None = None,
 ) -> tuple[ChatMessage, bool]:
-    room, _ = await member_room(db, activity_id, student_id, write=True)
+    room, member = await member_room(db, activity_id, student_id, write=True)
+    if body.split(maxsplit=1)[:1] == ["/private"]:
+        if visibility == "public":
+            raise HTTPException(422, "Conflicting private command")
+        body = body[len("/private"):].strip()
+        if not body:
+            raise HTTPException(422, "Inquiry text required")
+        visibility = "private"
+    private_owner_id = student_id if visibility == "private" else None
+    if reply_to_message_id is not None:
+        query = await visible_messages(db, room, member)
+        parent = (await db.exec(query.where(ChatMessage.id == reply_to_message_id))).first()
+        if parent is None:
+            raise HTTPException(404, "Message unavailable")
+        private_owner_id = parent.private_owner_id
+        if visibility and (visibility == "private") != (private_owner_id is not None):
+            raise HTTPException(422, "Reply audience is inherited")
+    if private_owner_id is not None and kind != "text":
+        raise HTTPException(422, "Notices must be public")
     if kind == "notice":
         org_id = await require_organization_manager(db, activity_id, student_id)
         president_post = True
@@ -194,25 +223,29 @@ async def send(
         await db.exec(sender_messages.where(ChatMessage.client_message_id == client_message_id))
     ).first()
     if previous:
-        if previous.body != body or previous.kind != kind:
+        if (previous.body, previous.kind, previous.private_owner_id, previous.reply_to_message_id) != (
+                body, kind, private_owner_id, reply_to_message_id):
             raise HTTPException(409, "Message key already used for different content")
         return previous, False
     recent = sender_messages.where(ChatMessage.created_at >= func.now() - timedelta(minutes=1))
     if await db.scalar(select(func.count()).select_from(recent.subquery())) >= 60:
         raise HTTPException(429, "Message limit reached")
-    room.sequence += 1
+    # Microsecond cursors remain exact in JavaScript and disclose no count of hidden posts.
+    room.sequence = max(room.sequence + 1, time.time_ns() // 1000)
     message = ChatMessage(
         room_id=room.id,
         sender_id=student_id,
         sequence=room.sequence,
         president_post=president_post,
+        reply_to_message_id=reply_to_message_id,
+        private_owner_id=private_owner_id,
         client_message_id=client_message_id,
         body=body,
         kind=kind,
     )
     db.add(message)
     await db.flush()
-    enqueue_event(db, "chat.message.created", room, org_id, message)
+    enqueue_event(db, "chat.private.created" if private_owner_id is not None else "chat.message.created", room, org_id, message)
     if kind == "notice":
         enqueue_event(db, "chat.announcement.published", room, org_id, message)
     await db.commit()
@@ -221,10 +254,10 @@ async def send(
 
 async def history(db: AsyncSession, activity_id: int, student_id: int, after: int, limit: int):
     room, member = await member_room(db, activity_id, student_id)
+    query = await visible_messages(db, room, member)
     messages = (
         await db.exec(
-            select(ChatMessage)
-            .where(ChatMessage.room_id == room.id, ChatMessage.sequence > after)
+            query.where(ChatMessage.sequence > after)
             .order_by(ChatMessage.sequence)
             .limit(limit)
         )

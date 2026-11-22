@@ -38,3 +38,31 @@ async def test_responder_scope(client, discussion, db_session):
         assert (await client.put(url, headers=auth(actors[0]), json={"enabled": enabled})).status_code == 204
         assert await allowed(actors[2]) == enabled
         assert (await client.put(path + "/pin", headers=auth(actors[2]), json={"sequence": None})).status_code == 403
+
+
+async def test_private_send_and_reply(client, discussion):
+    path, (manager, student, responder, outsider) = discussion
+
+    async def post(actor, **fields):
+        payload = dict(body="synthetic", client_message_id=str(uuid4()))
+        return await client.post(path + "/messages", headers=auth(actor), json=payload | fields)
+
+    key = str(uuid4())
+    root = (await post(student, body="/private help", client_message_id=key)).json()
+    assert root["private_owner_id"] == student.id and root["body"] == "help"
+    assert (await post(student, body="help", visibility="private", client_message_id=key)).json() == root
+    assert (await post(student, body="help", client_message_id=key)).status_code == 409
+    parent = {"reply_to_message_id": root["id"]}
+    assert (await post(outsider, **parent)).status_code == 404
+    assert (await post(student, private_owner_id=outsider.id)).status_code == 422
+    assert (await post(student, reply_to_message_id=str(uuid4()))).status_code == 404
+    assert (await post(manager, visibility="public", **parent)).status_code == 422
+    assert (await post(manager, kind="notice", **parent)).status_code == 422
+    assert (await post(student, body="/private")).status_code == 422
+    assert (await post(manager, **parent)).json()["private_owner_id"] == student.id
+    assignment = path + f"/responders/{responder.id}"
+    await client.put(assignment, headers=auth(manager), json={"enabled": True})
+    reply = (await post(responder, **parent)).json()
+    assert reply["private_owner_id"] == student.id
+    await client.put(assignment, headers=auth(manager), json={"enabled": False})
+    assert (await post(responder, client_message_id=reply["client_message_id"], **parent)).status_code == 404

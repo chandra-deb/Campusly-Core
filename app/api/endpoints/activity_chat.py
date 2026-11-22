@@ -60,7 +60,9 @@ class JoinRequest(BaseModel):
     token: str = Field(min_length=1, max_length=128)
 
 
-class SendRequest(BaseModel):
+class SendRequest(BaseModel, extra="forbid"):
+    visibility: Literal["public", "private"] | None = None
+    reply_to_message_id: UUID | None = None
     client_message_id: UUID
     body: Annotated[
         str,
@@ -117,7 +119,8 @@ async def join(request: JoinRequest, actor: Actor, db: DB):
 @router.post(DISCUSSION + "/messages", response_model=ChatMessage, status_code=201)
 async def send(activity_id: int, request: SendRequest, actor: Actor, db: DB, response: Response):
     message, created = await chat.send(
-        db, activity_id, actor.id, request.client_message_id, request.body, request.kind
+        db, activity_id, actor.id, request.client_message_id, request.body, request.kind,
+        request.visibility, request.reply_to_message_id,
     )
     if not created:
         response.status_code = 200
@@ -138,8 +141,9 @@ async def history(
 @router.put(DISCUSSION + "/read-state")
 async def read_state(activity_id: int, request: CursorRequest, actor: Actor, db: DB):
     room, member = await chat.member_room(db, activity_id, actor.id, write=True)
-    if request.sequence > room.sequence:
-        raise HTTPException(422, "Cursor exceeds room history")
+    query = await chat.visible_messages(db, room, member)
+    if request.sequence and not await db.scalar(query.where(ChatMessage.sequence == request.sequence)):
+        raise HTTPException(422, "Invalid history cursor")
     member.last_seen_sequence = max(member.last_seen_sequence, request.sequence)
     await db.commit()
     return {"last_seen_sequence": member.last_seen_sequence}

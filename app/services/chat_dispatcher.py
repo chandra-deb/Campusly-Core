@@ -26,6 +26,7 @@ return 0
 async def dispatch_one(db, redis):
     event = await db.scalar(select(OutboxEvent).where(
         OutboxEvent.dispatched_at.is_(None),
+        OutboxEvent.event_type != "chat.private.created",
         OutboxEvent.available_at <= func.now(),
         or_(OutboxEvent.retry_at.is_(None), OutboxEvent.retry_at <= func.now()),
     ).order_by(OutboxEvent.available_at, OutboxEvent.id).limit(1).with_for_update(skip_locked=True))

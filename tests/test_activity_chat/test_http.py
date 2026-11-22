@@ -90,7 +90,7 @@ async def test_activity_discussion(
     assert await db_session.scalar(select(func.count()).select_from(ChatMember)) == 2
     assert await db_session.scalar(select(func.count()).select_from(ActivityRegistration)) == 0
     text = (await client.post(messages, headers=reader, json=payload)).json()
-    assert text["sequence"] == 1 and not text["president_post"]
+    assert text["sequence"] > 0 and not text["president_post"]
     assert (await client.post(messages, headers=reader, json=payload)).json() == text
     assert (
         await client.post(messages, headers=reader, json=dict(payload, body="Changed"))
@@ -98,22 +98,22 @@ async def test_activity_discussion(
     notice = dict(payload, kind="notice", body="North gate")
     assert (await client.post(messages, headers=reader, json=notice)).status_code == 403
     official = (await client.post(messages, headers=manager, json=notice)).json()
-    assert official["sequence"] == 2 and official["president_post"]
-    for headers, seq, status in [(reader, 2, 403), (manager, 1, 404), (manager, 2, 200)]:
+    assert official["sequence"] > text["sequence"] and official["president_post"]
+    for headers, seq, status in [(reader, official["sequence"], 403), (manager, text["sequence"], 404), (manager, official["sequence"], 200)]:
         assert (
             await client.put(path + "/pin", headers=headers, json={"sequence": seq})
         ).status_code == status
     page = (await client.get(messages, headers=reader, params={"limit": 1})).json()
-    assert page["messages"] == [text] and page["pin"]["sequence"] == 2
+    assert page["messages"] == [text] and page["pin"]["sequence"] == official["sequence"]
     assert (
         await client.put(path + "/pin", headers=manager, json={"sequence": None})
     ).status_code == 200
-    page = (await client.get(messages + "?after_sequence=1", headers=reader)).json()
+    page = (await client.get(messages, params={"after_sequence": text["sequence"]}, headers=reader)).json()
     assert page["messages"] == [official] and page["pin"]["sequence"] is None
-    for seq in (2, 1):
+    for seq in (official["sequence"], text["sequence"]):
         assert (
             await client.put(path + "/read-state", headers=reader, json={"sequence": seq})
-        ).json()["last_seen_sequence"] == 2
+        ).json()["last_seen_sequence"] == official["sequence"]
     stored = await db_session.get(Activity, aid)
     reg = await create_registration(db_session, activity=stored, student=student)
     window = AttendanceWindow(session_id=session.json()["id"], window_number=1, qr_token=uuid4().hex,
