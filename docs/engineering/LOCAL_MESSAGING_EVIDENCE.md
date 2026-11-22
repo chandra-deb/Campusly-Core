@@ -7,3 +7,7 @@ Inspected feature/activity-messaging-m1 at 683e2b4 with git status, git log, git
 ## L01 — ENGINEERING_VERIFIED
 
 Reviewed v0.4 sections on exclusions, notice authority and future organization roles, ADRs 0024/0025 and UC-13–18. The amendment below adds only activity inquiry handling. The existing shared sequence, unfiltered history, read-state range check, broadcast dispatcher and admission-only socket authorization require changes. No new organization-wide role, registration gate or delegation. No code test for contract review.
+
+## L11 — ENGINEERING_VERIFIED
+
+Loopback startup and two-client functional smoke passed with scripts/m2/start-b0.sh .venv/bin/python -m scripts.m2.smoke and the identical start-b1.sh command. Each used temporary PostgreSQL 15 and Redis, migrated schema, REST and dispatcher. Go 1.24.10 was absent on PATH and recovered from the cached gateway builder image. Set PATH=/tmp/cams-local-toolchain/go/bin:$PATH and GOPROXY=off for this session. In ../cams-h5, npm run dev:h5 -- --host 127.0.0.1 --port 39261 served the entry HTML (2812 bytes); discussion UI integration belongs to L4.
