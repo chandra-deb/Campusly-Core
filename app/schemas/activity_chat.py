@@ -24,3 +24,12 @@ class MessageResponse(BaseModel):
     @classmethod
     def from_message(cls, message: ChatMessage, name: str | None) -> "MessageResponse":
         return cls(**message.model_dump(), sender_name=(name or "").strip() or None)
+
+
+class JoinedDiscussion(BaseModel):
+    room_id: UUID
+    activity_id: int
+    activity_title: str
+    organization_name: str
+    latest_public_preview: str | None
+    latest_public_at: datetime | None

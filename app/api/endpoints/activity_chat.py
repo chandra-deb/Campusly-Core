@@ -17,7 +17,7 @@ from app.models.activity import Activity
 from app.models.chat import ChatMessage, ChatPinAction
 from app.models.student import Student
 from app.models.user import User
-from app.schemas.activity_chat import MessageResponse
+from app.schemas.activity_chat import JoinedDiscussion, MessageResponse
 from jose import JWTError
 from app.services import activity_chat as chat
 from app.services import chat_ticket
@@ -115,6 +115,11 @@ async def recover(activity_id: int, db: DB):
 @router.post("/discussions/join")
 async def join(request: JoinRequest, actor: Actor, db: DB):
     return await chat.join(db, actor.id, request.token)
+
+
+@router.get("/me/discussions", response_model=list[JoinedDiscussion])
+async def joined_discussions(actor: Actor, db: DB):
+    return await chat.joined_discussions(db, actor.id)
 
 
 @router.post(DISCUSSION + "/messages", response_model=MessageResponse, status_code=201)

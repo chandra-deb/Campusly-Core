@@ -184,7 +184,14 @@ async def test_committed_races_and_restart():
                     )
                     sequences = sorted(r.json()["sequence"] for r in posted)
                     assert len(set(sequences)) == 6 and sequences[0] > first["sequence"]
+                    joined = (await client.get("/api/me/discussions", headers=reader)).json()
+                    assert [row["room_id"] for row in joined] == [first["room_id"]]
                 async with api_process(url) as client:
+                    # A new authenticated session on a new API process reads durable membership.
+                    reader = {"Authorization": "Bearer " + create_access_token({
+                        "sub": student.user_id, "jti": str(uuid4()),
+                    })}
+                    assert (await client.get("/api/me/discussions", headers=reader)).json() == joined
                     assert (
                         await client.post(messages, headers=reader, json=payload)
                     ).json() == first
@@ -192,6 +199,7 @@ async def test_committed_races_and_restart():
                         await client.get(messages, params={"after_sequence": first["sequence"]}, headers=reader)
                     ).json()
                     assert [m["sequence"] for m in recovered["messages"]] == sequences
+                    assert all(m["sender_name"] == presidents[0].user.name for m in recovered["messages"])
                     # The other organization's president is only an ordinary member here.
                     await client.post("/api/discussions/join", headers=other, json=token)
                     assert (

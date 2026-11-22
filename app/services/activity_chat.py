@@ -8,7 +8,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func, update
+from sqlalchemy import func, true, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.dialects.postgresql import insert
 from sqlmodel import select
@@ -26,6 +26,7 @@ from app.models.chat import (
     ChatRoom,
     OutboxEvent,
 )
+from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
 from app.models.student import Student
 from app.models.user import User
@@ -179,6 +180,36 @@ async def join(db: AsyncSession, student_id: int, token: str):
     )
     await db.commit()
     return {"activity_id": room.activity_id, "room_id": room.id}
+
+
+async def joined_discussions(db: AsyncSession, student_id: int):
+    # Keep the list independent of private messages and responder privileges.
+    latest = (
+        select(func.left(ChatMessage.body, 160).label("preview"), ChatMessage.created_at)
+        .where(ChatMessage.room_id == ChatRoom.id, ChatMessage.private_owner_id.is_(None))
+        .order_by(ChatMessage.sequence.desc())
+        .limit(1)
+        .correlate(ChatRoom)
+        .lateral()
+    )
+    rows = await db.exec(
+        select(
+            ChatRoom.id.label("room_id"),
+            ChatRoom.activity_id,
+            Activity.title.label("activity_title"),
+            Organization.name.label("organization_name"),
+            latest.c.preview.label("latest_public_preview"),
+            latest.c.created_at.label("latest_public_at"),
+        )
+        .select_from(ChatMember)
+        .join(ChatRoom, ChatRoom.id == ChatMember.room_id)
+        .join(Activity, Activity.id == ChatRoom.activity_id)
+        .join(Organization, Organization.id == Activity.org_id)
+        .outerjoin(latest, true())
+        .where(ChatMember.student_id == student_id)
+        .order_by(func.coalesce(latest.c.created_at, ChatMember.joined_at).desc(), ChatRoom.activity_id)
+    )
+    return rows.mappings().all()
 
 
 async def visible_messages(db, room: ChatRoom, member: ChatMember):
