@@ -3,3 +3,7 @@
 ## L00 — ENGINEERING_VERIFIED
 
 Inspected feature/activity-messaging-m1 at 683e2b4 with git status, git log, git ls-files and source inventory. The planning pack was already modified/untracked. The tip changes report and engineering files. HTML, PDF, historical experiment files, both messaging migrations, app/models/chat.py, app/services/activity_chat.py, activity_chat HTTP routes, Redis dispatcher, ticket, FastAPI relay, Go gateway, scripts/m2 launchers and tests/test_activity_chat are present. No explicit messaging revert appeared in the inspected history. File presence does not reproduce the old runs. The adjacent cams-h5 checkout contains an H5 build and src/pages.json but no discussion page. No tests needed for inventory. No restoration.
+
+## L01 — ENGINEERING_VERIFIED
+
+Reviewed v0.4 sections on exclusions, notice authority and future organization roles, ADRs 0024/0025 and UC-13–18. The amendment below adds only activity inquiry handling. The existing shared sequence, unfiltered history, read-state range check, broadcast dispatcher and admission-only socket authorization require changes. No new organization-wide role, registration gate or delegation. No code test for contract review.
