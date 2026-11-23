@@ -88,7 +88,8 @@ def run(topology, command):
                     DATABASE_URL=url.render_as_string(hide_password=False),
                     REDIS_URL=redis, CHAT_ADMISSION_URL=api, SECRET_KEY=secrets.token_urlsafe(32),
                     CHAT_LINK_KEY=secrets.token_urlsafe(32), CHAT_SUBSCRIBE_KEY=secrets.token_urlsafe(32),
-                    FRONTEND_BASE_URL="https://cams.example.test")
+                    FRONTEND_BASE_URL="https://cams.example.test",
+                    WRITING_ENABLED=os.environ.get("CHAT_LAB_WRITING_ENABLED", "false"))
         def start(args, env):
             return stack.enter_context(process(args, env))
         server = start([sys.executable, "-m", "uvicorn", "app.main:app", "--port", api_port,
