@@ -1,0 +1,67 @@
+# Campusly — Atomic Agent Work Queue
+
+**Purpose:** A small-task sequence that a coding agent can execute without re-planning the entire project each time. **L00, L01, L10, L11, L20–L23 and L30–L32 are ENGINEERING_VERIFIED. L40 is next.** [Current local verification record](LOCAL_MESSAGING_EVIDENCE.md). Task IDs are stable; replace placeholders with real paths/commands after inspecting the checkout.
+
+## Universal task card
+
+Every agent task must report: **ID, status, dependencies, current commit/branch, inspected code, smallest change, affected tests + negative case, actual command/results, ADR/diagram/log if relevant, known untested areas, and next ready ID**. Use one logical change per commit. Do not push, deploy or spend credits. Never run the full test suite without explicit owner permission.
+
+### Local product work — permission to work locally, not permission to deploy
+
+| ID | Depends | Small deliverable | Targeted verification / handoff |
+| --- | --- | --- | --- |
+| **L00** | — | Read-only `git status`/history/revert audit; inventory current FastAPI chat, migrations, gateway, PWA, tests, docs and report artifacts | No tests required for inventory; record existing actual state vs historical ledgers and safety concerns |
+| **L01** | L00 | Diff v0.4 spec and ADRs 0024/0025 against agreed public/private/organizer requirements; identify genuine unresolved behavior | Spec diff + permission matrix; no code test; flag decisions needing owner approval |
+| **L10** | L01 | Create versioned private-inquiry spec amendment and ADR for audience inheritance, organizer assignments, history and revocation; preserve public join/lifecycle | Contract review and updated test-case inventory; no inferred approval for new business rules |
+| **L11** | L00 | Verify existing local launch path for FastAPI, Postgres, Redis, Go and PWA; add only minimal missing local integration script/config if needed | Targeted local startup/health checks, disposable DB; no cloud or new external setup |
+| **L20** | L10,L11 | Implement centralized private-inquiry responder capability/assignment using real activity model | Narrow authorization tests: president, selected responder, member, unrelated president, revoked responder; ensure manager-only notice/delete unaffected |
+| **L21** | L20 | Implement minimal visibility/owner/parent migration and model contract; preserve existing messages | New migration upgrade/downgrade + legacy row and foreign-key tests on disposable DB only |
+| **L22** | L21 | Implement student-initiated `/private`/mode semantics at API level, immutable private reply inheritance, idempotency and correct cross-room denial | Changed send/reply tests, forged parent/body, repeated UUID, unauthorized private reply and public/private escalation cases |
+| **L23** | L22 | Implement server-side private history/search/page/cursor checks; avoid leaking skipped private metadata | Scoped history pagination, old cursor, direct-ID guessing, nonmember, deletion, cross-room and revocation tests |
+| **L30** | L23 | Extend transactional outbox event routing for scoped private audience; no public-channel metadata | Focused dispatcher/Redis tests asserting zero unauthorized public-channel private records; retries/dedupe |
+| **L31** | L30 | Extend Go/FastAPI websocket admission and audience delivery without leaking tokens or bypassing FastAPI | Relevant Go package tests and gateway/FastAPI integration cases; unrelated repo tests excluded |
+| **L32** | L31 | Verify reconnect/history sync, stale tickets, role revocation, deletion and slow client with private+public traffic | Targeted two-/three-user realtime tests and negative privacy tests, local only |
+| **L40** | L32,L11 | Integrate PWA activity link redemption, room navigation and chronological public history | Targeted UI/component and relevant API smoke tests; synthetic accounts |
+| **L41** | L40 | Add composer private toggle + `/private`, reply inheritance, lock/audience badges and optional organizer filter | Relevant component tests: cannot accidentally publish private reply, visibility clarity and mobile behavior |
+| **L42** | L41 | Integrate notices/pins, error/loading, read/reconnect, room deletion, local multi-account E2E | Local focused integrated workflow and negative tests; no remote testers; document manual checklist |
+| **L50** | L42 | Owner manually exercises complete local feature; agent fixes issues as smaller follow-up tickets | **OWNER DECISION** only: accept or return defects. Do not begin Cloud phase automatically |
+
+### Cloud research — do not start until L50 + explicit research authorization
+
+| ID | Depends | Small deliverable | Targeted verification / research evidence |
+| --- | --- | --- | --- |
+| **C00** | L50 + research authorization | Re-audit current B0/B1 source, old M1–M4 artifacts, raw trials, configurations, scripts, reverts | Provenance matrix: usable / reproducible / missing / stale. No new benchmark before protocol freeze |
+| **C01** | C00 | Review scale-out constraints in FastAPI worker auth, Postgres pools/locks, Redis, dispatcher, routing, Go gateway and generator | Review ADR with justified architecture changes and directly related correctness tests |
+| **C10** | C01 | Build isolated repeatable 1/2/4 Go gateway replicas and WebSocket-aware load balancing, reusing existing write path | Focused room fanout, identity, privacy, reconnect and failure checks across replicas; no prod migration |
+| **C11** | C10 | Freeze comparable baseline/scale experiment manifests including private traffic, fair CPU/RAM budgets and failure definitions | Config lint/review, generator sanity run, controls and independent load-generator capacity check |
+| **C12** | C11 | Execute approved controlled B0/B1/B2 experiments with repetitions, raw receipts, CPU/RSS, tail latency and faults | Raw-data audit, negative result retention, confounders and figures; no unsupported causal claim |
+| **C20** | C12 | Build an isolated fixed-replica Kubernetes test deployment (if environment permits); keep persistent DB scope controlled | Relevant manifest, readiness, auth/privacy, rollout and pod-failure tests; not a production rollout |
+| **C21** | C20 | Run matched Compose-vs-Kubernetes workloads and recovery study under documented host/resource boundaries | Manifest+raw data and controlled comparison; node failure not claimed from single-host pod failures |
+| **C22** | C21; conditional | Evaluate fixed replicas vs HPA on a justified metric, or mark `NOT MEASURED` with reason | Autoscaling response/load/cost results; no fake improved-capacity claim |
+| **C30** | C12 + C21 (or documented exclusions) | Assemble Cloud research draft from audited measured results; methods, graphs, failures, sources | Each claim links to commit, manifest, raw rows and figure; academic template rules checked |
+| **C31** | C30 | Validate reproducibility and produce owner-reviewable final report package | Recompute figures, verify references/template, label owner review/submission PENDING |
+
+### Deferred capabilities — not authorized tasks
+
+- Organization general/executive/committee groups and general DMs: design awareness only; no database migration/UI now.
+- LLM assistant, autonomous answering, private-bot access, tool catalog, prompts, ML evaluation/report: only reusable identity/event/API seams, then **stop** until future owner brainstorm.
+
+## Suggested task handoff format
+
+```text
+TASK_ID:
+STATUS: NOT_STARTED | BLOCKED | IN_PROGRESS | ENGINEERING_VERIFIED
+CURRENT_COMMIT / BRANCH:
+PREDECESSOR_EVIDENCE:
+INSPECTED_CODE / DIFF:
+CHANGE:
+FOCUSED_TESTS / NEGATIVE_CASES / RESULTS:
+UNTESTED_AREAS:
+SECURITY / MIGRATION / ROLLBACK:
+DOCS / ADR / LOG / COMMIT:
+OPEN_RISKS:
+NEXT_READY_TASK:
+OWNER_APPROVAL_NEEDED: Yes/No (why)
+```
+
+**Agent efficiency:** No repeated comprehensive onboarding when a prior verified task handoff exists, but inspect the actual diff and relevant module before each change. Mark tasks complete only with reproducible evidence. Avoid speculative refactors and unnecessary setup.
