@@ -1,6 +1,6 @@
 # Campusly — Atomic Agent Work Queue
 
-**Purpose:** A small-task sequence that a coding agent can execute without re-planning the entire project each time. **L00, L01, L10, L11, L20–L23 and L30–L32 are ENGINEERING_VERIFIED. L40 is next.** [Current local verification record](LOCAL_MESSAGING_EVIDENCE.md). Task IDs are stable; replace placeholders with real paths/commands after inspecting the checkout.
+L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization. Detailed AI task cards and design decisions live in [campusly-ai-agent](https://github.com/chandra-deb/campusly-ai-agent). Core integration follows the approved versioned contract for each AI task.
 
 ## Universal task card
 
@@ -26,25 +26,29 @@ Every agent task must report: **ID, status, dependencies, current commit/branch,
 | **L42** | L41 | Integrate notices/pins, error/loading, read/reconnect, room deletion, local multi-account E2E | Local focused integrated workflow and negative tests; no remote testers; document manual checklist |
 | **L50** | L42 | Owner manually exercises complete local feature; agent fixes issues as smaller follow-up tickets | **OWNER DECISION** only: accept or return defects. Do not begin Cloud phase automatically |
 
-### Cloud research — do not start until L50 + explicit research authorization
+### Cloud research — all tasks PENDING after AI17 and separate authorization
 
 | ID | Depends | Small deliverable | Targeted verification / research evidence |
 | --- | --- | --- | --- |
-| **C00** | L50 + research authorization | Re-audit current B0/B1 source, old M1–M4 artifacts, raw trials, configurations, scripts, reverts | Provenance matrix: usable / reproducible / missing / stale. No new benchmark before protocol freeze |
+| **C00** | AI17 owner acceptance + separate Cloud authorization | Audit B0/B1 source, historical raw trials and reverts | Classify reproducible, stale and missing evidence before measurement |
 | **C01** | C00 | Review scale-out constraints in FastAPI worker auth, Postgres pools/locks, Redis, dispatcher, routing, Go gateway and generator | Review ADR with justified architecture changes and directly related correctness tests |
-| **C10** | C01 | Build isolated repeatable 1/2/4 Go gateway replicas and WebSocket-aware load balancing, reusing existing write path | Focused room fanout, identity, privacy, reconnect and failure checks across replicas; no prod migration |
-| **C11** | C10 | Freeze comparable baseline/scale experiment manifests including private traffic, fair CPU/RAM budgets and failure definitions | Config lint/review, generator sanity run, controls and independent load-generator capacity check |
-| **C12** | C11 | Execute approved controlled B0/B1/B2 experiments with repetitions, raw receipts, CPU/RSS, tail latency and faults | Raw-data audit, negative result retention, confounders and figures; no unsupported causal claim |
-| **C20** | C12 | Build an isolated fixed-replica Kubernetes test deployment (if environment permits); keep persistent DB scope controlled | Relevant manifest, readiness, auth/privacy, rollout and pod-failure tests; not a production rollout |
+| **C09** | C01 | Extract campusly-realtime-gateway with a versioned admission/event contract | Build separately and verify ticket, reconnect and privacy compatibility with core |
+| **C10** | C09 | Run independently load-balanced Go replicas | Spread a room across replicas, revoke access, kill a replica and recover missed history without private leakage |
+| **C13** | C01 | Run independent FastAPI instances behind an HTTP load balancer | Alternate calls across instances without affinity, check existing business routes, auth, shared configuration, pool budgets, readiness and graceful drain |
+| **C14** | C13 | Verify shared PostgreSQL, Redis and worker correctness | Concurrent writes, idempotency, sequence ordering, cache coherence, scheduled job ownership and outbox worker crash/retry |
+| **C15** | C10,C14 | Combine multiple API and gateway replicas | Split requests and sockets across instances. Verify one durable effect, role revocation, private isolation and recovery when either tier restarts |
+| **C11** | C15 | Freeze comparable baseline/scale experiment manifests including private traffic, fair CPU/RAM budgets and failure definitions | Config lint/review, generator sanity run, controls and independent load-generator capacity check |
+| **C12** | C11 | Execute approved controlled B0/B1, gateway-only, API-only and combined experiments with repetitions, raw receipts, CPU/RSS, tail latency and faults | Raw-data audit, negative result retention, confounders and figures; no unsupported causal claim |
+| **C20** | C12 | Build an isolated fixed-replica Kubernetes test deployment with both application tiers; keep persistent DB scope controlled | Relevant manifest, readiness, auth/privacy, rollout and pod-failure tests; not a production rollout |
 | **C21** | C20 | Run matched Compose-vs-Kubernetes workloads and recovery study under documented host/resource boundaries | Manifest+raw data and controlled comparison; node failure not claimed from single-host pod failures |
 | **C22** | C21; conditional | Evaluate fixed replicas vs HPA on a justified metric, or mark `NOT MEASURED` with reason | Autoscaling response/load/cost results; no fake improved-capacity claim |
-| **C30** | C12 + C21 (or documented exclusions) | Assemble Cloud research draft from audited measured results; methods, graphs, failures, sources | Each claim links to commit, manifest, raw rows and figure; academic template rules checked |
+| **C30** | C12 + C21 | Assemble Cloud research draft from audited measured results; methods, graphs, failures, sources | Each claim links to commit, manifest, raw rows and figure; academic template rules checked |
 | **C31** | C30 | Validate reproducibility and produce owner-reviewable final report package | Recompute figures, verify references/template, label owner review/submission PENDING |
 
 ### Deferred capabilities — not authorized tasks
 
 - Organization general/executive/committee groups and general DMs: design awareness only; no database migration/UI now.
-- LLM assistant, autonomous answering, private-bot access, tool catalog, prompts, ML evaluation/report: only reusable identity/event/API seams, then **stop** until future owner brainstorm.
+- AI product implementation needs reviewed design and explicit milestone approval. Extensions, scheduled memory and formal ML evaluation need separate scope.
 
 ## Suggested task handoff format
 

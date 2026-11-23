@@ -2,7 +2,7 @@
 
 **Document type:** Planning baseline and coding-agent handoff  
 **Status:** Consolidated from the owner's discussion; **not yet applied to or verified against the working repository**.  
-**Mission:** Complete and validate the full activity-messaging experience **in the owner’s existing local development environment**. Only after the owner manually reviews and approves the end-to-end feature may a separate Cloud Computing research phase begin. Preserve extension points for future AI participation and organization-wide groups without building those now. **No external testers or deployment are authorized.** Work is decomposed into atomic task IDs in `docs/engineering/TASKS.md` (L00–L50).
+**Accepted local messaging baseline.** L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization. Sections below preserve the L00–L50 design and original delivery scope.
 
 ## 1. Authority, scope, and source of truth
 

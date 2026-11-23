@@ -30,7 +30,7 @@ Do not push unless you intend to publish the branch and have checked the repo's 
 
 ## Start an AI-agent work session
 
-Say: `Read AGENTS.md and every required linked document. Inspect the existing staging-derived backend. Work only on Milestone M0 and report what you found; do not implement messaging until I approve the design.`
+For current work, read AGENTS.md and follow the active pointer in MILESTONES.md. The pack installation steps above are historical.
 
 If your agent does not load Markdown automatically, explicitly attach/read `AGENTS.md` and `docs/engineering/CONSTITUTION.md`. Tool support varies; written instructions do **not** guarantee every AI tool will discover or obey them.
 

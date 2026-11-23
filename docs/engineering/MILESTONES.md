@@ -1,10 +1,10 @@
 # Campusly Messaging & Cloud Research — Active Milestones
 
-**Status of this file:** proposed **replacement for active planning**, not a verification of the current Git checkout. The historical milestone record has been preserved separately in `history/MILESTONES_PRIOR_SNAPSHOT.md`. Use `TASKS.md` for small executable work items and the exact handoff conditions.
+Active roadmap. Earlier milestone evidence remains in [the prior snapshot](history/MILESTONES_PRIOR_SNAPSHOT.md).
 
 ## Execution policy
 
-- **Local feature first.** No deployment, external testers, Kubernetes, formal benchmarking, Docker credit usage or Cloud report assembly before end-to-end local approval **and separate Cloud research authorization**.
+- L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization.
 - **No internal target windows.** Move to the next task when engineering dependencies and relevant tests pass, not when a calendar interval elapses.
 - **One active task at a time**; follow task IDs and predecessor links in `TASKS.md`. A task may be `ENGINEERING_VERIFIED` before owner review. Do not interpret that as `LOCAL_OWNER_ACCEPTED`.
 - **Focused tests only.** Select relevant tests based on changed code and dependencies. Whole-repository test suite only with explicit owner approval. Record what was not run.
@@ -23,12 +23,15 @@ Earlier historical ledgers document M0 accepted; M1 durable chat and M2 FastAPI/
 | **L2 — Private messaging backend** | L1 | L20, L21, L22, L23 | Role scope, private send/reply, scoped history and safe migration have focused positive/negative tests | No extra gate unless material risk |
 | **L3 — Authorized realtime** | L2 | L30, L31, L32 | Redis/Go fanout and reconnect preserve private audiences, revocation and deletion | No extra gate unless material risk |
 | **L4 — Local PWA end-to-end** | L3 | L40, L41, L42 | Join/discussion, composer/replies, notices, errors and local multi-account flows work | Engineering verification only |
-| **L5 — Owner local acceptance** | L4 | L50 | Owner personally validates local feature; defects resolved or recorded | **YES — mandatory** |
-| **C0 — Cloud research re-audit** | L5 + separate research authorization | C00, C01 | Current B0/B1 reproducibility and system bottlenecks examined | **YES — separate research authorization** |
-| **C1 — Multi-replica experiments** | C0 | C10, C11, C12 | Correctly routed B2 deployments; fair load/fault experiments and raw data | Resource use as separately approved |
+| **L5 — Owner local acceptance** | L4 | L50 | OWNER_ACCEPTED on 2026-11-23, including sender names and persistent My Discussions | Owner confirmed |
+| **A — AI design** | L5 | AI01 in [campusly-ai-agent](https://github.com/chandra-deb/campusly-ai-agent) | Approve contracts, architecture and first implementation scope | YES |
+| **B — Local AI slice** | A | AI10–AI16 in AI repo | Synthetic integration then local personal reads, approved human post and scoped group replies | Each milestone |
+| **B4 — AI acceptance** | B | AI17 | Owner exercises the integrated slice and accepts it | YES |
+| **C0 — Cloud research re-audit** | B4 + separate Cloud authorization | C00, C01 | Audit B0/B1 evidence and scale constraints | YES |
+| **C1 — Multi-replica engineering and experiments** | C0 | C09, C10, C13–C15, C11, C12 | Gateway and API each pass independent replica checks. Combined deployment passes isolation, concurrent write and recovery checks before measurement | Resource use separately approved |
 | **C2 — Kubernetes studies** | C1 | C20, C21, C22 (conditional) | Fixed-replica experiment, fault/recovery results, optional HPA evidence | Cloud spend/deployment as separately approved |
-| **C3 — Cloud report package** | C1/C2 as measured; omitted conditions labeled | C30, C31 | Evidence-backed report draft, reproducibility packet and owner review checklist | Submission requires separate owner approval |
-| **FUTURE — AI/ML & organization chats** | Explicit new product decision | Not assigned | Only least-privilege seams are permitted during local messaging | **YES — future brainstorm** |
+| **C3 — Cloud report package** | C12 and C21 | C30, C31 | Audited report and reproducibility package | Submission separately approved |
+| **Extensions and ML** | Separate scope approval | AI spec §§14–16 | Internal groups, memory and ML evaluations each need a defined boundary | YES |
 
 ## State vocabulary
 
@@ -36,8 +39,8 @@ Task states: `NOT_STARTED`, `BLOCKED`, `IN_PROGRESS`, `ENGINEERING_VERIFIED`. In
 
 ## Current task pointer
 
-**L40 — integrate the local PWA join and public timeline.** L00 through L32 are ENGINEERING_VERIFIED on the local feature branch. The local smoke checks used disposable data. Owner acceptance remains PENDING at L50. [Task evidence and exact commands](LOCAL_MESSAGING_EVIDENCE.md).
+L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization. Current task: AI01 design review. All AI implementation and Cloud gates are PENDING. [Earlier focused evidence](LOCAL_MESSAGING_EVIDENCE.md).
 
 ### Task and evidence rule
 
-Each task has a distinct change set and acceptance evidence in `TASKS.md`. The coding agent updates only the executed task state and proof after a verified run; it does not mark a gate complete from an old log or proceed through the L5→C0 boundary without the user's separate instruction.
+Each task has a distinct change set and acceptance evidence in `TASKS.md`. The coding agent updates only the executed task state and proof after a verified run; it does not mark a gate complete from an old log or start C00 before AI17 owner acceptance and separate Cloud authorization.

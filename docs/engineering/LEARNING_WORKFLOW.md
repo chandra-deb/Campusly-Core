@@ -27,7 +27,7 @@ The owner plans to study the generated implementation, logs, diagrams and Cloud 
 
 ## AI/ML phase boundary
 
-Only create future-compatible, least-privilege bot identity/event/API seams in messaging. Do not implement AI workers, prompts, model selection, autonomous response choices, ML datasets, comparisons or the ML course report until the owner explicitly reopens that planning phase.
+AI foundation and design are current. Keep decisions and reproducible synthetic cases in the AI repository. Record failures and limitations during engineering. Freeze separate hypotheses before any approved ML or Cloud study. Only derive reports or publications from observed findings.
 
 ## Test-selection rule
 

@@ -3,16 +3,9 @@
 **Document type:** Living report and experimental infrastructure plan  
 **Status:** Consolidated planning baseline; code and benchmark status must be re-audited after recent reverts.  
 **Product link:** `CAMPUSLY_MESSAGING_PLAN.md`
-**Atomic research tasks:** `docs/engineering/TASKS.md`, C00–C31; all require L50 acceptance and explicit research authorization.  
-**Purpose:** **After** the Campusly messaging feature is fully implemented and manually approved in the owner’s local development environment, conduct reproducible cloud infrastructure experiments and prepare the evidence-backed Cloud Computing report. Until that approval, agents work on product code, correctness tests and engineering logs—not on benchmarking, Kubernetes setup, Docker cloud spending or report assembly. Work follows verified dependencies, not internal calendar windows.
+L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization.
 
-## 0. Mandatory phase boundary — local product first
-
-1. Complete FastAPI messaging, Go gateway integration, authorization, public/private replies, PWA, notices and all relevant end-to-end features in the **existing local Campusly development environment**, without extra external infrastructure.
-2. Run automated functional/privacy/integration tests throughout development, preserve small commits, architectural decisions and debugging/failure logs. **Do not** start the formal B0/B1 comparison, scale-out benchmarks, cloud-credit usage, Kubernetes deployment experiments, or report-generation campaign during this phase.
-3. The owner manually tests the entire local experience and either requests fixes or **explicitly authorizes** the cloud research phase. No remote testers, public pilot, staging or production deployment are assumed.
-4. **Only after authorization:** audit current code and historical evidence, decide whether FastAPI, PostgreSQL, Redis, outbox dispatch, routing or the Go gateway need scale-out changes, run controlled experiments, and assemble the Cloud report. No system component is exempt from review merely because the Go gateway is independently deployable.
-5. Actual submission still requires verifying academic instructions and student review. The next separate AI/ML project phase is not triggered by infrastructure completion automatically.
+FastAPI and Go must each scale independently behind suitable load balancers and operate together across instances. Fixed-replica Kubernetes evaluation is mandatory. Autoscaling is optional. Shared PostgreSQL and Redis are the starting point. Introduce replication, sharding or extra services only for demonstrated needs.
 
 **Test-execution policy inherited from the messaging plan:** During both implementation and later infrastructure changes, run only tests covering the change and directly related regression surfaces. Use focused component, security and cross-service tests as appropriate; never run the full repository suite by default. A full-suite run requires explicit owner approval. Record what was actually tested and what remains untested. Research benchmarks are separate, explicitly authorized experiments, not a reason to run unrelated application tests.
 
@@ -27,6 +20,8 @@
 - **RQ2 — Scale-out:** How do one, two, and four Go gateway replicas affect sustainable concurrent subscriptions, per-client delivery, latency, delivery correctness and resource efficiency?
 - **RQ3 — Orchestration:** At comparable resource budgets, does Kubernetes-based deployment change recovery, rollout behavior, management overhead or measured performance compared with a simpler container deployment?
 - **RQ4 — Elasticity (conditional):** Under bursty demand, what trade-offs arise between fixed replica counts and autoscaling? If this is not feasible or robust, report it as `NOT MEASURED` rather than a success.
+
+**RQ5 — API and combined scaling.** Hold gateway count at one while testing 1/2/4 API instances where feasible. Hold API count at one for the gateway series. Add a matched 2×2 combined condition and a larger pair only with a justified budget. Compare fixed total and fixed per-replica resources separately. Hold AI load constant. Kill one API instance, one gateway and one claiming worker in separate trials. Measure readiness, pool waits, outbox lag, duplicate effects, reconnect gaps and time to recovery alongside throughput and tail latency.
 
 Do not assume more replicas or Kubernetes will improve throughput or reduce cost. PostgreSQL, FastAPI writes, Redis, transactional outbox/dispatcher, load balancing and the load generator may become limiting components. The independent Go gateway makes scale-out easier to isolate, **not automatically correct or sufficient**. If research requires architecture changes to other services, make and verify them after the local product acceptance gate. A negative outcome is legitimate research evidence.
 
@@ -48,7 +43,9 @@ Retain the original B0/B1 study as a distinct, reproducible baseline rather than
 | B1 | Same HTTP/persistence + **one** Go WebSocket gateway, Redis fanout | Existing separated gateway baseline |
 | B2-2 | Same B1 write path + load balancer + **two** Go gateway replicas | Horizontal gateway scale-out |
 | B2-4 | Same B1 write path + load balancer + **four** Go gateway replicas | Additional scale-out, limits and overhead |
-| K1/K2/K4 | Equivalent one/two/four gateway workloads deployed with Kubernetes primitives | Orchestrator / replica management comparison |
+| API-2/API-4 | Two or four FastAPI instances and one gateway | HTTP capacity and shared-state correctness |
+| Combined | Two FastAPI instances and two gateway replicas | Interaction of independently scaled tiers |
+| K1/K2/K4 | Matched fixed API and gateway configurations deployed with Kubernetes primitives | Orchestrator / replica management comparison |
 | KHPA | Kubernetes gateway with supported autoscaler and recorded target metric | Optional elasticity study, separate from static-replica comparisons |
 
 For B2, every replica must receive and deliver events correctly to **its own subscribed clients**. A message persisted once must not be rebroadcast twice to the same recipient solely because several replicas exist. Test rooms spanning multiple replicas, load-balancer reconnect behavior, and authorization of websocket tickets to the correct room.
@@ -88,7 +85,7 @@ Every measured claim must be traceable to immutable raw rows, commit hash, input
 
 ## 5. Kubernetes experiment, not a premature production migration
 
-Build on working container images and Compose deployments. Only then deploy a small experimental Kubernetes environment (e.g., k3d/kind/K3s where supported and suitable) with a WebSocket-aware entry path, gateway Deployment, Service, resource requests/limits, readiness/liveness probes and repeatable manifests. Prefer keeping durable databases isolated during first orchestrator experiments rather than introducing an unrelated database migration variable.
+Build on working container images and Compose deployments. Only then deploy a small experimental Kubernetes environment (e.g., k3d/kind/K3s where supported and suitable) with a WebSocket-aware entry path, separate FastAPI and gateway Deployments and Services, resource requests/limits, readiness/liveness probes and repeatable manifests. Prefer keeping durable databases isolated during first orchestrator experiments rather than introducing an unrelated database migration variable.
 
 Consider fixed-replica workloads before HPA. If autoscaling is added, document Metrics Server / custom-metrics dependencies and measure whether CPU is a meaningful proxy for socket-heavy demand. An HPA that operates correctly is not, by itself, evidence of improved application performance.
 
@@ -129,9 +126,11 @@ Follow `docs/engineering/TASKS.md` for the small dependency-ordered research tas
 | Gate | Deliverable | Minimum evidence |
 | --- | --- | --- |
 | Local product development (messaging plan) | Fully integrated public/private activity discussion and PWA in existing local environment | Functional, privacy, authorization, reconnect and negative tests; logs and source revisions |
-| **Owner manual approval — mandatory stop/go** | Owner validates the feature locally and explicitly authorizes research | Explicit approval; defects fixed or transparently scoped |
+| **Owner manual approval — mandatory stop/go** | Owner accepts the AI slice locally, then separately authorizes Cloud work | Explicit approval; defects fixed or transparently scoped |
 | Research baseline audit | Review current code and historical B0/B1 evidence after approval | Repository/revert audit; reusable raw results and manifest confirmed or marked pending |
 | System-wide scale-out review | Inspect Go gateway **and** FastAPI, PostgreSQL, Redis, dispatcher, routing and shared configuration | Bottleneck and isolation analysis; architecture changes justified/tested before measurement |
+| API scale-out | Multiple FastAPI instances, shared PostgreSQL/Redis, coordinated workers | Non-affine business calls, consistent auth and safe retries |
+| Combined deployment | Multiple instances of both tiers | Cross-instance correctness, isolation, ordering and recovery before performance runs |
 | Gateway scale-out | B2-2 and B2-4 deployments and measurements | Multi-replica correctness, fair budgets, load/fault raw outputs |
 | Orchestration | Kubernetes fixed-replica experiment | Reproducible manifests, pod failure/recovery, resource measurements, limitations |
 | Elasticity (conditional) | HPA/static comparison if meaningful and feasible | Observed autoscaling metrics and costs, or `NOT MEASURED` |
@@ -148,4 +147,4 @@ Follow `docs/engineering/TASKS.md` for the small dependency-ordered research tas
 
 ## 10. Final acceptance question
 
-The plan has **two distinct acceptance events**. First, the owner manually accepts a complete, secure messaging feature in their existing local development environment; no external testing or deployment occurs. Second, after a separately authorized research phase, the owner receives an auditable B0/B1 and multi-replica study, a candid orchestration experiment, and a Cloud report traceable to real measurements. The ML research phase begins only when the owner deliberately reopens AI-feature brainstorming; it is not tied to any external pilot.
+Can another developer reproduce the tier-specific and combined results from the revisions, budgets, manifests and raw receipts? Explain observed limits and failed hypotheses. Owner review and submission remain separate gates.

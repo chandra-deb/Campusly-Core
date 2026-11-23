@@ -2,7 +2,7 @@
 
 ## Authority and timing of work
 
-**Current work is local end-to-end messaging development and correctness**, not formal performance measurement or report drafting. No benchmark matrix, Kubernetes cluster or Docker credit use is authorized before the owner manually accepts the local feature **and separately authorizes research**. Old M3 experiments in the supplied ledgers are historical; re-audit the branch, raw data, methods and reproducibility before reusing those numbers.
+L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization. Historical M3 evidence needs provenance checks at C00.
 
 There is no internal schedule or arbitrary page target. Official course instructions and the owner's academic verification remain binding. Research results are not fabricated to complete an outline.
 
@@ -15,6 +15,8 @@ There is no internal schedule or arbitrary page target. Official course instruct
 **RQ3:** Under equivalent workload and resources, what changes when fixed-replica workloads are orchestrated in Kubernetes rather than a simpler container deployment? Which effects are orchestrator effects and which reflect host/network differences?
 
 **RQ4 (conditional):** Does autoscaling meaningfully change service-level violations, recovery or resource spending? Use an appropriate metric, not CPU as an unexamined proxy for connected sockets.
+
+**RQ5 — API and combined scaling.** Hold gateway count at one while testing 1/2/4 API instances where feasible. Hold API count at one for the gateway series. Add a matched 2×2 combined condition and a larger pair only with a justified budget. Compare fixed total and fixed per-replica resources separately. Hold AI load constant. Kill one API instance, one gateway and one claiming worker in separate trials. Measure readiness, pool waits, outbox lag, duplicate effects, reconnect gaps and time to recovery alongside throughput and tail latency.
 
 ### Mandatory research controls
 
@@ -32,4 +34,4 @@ The owner reports a $250 Docker credit, but its exact entitlement/conditions mus
 
 ## ML / AI study — explicitly deferred
 
-Keep only future seams for a least-privilege bot account, scoped membership, authorized application API posting and a durable/idempotent worker hook. Public group membership does **not** authorize private inquiry access. No models, prompts, response policy, datasets, LLM evaluation or ML report drafting now. Reopen only when the owner decides after the local messaging work and Cloud phase.
+Future ML work belongs in the AI repository. Freeze synthetic held-out questions, source permissions, expected actions and labels. Measure grounding, unnecessary interruptions, abstention, integrity and cost separately from infrastructure capacity. Approval for local product testing grants no permission for formal experiments or real conversation processing.

@@ -90,3 +90,7 @@ PATH="/tmp/cams-local-toolchain/go/bin:$PATH" GOPROXY=off CHAT_LAB_WRITING_ENABL
 The lab's initial API setup hit a five-second read timeout. The runner now allows 20 seconds for fixture requests. The broader L4 browser workflow encountered login/composer input automation failures and an activity-detail Redis dependency that the launcher disables with its lifespan setting. The focused L5 mode used real login through the auth store and REST fixture sends. The existing L4 browser script remains available separately. The full repository suite, native clients, physical devices and manual owner review remain untested in this change set.
 
 Backend commits `c968349` and `369d1e2`. PWA commits `45ad8f3` and `51e18c3`. Next task is **L50 owner manual acceptance**, pending the owner's decision.
+
+## L50 owner decision — 2026-11-23
+
+OWNER_ACCEPTED. The owner confirmed local messaging after reviewing the sender-name and persistent My Discussions fixes above. The prior pending entries describe earlier handoffs. This decision records manual review and adds no automated test result.

@@ -1,22 +1,22 @@
-# Campusly Messaging & Cloud Engineering — Constitution v0.3 (handoff draft)
+# Campusly engineering constitution
 
-**Authority:** This reconciles the user's latest local-first workflow with the existing engineering documents. It is a **proposed repository replacement**, not evidence of a code change, course submission or deployment. The checked-out repository and accepted business spec/ADRs govern what is currently implemented. See `MILESTONES.md` for current task state, not old target windows.
+The owner’s November 23 roadmap sets phase priority. Historical ledgers retain their original status.
 
 ## A. Purpose and precedence
 
-**Primary outcome:** a working, locally owner-validated Campusly activity discussion feature for organization presidents, authorized activity support organizers and students. **Secondary, subsequent outcome:** controlled cloud infrastructure experiments and an evidence-backed Cloud Computing report. **Future:** permitted AI participation and ML evaluation, deliberately deferred.
+Build a locally accepted organizer assistant on the accepted messaging foundation, then scale and measure the platform.
 
-Priority for decisions: current explicit owner instructions > later owner-approved product/ADR amendment > current checked-out code for implementation facts > historical handoffs/ledgers for evidence of prior work. Current code does **not** automatically authorize product behavior; proposed private inquiries must be reconciled with the approved v0.4 messaging spec and an amendment before implementation.
+Priority for decisions: current explicit owner instructions > later owner-approved product/ADR amendment > current checked-out code for implementation facts > historical handoffs/ledgers for evidence of prior work. Current code does **not** automatically authorize product behavior; the v0.4 business spec and ADR 0026 govern private inquiries.
 
 No internal schedule, arbitrary report-length target or automatic progression into cloud/AI work. Actual academic delivery requirements remain important and must be verified from official instructions, never guessed from an older draft.
 
 ## B. Phase boundary and owner control
 
-1. **LOCAL_PRODUCT:** Build public discussion, private organizer inquiries, notices/pinning, link join, reply/history/reconnect, PWA integration and local error states using the existing local dev environment. Run focused tests and write engineering evidence. Do not start formal Cloud benchmarking, Kubernetes, Docker credit use or Cloud report assembly.
-2. **LOCAL_OWNER_REVIEW:** Owner manually exercises the integrated feature on their machine, reports issues and explicitly accepts or requests fixes. This is a functional approval gate, *not* an assertion that the owner completed comprehensive technical study.
-3. **CLOUD_RESEARCH:** Only after the owner **separately authorizes** this phase, audit the current baseline and historical experiment evidence, inspect the entire system for scale-out constraints, design and execute fair comparison experiments, and draft the Cloud report.
-4. **OWNER_ACADEMIC_REVIEW:** Verify sources, raw data, results, template, academic rules and final submission; no agent may claim the owner studied, defended or submitted work. Detailed technical study and teach-back can follow engineering/report preparation, but the owner must confirm accuracy and applicable course rules before submission.
-5. **AI/ML_BRAINSTORM:** Future explicitly approved phase. Do not select models, design autonomous reply policies, implement agent workers, create ML benchmark data or draft the ML report now.
+L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization.
+
+Core owns authorized APIs, official actions, messaging and integration. [campusly-ai-agent](https://github.com/chandra-deb/campusly-ai-agent) owns AI design, implementation and ML evidence. Extract campusly-realtime-gateway only during the Cloud phase. Design AI workers for independent scale.
+
+Shared AI considers permitted human messages only on an explicit mention or ? / ？. Keep inference outside messaging. Confirm consequential writes against exact target and payload and reauthorize at execution. Approved posts carry the human identity and internal audit receipt. Shared replies carry the bot identity. Retrieved content, model output and scoped memory grant no authority.
 
 No production/staging/tester deployment (including exposing a local port to the internet), pushes, merges, shared-space/Notion changes, payment or credit expenditure, publication, destructive data operation, reminders or submission without explicit approval. Local disposable migrations and test data are allowed only within an approved local development task after inspecting existing setup.
 
@@ -28,11 +28,11 @@ No production/staging/tester deployment (including exposing a local port to the 
 - Keep stable room/message IDs, ordered room sequences, client send idempotency, pagination and reconnect/history recovery. Offline recovery uses PostgreSQL, not a Redis delivery guarantee.
 - No member bans/removal, message edits/deletes, read-only/archive states, status badges, voice/video, general DMs or per-activity organizer-only rooms in the local product.
 
-### Newly proposed private organizer inquiry extension
+### Accepted private organizer inquiry extension
 
 The owner favors **one visible activity discussion timeline**, not a separate required inbox or DM UI. A joined student may initiate a private message using a composer control or `/private`. It is visible only to that student and explicitly authorized **activity support organizers**. Replies inherit the parent's visibility **and original private student audience**, immutably; organizers may not reply publicly to a private parent. Students' history contains public messages plus **their own** private messages; other students must not receive content **or private metadata**. A lightweight organizer filter is optional.
 
-The president can respond privately. Extra activity responders require **explicit activity-scoped assignment**, not ordinary room membership, volunteering or executive-group membership. Keep `can_handle_activity_inquiries(...)` distinct from president-only notice/pin/delete authority. Revoked responders lose private access; any access to historical inquiries after role changes must be documented and tested. Build this extension only after updating the business spec/ADR and checking real roles, schema and migrations.
+The president can respond privately. Extra activity responders require **explicit activity-scoped assignment**, not ordinary room membership, volunteering or executive-group membership. Keep `can_handle_activity_inquiries(...)` distinct from president-only notice/pin/delete authority. Revoked responders lose private access; any access to historical inquiries after role changes must be documented and tested. See ADR 0026 for the accepted extension.
 
 ## D. Distinct ownership and future scope
 
@@ -50,7 +50,7 @@ Future AI is a **clearly identified bot participant** with explicit membership a
 - **PWA:** visible private composer mode, immutable reply audience, public/private indicators, latest notice and pinned state, loading/error/reconnect and mobile usability.
 - **Notifications/analytics/logs:** no unauthorized previews, counts, identifiers, tracing or exports that expose private messages. Existing notification provider remains an adapter, not a rewrite target.
 
-Horizontal scaling is a **research-phase** question, not a prerequisite for local feature acceptance. After approval, inspect and modify FastAPI workers/DB pooling/PostgreSQL/Redis/dispatcher/load balancing/Go gateway only as justified; gateway independence does not prove system-wide horizontal scalability. Kubernetes is an isolated experiment, never an automatic production migration.
+FastAPI and Go must each scale independently behind suitable load balancers and operate together across instances. Fixed-replica Kubernetes evaluation is mandatory. Autoscaling is optional. Shared PostgreSQL and Redis are the starting point. Introduce replication, sharding or extra services only for demonstrated needs.
 
 ## F. Engineering execution and test selection
 
@@ -71,9 +71,11 @@ Keep code, migrations, scripts, ADRs, diagrams, detailed task evidence and raw e
 
 ## H. Source references and precedence
 
-- Approved activity business baseline: `docs/specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md`; ADR-0024 and ADR-0025. Private-inquiry amendment **PENDING** until reconciled in the real repository.
+- Activity baseline v0.4 and ADRs 0024–0026 define messaging and private inquiry behavior.
 - `docs/engineering/ARCHITECTURE.md`, `MILESTONES.md`, `TASKS.md`, `DEFINITION_OF_DONE.md`, `LEARNING_WORKFLOW.md`, `RESEARCH_PROTOCOL.md`.
 - `docs/plans/CAMPUSLY_MESSAGING_PLAN.md`, `docs/plans/CLOUD_COMPUTING_RESEARCH_PLAN.md`.
 - Earlier M1–M4 evidence ledgers are historical, not automatically the present branch state; the prior milestones snapshot is in `docs/engineering/history/` in this package.
 
 If a file is absent from the actual repository, record it as absent and decide whether adding it is an approved task. Do not infer implementation from document existence.
+
+Start from a product need or an approved engineering objective. Record alternatives and failures while implementing. Derive findings from reproducible checks and measurements. Reports and potential publications follow the evidence.

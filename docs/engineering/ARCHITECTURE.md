@@ -1,6 +1,6 @@
 # Campusly Messaging — Architecture & Event Contracts
 
-**Historical status (prior evidence, NOT current-branch verification):** Earlier M1 persistence, M2 live delivery and M3 loopback experiments were documented on a prior feature branch. The owner reports reverts; the active code and report artifacts must be audited under task L00 before claiming they remain implemented. Dotted links show proposed future consumers.
+**Original baseline notes (prior evidence, NOT current-branch verification):** Earlier M1 persistence, M2 live delivery and M3 loopback experiments were documented on a prior feature branch. The owner reports reverts; the active code and report artifacts must be audited under task L00 before claiming they remain implemented. Dotted links show proposed future consumers.
 **Approved business baseline:** [`Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md`](../specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md) (approved 2026-11-21). This document implements that business contract; where they conflict, the approved spec wins.  
 **Product shape:** One primary activity room for each activity, joined by students through the announcement-post link and managed by the organization president; multiple activities supported, though most organizations have one current activity.
 
@@ -84,7 +84,7 @@ Only two states exist: **Exists** and **Deleted**. Hard delete permanently remov
 - Acknowledgements and message delivery are different: successfully committed message does **not** guarantee everyone received it live.
 - All message consumers retry/deduplicate; monitor failures. The event bus and AI worker cannot bypass the FastAPI authorization service.
 
-## What is still undecided
+## Historical M1 open items (resolved through L5)
 
 - M5 browser integration for the HTTPS fragment link and member navigation. The M1 join API verifies the digest and inserts the membership.
 - Exact scope and data model of the future organizer capability (organization-wide eligibility, president-selected per activity). Not in this release.
@@ -123,10 +123,12 @@ IMPLEMENTED: dispatcher to Redis, membership tickets and FastAPI delivery. Go de
 **IMPLEMENTED** — B1 uses the same first-frame ticket, per-socket Redis subscription and readiness acknowledgement. The Go process needs a Redis URL, the dedicated subscription key and the FastAPI admission URL. It has no PostgreSQL dependency.
 
 
-## Planned post-baseline extension — NOT IMPLEMENTATION EVIDENCE
+## Current checkout and integration boundary
 
-The existing diagrams and B0/B1 implementation notes above describe the **historical prior branch**. Current code existence is **PENDING L00 AUDIT** after owner-reported reverts; do not treat a diagram as a passed test.
+At 16e8aa6, app/services/activity_chat.py and app/api/endpoints/activity_chat.py implement durable discussion and authorized history. ADR 0026 extends ADRs 0024/25 with activity-scoped responder assignment. app/services/chat_dispatcher.py claims committed rows with SKIP LOCKED and publishes private change metadata only to recipient-specific channels. services/realtime-gateway verifies admission through FastAPI. Human history stays canonical in PostgreSQL.
 
-For the local messaging release, plan a **single visible activity timeline** with public messages and student-initiated private organizer inquiries. Private replies inherit the parent audience, with server-side private history filtering and separately authorized realtime fanout; public room subscriptions must not receive private message content **or metadata**. Add an explicit activity-scoped private-inquiry responder capability distinct from president-only notice/pin/delete permissions. Organization-wide group chats and actual AI worker behavior are not part of the current release.
+The proposed standalone AI service uses versioned FastAPI tools for scoped reads, proposals and execution. Redis publication completes live dispatch only. Agree a separate durable AI acknowledgement, replay key and retry contract before adding a queue. Shared AI receives no private inquiry metadata. Reauthorize references and posts at use time. Keep human-approved messages and bot replies distinguishable.
 
-For a later **separately authorized** Cloud research phase, compare B0 (FastAPI sockets), B1 (single Go gateway) and B2 (multiple independent Go gateway replicas behind a WebSocket-aware load balancer), then isolated fixed-replica Kubernetes experiments. Inspect the FastAPI, PostgreSQL, Redis and outbox bottlenecks too. These are **PROPOSED**, not currently deployed or measured configurations. See `docs/plans/CLOUD_COMPUTING_RESEARCH_PLAN.md` and `docs/engineering/TASKS.md`.
+## Proposed Cloud topology
+
+HTTP load balancer → independent FastAPI replicas → shared PostgreSQL and Redis. WebSocket-aware load balancer → independent Go replicas → shared Redis fanout and FastAPI admission. Background workers coordinate claims through shared durable state. Default to no affinity. Test the API and gateway separately, then together. Extract the Go service during C09. AI worker concurrency and backlog scale separately from socket and API capacity.

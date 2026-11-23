@@ -24,8 +24,9 @@
 
 ## C. Mandatory owner phase transition
 
-- [ ] Owner manually checks the complete local feature and explicitly accepts it (or defects are returned for fixing).
-- [ ] Owner **separately authorizes** beginning Cloud research. Without this instruction, stop at local messaging and do not run formal benchmarks, scale experiments, Kubernetes, Docker credit usage or Cloud report assembly.
+L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization.
+
+FastAPI and Go must each scale independently behind suitable load balancers and operate together across instances. Fixed-replica Kubernetes evaluation is mandatory. Autoscaling is optional. Shared PostgreSQL and Redis are the starting point. Introduce replication, sharding or extra services only for demonstrated needs. Require evidence for independent and combined operation, recovery and private isolation before performance claims.
 
 ## D. Cloud research task (after authorization only)
 
