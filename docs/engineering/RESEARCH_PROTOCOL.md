@@ -1,35 +1,35 @@
-# Research Protocols — Cloud and ML
+# Campusly Research Protocol — Phase-Gated Study
 
-The experiments are **proposals, not completed results**. Use approved synthetic/anonymized data. Document deviations before running tests.
+## Authority and timing of work
 
-## Cloud Computing: messaging and WebSocket gateway
+**Current work is local end-to-end messaging development and correctness**, not formal performance measurement or report drafting. No benchmark matrix, Kubernetes cluster or Docker credit use is authorized before the owner manually accepts the local feature **and separately authorizes research**. Old M3 experiments in the supplied ledgers are historical; re-audit the branch, raw data, methods and reproducibility before reusing those numbers.
 
-**Working question:** Under controlled client workloads, how do an integrated FastAPI WebSocket baseline (B0) and a FastAPI + Redis + Go gateway deployment (B1) differ in latency, resource utilization, recovery and operational complexity? Direction of improvement is unknown before measurement.
+There is no internal schedule or arbitrary page target. Official course instructions and the owner's academic verification remain binding. Research results are not fabricated to complete an outline.
 
-**Configurations:**
-- B0: FastAPI REST + PostgreSQL + FastAPI WebSocket (document process counts and concurrency model).
-- B1: Same persistence APIs/data and a Go WebSocket gateway with Redis fanout.
-- B2 stretch: two Go gateway instances, controlled resource budgets and consistent event distribution.
+## Cloud study — after authorization only
 
-**Proposed workload:** 50/200/500 client connections, 1/5/20 messages per second per active room, 128 B/1 KiB text payloads, one/multiple rooms, ≥3 trials when feasible. Adjust to available hardware, use identical workload generators.
+**RQ1:** With Redis fanout held constant, how does the integrated FastAPI WebSocket baseline (B0) compare with a dedicated Go WebSocket gateway (B1) in write latency, fanout tail latency, resource use and recovery?
 
-**Record:** Git commit, OS/hardware/network, Docker version/limits, dependencies, warm-up and run duration, seeds, test clients/rooms, clock synchronization, CPU/memory, persistence latency, p50/p95/p99 fanout/ack latency, successful delivery, duplicates, error rate, reconnect recovery, failure injection (gateway/Redis restart), and resource usage per connection. Distinguish write API latency from delivery latency.
+**RQ2:** For B1 with 1/2/4 gateway instances, how does replica count change sustainable concurrent subscriptions, tail latency, delivery/privacy correctness, failure isolation and cost? Compare **equal total budget** and **equal per-replica budget** separately.
 
-**Do not claim:** delivery exactly once, guaranteed live delivery via Pub/Sub, throughput improvement, statistical significance, or successful production deployment without evidence.
+**RQ3:** Under equivalent workload and resources, what changes when fixed-replica workloads are orchestrated in Kubernetes rather than a simpler container deployment? Which effects are orchestrator effects and which reflect host/network differences?
 
-**Fallback — withdrawn by owner 2026-11-21.** The Go WebSocket gateway is mandatory for M2. Do not report a B0-only comparison or narrow the title/hypothesis because the gateway is late without a new explicit owner decision. If the gateway is blocked, record the concrete blocker and stop; do not fabricate a comparison. Original fallback retained for traceability: "If Go is late, report a smaller B0 system and fault/reconnect tests with an honest revised title; do not fabricate a comparison."
+**RQ4 (conditional):** Does autoscaling meaningfully change service-level violations, recovery or resource spending? Use an appropriate metric, not CPU as an unexamined proxy for connected sockets.
 
-## Machine Learning: activity question-answering
+### Mandatory research controls
 
-**Working question:** Does giving an LLM authorized activity information and read-only tools improve accuracy and proper escalation over static rules or generic LLM prompts?
+- Preserve a fixed baseline path: FastAPI owns auth/REST/DB writes; PostgreSQL holds messages+transactional outbox; dispatcher pushes to Redis; FastAPI/Go sockets deliver only to authorized audiences; offline gaps recover via PostgreSQL.
+- Reproduce original reference workload factors where feasible (50/200/500 connections, 1/5/20 messages/sec per active room, 128B/1KiB bodies, single/multiple rooms). Add a **separate** private-audience condition; do not mix it silently with the older public-only baseline.
+- Freeze commit, hardware/OS, versions, process counts, DB/Redis config, limits, topology, seeds, warmup, trial duration and clocks **before** each run. Prefer 3+ repetitions where feasible; retain failed/discarded trials with reasons.
+- Measure write API p50/p95/p99 latency, durable outcomes, realtime fanout p50/p95/p99, correct/duplicate/missing/wrong-room deliveries, per-client CPU/RSS and full-system resource boundaries, reconnect/history recovery, faults, service-level breaches and infrastructure consumption.
+- Isolate the generator where possible and demonstrate it is not the bottleneck. When one physical host simulates many nodes, do not claim machine-level fault tolerance. A pod restart is not node failure.
+- Test private-audience isolation under both one and multiple gateway replicas; a favorable throughput number cannot excuse leakage.
+- Store raw rows and figures, audit pipeline, manifests, revisions, deviations and limitations. Every numerical claim links to actual observed evidence. Redis Pub/Sub does **not** provide guaranteed exactly-once delivery.
 
-- M0: Deterministic FAQ/keyword baseline.
-- M1: LLM with supplied static published activity description.
-- M2: LLM with authorized read-only activity/registration tools, reference-grounded answers, abstention/escalation policy.
-- M3 stretch: summarize or retrieve prior approved content.
+### Docker credit restriction
 
-**Evaluation design:** 60–100 draft question cases to start, with representative known facts, missing data, conflicting rules, private statuses, unsafe requests, out-of-scope chat and prompt-injection cases; separate development and held-out samples. Record model/API version, temperature, prompts, costs, latency, correct references, error examples, escalation ground truth, privacy violations and confidence limits.
+The owner reports a $250 Docker credit, but its exact entitlement/conditions must be verified. **Do not spend, redeem or provision against it** during product development. Obtain explicit approval before any research spending and establish billing limits/resource constraints. Do not assume the credit buys VPS or managed Kubernetes resources.
 
-**Measures:** answer correctness and groundedness, hallucination rate, appropriate abstention, escalation precision/recall and false escalations, p50/p95 latency and cost per question. An assistant demo is not a valid substitute for a controlled comparative evaluation.
+## ML / AI study — explicitly deferred
 
-**Research integrity:** Keep the original data, metric definitions, scripts and references for all evidence; no private student chat transcripts in third-party tools or public artifacts without authorization.
+Keep only future seams for a least-privilege bot account, scoped membership, authorized application API posting and a durable/idempotent worker hook. Public group membership does **not** authorize private inquiry access. No models, prompts, response policy, datasets, LLM evaluation or ML report drafting now. Reopen only when the owner decides after the local messaging work and Cloud phase.

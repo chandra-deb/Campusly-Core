@@ -1,30 +1,45 @@
-# Milestone Definition of Done
+# Definition of Done — Task, Local Feature, Research and Owner Gates
 
-A milestone is **not complete** because an agent says it is complete. Both evidence and understanding must be verified.
+**Never treat AI output or a checked box as verification.** Work is finished only for the scope and revision tested. See `MILESTONES.md` and `TASKS.md`.
 
-## Engineering evidence
+## A. Every small engineering task (local-first)
 
-- [ ] User-approved milestone/scope; no unapproved branch push, deployment or schema changes.
-- [ ] Actual repo interfaces/models were inspected; assumptions and migration risks documented.
-- [ ] Code/build/test or experiment can run from documented commands and dependencies.
-- [ ] Relevant automated unit/integration/authorization tests passed; record commands and counts, not guesses.
-- [ ] Manual failure/reconnect/duplicate or other negative test relevant to this milestone was checked.
-- [ ] Known security/privacy issues and limitations recorded (not silently deferred).
-- [ ] Mermaid architecture/sequence/state diagrams updated to match actual implementation where applicable.
-- [ ] ADR and troubleshooting record describe material alternatives, root causes and trade-offs.
-- [ ] Commit hash/config/environment recorded; scripts and raw measurements saved if there was an experiment.
+- [ ] Task ID, approved objective and predecessor dependency identified; branch/status/revert state inspected.
+- [ ] Actual repository interfaces, tests, security/role model and migrations inspected **before** editing.
+- [ ] Change is smallest useful unit, consistent with public activity invariants and any approved spec amendment.
+- [ ] New/modified functionality has focused positive and negative cases, including relevant authorization/privacy checks.
+- [ ] **Only change-scoped tests and directly related regression tests were run**; commands, pass/fail counts, selection rationale and untested areas recorded. Full repository suite **not run without explicit owner permission**.
+- [ ] Where relevant: failure/reconnect/idempotency path tested and rollback/migration impact noted.
+- [ ] ADR/diagram/failure log updated if the behavior or boundary changed; no fabricated results.
+- [ ] Small contextual commit(s) recorded with paths and hashes where repository work is performed; no unapproved push/merge/deploy.
+- [ ] Task handoff states what is implemented/tested, limitations, and next ready task ID. User study and full-suite passage are **not** implied.
 
-## Knowledge and reporting evidence
+## B. Local messaging integration gate (engineering verified)
 
-- [ ] Blog draft created/updated with diagrams, observed failures and source links.
-- [ ] **Cumulative Cloud or ML report draft updated in the same milestone**, or explicitly marked N/A with reason.
-- [ ] Draft distinguishes `PROPOSED`, `IMPLEMENTED`, `TESTED`, `OBSERVED`, and `PENDING` claims.
-- [ ] Every reported metric links to a real run, sample/data, configuration and Git revision.
-- [ ] Student reviewed code and draft, asked questions, and can explain key operations, boundaries and failure cases.
-- [ ] User explicitly accepts milestone; `MILESTONES.md` updated only after this acceptance.
+- [ ] Link join, activity-room lifecycle, public conversation and private inquiry behaviors work in owner's **existing local dev environment**, with relevant E2E security and multi-account tests.
+- [ ] Parent private replies retain audience; other students cannot read/subscribe/receive their metadata; responder assignment and revocation are correctly enforced.
+- [ ] Redis/Go realtime, missed history/reconnect, idempotency, notices/pinning, deletion, local UI error states and mobile layout tested with selected focused integration cases.
+- [ ] Dev data is disposable or protected; production setup remains untouched; no remote testers, tunnels, cloud spending or public deployment.
+- [ ] Known defects/risks documented. Engineering readiness does **not** equal owner acceptance.
 
-**Owner exception (2026-11-21):** for M1–M4 the user deferred the study/teach-back and explicit acceptance boxes to one combined session after M4. Do not check those boxes or mark M1–M4 accepted before then; record work as implemented/test-verified with acceptance pending. All other completion evidence still applies at each milestone. See `MILESTONES.md`.
+## C. Mandatory owner phase transition
 
-## If a test fails / time runs out
+- [ ] Owner manually checks the complete local feature and explicitly accepts it (or defects are returned for fixing).
+- [ ] Owner **separately authorizes** beginning Cloud research. Without this instruction, stop at local messaging and do not run formal benchmarks, scale experiments, Kubernetes, Docker credit usage or Cloud report assembly.
 
-Record the failure and environmental details; reduce scope, preserve partial evidence, and update report with limitations. Never invent a success. The Dec 8 Cloud Computing submission takes precedence over optional product features.
+## D. Cloud research task (after authorization only)
+
+- [ ] Current baseline, historical evidence and experimental revision audited; test requirements re-evaluated after revert/rebase.
+- [ ] Hypothesis and alternatives recorded with fair controls; manifest frozen before each experiment.
+- [ ] Only relevant correctness tests run without owner-approved full suite. Formal performance workload is run **only inside approved research tasks**.
+- [ ] Scripts, environment/config, seeds, resource budgets, repetitions, raw rows, failures and figure-generation code preserved.
+- [ ] Results independently audited; report figures and claims link to actual raw data/revisions. No fabricated performance, causal claim or deployment status.
+- [ ] Cloud report section updated only in research/report phase; missing work marked `PENDING` or `NOT MEASURED`.
+
+## E. Report, learning, submission (different states)
+
+- [ ] Report source references, official requirements/template, measured claims and figure provenance checked before any final submission.
+- [ ] Owner reviews academic claims, makes edits and authorizes submission. No AI agent claims that coursework was personally submitted.
+- [ ] Comprehensive owner study, question/answer and teach-back are tracked separately and may happen after engineering/report preparation. Never check `LEARNED` solely because code/tests/report exist.
+
+**If blocked:** capture the reproducible reason, minimal failure evidence and remaining uncertainty. Do not run unrelated test suites or silently widen scope to appear complete.
