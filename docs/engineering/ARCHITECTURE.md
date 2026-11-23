@@ -1,6 +1,6 @@
 # Campusly Messaging — Architecture & Event Contracts
 
-**Status:** M1 persistence and M2 live delivery are implemented on the feature branch. M3 exercised both loopback deployments. Dotted links show proposed future consumers.
+**Historical status (prior evidence, NOT current-branch verification):** Earlier M1 persistence, M2 live delivery and M3 loopback experiments were documented on a prior feature branch. The owner reports reverts; the active code and report artifacts must be audited under task L00 before claiming they remain implemented. Dotted links show proposed future consumers.
 **Approved business baseline:** [`Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md`](../specs/Campusly_Activity_Messaging_Business_Spec_DRAFT_v0.4.md) (approved 2026-11-21). This document implements that business contract; where they conflict, the approved spec wins.  
 **Product shape:** One primary activity room for each activity, joined by students through the announcement-post link and managed by the organization president; multiple activities supported, though most organizations have one current activity.
 
@@ -121,3 +121,12 @@ sequenceDiagram
 IMPLEMENTED: dispatcher to Redis, membership tickets and FastAPI delivery. Go delivery is described below.
 
 **IMPLEMENTED** — B1 uses the same first-frame ticket, per-socket Redis subscription and readiness acknowledgement. The Go process needs a Redis URL, the dedicated subscription key and the FastAPI admission URL. It has no PostgreSQL dependency.
+
+
+## Planned post-baseline extension — NOT IMPLEMENTATION EVIDENCE
+
+The existing diagrams and B0/B1 implementation notes above describe the **historical prior branch**. Current code existence is **PENDING L00 AUDIT** after owner-reported reverts; do not treat a diagram as a passed test.
+
+For the local messaging release, plan a **single visible activity timeline** with public messages and student-initiated private organizer inquiries. Private replies inherit the parent audience, with server-side private history filtering and separately authorized realtime fanout; public room subscriptions must not receive private message content **or metadata**. Add an explicit activity-scoped private-inquiry responder capability distinct from president-only notice/pin/delete permissions. Organization-wide group chats and actual AI worker behavior are not part of the current release.
+
+For a later **separately authorized** Cloud research phase, compare B0 (FastAPI sockets), B1 (single Go gateway) and B2 (multiple independent Go gateway replicas behind a WebSocket-aware load balancer), then isolated fixed-replica Kubernetes experiments. Inspect the FastAPI, PostgreSQL, Redis and outbox bottlenecks too. These are **PROPOSED**, not currently deployed or measured configurations. See `docs/plans/CLOUD_COMPUTING_RESEARCH_PLAN.md` and `docs/engineering/TASKS.md`.
