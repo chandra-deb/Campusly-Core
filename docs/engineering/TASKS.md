@@ -1,6 +1,12 @@
 # Campusly — Atomic Agent Work Queue
 
-L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization. Detailed AI task cards and design decisions live in [campusly-ai-agent](https://github.com/chandra-deb/campusly-ai-agent). Core integration follows the approved versioned contract for each AI task.
+L5/L50 is OWNER_ACCEPTED (2026-11-23). AI01 was reviewed; A1–C5 have documented deterministic local verification across AI/Core/H5. Real-model acceptance remains open. The next AI work is R1–R4 in the [AI roadmap](https://github.com/chandra-deb/campusly-ai-agent/blob/main/docs/engineering/MILESTONES.md): real provider, all existing business capabilities, conversation/memory and integrated owner acceptance. D1 follows only after R4 acceptance. Cloud infrastructure research still requires AI17 and separate authorization; the Cloud report deadline is independent. Detailed AI task cards and design decisions live in [campusly-ai-agent](https://github.com/chandra-deb/campusly-ai-agent). Core integration follows the approved versioned contract for each AI task.
+
+## Current AI integration gate (2026-11-26)
+
+For each AI phase, first pass focused deterministic checks, then exercise the real LLM and native tool orchestration against the owner's existing local Campusly development database (dummy data only). Cover all introduced capabilities, including reads, drafts, confirmed writes, context and memory as applicable; keep fake mode for repeatable regression. Verify canonical Core results, permission denial, exact human confirmations, safe retry and isolation. Record deterministic and real-model results separately; owner accept/fix before the next phase. No production data, secrets in logs, unapproved spending or deployment.
+
+Core integration tasks follow [R1–R4](https://github.com/chandra-deb/campusly-ai-agent/blob/main/docs/engineering/TASKS.md). Do not start D1 before R4 owner acceptance. No new business features are required for R; adapt existing authorized operations and preserve receipts.
 
 ## Universal task card
 
