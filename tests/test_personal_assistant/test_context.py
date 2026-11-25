@@ -245,3 +245,43 @@ async def test_notice_draft_uses_current_venue_and_never_publishes(
     response = await client.post(url, headers=headers, json=data)
     assert response.status_code == 200
     assert "recorded venue" in response.json()["reply"] and "draft" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_group_message_proposal_preserves_text_and_excludes_private_commands(
+    client, db_session, student_profile, student_token, enabled, monkeypatch
+):
+    from sqlalchemy import func
+    from sqlmodel import select
+
+    from app.models.chat import ChatMessage
+    from tests.factories import create_activity
+
+    org = await create_organization(db_session)
+    await assign_president(db_session, student=student_profile, organization=org)
+    activity = await create_activity(db_session, org=org, title="Synthetic Workshop")
+    await db_session.commit()
+    activity_id = activity.id
+
+    async def classify(request, actor, organization, prompt):
+        return personal_assistant.ScopedIntent(version=3, actor_id=actor, org_id=organization,
+                                               intent="message_draft", activity="Synthetic Workshop", message=prompt)
+
+    monkeypatch.setattr(personal_assistant, "intent_while_connected", classify)
+    headers = {"Authorization": f"Bearer {student_token}"}
+    root = f"/api/organizations/{org.id}/personal-assistant/v1"
+    conversation = await client.post(root + "/conversation", headers=headers)
+    url = f"{root}/conversations/{conversation.json()['id']}/reply"
+    text = "Can everyone bring a laptop?"
+    reply = await client.post(url, headers=headers,
+                              json={"turn_id": str(uuid4()), "prompt": text, "campusly": True})
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["draft"] == {
+        "kind": "message", "activity_id": activity_id, "activity_title": "Synthetic Workshop", "body": text,
+    }
+    private = await client.post(url, headers=headers, json={
+        "turn_id": str(uuid4()), "prompt": "/private Synthetic inquiry", "campusly": True,
+    })
+    assert "private inquiry composer" in private.json()["reply"]
+    assert "draft" not in private.json()
+    assert (await db_session.exec(select(func.count(ChatMessage.id)))).one() == 0

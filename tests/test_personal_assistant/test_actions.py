@@ -142,8 +142,12 @@ async def test_creation_and_receipt_rollback_together(
 
 
 @pytest.mark.asyncio
-async def test_notice_confirm_binds_exact_room_and_posts_as_the_president(
-    client, db_session, student_profile, student_token, enabled
+@pytest.mark.parametrize(("action_kind", "message_kind", "events"), [
+    ("publish_notice", "notice", {"chat.message.created", "chat.announcement.published"}),
+    ("send_group_message", "text", {"chat.message.created"}),
+])
+async def test_post_confirmation_binds_exact_room_and_posts_as_the_president(
+    client, db_session, student_profile, student_token, enabled, monkeypatch, action_kind, message_kind, events
 ):
     from app.models.chat import ChatMember, ChatMessage, OutboxEvent
     from tests.factories import create_activity
@@ -160,13 +164,16 @@ async def test_notice_confirm_binds_exact_room_and_posts_as_the_president(
     db_session.add(ChatMember(room_id=other_room.id, student_id=student_profile.id))
     await db_session.commit()
     org_id, role_id, actor_id, activity_id = org.id, role.id, student_profile.id, workshop.id
+    room_id = room.id
     headers = {"Authorization": f"Bearer {student_token}"}
     actions = await open_actions(client, org_id, headers)
     data = {
         "action_id": str(uuid4()),
-        "action": {"kind": "publish_notice", "activity_id": activity_id, "body": "Meet in the synthetic lab."},
+        "action": {"kind": action_kind, "activity_id": activity_id, "body": "Meet in the synthetic lab?"},
     }
 
+    now = int(personal_actions.time())
+    monkeypatch.setattr(personal_actions, "time", lambda: now)
     preview = await client.post(actions + "/preview", headers=headers, json=data)
     assert preview.status_code == 200, preview.text
     details = preview.json()
@@ -187,18 +194,29 @@ async def test_notice_confirm_binds_exact_room_and_posts_as_the_president(
     private = {**data, "action": {**data["action"], "body": "/private synthetic text"}}
     assert (await client.post(actions + "/preview", headers=headers, json=private)).status_code == 422
 
+    monkeypatch.setattr(personal_actions, "time", lambda: now + personal_actions.APPROVAL_SECONDS)
+    assert (await client.post(actions + "/confirm", headers=headers, json=exact)).status_code == 409
+    monkeypatch.setattr(personal_actions, "time", lambda: now)
+
+    membership = await db_session.get(ChatMember, (room_id, actor_id))
+    await db_session.delete(membership)
+    await db_session.commit()
+    assert (await client.post(actions + "/confirm", headers=headers, json=exact)).status_code == 404
+    db_session.add(ChatMember(room_id=room_id, student_id=actor_id))
+    await db_session.commit()
+
     response = await client.post(actions + "/confirm", headers=headers, json=exact)
     assert response.status_code == 200, response.text
     replay = await client.post(actions + "/confirm", headers=headers, json=exact)
     assert replay.status_code == 200 and replay.json() == response.json()
     message = (await db_session.exec(select(ChatMessage))).one()
     assert str(message.id) == response.json()["result_id"]
-    assert (message.kind, message.sender_id, message.room_id) == ("notice", actor_id, room.id)
+    assert (message.kind, message.sender_id, message.room_id) == (message_kind, actor_id, room_id)
     assert message.president_post and message.private_owner_id is None
     assert message.body == data["action"]["body"]
     assert set((await db_session.exec(select(OutboxEvent.event_type).where(
         OutboxEvent.entity_id == message.id,
-    ))).all()) == {"chat.message.created", "chat.announcement.published"}
+    ))).all()) == events
 
     role = await db_session.get(OrganizationRole, role_id)
     role.is_active = False

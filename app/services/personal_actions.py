@@ -46,7 +46,7 @@ class CreateActivityAction(BaseModel):
 class DiscussionAction(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    kind: Literal["publish_notice"]
+    kind: Literal["publish_notice", "send_group_message"]
     activity_id: int = Field(gt=0)
     room_id: UUID | None = None
     body: str = Field(min_length=1, max_length=4000, pattern=r"^[^\x00]+$")
@@ -160,7 +160,7 @@ async def confirm(session: AsyncSession, actor_id: int, org_id: int,
             if isinstance(action, DiscussionAction):
                 message, created = await activity_chat.send(
                     session, action.activity_id, actor_id, request.action_id, action.body,
-                    "notice", "public", commit=False,
+                    "notice" if action.kind == "publish_notice" else "text", "public", commit=False,
                 )
                 if not created:
                     raise HTTPException(409, "This action ID already belongs to a discussion post")
