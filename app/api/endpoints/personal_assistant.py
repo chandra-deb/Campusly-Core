@@ -17,6 +17,7 @@ from app.models.student import Student
 from app.models.user import User
 from app.services import personal_assistant as assistant
 from app.services import personal_conversations as conversations
+from app.services import personal_context
 
 router = APIRouter(
     prefix="/organizations/{org_id}/personal-assistant/v1",
@@ -45,6 +46,7 @@ class Prompt(BaseModel):
 
 class SavedPrompt(Prompt):
     turn_id: UUID
+    campusly: bool = False
 
 
 async def read_json(request: Request, schema: type[BaseModel]):
@@ -203,6 +205,13 @@ async def saved_reply(org_id: int, conversation_id: UUID, president: President, 
     context = [{"prompt": turn.prompt, "reply": turn.reply} for turn in recent]
     await session.rollback()
 
+    if data.campusly:
+        intent = await assistant.intent_while_connected(request, president, org_id, prompt)
+        if intent.intent != "chat":
+            await recheck_president(session, president, org_id)
+            await conversations.get_conversation(session, president, org_id, conversation_id)
+            result = await personal_context.resolve(session, president, org_id, intent)
+            return {"turn_id": str(data.turn_id), "prompt": prompt, **result, "transient": True}
     text = await assistant.reply_while_connected(request, president, org_id, prompt, context)
     await recheck_president(session, president, org_id, lock=True)
     conversation = await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
