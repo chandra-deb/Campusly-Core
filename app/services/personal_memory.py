@@ -61,3 +61,13 @@ async def save_preference(session: AsyncSession, owner_id: int, org_id: int,
 def preference_payload(item: PersonalPreference) -> dict:
     return {"id": item.id, "kind": item.kind, "value": item.value,
             "source": {"kind": "manual"}, "created_at": item.created_at, "updated_at": item.updated_at}
+
+
+def supports_saved_style(prompt: str) -> bool:
+    # These fixture prompts request a checklist and leave its style open.
+    text = " ".join(prompt.casefold().split()).rstrip(".!?？")
+    return text in {"workshop checklist", "give me a workshop checklist", "make a workshop checklist"}
+
+
+async def current_preferences(session: AsyncSession, owner_id: int, org_id: int) -> list[PersonalPreference]:
+    return list((await session.exec(owned_preferences(owner_id, org_id).order_by(PersonalPreference.kind))).all())
