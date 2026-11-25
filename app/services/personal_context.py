@@ -25,10 +25,12 @@ async def resolve(session: AsyncSession, actor_id: int, org_id: int, intent: Sco
         if intent.draft is None:
             raise HTTPException(502, "The assistant did not return a usable draft")
         return {"reply": "Review and edit the activity draft.", "draft": intent.draft.model_dump()}
-    if intent.intent in {"activity_details", "activity_statistics"}:
+    if intent.intent in {"activity_details", "activity_statistics", "notice_draft"}:
         activity, message = await find_activity(session, org_id, intent.activity)
         if activity is None:
             return {"reply": message}
+        if intent.intent == "notice_draft":
+            return await notice_draft(session, activity)
         if intent.intent == "activity_statistics":
             return await activity_statistics(session, activity)
         return await activity_details(session, activity, upcoming_only=not intent.activity)
@@ -99,11 +101,7 @@ def utc_time(value: datetime) -> str:
 
 
 async def activity_details(session: AsyncSession, activity: Activity, *, upcoming_only: bool) -> dict:
-    query = select(ActivitySession).where(ActivitySession.activity_id == activity.id)
-    if upcoming_only:
-        query = query.where(ActivitySession.start_time >= datetime.now(timezone.utc),
-                            ActivitySession.status == SessionStatus.SCHEDULED)
-    sessions = (await session.exec(query.order_by(ActivitySession.start_time, ActivitySession.id).limit(6))).all()
+    sessions = (await session.exec(activity_sessions(activity.id, upcoming_only=upcoming_only).limit(6))).all()
     lines = [f"Status: {activity.status.value.title()}."]
     if sessions:
         for item in sessions[:5]:
@@ -131,3 +129,27 @@ async def activity_statistics(session: AsyncSession, activity: Activity) -> dict
         lines.extend((f"Confirmed teams: {confirmed_teams}", f"Teams on the waitlist: {waiting}",
                       f"Team capacity: {activity.max_teams or 'Unlimited'}"))
     return {"reply": "\n".join(lines), "sources": [activity_source(activity)]}
+
+
+def activity_sessions(activity_id: int, *, upcoming_only: bool):
+    query = select(ActivitySession).where(ActivitySession.activity_id == activity_id)
+    if upcoming_only:
+        query = query.where(ActivitySession.start_time >= datetime.now(timezone.utc),
+                            ActivitySession.status == SessionStatus.SCHEDULED)
+    return query.order_by(ActivitySession.start_time, ActivitySession.id)
+
+
+async def notice_draft(session: AsyncSession, activity: Activity) -> dict:
+    source = activity_source(activity)
+    if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
+        return {"reply": "This activity has no published upcoming session for a venue notice.", "sources": [source]}
+    next_session = (await session.exec(activity_sessions(activity.id, upcoming_only=True).limit(1))).first()
+    if next_session is None or not (next_session.location or "").strip():
+        return {"reply": "A future session with a recorded venue is needed before I can draft this notice.",
+                "sources": [source]}
+    body = (f"{activity.title}\n"
+            f"The next session is scheduled for {utc_time(next_session.start_time)} "
+            f"at {next_session.location.strip()}. Please use this venue for the session.")
+    return {"reply": "Review the notice against the activity record.",
+            "sources": [source],
+            "draft": {"kind": "notice", "activity_id": activity.id, "activity_title": activity.title, "body": body}}

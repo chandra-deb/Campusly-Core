@@ -86,7 +86,7 @@ def enqueue_event(
     )
 
 
-async def provision(db: AsyncSession, activity_id: int) -> ChatRoom:
+async def provision(db: AsyncSession, activity_id: int, *, commit: bool = True) -> ChatRoom:
     """Called after authorized creation, or explicitly by the current manager for recovery."""
     activity = (
         await db.exec(
@@ -110,7 +110,8 @@ async def provision(db: AsyncSession, activity_id: int) -> ChatRoom:
     await db.exec(
         update(Activity).where(Activity.id == activity_id).values(discussion_pending=False)
     )
-    await db.commit()
+    if commit:
+        await db.commit()
     return room
 
 

@@ -61,7 +61,7 @@ class ActivityService:
         session: AsyncSession,
         request: ActivityCreateRequest,
         created_by_user_id: str,
-        *, request_discussion: bool = False,
+        *, request_discussion: bool = False, commit: bool = True,
     ) -> Activity:
        
         """
@@ -114,8 +114,11 @@ class ActivityService:
         ActivityService.validate_team_settings(activity, enabling=True)
         ActivityService.validate_priority_settings(activity)
         session.add(activity)
-        await session.commit()
-        await session.refresh(activity)
+        if commit:
+            await session.commit()
+            await session.refresh(activity)
+        else:
+            await session.flush()
         
         return activity
     

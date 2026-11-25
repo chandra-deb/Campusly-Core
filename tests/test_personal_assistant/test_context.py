@@ -198,3 +198,50 @@ async def test_editable_activity_draft_does_not_create_an_activity(
     assert result["draft"]["activity_type"] == "WORKSHOP"
     assert (await client.get(url, headers=headers)).json()["turns"] == []
     assert (await db_session.exec(select(func.count(Activity.id)).where(Activity.org_id == org_id))).one() == 0
+
+
+@pytest.mark.asyncio
+async def test_notice_draft_uses_current_venue_and_never_publishes(
+    client, db_session, student_profile, student_token, enabled, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import func
+    from sqlmodel import select
+
+    from app.models.activity_session import ActivitySession
+    from app.models.chat import ChatMessage
+    from tests.factories import create_activity
+
+    org = await create_organization(db_session)
+    await assign_president(db_session, student=student_profile, organization=org)
+    activity = await create_activity(db_session, org=org, title="Venue Test")
+    start = datetime.now(timezone.utc) + timedelta(days=1)
+    scheduled = ActivitySession(activity_id=activity.id, session_number=1, session_date=start.date(),
+                                start_time=start, end_time=start + timedelta(hours=1), location="Lab 14")
+    db_session.add(scheduled)
+    await db_session.commit()
+    activity_id, org_id = activity.id, org.id
+
+    async def classify(request, actor, organization, prompt):
+        return personal_assistant.ScopedIntent(version=3, actor_id=actor, org_id=organization,
+                                               intent="notice_draft", activity="Venue Test")
+
+    monkeypatch.setattr(personal_assistant, "intent_while_connected", classify)
+    headers = {"Authorization": f"Bearer {student_token}"}
+    root = f"/api/organizations/{org_id}/personal-assistant/v1"
+    conversation = await client.post(root + "/conversation", headers=headers)
+    url = f"{root}/conversations/{conversation.json()['id']}/reply"
+    data = {"turn_id": str(uuid4()), "prompt": "Draft a venue-change notice for Venue Test", "campusly": True}
+    response = await client.post(url, headers=headers, json=data)
+    assert response.status_code == 200, response.text
+    draft = response.json()["draft"]
+    assert draft["kind"] == "notice" and draft["activity_id"] == activity_id
+    assert "Lab 14" in draft["body"] and start.strftime("%Y-%m-%d %H:%M UTC") in draft["body"]
+    assert (await db_session.exec(select(func.count()).select_from(ChatMessage))).one() == 0
+
+    scheduled.location = None
+    await db_session.commit()
+    response = await client.post(url, headers=headers, json=data)
+    assert response.status_code == 200
+    assert "recorded venue" in response.json()["reply"] and "draft" not in response.json()
