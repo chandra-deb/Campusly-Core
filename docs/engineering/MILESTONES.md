@@ -4,7 +4,7 @@ Active roadmap. Earlier milestone evidence remains in [the prior snapshot](histo
 
 ## Execution policy
 
-- L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization.
+- L5/L50 is OWNER_ACCEPTED (2026-11-23). AI01 was reviewed; A1–C5 have documented deterministic local verification across AI/Core/H5. Real-model acceptance remains open. The next AI work is R1–R4 in the [AI roadmap](https://github.com/chandra-deb/campusly-ai-agent/blob/main/docs/engineering/MILESTONES.md): real provider, all existing business capabilities, conversation/memory and integrated owner acceptance. D1 follows only after R4 acceptance. Cloud infrastructure research still requires AI17 and separate authorization; the Cloud report deadline is independent.
 - **No internal target windows.** Move to the next task when engineering dependencies and relevant tests pass, not when a calendar interval elapses.
 - **One active task at a time**; follow task IDs and predecessor links in `TASKS.md`. A task may be `ENGINEERING_VERIFIED` before owner review. Do not interpret that as `LOCAL_OWNER_ACCEPTED`.
 - **Focused tests only.** Select relevant tests based on changed code and dependencies. Whole-repository test suite only with explicit owner approval. Record what was not run.
@@ -25,7 +25,7 @@ Earlier historical ledgers document M0 accepted; M1 durable chat and M2 FastAPI/
 | **L4 — Local PWA end-to-end** | L3 | L40, L41, L42 | Join/discussion, composer/replies, notices, errors and local multi-account flows work | Engineering verification only |
 | **L5 — Owner local acceptance** | L4 | L50 | OWNER_ACCEPTED on 2026-11-23, including sender names and persistent My Discussions | Owner confirmed |
 | **A — AI design** | L5 | AI01 in [campusly-ai-agent](https://github.com/chandra-deb/campusly-ai-agent) | Approve contracts, architecture and first implementation scope | YES |
-| **B — Local AI slice** | A | AI10–AI16 in AI repo | Synthetic integration then local personal reads, approved human post and scoped group replies | Each milestone |
+| **B — Local AI slice** | A | A–C, R1–R4, D in AI repo | Deterministic A–C evidence recorded; real-model R4 owner acceptance before D1; repeat real-model phase gate for D | Each milestone |
 | **B4 — AI acceptance** | B | AI17 | Owner exercises the integrated slice and accepts it | YES |
 | **C0 — Cloud research re-audit** | B4 + separate Cloud authorization | C00, C01 | Audit B0/B1 evidence and scale constraints | YES |
 | **C1 — Multi-replica engineering and experiments** | C0 | C09, C10, C13–C15, C11, C12 | Gateway and API each pass independent replica checks. Combined deployment passes isolation, concurrent write and recovery checks before measurement | Resource use separately approved |
@@ -33,13 +33,17 @@ Earlier historical ledgers document M0 accepted; M1 durable chat and M2 FastAPI/
 | **C3 — Cloud report package** | C12 and C21 | C30, C31 | Audited report and reproducibility package | Submission separately approved |
 | **Extensions and ML** | Separate scope approval | AI spec §§14–16 | Internal groups, memory and ML evaluations each need a defined boundary | YES |
 
+## AI validation policy (2026-11-26)
+
+For each AI phase, first pass focused deterministic checks, then exercise the real LLM and native tool orchestration against the owner's existing local Campusly development database (dummy data only). Cover all introduced capabilities, including reads, drafts, confirmed writes, context and memory as applicable; keep fake mode for repeatable regression. Verify canonical Core results, permission denial, exact human confirmations, safe retry and isolation. Record deterministic and real-model results separately; owner accept/fix before the next phase. No production data, secrets in logs, unapproved spending or deployment.
+
 ## State vocabulary
 
 Task states: `NOT_STARTED`, `BLOCKED`, `IN_PROGRESS`, `ENGINEERING_VERIFIED`. Independent owner states: `LOCAL_OWNER_ACCEPTED`, `RESEARCH_AUTHORIZED`, `OWNER_REPORT_REVIEWED`, `LEARNED`, `SUBMITTED`. Never infer one from another.
 
 ## Current task pointer
 
-L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization. Current task: AI01 design review. All AI implementation and Cloud gates are PENDING. [Earlier focused evidence](LOCAL_MESSAGING_EVIDENCE.md).
+L5/L50 is OWNER_ACCEPTED (2026-11-23). AI01 was reviewed; A1–C5 have documented deterministic local verification across AI/Core/H5. Real-model acceptance remains open. The next AI work is R1–R4 in the [AI roadmap](https://github.com/chandra-deb/campusly-ai-agent/blob/main/docs/engineering/MILESTONES.md): real provider, all existing business capabilities, conversation/memory and integrated owner acceptance. D1 follows only after R4 acceptance. Cloud infrastructure research still requires AI17 and separate authorization; the Cloud report deadline is independent. Current task: R1–R4 real personal assistant validation. D and Cloud gates remain pending. [Earlier focused evidence](LOCAL_MESSAGING_EVIDENCE.md).
 
 ### Task and evidence rule
 
