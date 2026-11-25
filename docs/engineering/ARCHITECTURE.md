@@ -132,3 +132,20 @@ The proposed standalone AI service uses versioned FastAPI tools for scoped reads
 ## Proposed Cloud topology
 
 HTTP load balancer → independent FastAPI replicas → shared PostgreSQL and Redis. WebSocket-aware load balancer → independent Go replicas → shared Redis fanout and FastAPI admission. Background workers coordinate claims through shared durable state. Default to no affinity. Test the API and gateway separately, then together. Extract the Go service during C09. AI worker concurrency and backlog scale separately from socket and API capacity.
+
+## Local president assistant
+
+The A1 H5 entry calls `/api/organizations/{org_id}/personal-assistant/v1`.
+Core uses the active presidency dependency for that organization, signs one
+short-lived request to the Go service and verifies its response scope. It
+releases the authorization transaction during inference and checks the
+president again before returning the complete reply. The local assistant
+uses its own key and loopback port. Set `PERSONAL_ASSISTANT_KEY` and
+`PERSONAL_ASSISTANT_PORT` to match the Go service in the disposable lab.
+An unset key or a nonlocal environment disables the route.
+
+Normal discussion messages still use the existing database and delivery
+paths. The assistant does not receive discussion messages or inquiry
+metadata. The versioned AI request and the AI01/AI17 task history are
+maintained in campusly-ai-agent. See `scripts/m2/assistant_lab.py` for the
+cross-repository synthetic run.

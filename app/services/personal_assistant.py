@@ -1,0 +1,84 @@
+"""Bounded exchange between Core and the loopback personal assistant."""
+
+import asyncio
+from contextlib import suppress
+import hmac
+import json
+import time
+
+import httpx
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from app.core.config import settings
+
+MAX_PROMPT_BYTES = 2000
+MAX_REPLY_BYTES = 4000
+MAX_BODY_BYTES = 16 * 1024
+
+
+class ScopedReply(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: int
+    actor_id: int
+    org_id: int
+    reply: str
+
+
+def require_local_assistant() -> None:
+    key = settings.PERSONAL_ASSISTANT_KEY
+    if settings.ENVIRONMENT != "local" or key is None or len(key.get_secret_value().encode()) < 32:
+        raise HTTPException(404, "Personal assistant is unavailable")
+
+
+async def request_reply(actor_id: int, org_id: int, prompt: str) -> str:
+    if not settings.PERSONAL_ASSISTANT_KEY:
+        raise HTTPException(404, "Personal assistant is unavailable")
+
+    payload = json.dumps({
+        "version": 1, "actor_id": actor_id, "org_id": org_id,
+        "expires_ms": int(time.time() * 1000) + 5000, "prompt": prompt,
+    }, ensure_ascii=False).encode()
+    signature = hmac.digest(settings.PERSONAL_ASSISTANT_KEY.get_secret_value().encode(), payload, "sha256").hex()
+    address = f"http://127.0.0.1:{settings.PERSONAL_ASSISTANT_PORT}/internal/v1/personal/reply"
+    try:
+        async with asyncio.timeout(5), httpx.AsyncClient(trust_env=False) as client:
+            async with client.stream(
+                "POST", address, content=payload,
+                headers={"X-Campusly-Signature": signature, "Content-Type": "application/json"},
+            ) as response:
+                if response.status_code == 504:
+                    raise HTTPException(504, "The assistant took too long to reply")
+                if response.status_code == 503:
+                    raise HTTPException(503, "The assistant is busy")
+                response.raise_for_status()
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > MAX_BODY_BYTES:
+                        raise ValueError("oversized assistant reply")
+                    body.extend(chunk)
+        reply = ScopedReply.model_validate_json(body)
+        if (reply.version != 1 or reply.actor_id != actor_id or reply.org_id != org_id
+                or not reply.reply.strip() or len(reply.reply.encode()) > MAX_REPLY_BYTES):
+            raise ValueError("invalid assistant reply")
+        return reply.reply
+    except (TimeoutError, httpx.TimeoutException):
+        raise HTTPException(504, "The assistant took too long to reply") from None
+    except (httpx.HTTPError, ValidationError, ValueError):
+        raise HTTPException(502, "The assistant is unavailable") from None
+
+
+async def reply_while_connected(request: Request, actor_id: int, org_id: int, prompt: str) -> str:
+    task = asyncio.create_task(request_reply(actor_id, org_id, prompt))
+    try:
+        while not task.done():
+            if await request.is_disconnected():
+                raise HTTPException(499, "Client disconnected")
+            await asyncio.wait({task}, timeout=0.1)
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task

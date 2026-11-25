@@ -1,0 +1,87 @@
+"""Run the real assistant stack against synthetic accounts and temporary PostgreSQL."""
+
+import asyncio
+from contextlib import ExitStack, chdir
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+
+from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from scripts.m2.lab import free_port, process, wait_ready
+from tests.database import temporary_postgres
+from tests.factories import assign_president, create_organization, create_student, create_user
+from tests.migrations import migrate
+
+
+async def seed(url):
+    engine = create_async_engine(url)
+    password = secrets.token_urlsafe(20)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org = await create_organization(db, name="Sample Workshop Society")
+            actors = []
+            for number in range(202601101, 202601103):
+                login = str(number)
+                user = await create_user(db, email=f"{login}@nuist.edu.cn", password=password)
+                user.email_verified = True
+                student = await create_student(db, user=user, student_id=login)
+                if not actors:
+                    await assign_president(db, student=student, organization=org)
+                actors.append(login)
+            await db.commit()
+            return dict(org=org.id, actors=actors, password=password)
+    finally:
+        await engine.dispose()
+
+
+def run(ai, h5, screenshot):
+    ai, h5, screenshot = map(lambda item: Path(item).resolve(), (ai, h5, screenshot))
+    env = {"PATH": os.environ["PATH"], "CAMS_ENV_FILE": os.devnull}
+    with ExitStack() as stack:
+        url = stack.enter_context(temporary_postgres())
+        engine = create_engine(url.set(drivername="postgresql+psycopg2"))
+        try:
+            with engine.connect() as db:
+                migrate(db)
+        finally:
+            engine.dispose()
+        fixture = asyncio.run(seed(url))
+        ai_port, api_port, web_port = (str(free_port()) for _ in range(3))
+        key = secrets.token_urlsafe(40)
+        ai_env = dict(env, CAMPUSLY_AI_KEY=key, CAMPUSLY_AI_PORT=ai_port)
+        with chdir(ai):
+            go = stack.enter_context(process([ai / "assistant"], ai_env))
+            wait_ready("http://127.0.0.1:" + ai_port + "/healthz", go)
+            subprocess.run([ai / "fixture"], env=ai_env, check=True)
+        # This API process runs only against the disposable DB. The selected
+        # endpoints do not depend on Redis or lifespan/background tasks.
+        api_env = dict(env, DATABASE_URL=url.render_as_string(hide_password=False),
+                       REDIS_URL="redis://127.0.0.1:1/0", SECRET_KEY=secrets.token_urlsafe(32),
+                       PERSONAL_ASSISTANT_KEY=key, PERSONAL_ASSISTANT_PORT=ai_port,
+                       FRONTEND_BASE_URL="https://cams.example.test")
+        api_origin = "http://127.0.0.1:" + api_port
+        api = stack.enter_context(process(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--port", api_port,
+             "--lifespan", "off", "--no-access-log"], api_env))
+        wait_ready(api_origin, api)
+
+        origin = "http://127.0.0.1:" + web_port
+        vite_env = dict(env, CI="1", VITE_API_BASE_URL=origin + "/api", CAMS_LOCAL_API_TARGET=api_origin)
+        with chdir(h5):
+            command = ["node", "node_modules/@dcloudio/vite-plugin-uni/bin/uni.js",
+                       "--host", "127.0.0.1", "--port", web_port, "--strictPort"]
+            vite = stack.enter_context(process(command, vite_env))
+            wait_ready(origin, vite)
+            subprocess.run(["node", "tests/personal-assistant-lab.mjs"], check=True,
+                           input=json.dumps(dict(fixture, origin=origin, screenshot=str(screenshot))),
+                           text=True)
+
+
+if __name__ == "__main__":
+    run(*sys.argv[1:])
