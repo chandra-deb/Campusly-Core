@@ -10,7 +10,8 @@ from app.models.personal_conversation import PersonalConversation, PersonalTurn
 
 MAX_TURNS = 100
 MAX_CONVERSATIONS = 20
-CONTEXT_TURNS = 2
+CONTEXT_TURNS = 8
+CONTEXT_BYTES = 12_000
 
 
 def owned_conversations(actor_id: int, org_id: int):
@@ -31,12 +32,24 @@ async def get_conversation(session: AsyncSession, actor_id: int, org_id: int, co
     return conversation
 
 
-async def history(session: AsyncSession, conversation_id: UUID, *, recent: bool = False) -> list[PersonalTurn]:
+async def history(session: AsyncSession, conversation_id: UUID) -> list[PersonalTurn]:
     stmt = select(PersonalTurn).where(PersonalTurn.conversation_id == conversation_id)
-    if recent:
-        stmt = stmt.order_by(PersonalTurn.sequence.desc()).limit(CONTEXT_TURNS)
-        return list(reversed((await session.exec(stmt)).all()))
     return list((await session.exec(stmt.order_by(PersonalTurn.sequence))).all())
+
+
+async def recent_context(session: AsyncSession, conversation_id: UUID, prompt: str) -> list[dict[str, str]]:
+    stmt = (select(PersonalTurn)
+            .where(PersonalTurn.conversation_id == conversation_id)
+            .order_by(PersonalTurn.sequence.desc())
+            .limit(CONTEXT_TURNS))
+    remaining = CONTEXT_BYTES - len(prompt.encode())
+    context = []
+    for turn in (await session.exec(stmt)).all():
+        remaining -= len(turn.prompt.encode()) + len(turn.reply.encode())
+        if remaining < 0:
+            break
+        context.append({"prompt": turn.prompt, "reply": turn.reply})
+    return list(reversed(context))
 
 
 async def replay(session: AsyncSession, conversation_id: UUID, turn_id: UUID, prompt: str) -> PersonalTurn | None:

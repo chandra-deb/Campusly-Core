@@ -127,3 +127,7 @@ from app.models.team_registration import (
 from app.models import team_constraints  # install deferred PostgreSQL invariants
 
 from app.models.personal_conversation import PersonalConversation, PersonalTurn
+
+from app.models.personal_action import PersonalActionReceipt
+
+from app.models.personal_memory import PersonalPreference
