@@ -1,6 +1,7 @@
 """Private president-only assistant endpoints for the local prototype."""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -28,6 +29,7 @@ class Prompt(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     prompt: str
+    turn_id: UUID | None = None
 
 
 async def read_json(request: Request, schema: type[BaseModel]):
@@ -70,4 +72,7 @@ async def reply(org_id: int, president: President, session: Session, request: Re
     text = await assistant.reply_while_connected(request, actor_id, org_id, prompt)
     await recheck_president(session, actor_id, org_id)
     response.headers["Cache-Control"] = "no-store"
-    return {"reply": text}
+    result = {"reply": text}
+    if data.turn_id is not None:
+        result["turn_id"] = str(data.turn_id)
+    return result
