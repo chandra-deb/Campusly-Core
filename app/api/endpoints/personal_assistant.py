@@ -17,7 +17,7 @@ from app.models.student import Student
 from app.models.user import User
 from app.services import personal_assistant as assistant
 from app.services import personal_conversations as conversations
-from app.services import personal_context
+from app.services import personal_actions, personal_context
 
 router = APIRouter(
     prefix="/organizations/{org_id}/personal-assistant/v1",
@@ -227,3 +227,23 @@ async def saved_reply(org_id: int, conversation_id: UUID, president: President, 
     session.add(turn)
     await session.commit()
     return conversations.turn_payload(turn)
+
+
+@router.post("/conversations/{conversation_id}/actions/preview")
+async def preview_action(org_id: int, conversation_id: UUID, president: President, session: Session,
+                         request: Request, response: Response):
+    data = await read_json(request, personal_actions.ActionRequest)
+    await recheck_president(session, president, org_id)
+    await conversations.get_conversation(session, president, org_id, conversation_id)
+    response.headers["Cache-Control"] = "no-store"
+    return await personal_actions.preview(session, president, org_id, conversation_id, data)
+
+
+@router.post("/conversations/{conversation_id}/actions/confirm")
+async def confirm_action(org_id: int, conversation_id: UUID, president: President, session: Session,
+                         request: Request, response: Response):
+    data = await read_json(request, personal_actions.ActionConfirmation)
+    await recheck_president(session, president, org_id, lock=True)
+    await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
+    response.headers["Cache-Control"] = "no-store"
+    return await personal_actions.confirm(session, president, org_id, conversation_id, data)

@@ -1,0 +1,141 @@
+from uuid import uuid4
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import func
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import select
+
+from app.core.config import settings
+from app.models.activity import Activity
+from app.models.chat import ChatRoom
+from app.models.organization_role import OrganizationRole
+from app.models.personal_action import PersonalActionReceipt
+from app.services import personal_actions
+from tests.factories import assign_president, create_organization
+
+
+@pytest.fixture
+def enabled(monkeypatch):
+    monkeypatch.setattr(settings, "PERSONAL_ASSISTANT_KEY", SecretStr("synthetic-test-key-" * 2))
+
+
+async def open_actions(client, org_id, headers):
+    root = f"/api/organizations/{org_id}/personal-assistant/v1"
+    result = await client.post(root + "/conversations", headers=headers)
+    assert result.status_code == 201
+    return f"{root}/conversations/{result.json()['id']}/actions"
+
+
+def creation_request():
+    return {
+        "action_id": str(uuid4()),
+        "action": {
+            "kind": "create_activity",
+            "title": "Synthetic Python Workshop",
+            "description": "Practise with sample exercises.",
+            "activity_type": "WORKSHOP",
+            "capacity": 18,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_creation_requires_exact_confirmation_and_returns_original_receipt(
+    client, db_session, student_profile, student_token, enabled
+):
+    org = await create_organization(db_session)
+    other_org = await create_organization(db_session)
+    await assign_president(db_session, student=student_profile, organization=org)
+    await assign_president(db_session, student=student_profile, organization=other_org)
+    await db_session.commit()
+    org_id, actor_id = org.id, student_profile.id
+    headers = {"Authorization": f"Bearer {student_token}"}
+    actions = await open_actions(client, org_id, headers)
+    other_actions = await open_actions(client, other_org.id, headers)
+    request = creation_request()
+
+    preview = await client.post(actions + "/preview", headers=headers, json=request)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["action"] == request["action"]
+    assert (await db_session.exec(select(func.count(Activity.id)).where(Activity.org_id == org_id))).one() == 0
+    confirmed = {**request, "approval": preview.json()["approval"]}
+    changed = {**confirmed, "action": {**request["action"], "capacity": 99}}
+    invalid = await client.post(actions + "/confirm", headers=headers, json=changed)
+    assert invalid.status_code == 409
+    wrong = await client.post(other_actions + "/confirm", headers=headers, json=confirmed)
+    assert wrong.status_code == 409
+
+    first = await client.post(actions + "/confirm", headers=headers, json=confirmed)
+    assert first.status_code == 200, first.text
+    replay = await client.post(actions + "/confirm", headers=headers, json=confirmed)
+    assert replay.status_code == 200 and replay.json() == first.json()
+    receipt = first.json()
+    activity = (await db_session.exec(select(Activity).where(Activity.org_id == org_id))).one()
+    assert receipt["activity_id"] == activity.id
+    assert activity.status.value == "DRAFT" and activity.max_participants == 18
+    assert activity.title == request["action"]["title"]
+    assert activity.discussion_pending is False
+    assert (await db_session.exec(select(ChatRoom).where(ChatRoom.activity_id == activity.id))).one()
+    audit = (await db_session.exec(select(PersonalActionReceipt).where(PersonalActionReceipt.org_id == org_id))).one()
+    assert audit.actor_id == actor_id and audit.activity_id == activity.id
+    assert len(audit.payload_digest) == 64
+
+
+@pytest.mark.asyncio
+async def test_expired_and_revoked_approvals_never_create(
+    client, db_session, student_profile, student_token, enabled, monkeypatch
+):
+    org = await create_organization(db_session)
+    role = await assign_president(db_session, student=student_profile, organization=org)
+    await db_session.commit()
+    org_id, role_id = org.id, role.id
+    headers = {"Authorization": f"Bearer {student_token}"}
+    actions = await open_actions(client, org_id, headers)
+    request = creation_request()
+    now = int(personal_actions.time())
+    monkeypatch.setattr(personal_actions, "time", lambda: now)
+    preview = await client.post(actions + "/preview", headers=headers, json=request)
+    pending = {**request, "approval": preview.json()["approval"]}
+    monkeypatch.setattr(personal_actions, "time", lambda: now + personal_actions.APPROVAL_SECONDS)
+    expired = await client.post(actions + "/confirm", headers=headers, json=pending)
+    assert expired.status_code == 409
+    assert "expired" in expired.text
+    monkeypatch.setattr(personal_actions, "time", lambda: now)
+
+    role = await db_session.get(OrganizationRole, role_id)
+    role.is_active = False
+    await db_session.commit()
+    revoked = await client.post(actions + "/confirm", headers=headers, json=pending)
+    assert revoked.status_code == 403
+    assert (await db_session.exec(select(func.count(Activity.id)).where(Activity.org_id == org_id))).one() == 0
+
+
+@pytest.mark.asyncio
+async def test_creation_and_receipt_rollback_together(
+    client, db_session, student_profile, student_token, enabled, monkeypatch
+):
+    org = await create_organization(db_session)
+    await assign_president(db_session, student=student_profile, organization=org)
+    await db_session.commit()
+    org_id = org.id
+    headers = {"Authorization": f"Bearer {student_token}"}
+    actions = await open_actions(client, org_id, headers)
+    request = creation_request()
+    response = await client.post(actions + "/preview", headers=headers, json=request)
+    pending = {**request, "approval": response.json()["approval"]}
+    provision = personal_actions.activity_chat.provision
+
+    async def fail_after_provision(*args, **kwargs):
+        await provision(*args, **kwargs)
+        raise SQLAlchemyError("synthetic write failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(personal_actions.activity_chat, "provision", fail_after_provision)
+        failure = await client.post(actions + "/confirm", headers=headers, json=pending)
+    assert failure.status_code == 503
+    assert "synthetic write failure" not in failure.text
+    assert (await db_session.exec(select(func.count(Activity.id)).where(Activity.org_id == org_id))).one() == 0
+    assert (await db_session.exec(select(func.count(PersonalActionReceipt.action_id)))).one() == 0
+    retried = await client.post(actions + "/confirm", headers=headers, json=pending)
+    assert retried.status_code == 200, retried.text
