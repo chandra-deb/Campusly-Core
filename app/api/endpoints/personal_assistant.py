@@ -310,3 +310,29 @@ async def remove_memory(org_id: int, preference_id: UUID, president: President, 
         await session.delete(item)
     await session.commit()
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/conversations/{conversation_id}/memory-suggestions/{turn_id}")
+async def preview_memory_suggestion(org_id: int, conversation_id: UUID, turn_id: UUID, president: President,
+                                    session: Session, response: Response):
+    await recheck_president(session, president, org_id, lock=True, shared=True)
+    await conversations.get_conversation(session, president, org_id, conversation_id)
+    turn = await personal_memory.suggestion_turn(session, conversation_id, turn_id)
+    response.headers["Cache-Control"] = "no-store"
+    return {"suggestion": personal_memory.suggest_preference(turn)}
+
+
+@router.post("/conversations/{conversation_id}/memory-suggestions/{turn_id}")
+async def accept_memory_suggestion(org_id: int, conversation_id: UUID, turn_id: UUID, president: President,
+                                   session: Session, request: Request, response: Response):
+    choice = await read_json(request, personal_memory.PreferenceChoice)
+    await recheck_president(session, president, org_id, lock=True)
+    await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
+    turn = await personal_memory.suggestion_turn(session, conversation_id, turn_id)
+    if personal_memory.suggest_preference(turn) != choice:
+        raise HTTPException(422, "This choice does not match the source message")
+    item = await personal_memory.save_preference(session, president, org_id, choice, source=turn)
+    payload = personal_memory.preference_payload(item)
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return payload
