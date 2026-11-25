@@ -212,7 +212,15 @@ async def saved_reply(org_id: int, conversation_id: UUID, president: President, 
             await conversations.get_conversation(session, president, org_id, conversation_id)
             result = await personal_context.resolve(session, president, org_id, intent)
             return {"turn_id": str(data.turn_id), "prompt": prompt, **result, "transient": True}
-    text = await assistant.reply_while_connected(request, president, org_id, prompt, context)
+    snapshot = []
+    if personal_memory.supports_saved_style(prompt):
+        await recheck_president(session, president, org_id, lock=True, shared=True)
+        await conversations.get_conversation(session, president, org_id, conversation_id)
+        saved = await personal_memory.current_preferences(session, president, org_id)
+        snapshot = [(item.id, item.kind, item.value) for item in saved]
+        await session.rollback()
+    preferred = [{"kind": kind, "value": value} for _, kind, value in snapshot]
+    text = await assistant.reply_while_connected(request, president, org_id, prompt, context, preferences=preferred)
     await recheck_president(session, president, org_id, lock=True)
     conversation = await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
     existing = await conversations.replay(session, conversation_id, data.turn_id, prompt)
@@ -220,6 +228,10 @@ async def saved_reply(org_id: int, conversation_id: UUID, president: President, 
         return conversations.turn_payload(existing)
     if conversation.turn_count != version:
         raise HTTPException(409, "Conversation changed. Reload it and try again")
+    if snapshot:
+        current = await personal_memory.current_preferences(session, president, org_id)
+        if [(item.id, item.kind, item.value) for item in current] != snapshot:
+            raise HTTPException(409, {"code": "personal_preferences_changed"})
 
     conversation.turn_count += 1
     turn = PersonalTurn(conversation_id=conversation_id, turn_id=data.turn_id,
@@ -259,9 +271,9 @@ async def confirm_action(org_id: int, conversation_id: UUID, president: Presiden
 @router.get("/memory")
 async def list_memory(org_id: int, president: President, session: Session, response: Response):
     await recheck_president(session, president, org_id, lock=True, shared=True)
-    items = (await session.exec(personal_memory.owned_preferences(president, org_id))).all()
+    items = await personal_memory.current_preferences(session, president, org_id)
     response.headers["Cache-Control"] = "no-store"
-    return [personal_memory.preference_payload(item) for item in sorted(items, key=lambda item: item.kind)]
+    return [personal_memory.preference_payload(item) for item in items]
 
 
 @router.post("/memory")
@@ -269,6 +281,21 @@ async def save_memory(org_id: int, president: President, session: Session, reque
     choice = await read_json(request, personal_memory.PreferenceChoice)
     await recheck_president(session, president, org_id, lock=True)
     item = await personal_memory.save_preference(session, president, org_id, choice)
+    payload = personal_memory.preference_payload(item)
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return payload
+
+
+@router.patch("/memory/{preference_id}")
+async def edit_memory(org_id: int, preference_id: UUID, president: President, session: Session,
+                      request: Request, response: Response):
+    choice = await read_json(request, personal_memory.PreferenceEdit)
+    await recheck_president(session, president, org_id, lock=True)
+    item = await personal_memory.preference_by_id(session, president, org_id, preference_id)
+    if item is None:
+        raise HTTPException(404, "Preference not found")
+    personal_memory.edit_preference(item, choice)
     payload = personal_memory.preference_payload(item)
     await session.commit()
     response.headers["Cache-Control"] = "no-store"
