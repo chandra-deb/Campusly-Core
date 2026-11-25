@@ -28,14 +28,25 @@ class ScopedReply(BaseModel):
     reply: str
 
 
+class ActivityDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["activity"]
+    title: str = Field(max_length=255, pattern=r"^[^\x00]*$")
+    description: str = Field(max_length=2000, pattern=r"^[^\x00]*$")
+    activity_type: Literal["GENERAL", "COMPETITION", "WORKSHOP", "SEMINAR", "VOLUNTEER"]
+    capacity: str = Field(max_length=32, pattern=r"^[^\x00]*$")
+
+
 class ScopedIntent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     version: int
     actor_id: int
     org_id: int
-    intent: Literal["chat", "managed_organizations", "activity_details"]
+    intent: Literal["chat", "managed_organizations", "activity_details", "activity_statistics", "activity_draft"]
     activity: str = Field(default="", max_length=255, pattern=r"^[^\x00]*$")
+    draft: ActivityDraft | None = None
 
 
 def require_local_assistant() -> None:

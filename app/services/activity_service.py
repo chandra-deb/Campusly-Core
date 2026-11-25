@@ -1660,14 +1660,15 @@ class ActivityService:
         
         Only counts REGISTERED status (not WITHDRAWN or CANCELLED).
         """
-        stmt = select(func.count(literal_column('*'))).select_from(ActivityRegistration).where(
+        return (await session.exec(ActivityService._registered_query(activity_id))).one()
+
+    @staticmethod
+    def _registered_query(activity_id: int):
+        return select(func.count(literal_column('*'))).select_from(ActivityRegistration).where(
             ActivityRegistration.activity_id == activity_id,
             ActivityRegistration.status == RegistrationStatus.REGISTERED
         )
-        result = await session.exec(stmt)
-        count = result.one()
-        return count or 0
-    
+
     @staticmethod
     async def _count_waitlist(
         session: AsyncSession,
@@ -1678,14 +1679,32 @@ class ActivityService:
         
         Only counts WAITING status (not PROMOTED, EXPIRED, or CANCELLED).
         """
-        stmt = select(func.count(literal_column('*'))).select_from(RegistrationWaitlist).where(
+        return (await session.exec(ActivityService._waiting_query(activity_id))).one()
+
+    @staticmethod
+    def _waiting_query(activity_id: int):
+        return select(func.count(literal_column('*'))).select_from(RegistrationWaitlist).where(
             RegistrationWaitlist.activity_id == activity_id,
             RegistrationWaitlist.status == WaitlistStatus.WAITING
         )
-        result = await session.exec(stmt)
-        count = result.one()
-        return count or 0
 
+    @staticmethod
+    async def registration_summary(session: AsyncSession, activity: Activity) -> tuple[int, int, int | None]:
+        registered = ActivityService._registered_query(activity.id).scalar_subquery()
+        if activity.registration_mode != "TEAM":
+            waiting = ActivityService._waiting_query(activity.id).scalar_subquery()
+            people, waiting_people = (await session.exec(select(registered, waiting))).one()
+            return people, waiting_people, None
+
+        from app.models.team_registration import ActivityTeam, CONFIRMED_TEAM_STATUSES
+
+        return (await session.exec(
+            select(
+                registered,
+                func.count().filter(ActivityTeam.status == "WAITLISTED"),
+                func.count().filter(ActivityTeam.status.in_(CONFIRMED_TEAM_STATUSES)),
+            ).where(ActivityTeam.activity_id == activity.id)
+        )).one()
 
     @staticmethod
     def validate_team_settings(activity, *, first_session_start=None, publishing=False, enabling=False):

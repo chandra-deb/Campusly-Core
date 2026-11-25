@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 
+from fastapi import HTTPException
 from sqlalchemy import case, exists, func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -13,16 +14,23 @@ from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
 from app.models.student import Student
 from app.models.user import User
+from app.services.activity_service import ActivityService
 from app.services.personal_assistant import ScopedIntent
 
 MAX_ORGANIZATIONS = 20
 
 
 async def resolve(session: AsyncSession, actor_id: int, org_id: int, intent: ScopedIntent) -> dict:
-    if intent.intent == "activity_details":
+    if intent.intent == "activity_draft":
+        if intent.draft is None:
+            raise HTTPException(502, "The assistant did not return a usable draft")
+        return {"reply": "Review and edit the activity draft.", "draft": intent.draft.model_dump()}
+    if intent.intent in {"activity_details", "activity_statistics"}:
         activity, message = await find_activity(session, org_id, intent.activity)
         if activity is None:
             return {"reply": message}
+        if intent.intent == "activity_statistics":
+            return await activity_statistics(session, activity)
         return await activity_details(session, activity, upcoming_only=not intent.activity)
     return await managed_organizations(session, actor_id, org_id)
 
@@ -112,3 +120,14 @@ async def activity_details(session: AsyncSession, activity: Activity, *, upcomin
             lines.append(f"Ends: {utc_time(activity.end_date)}.")
         lines.append("No session or venue is recorded.")
     return {"reply": "\n\n".join(lines), "sources": [activity_source(activity)]}
+
+
+async def activity_statistics(session: AsyncSession, activity: Activity) -> dict:
+    people, waiting, confirmed_teams = await ActivityService.registration_summary(session, activity)
+    lines = [f"Registered people: {people}"]
+    if confirmed_teams is None:
+        lines.extend((f"People on the waitlist: {waiting}", f"Capacity: {activity.max_participants or 'Unlimited'}"))
+    else:
+        lines.extend((f"Confirmed teams: {confirmed_teams}", f"Teams on the waitlist: {waiting}",
+                      f"Team capacity: {activity.max_teams or 'Unlimited'}"))
+    return {"reply": "\n".join(lines), "sources": [activity_source(activity)]}
