@@ -25,10 +25,12 @@ async def resolve(session: AsyncSession, actor_id: int, org_id: int, intent: Sco
         if intent.draft is None:
             raise HTTPException(502, "The assistant did not return a usable draft")
         return {"reply": "Review and edit the activity draft.", "draft": intent.draft.model_dump()}
-    if intent.intent in {"activity_details", "activity_statistics", "notice_draft"}:
+    if intent.intent in {"activity_details", "activity_statistics", "notice_draft", "message_draft"}:
         activity, message = await find_activity(session, org_id, intent.activity)
         if activity is None:
             return {"reply": message}
+        if intent.intent == "message_draft":
+            return message_draft(activity, intent.message)
         if intent.intent == "notice_draft":
             return await notice_draft(session, activity)
         if intent.intent == "activity_statistics":
@@ -153,3 +155,11 @@ async def notice_draft(session: AsyncSession, activity: Activity) -> dict:
     return {"reply": "Review the notice against the activity record.",
             "sources": [source],
             "draft": {"kind": "notice", "activity_id": activity.id, "activity_title": activity.title, "body": body}}
+
+
+def message_draft(activity: Activity, body: str) -> dict:
+    if body.split(maxsplit=1)[:1] == ["/private"]:
+        return {"reply": "Use the private inquiry composer in the activity discussion for private messages."}
+    return {"reply": "Review the group message before sending.",
+            "sources": [activity_source(activity)],
+            "draft": {"kind": "message", "activity_id": activity.id, "activity_title": activity.title, "body": body}}

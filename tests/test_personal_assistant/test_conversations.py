@@ -143,3 +143,49 @@ async def test_presidency_revoked_before_save(
     assert failure.status_code == 403
     assert "Late reply" not in failure.text
     assert (await db_session.exec(select(func.count()).select_from(PersonalTurn))).one() == 0
+
+
+@pytest.mark.asyncio
+async def test_recent_context_limits_preserve_scoped_transcript(
+    client, db_session, student_profile, student_token, enabled, monkeypatch
+):
+    org = await create_organization(db_session)
+    await assign_president(db_session, student=student_profile, organization=org)
+    await db_session.commit()
+    root = f"/api/organizations/{org.id}/personal-assistant/v1/conversations"
+    headers = {"Authorization": f"Bearer {student_token}"}
+    contexts = []
+
+    async def generate(actor, organization, prompt, history):
+        assert not db_session.in_transaction()
+        contexts.append(history)
+        return "答" * 1333 if prompt.startswith("界") else "Synthetic answer"
+
+    monkeypatch.setattr(personal_assistant, "request_reply", generate)
+
+    async def create():
+        response = await client.post(root, headers=headers)
+        assert response.status_code == 201
+        return f"{root}/{response.json()['id']}"
+
+    async def send(conversation, prompt):
+        result = await client.post(f"{conversation}/reply", headers=headers,
+                                   json={"turn_id": str(uuid4()), "prompt": prompt})
+        assert result.is_success, result.text
+
+    chat = await create()
+    for index in range(10):
+        await send(chat, f"Step {index}")
+    assert [item["prompt"] for item in contexts[-1]] == [f"Step {i}" for i in range(1, 9)]
+    transcript = (await client.get(chat, headers=headers)).json()["turns"]
+    assert [turn["prompt"] for turn in transcript] == [f"Step {i}" for i in range(10)]
+
+    other = await create()
+    wide = "界" * 666
+    await send(other, wide + "A")
+    assert contexts[-1] == []
+    await send(other, wide + "B")
+    await send(other, "Ask")
+    assert [item["prompt"] for item in contexts[-1]] == [wide + "A", wide + "B"]
+    await send(other, wide + "C")
+    assert [item["prompt"] for item in contexts[-1]] == [wide + "B", "Ask"]

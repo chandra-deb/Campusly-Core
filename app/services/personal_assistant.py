@@ -44,9 +44,10 @@ class ScopedIntent(BaseModel):
     version: int
     actor_id: int
     org_id: int
-    intent: Literal["chat", "managed_organizations", "activity_details", "activity_statistics", "activity_draft", "notice_draft"]
+    intent: Literal["chat", "managed_organizations", "activity_details", "activity_statistics", "activity_draft", "notice_draft", "message_draft"]
     activity: str = Field(default="", max_length=255, pattern=r"^[^\x00]*$")
     draft: ActivityDraft | None = None
+    message: str = Field(default="", max_length=4000, pattern=r"^[^\x00]*$")
 
 
 def require_local_assistant() -> None:
@@ -56,7 +57,7 @@ def require_local_assistant() -> None:
 
 
 async def request_reply(actor_id: int, org_id: int, prompt: str, history: list[dict[str, str]] | None = None) -> str:
-    version = 1 if history is None else 2
+    version = 1 if history is None else 4
     result = await exchange(actor_id, org_id, prompt, version, "reply", ScopedReply, history)
     if "\x00" in result.reply or not result.reply.strip() or len(result.reply.encode()) > MAX_REPLY_BYTES:
         raise HTTPException(502, "The assistant is unavailable")

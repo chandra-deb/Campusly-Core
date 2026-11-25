@@ -11,6 +11,7 @@ import secrets
 import time
 import subprocess
 import sys
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -18,8 +19,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from scripts.m2.lab import free_port, process, wait_ready
 from tests.database import temporary_postgres
+from app.core.config import settings
 from app.models.activity_session import ActivitySession
 from app.models.enums import ActivityType
+from app.models.chat import ChatMember
+from app.services import activity_chat
 from tests.factories import (
     assign_president, create_activity, create_organization, create_registration, create_student, create_user,
     create_waitlist_entry,
@@ -27,7 +31,7 @@ from tests.factories import (
 from tests.migrations import migrate
 
 
-async def seed(url):
+async def seed(url, chat_link_key=None):
     engine = create_async_engine(url)
     password = secrets.token_urlsafe(20)
     try:
@@ -38,6 +42,10 @@ async def seed(url):
             start = (datetime.now(timezone.utc) + timedelta(days=7)).replace(hour=6, minute=0, second=0, microsecond=0)
             workshop = await create_activity(db, org=org, title="Sample Python Workshop",
                                              activity_type=ActivityType.WORKSHOP, start_date=start)
+            workshop.discussion_pending = True
+            await db.flush()
+            with patch.object(settings, "CHAT_LINK_KEY", chat_link_key):
+                room = await activity_chat.provision(db, workshop.id, commit=False)
             db.add(ActivitySession(activity_id=workshop.id, session_number=1, session_date=start.date(),
                                    start_time=start, end_time=start + timedelta(hours=2), location="Room 12"))
             await create_activity(db, org=unrelated, title="Unrelated Workshop",
@@ -52,6 +60,7 @@ async def seed(url):
                     await assign_president(db, student=student, organization=org)
                     await assign_president(db, student=student, organization=second_org)
                     await create_registration(db, student=student, activity=workshop)
+                    db.add(ChatMember(room_id=room.id, student_id=student.id))
                 else:
                     await create_waitlist_entry(db, student=student, activity=workshop)
                 actors.append(login)
@@ -73,7 +82,8 @@ def run(ai, h5, screenshot, review=False):
                 migrate(db)
         finally:
             engine.dispose()
-        fixture = asyncio.run(seed(url))
+        chat_link_key = secrets.token_urlsafe(40)
+        fixture = asyncio.run(seed(url, chat_link_key))
         ai_port, api_port, web_port = (str(free_port()) for _ in range(3))
         key = secrets.token_urlsafe(40)
         ai_env = dict(env, CAMPUSLY_AI_KEY=key, CAMPUSLY_AI_PORT=ai_port)
@@ -85,7 +95,7 @@ def run(ai, h5, screenshot, review=False):
         # endpoints do not depend on Redis or lifespan/background tasks.
         api_env = dict(env, DATABASE_URL=url.render_as_string(hide_password=False),
                        REDIS_URL="redis://127.0.0.1:1/0", SECRET_KEY=secrets.token_urlsafe(32),
-                       PERSONAL_ASSISTANT_KEY=key, PERSONAL_ASSISTANT_PORT=ai_port,
+                       PERSONAL_ASSISTANT_KEY=key, PERSONAL_ASSISTANT_PORT=ai_port, CHAT_LINK_KEY=chat_link_key,
                        FRONTEND_BASE_URL="https://cams.example.test")
         api_origin = "http://127.0.0.1:" + api_port
         api = stack.enter_context(process(
