@@ -139,3 +139,68 @@ async def test_creation_and_receipt_rollback_together(
     assert (await db_session.exec(select(func.count(PersonalActionReceipt.action_id)))).one() == 0
     retried = await client.post(actions + "/confirm", headers=headers, json=pending)
     assert retried.status_code == 200, retried.text
+
+
+@pytest.mark.asyncio
+async def test_notice_confirm_binds_exact_room_and_posts_as_the_president(
+    client, db_session, student_profile, student_token, enabled
+):
+    from app.models.chat import ChatMember, ChatMessage, OutboxEvent
+    from tests.factories import create_activity
+
+    org = await create_organization(db_session)
+    role = await assign_president(db_session, student=student_profile, organization=org)
+    workshop = await create_activity(db_session, org=org, title="Synthetic Notice Workshop")
+    other = await create_activity(db_session, org=org, title="Different Workshop")
+    workshop.discussion_pending = other.discussion_pending = True
+    await db_session.flush()
+    room = await personal_actions.activity_chat.provision(db_session, workshop.id, commit=False)
+    other_room = await personal_actions.activity_chat.provision(db_session, other.id, commit=False)
+    db_session.add(ChatMember(room_id=room.id, student_id=student_profile.id))
+    db_session.add(ChatMember(room_id=other_room.id, student_id=student_profile.id))
+    await db_session.commit()
+    org_id, role_id, actor_id, activity_id = org.id, role.id, student_profile.id, workshop.id
+    headers = {"Authorization": f"Bearer {student_token}"}
+    actions = await open_actions(client, org_id, headers)
+    data = {
+        "action_id": str(uuid4()),
+        "action": {"kind": "publish_notice", "activity_id": activity_id, "body": "Meet in the synthetic lab."},
+    }
+
+    preview = await client.post(actions + "/preview", headers=headers, json=data)
+    assert preview.status_code == 200, preview.text
+    details = preview.json()
+    assert details["activity_title"] == workshop.title and details["sender"]
+    assert details["action"]["room_id"] == str(room.id)
+    assert (await db_session.exec(select(func.count(ChatMessage.id)))).one() == 0
+
+    exact = {**data, "action": details["action"], "approval": details["approval"]}
+    for change in (
+        {"room_id": str(other_room.id)},
+        {"activity_id": other.id},
+        {"body": "Meet outside instead."},
+    ):
+        changed = {**exact, "action": {**exact["action"], **change}}
+        rejected = await client.post(actions + "/confirm", headers=headers, json=changed)
+        assert rejected.status_code == 409
+
+    private = {**data, "action": {**data["action"], "body": "/private synthetic text"}}
+    assert (await client.post(actions + "/preview", headers=headers, json=private)).status_code == 422
+
+    response = await client.post(actions + "/confirm", headers=headers, json=exact)
+    assert response.status_code == 200, response.text
+    replay = await client.post(actions + "/confirm", headers=headers, json=exact)
+    assert replay.status_code == 200 and replay.json() == response.json()
+    message = (await db_session.exec(select(ChatMessage))).one()
+    assert str(message.id) == response.json()["result_id"]
+    assert (message.kind, message.sender_id, message.room_id) == ("notice", actor_id, room.id)
+    assert message.president_post and message.private_owner_id is None
+    assert message.body == data["action"]["body"]
+    assert set((await db_session.exec(select(OutboxEvent.event_type).where(
+        OutboxEvent.entity_id == message.id,
+    ))).all()) == {"chat.message.created", "chat.announcement.published"}
+
+    role = await db_session.get(OrganizationRole, role_id)
+    role.is_active = False
+    await db_session.commit()
+    assert (await client.post(actions + "/confirm", headers=headers, json=exact)).status_code == 403

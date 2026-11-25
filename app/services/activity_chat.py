@@ -230,6 +230,8 @@ async def send(
     kind: str,
     visibility: str | None = None,
     reply_to_message_id: UUID | None = None,
+    *,
+    commit: bool = True,
 ) -> tuple[ChatMessage, bool]:
     room, member = await member_room(db, activity_id, student_id, write=True)
     if body.split(maxsplit=1)[:1] == ["/private"]:
@@ -288,7 +290,8 @@ async def send(
     enqueue_event(db, "chat.private.created" if private_owner_id is not None else "chat.message.created", room, org_id, message)
     if kind == "notice":
         enqueue_event(db, "chat.announcement.published", room, org_id, message)
-    await db.commit()
+    if commit:
+        await db.commit()
     return message, True
 
 

@@ -61,7 +61,8 @@ async def read_json(request: Request, schema: type[BaseModel]):
         raise HTTPException(422, "Invalid assistant request") from None
 
 
-async def recheck_president(session: AsyncSession, actor_id: int, org_id: int, *, lock: bool = False) -> None:
+async def recheck_president(session: AsyncSession, actor_id: int, org_id: int, *,
+                            lock: bool = False, shared: bool = False) -> None:
     stmt = (
         select(OrganizationRole.id)
         .join(Student, Student.id == OrganizationRole.student_id)
@@ -71,7 +72,7 @@ async def recheck_president(session: AsyncSession, actor_id: int, org_id: int, *
                User.is_active.is_(True), Organization.is_active.is_(True))
     )
     if lock:
-        stmt = stmt.with_for_update(of=OrganizationRole)
+        stmt = stmt.with_for_update(of=OrganizationRole, read=shared)
     role = (await session.exec(stmt)).first()
     if role is None:
         raise HTTPException(403, "President access required")
@@ -243,7 +244,14 @@ async def preview_action(org_id: int, conversation_id: UUID, president: Presiden
 async def confirm_action(org_id: int, conversation_id: UUID, president: President, session: Session,
                          request: Request, response: Response):
     data = await read_json(request, personal_actions.ActionConfirmation)
-    await recheck_president(session, president, org_id, lock=True)
+    expires, digest = personal_actions.verify_approval(president, org_id, conversation_id, data)
+    discussion = isinstance(data.action, personal_actions.DiscussionAction)
+    if discussion:
+        if data.action.room_id is None:
+            raise HTTPException(409, "Review this action again")
+        # Share the role lock with manual pin/delete. The room serializes posts.
+        await personal_actions.discussion_target(session, president, org_id, data.action, lock=True)
+    await recheck_president(session, president, org_id, lock=True, shared=discussion)
     await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
     response.headers["Cache-Control"] = "no-store"
-    return await personal_actions.confirm(session, president, org_id, conversation_id, data)
+    return await personal_actions.confirm(session, president, org_id, data, expires, digest)
