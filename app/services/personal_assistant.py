@@ -32,16 +32,18 @@ def require_local_assistant() -> None:
         raise HTTPException(404, "Personal assistant is unavailable")
 
 
-async def request_reply(actor_id: int, org_id: int, prompt: str) -> str:
+async def request_reply(actor_id: int, org_id: int, prompt: str, history: list[dict[str, str]] | None = None) -> str:
     if not settings.PERSONAL_ASSISTANT_KEY:
         raise HTTPException(404, "Personal assistant is unavailable")
 
+    version = 1 if history is None else 2
     payload = json.dumps({
-        "version": 1, "actor_id": actor_id, "org_id": org_id,
+        "version": version, "actor_id": actor_id, "org_id": org_id,
         "expires_ms": int(time.time() * 1000) + 5000, "prompt": prompt,
+        **({"history": history} if history is not None else {}),
     }, ensure_ascii=False).encode()
     signature = hmac.digest(settings.PERSONAL_ASSISTANT_KEY.get_secret_value().encode(), payload, "sha256").hex()
-    address = f"http://127.0.0.1:{settings.PERSONAL_ASSISTANT_PORT}/internal/v1/personal/reply"
+    address = f"http://127.0.0.1:{settings.PERSONAL_ASSISTANT_PORT}/internal/v{version}/personal/reply"
     try:
         async with asyncio.timeout(5), httpx.AsyncClient(trust_env=False) as client:
             async with client.stream(
@@ -59,8 +61,8 @@ async def request_reply(actor_id: int, org_id: int, prompt: str) -> str:
                         raise ValueError("oversized assistant reply")
                     body.extend(chunk)
         reply = ScopedReply.model_validate_json(body)
-        if (reply.version != 1 or reply.actor_id != actor_id or reply.org_id != org_id
-                or not reply.reply.strip() or len(reply.reply.encode()) > MAX_REPLY_BYTES):
+        if (reply.version != version or reply.actor_id != actor_id or reply.org_id != org_id
+                or "\x00" in reply.reply or not reply.reply.strip() or len(reply.reply.encode()) > MAX_REPLY_BYTES):
             raise ValueError("invalid assistant reply")
         return reply.reply
     except (TimeoutError, httpx.TimeoutException):
@@ -69,8 +71,9 @@ async def request_reply(actor_id: int, org_id: int, prompt: str) -> str:
         raise HTTPException(502, "The assistant is unavailable") from None
 
 
-async def reply_while_connected(request: Request, actor_id: int, org_id: int, prompt: str) -> str:
-    task = asyncio.create_task(request_reply(actor_id, org_id, prompt))
+async def reply_while_connected(request: Request, actor_id: int, org_id: int, prompt: str,
+                                history: list[dict[str, str]] | None = None) -> str:
+    task = asyncio.create_task(request_reply(actor_id, org_id, prompt, history))
     try:
         while not task.done():
             if await request.is_disconnected():

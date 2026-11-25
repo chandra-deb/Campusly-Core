@@ -21,7 +21,7 @@ async def test_signed_scope_uses_authenticated_president(
     await db_session.commit()
     received = []
 
-    async def generate(actor, organization, prompt):
+    async def generate(actor, organization, prompt, history):
         received.append((actor, organization, prompt))
         assert not db_session.in_transaction()
         return "Complete workshop checklist"
@@ -77,7 +77,7 @@ async def test_retry_keeps_turn_identity_after_timeout(
     await db_session.commit()
     attempts = []
 
-    async def generate(actor, organization, prompt):
+    async def generate(actor, organization, prompt, history):
         attempts.append(prompt)
         if len(attempts) == 1:
             raise HTTPException(504, "The assistant took too long to reply")

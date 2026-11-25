@@ -1,11 +1,13 @@
 """Run the real assistant stack against synthetic accounts and temporary PostgreSQL."""
 
+import argparse
 import asyncio
 from contextlib import ExitStack, chdir
 import json
 import os
 from pathlib import Path
 import secrets
+import time
 import subprocess
 import sys
 
@@ -25,6 +27,7 @@ async def seed(url):
     try:
         async with AsyncSession(engine, expire_on_commit=False) as db:
             org = await create_organization(db, name="Sample Workshop Society")
+            second_org = await create_organization(db, name="Sample Debate Society")
             actors = []
             for number in range(202601101, 202601103):
                 login = str(number)
@@ -33,6 +36,7 @@ async def seed(url):
                 student = await create_student(db, user=user, student_id=login)
                 if not actors:
                     await assign_president(db, student=student, organization=org)
+                    await assign_president(db, student=student, organization=second_org)
                 actors.append(login)
             await db.commit()
             return dict(org=org.id, actors=actors, password=password)
@@ -40,8 +44,9 @@ async def seed(url):
         await engine.dispose()
 
 
-def run(ai, h5, screenshot):
-    ai, h5, screenshot = map(lambda item: Path(item).resolve(), (ai, h5, screenshot))
+def run(ai, h5, screenshot, review=False):
+    ai, h5 = Path(ai).resolve(), Path(h5).resolve()
+    screenshot = Path(screenshot).resolve() if screenshot else None
     env = {"PATH": os.environ["PATH"], "CAMS_ENV_FILE": os.devnull}
     with ExitStack() as stack:
         url = stack.enter_context(temporary_postgres())
@@ -69,7 +74,7 @@ def run(ai, h5, screenshot):
         api = stack.enter_context(process(
             [sys.executable, "-m", "uvicorn", "app.main:app", "--port", api_port,
              "--lifespan", "off", "--no-access-log"], api_env))
-        wait_ready(api_origin, api)
+        wait_ready(api_origin, api, attempts=900)
 
         origin = "http://127.0.0.1:" + web_port
         vite_env = dict(env, CI="1", VITE_API_BASE_URL=origin + "/api", CAMS_LOCAL_API_TARGET=api_origin)
@@ -77,11 +82,31 @@ def run(ai, h5, screenshot):
             command = ["node", "node_modules/@dcloudio/vite-plugin-uni/bin/uni.js",
                        "--host", "127.0.0.1", "--port", web_port, "--strictPort"]
             vite = stack.enter_context(process(command, vite_env))
-            wait_ready(origin, vite)
-            subprocess.run(["node", "tests/personal-assistant-lab.mjs"], check=True,
-                           input=json.dumps(dict(fixture, origin=origin, screenshot=str(screenshot))),
-                           text=True)
+            wait_ready(origin, vite, attempts=900)
+            if review:
+                print(f"Open {origin}/#/modules/auth/pages/login", flush=True)
+                print(f"Synthetic president student ID: {fixture['actors'][0]}", flush=True)
+                print(f"Synthetic student ID without presidency: {fixture['actors'][1]}", flush=True)
+                print(f"Synthetic password for both users: {fixture['password']}", flush=True)
+                print("Stop with Ctrl+C to remove the lab and its database.", flush=True)
+                while api.poll() is None and vite.poll() is None and go.poll() is None:
+                    time.sleep(0.5)
+            else:
+                subprocess.run(["node", "tests/personal-assistant-lab.mjs"], check=True,
+                               input=json.dumps(dict(fixture, origin=origin, screenshot=str(screenshot))),
+                               text=True)
 
 
 if __name__ == "__main__":
-    run(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("ai", help="Directory containing the Go assistant and fixture binaries")
+    parser.add_argument("h5", help="Matching H5 worktree")
+    parser.add_argument("screenshot", nargs="?", help="Path for the automated browser screenshot")
+    parser.add_argument("--review", action="store_true", help="Keep a disposable local stack open for manual review")
+    args = parser.parse_args()
+    if not args.review and not args.screenshot:
+        parser.error("a screenshot path is required for automated verification")
+    try:
+        run(args.ai, args.h5, args.screenshot, review=args.review)
+    except KeyboardInterrupt:
+        pass

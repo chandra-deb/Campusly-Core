@@ -12,16 +12,27 @@ from app.api.dependencies.auth import require_president_of_org
 from app.api.dependencies.core import get_session
 from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
+from app.models.personal_conversation import PersonalConversation, PersonalTurn
 from app.models.student import Student
 from app.models.user import User
 from app.services import personal_assistant as assistant
+from app.services import personal_conversations as conversations
 
 router = APIRouter(
     prefix="/organizations/{org_id}/personal-assistant/v1",
     tags=["Personal assistant"],
     dependencies=[Depends(assistant.require_local_assistant)],
 )
-President = Annotated[tuple[Student, OrganizationRole, Organization], Depends(require_president_of_org)]
+OrganizationPresident = Annotated[tuple[Student, OrganizationRole, Organization], Depends(require_president_of_org)]
+
+
+async def require_active_president(president: OrganizationPresident) -> int:
+    if not president[2].is_active:
+        raise HTTPException(403, "President access required")
+    return president[0].id
+
+
+President = Annotated[int, Depends(require_active_president)]
 Session = Annotated[AsyncSession, Depends(get_session)]
 
 
@@ -30,6 +41,10 @@ class Prompt(BaseModel):
 
     prompt: str
     turn_id: UUID | None = None
+
+
+class SavedPrompt(Prompt):
+    turn_id: UUID
 
 
 async def read_json(request: Request, schema: type[BaseModel]):
@@ -44,13 +59,18 @@ async def read_json(request: Request, schema: type[BaseModel]):
         raise HTTPException(422, "Invalid assistant request") from None
 
 
-async def recheck_president(session: AsyncSession, actor_id: int, org_id: int) -> None:
-    role = (await session.exec(
+async def recheck_president(session: AsyncSession, actor_id: int, org_id: int, *, lock: bool = False) -> None:
+    stmt = (
         select(OrganizationRole.id)
         .join(Student, Student.id == OrganizationRole.student_id)
         .join(User, User.id == Student.user_id)
-        .where(OrganizationRole.active_presidency(actor_id, org_id), User.is_active.is_(True))
-    )).first()
+        .join(Organization, Organization.id == OrganizationRole.org_id)
+        .where(OrganizationRole.active_presidency(actor_id, org_id),
+               User.is_active.is_(True), Organization.is_active.is_(True))
+    )
+    if lock:
+        stmt = stmt.with_for_update(of=OrganizationRole)
+    role = (await session.exec(stmt)).first()
     if role is None:
         raise HTTPException(403, "President access required")
 
@@ -61,13 +81,18 @@ async def access(president: President, response: Response):
     return {"available": True}
 
 
+def validate_prompt(raw: str) -> str:
+    prompt = raw.strip()
+    if not prompt or "\x00" in prompt or len(prompt.encode()) > assistant.MAX_PROMPT_BYTES:
+        raise HTTPException(422, "Invalid assistant prompt")
+    return prompt
+
+
 @router.post("/reply")
 async def reply(org_id: int, president: President, session: Session, request: Request, response: Response):
     data = await read_json(request, Prompt)
-    prompt = data.prompt.strip()
-    if not prompt or len(prompt.encode()) > assistant.MAX_PROMPT_BYTES:
-        raise HTTPException(422, "Invalid assistant prompt")
-    actor_id = president[0].id
+    prompt = validate_prompt(data.prompt)
+    actor_id = president
     await session.rollback()
     text = await assistant.reply_while_connected(request, actor_id, org_id, prompt)
     await recheck_president(session, actor_id, org_id)
@@ -76,3 +101,120 @@ async def reply(org_id: int, president: President, session: Session, request: Re
     if data.turn_id is not None:
         result["turn_id"] = str(data.turn_id)
     return result
+
+
+@router.post("/conversation")
+async def open_conversation(org_id: int, president: President, session: Session, response: Response):
+    await recheck_president(session, president, org_id, lock=True)
+    stmt = conversations.owned_conversations(president, org_id).order_by(PersonalConversation.id)
+    conversation = (await session.exec(stmt.limit(1))).first()
+    if conversation is None:
+        conversation = PersonalConversation(owner_id=president, org_id=org_id)
+        session.add(conversation)
+    payload = await conversation_payload(session, conversation)
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return payload
+
+
+async def conversation_payload(session: AsyncSession, conversation: PersonalConversation):
+    turns = await conversations.history(session, conversation.id)
+    return {"id": str(conversation.id), "title": conversation.title,
+            "turns": [conversations.turn_payload(turn) for turn in turns]}
+
+
+class ConversationTitle(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str
+
+
+@router.get("/conversations")
+async def list_conversations(org_id: int, president: President, session: Session, response: Response):
+    stmt = conversations.owned_conversations(president, org_id).order_by(
+        PersonalConversation.title, PersonalConversation.id
+    )
+    items = (await session.exec(stmt)).all()
+    response.headers["Cache-Control"] = "no-store"
+    return [{"id": str(item.id), "title": item.title} for item in items]
+
+
+@router.post("/conversations", status_code=201)
+async def create_conversation(org_id: int, president: President, session: Session, response: Response):
+    await recheck_president(session, president, org_id, lock=True)
+    ids = (await session.exec(conversations.owned_conversations(president, org_id)
+                              .with_only_columns(PersonalConversation.id)
+                              .limit(conversations.MAX_CONVERSATIONS))).all()
+    if len(ids) >= conversations.MAX_CONVERSATIONS:
+        raise HTTPException(409, "Conversation limit reached")
+    conversation = PersonalConversation(org_id=org_id, owner_id=president, title="New conversation")
+    session.add(conversation)
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"id": str(conversation.id), "title": conversation.title, "turns": []}
+
+
+@router.patch("/conversations/{conversation_id}")
+async def rename_conversation(org_id: int, conversation_id: UUID, president: President, session: Session,
+                              request: Request, response: Response):
+    data = await read_json(request, ConversationTitle)
+    title = data.title.strip()
+    if not title or len(title) > 80 or any(ord(character) < 32 for character in title):
+        raise HTTPException(422, "Invalid conversation title")
+    await recheck_president(session, president, org_id, lock=True)
+    conversation = await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
+    conversation.title = title
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"id": str(conversation.id), "title": conversation.title}
+
+
+@router.get("/conversations/{conversation_id}")
+async def get_conversation(org_id: int, conversation_id: UUID, president: President, session: Session, response: Response):
+    conversation = await conversations.get_conversation(session, president, org_id, conversation_id)
+    response.headers["Cache-Control"] = "no-store"
+    return await conversation_payload(session, conversation)
+
+
+@router.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(org_id: int, conversation_id: UUID, president: President, session: Session):
+    await recheck_president(session, president, org_id, lock=True)
+    conversation = await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
+    await session.delete(conversation)
+    await session.commit()
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/conversations/{conversation_id}/reply")
+async def saved_reply(org_id: int, conversation_id: UUID, president: President, session: Session,
+                      request: Request, response: Response):
+    data = await read_json(request, SavedPrompt)
+    prompt = validate_prompt(data.prompt)
+    conversation = await conversations.get_conversation(session, president, org_id, conversation_id)
+    response.headers["Cache-Control"] = "no-store"
+    existing = await conversations.replay(session, conversation_id, data.turn_id, prompt)
+    if existing is not None:
+        return conversations.turn_payload(existing)
+
+    version = conversation.turn_count
+    if version >= conversations.MAX_TURNS:
+        raise HTTPException(409, "Conversation is full")
+    recent = await conversations.history(session, conversation_id, recent=True)
+    context = [{"prompt": turn.prompt, "reply": turn.reply} for turn in recent]
+    await session.rollback()
+
+    text = await assistant.reply_while_connected(request, president, org_id, prompt, context)
+    await recheck_president(session, president, org_id, lock=True)
+    conversation = await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
+    existing = await conversations.replay(session, conversation_id, data.turn_id, prompt)
+    if existing is not None:
+        return conversations.turn_payload(existing)
+    if conversation.turn_count != version:
+        raise HTTPException(409, "Conversation changed. Reload it and try again")
+
+    conversation.turn_count += 1
+    turn = PersonalTurn(conversation_id=conversation_id, turn_id=data.turn_id,
+                        sequence=conversation.turn_count, prompt=prompt, reply=text)
+    session.add(turn)
+    await session.commit()
+    return conversations.turn_payload(turn)

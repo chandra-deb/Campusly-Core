@@ -149,3 +149,15 @@ paths. The assistant does not receive discussion messages or inquiry
 metadata. The versioned AI request and the AI01/AI17 task history are
 maintained in campusly-ai-agent. See `scripts/m2/assistant_lab.py` for the
 cross-repository synthetic run.
+
+A3 adds a private PostgreSQL conversation and turn table. Both the current
+presidency and the owner/organization predicate gate access. Core passes
+up to two completed turns over the signed v2 boundary. It releases the
+database connection during generation, then rechecks the role and locks
+that conversation to save one canonical turn. Deletion cascades from the
+conversation to its turns. See [A3 storage](PERSONAL_ASSISTANT_A3.md).
+
+A4 adds owner-scoped listing, explicit creation and title changes to that
+same store. Listing returns IDs and titles. Opening an ID loads only
+that conversation. Create, rename and delete share short authorization
+locks and the same v1 browser API prefix. See [A4 management](PERSONAL_ASSISTANT_A4.md).
