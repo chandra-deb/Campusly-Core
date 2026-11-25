@@ -9,6 +9,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.models.personal_conversation import PersonalConversation, PersonalTurn
 
 MAX_TURNS = 100
+MAX_CONVERSATIONS = 20
 CONTEXT_TURNS = 2
 
 

@@ -40,9 +40,9 @@ def process(args, env):
             child.wait()
 
 
-def wait_ready(url, child):
+def wait_ready(url, child, *, attempts=300):
     with httpx.Client(trust_env=False) as client:
-        for _ in range(300):
+        for _ in range(attempts):
             if child.poll() is not None:
                 raise RuntimeError("Lab service exited during startup")
             try:

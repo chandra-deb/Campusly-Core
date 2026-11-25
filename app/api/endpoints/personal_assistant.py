@@ -123,6 +123,52 @@ async def conversation_payload(session: AsyncSession, conversation: PersonalConv
             "turns": [conversations.turn_payload(turn) for turn in turns]}
 
 
+class ConversationTitle(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str
+
+
+@router.get("/conversations")
+async def list_conversations(org_id: int, president: President, session: Session, response: Response):
+    stmt = conversations.owned_conversations(president, org_id).order_by(
+        PersonalConversation.title, PersonalConversation.id
+    )
+    items = (await session.exec(stmt)).all()
+    response.headers["Cache-Control"] = "no-store"
+    return [{"id": str(item.id), "title": item.title} for item in items]
+
+
+@router.post("/conversations", status_code=201)
+async def create_conversation(org_id: int, president: President, session: Session, response: Response):
+    await recheck_president(session, president, org_id, lock=True)
+    ids = (await session.exec(conversations.owned_conversations(president, org_id)
+                              .with_only_columns(PersonalConversation.id)
+                              .limit(conversations.MAX_CONVERSATIONS))).all()
+    if len(ids) >= conversations.MAX_CONVERSATIONS:
+        raise HTTPException(409, "Conversation limit reached")
+    conversation = PersonalConversation(org_id=org_id, owner_id=president, title="New conversation")
+    session.add(conversation)
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"id": str(conversation.id), "title": conversation.title, "turns": []}
+
+
+@router.patch("/conversations/{conversation_id}")
+async def rename_conversation(org_id: int, conversation_id: UUID, president: President, session: Session,
+                              request: Request, response: Response):
+    data = await read_json(request, ConversationTitle)
+    title = data.title.strip()
+    if not title or len(title) > 80 or any(ord(character) < 32 for character in title):
+        raise HTTPException(422, "Invalid conversation title")
+    await recheck_president(session, president, org_id, lock=True)
+    conversation = await conversations.get_conversation(session, president, org_id, conversation_id, lock=True)
+    conversation.title = title
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"id": str(conversation.id), "title": conversation.title}
+
+
 @router.get("/conversations/{conversation_id}")
 async def get_conversation(org_id: int, conversation_id: UUID, president: President, session: Session, response: Response):
     conversation = await conversations.get_conversation(session, president, org_id, conversation_id)
