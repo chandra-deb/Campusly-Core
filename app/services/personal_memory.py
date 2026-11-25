@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.models.personal_conversation import PersonalTurn
 from app.models.personal_memory import PersonalPreference
 
 
@@ -49,8 +50,8 @@ async def preference_by_id(session: AsyncSession, owner_id: int, org_id: int,
     return (await session.exec(stmt)).first()
 
 
-async def save_preference(session: AsyncSession, owner_id: int, org_id: int,
-                          choice: PreferenceChoice) -> PersonalPreference:
+async def save_preference(session: AsyncSession, owner_id: int, org_id: int, choice: PreferenceChoice,
+                          *, source: PersonalTurn | None = None) -> PersonalPreference:
     # The caller holds the active presidency lock through commit, as for a new chat.
     stmt = owned_preferences(owner_id, org_id).where(PersonalPreference.kind == choice.kind)
     existing = (await session.exec(stmt)).first()
@@ -58,7 +59,11 @@ async def save_preference(session: AsyncSession, owner_id: int, org_id: int,
         if existing.value != choice.value:
             raise HTTPException(409, "This preference already has a saved value")
         return existing
-    item = PersonalPreference(owner_id=owner_id, org_id=org_id, kind=choice.kind, value=choice.value)
+    item = PersonalPreference(
+        owner_id=owner_id, org_id=org_id, kind=choice.kind, value=choice.value,
+        source_conversation_id=source.conversation_id if source else None,
+        source_turn_id=source.turn_id if source else None,
+    )
     session.add(item)
     return item
 
@@ -74,8 +79,39 @@ def edit_preference(item: PersonalPreference, choice: PreferenceEdit) -> None:
 
 
 def preference_payload(item: PersonalPreference) -> dict:
+    source = {"kind": "manual"}
+    if item.source_turn_id is not None:
+        source = {"kind": "chat_suggestion", "conversation_id": item.source_conversation_id,
+                  "turn_id": item.source_turn_id}
     return {"id": item.id, "kind": item.kind, "value": item.value,
-            "source": {"kind": "manual"}, "created_at": item.created_at, "updated_at": item.updated_at}
+            "source": source, "created_at": item.created_at, "updated_at": item.updated_at}
+
+
+async def suggestion_turn(session: AsyncSession, conversation_id: UUID, turn_id: UUID) -> PersonalTurn:
+    turn = await session.get(PersonalTurn, (conversation_id, turn_id))
+    if turn is None:
+        raise HTTPException(404, "Message not found")
+    return turn
+
+
+SUGGESTED_CHOICES = {
+    "i always prefer bullet points": ("format", "bullets"),
+    "i always prefer numbered steps": ("format", "numbered"),
+    "i always prefer concise replies": ("detail", "concise"),
+    "i always prefer expanded replies": ("detail", "expanded"),
+    "i always prefer direct replies": ("tone", "direct"),
+    "i always prefer warm replies": ("tone", "warm"),
+}
+
+
+def suggest_preference(turn: PersonalTurn) -> PreferenceChoice | None:
+    # Whole-message matching keeps temporary qualifiers and sensitive text out.
+    text = " ".join(turn.prompt.casefold().split()).rstrip(".!")
+    choice = SUGGESTED_CHOICES.get(text)
+    if choice is None:
+        return None
+    kind, value = choice
+    return PreferenceChoice(kind=kind, value=value)
 
 
 def supports_saved_style(prompt: str) -> bool:
