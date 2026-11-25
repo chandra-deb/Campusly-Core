@@ -127,3 +127,41 @@ async def test_recall_uses_relevant_scoped_choices_and_discards_stale_reply(
     assert len((await client.get(first, headers=headers)).json()["turns"]) == 1
     remove_during_generation = False
     assert (await send(await new_chat(root), plan)).json()["reply"] == "Default answer"
+
+
+@pytest.mark.asyncio
+async def test_preference_edit_preserves_origin_and_rejects_stale_or_wrong_scope(
+    client, db_session, student_profile, student_token, enabled
+):
+    org = await create_organization(db_session)
+    other = await create_organization(db_session)
+    for workspace in (org, other):
+        await assign_president(db_session, student=student_profile, organization=workspace)
+    await db_session.commit()
+    root = f"/api/organizations/{org.id}/personal-assistant/v1/memory"
+    other_root = f"/api/organizations/{other.id}/personal-assistant/v1/memory"
+    headers = {"Authorization": f"Bearer {student_token}"}
+
+    choice = {"kind": "detail", "value": "concise"}
+    original = (await client.post(root, headers=headers, json=choice)).json()
+    target = f"{root}/{original['id']}"
+    changed = {**choice, "value": "expanded", "expected_updated_at": original["updated_at"]}
+    assert (await client.patch(f"{other_root}/{original['id']}", headers=headers, json=changed)).status_code == 404
+    other_kind = {**changed, "kind": "tone", "value": "warm"}
+    assert (await client.patch(target, headers=headers, json=other_kind)).status_code == 422
+
+    result = await client.patch(target, headers=headers, json=changed)
+    assert result.status_code == 200, result.text
+    assert result.headers["Cache-Control"] == "no-store"
+    edited = result.json()
+    assert edited["value"] == "expanded"
+    assert edited["created_at"] == original["created_at"]
+    assert edited["source"] == original["source"]
+    assert edited["updated_at"] != original["updated_at"]
+
+    stale = {**changed, "value": "concise"}
+    assert (await client.patch(target, headers=headers, json=stale)).status_code == 409
+    assert (await client.get(root, headers=headers)).json() == [edited]
+    assert (await client.delete(target, headers=headers)).status_code == 204
+    assert (await client.patch(target, headers=headers, json=stale)).status_code == 404
+    assert (await client.get(root, headers=headers)).json() == []

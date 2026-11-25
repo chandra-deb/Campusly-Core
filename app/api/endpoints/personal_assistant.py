@@ -287,6 +287,21 @@ async def save_memory(org_id: int, president: President, session: Session, reque
     return payload
 
 
+@router.patch("/memory/{preference_id}")
+async def edit_memory(org_id: int, preference_id: UUID, president: President, session: Session,
+                      request: Request, response: Response):
+    choice = await read_json(request, personal_memory.PreferenceEdit)
+    await recheck_president(session, president, org_id, lock=True)
+    item = await personal_memory.preference_by_id(session, president, org_id, preference_id)
+    if item is None:
+        raise HTTPException(404, "Preference not found")
+    personal_memory.edit_preference(item, choice)
+    payload = personal_memory.preference_payload(item)
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return payload
+
+
 @router.delete("/memory/{preference_id}", status_code=204)
 async def remove_memory(org_id: int, preference_id: UUID, president: President, session: Session):
     await recheck_president(session, president, org_id, lock=True)

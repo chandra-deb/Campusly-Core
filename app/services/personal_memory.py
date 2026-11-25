@@ -1,10 +1,11 @@
 """Owner-scoped preference queries and validation for Ask Campusly."""
 
+from datetime import datetime, timezone
 from typing import Literal, Self
 from uuid import UUID
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -29,6 +30,10 @@ class PreferenceChoice(BaseModel):
         if self.value not in CHOICES[self.kind]:
             raise ValueError("Unsupported preference choice")
         return self
+
+
+class PreferenceEdit(PreferenceChoice):
+    expected_updated_at: AwareDatetime
 
 
 def owned_preferences(owner_id: int, org_id: int):
@@ -56,6 +61,16 @@ async def save_preference(session: AsyncSession, owner_id: int, org_id: int,
     item = PersonalPreference(owner_id=owner_id, org_id=org_id, kind=choice.kind, value=choice.value)
     session.add(item)
     return item
+
+
+def edit_preference(item: PersonalPreference, choice: PreferenceEdit) -> None:
+    if item.kind != choice.kind:
+        raise HTTPException(422, "Preference kind cannot be changed")
+    if item.updated_at != choice.expected_updated_at:
+        raise HTTPException(409, "Preference was updated. Reload before editing")
+    if item.value != choice.value:
+        item.value = choice.value
+        item.updated_at = datetime.now(timezone.utc)
 
 
 def preference_payload(item: PersonalPreference) -> dict:
