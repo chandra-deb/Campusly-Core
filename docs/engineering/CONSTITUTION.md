@@ -12,7 +12,7 @@ No internal schedule, arbitrary report-length target or automatic progression in
 
 ## B. Phase boundary and owner control
 
-L5/L50 is OWNER_ACCEPTED. The owner reviewed local messaging through L4, including real sender names and persistent My Discussions, on 2026-11-23. AI design comes next. Each implementation milestone needs explicit approval. Cloud work requires owner acceptance of the local AI slice and separate Cloud authorization.
+L5/L50 is OWNER_ACCEPTED (2026-11-23). AI01 was reviewed; A1–C5 have documented deterministic local verification across AI/Core/H5. Real-model acceptance remains open. The next AI work is R1–R4 in the [AI roadmap](https://github.com/chandra-deb/campusly-ai-agent/blob/main/docs/engineering/MILESTONES.md): real provider, all existing business capabilities, conversation/memory and integrated owner acceptance. D1 follows only after R4 acceptance. Cloud infrastructure research still requires AI17 and separate authorization; the Cloud report deadline is independent.
 
 Core owns authorized APIs, official actions, messaging and integration. [campusly-ai-agent](https://github.com/chandra-deb/campusly-ai-agent) owns AI design, implementation and ML evidence. Extract campusly-realtime-gateway only during the Cloud phase. Design AI workers for independent scale.
 
@@ -60,6 +60,12 @@ FastAPI and Go must each scale independently behind suitable load balancers and 
 - Every local task: focused positive/negative tests, minimal documentation and diagram changes as applicable, failure/debug log, small contextual commits and a task handoff. Do **not** run formal performance experiments or write Cloud/ML report sections yet.
 - Every research task (only after authorization): frozen manifest, repeatable methods, controlled variables, raw data and audit, failures and limitations, then corresponding Cloud report section/figures. Never claim unmeasured gains, exactly-once live fanout, Kubernetes production tolerance or statistical certainty without evidence.
 - Use synthetic/approved data. No real student conversation in public reports, external models or third-party systems without policy/consent review. Keep secrets out of commits, logs and reports.
+
+## AI real-model phase gate (2026-11-26)
+
+For each AI phase, first pass focused deterministic checks, then exercise the real LLM and native tool orchestration against the owner's existing local Campusly development database (dummy data only). Cover all introduced capabilities, including reads, drafts, confirmed writes, context and memory as applicable; keep fake mode for repeatable regression. Verify canonical Core results, permission denial, exact human confirmations, safe retry and isolation. Record deterministic and real-model results separately; owner accept/fix before the next phase. No production data, secrets in logs, unapproved spending or deployment.
+
+The AI repository owns the R1–R4 task details. A–C deterministic evidence is not real-model acceptance. Keep existing Core authorization and business logic; expose scoped contracts, not privileged direct database access. The local dummy database is approved for interactive hosted inference; disposable fixtures remain available for automated tests.
 
 ## G. Evidence and learning separation
 
