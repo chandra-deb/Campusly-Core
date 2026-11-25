@@ -51,3 +51,7 @@ Write documentation, ADRs, READMEs, engineering notes and commit messages in a n
 ## Engineering-First Research Philosophy — Mandatory
 
 Start with a real problem. Design and implement a solution, verify and measure it, then document findings. Keep decisions, reproducible checks, failures and limitations as engineering evidence. Define hypotheses before formal experiments. Add complexity only for product needs or approved engineering objectives. Pursue a paper when findings justify it. Reports synthesize the evidence. Mandatory scaling, security and academic deliverables still apply.
+
+## Tool activity transport (2026-11-26)
+
+R1–R4 require authenticated SSE lifecycle events for actual personal-assistant tool calls, with safe labels, running/completed/failed status and measured duration; the final answer remains a complete message, never streamed model tokens. Follow the [AI architecture](https://github.com/chandra-deb/campusly-ai-agent/blob/main/docs/engineering/ARCHITECTURE.md) and [task queue](https://github.com/chandra-deb/campusly-ai-agent/blob/main/docs/engineering/TASKS.md). Preserve authorization, turn isolation, deadlines, cancellation and explicit write confirmation. R1 establishes the event path; R2–R3 instrument actual calls; R4 verifies live UI and expandable scoped per-turn history. No raw model reasoning or unrestricted tool payloads in the UI.
