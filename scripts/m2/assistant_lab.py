@@ -28,6 +28,7 @@ async def seed(url):
         async with AsyncSession(engine, expire_on_commit=False) as db:
             org = await create_organization(db, name="Sample Workshop Society")
             second_org = await create_organization(db, name="Sample Debate Society")
+            await create_organization(db, name="Unrelated Society")
             actors = []
             for number in range(202601101, 202601103):
                 login = str(number)

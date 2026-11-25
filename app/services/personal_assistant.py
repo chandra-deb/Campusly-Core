@@ -5,6 +5,8 @@ from contextlib import suppress
 import hmac
 import json
 import time
+from collections.abc import Coroutine
+from typing import Literal
 
 import httpx
 from fastapi import HTTPException, Request
@@ -26,6 +28,15 @@ class ScopedReply(BaseModel):
     reply: str
 
 
+class ScopedIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: int
+    actor_id: int
+    org_id: int
+    intent: Literal["chat", "managed_organizations"]
+
+
 def require_local_assistant() -> None:
     key = settings.PERSONAL_ASSISTANT_KEY
     if settings.ENVIRONMENT != "local" or key is None or len(key.get_secret_value().encode()) < 32:
@@ -33,19 +44,28 @@ def require_local_assistant() -> None:
 
 
 async def request_reply(actor_id: int, org_id: int, prompt: str, history: list[dict[str, str]] | None = None) -> str:
+    version = 1 if history is None else 2
+    result = await exchange(actor_id, org_id, prompt, version, "reply", ScopedReply, history)
+    if "\x00" in result.reply or not result.reply.strip() or len(result.reply.encode()) > MAX_REPLY_BYTES:
+        raise HTTPException(502, "The assistant is unavailable")
+    return result.reply
+
+
+async def exchange[T: BaseModel](actor_id: int, org_id: int, prompt: str, version: int, endpoint: str,
+                   schema: type[T], history: list[dict[str, str]] | None = None) -> T:
     if not settings.PERSONAL_ASSISTANT_KEY:
         raise HTTPException(404, "Personal assistant is unavailable")
 
-    version = 1 if history is None else 2
+    budget = 1 if version == 3 else 5
     payload = json.dumps({
         "version": version, "actor_id": actor_id, "org_id": org_id,
-        "expires_ms": int(time.time() * 1000) + 5000, "prompt": prompt,
+        "expires_ms": int(time.time() * 1000) + budget * 1000, "prompt": prompt,
         **({"history": history} if history is not None else {}),
     }, ensure_ascii=False).encode()
     signature = hmac.digest(settings.PERSONAL_ASSISTANT_KEY.get_secret_value().encode(), payload, "sha256").hex()
-    address = f"http://127.0.0.1:{settings.PERSONAL_ASSISTANT_PORT}/internal/v{version}/personal/reply"
+    address = f"http://127.0.0.1:{settings.PERSONAL_ASSISTANT_PORT}/internal/v{version}/personal/{endpoint}"
     try:
-        async with asyncio.timeout(5), httpx.AsyncClient(trust_env=False) as client:
+        async with asyncio.timeout(budget), httpx.AsyncClient(trust_env=False) as client:
             async with client.stream(
                 "POST", address, content=payload,
                 headers={"X-Campusly-Signature": signature, "Content-Type": "application/json"},
@@ -60,11 +80,10 @@ async def request_reply(actor_id: int, org_id: int, prompt: str, history: list[d
                     if len(body) + len(chunk) > MAX_BODY_BYTES:
                         raise ValueError("oversized assistant reply")
                     body.extend(chunk)
-        reply = ScopedReply.model_validate_json(body)
-        if (reply.version != version or reply.actor_id != actor_id or reply.org_id != org_id
-                or "\x00" in reply.reply or not reply.reply.strip() or len(reply.reply.encode()) > MAX_REPLY_BYTES):
-            raise ValueError("invalid assistant reply")
-        return reply.reply
+        reply = schema.model_validate_json(body)
+        if reply.version != version or reply.actor_id != actor_id or reply.org_id != org_id:
+            raise ValueError("invalid assistant scope")
+        return reply
     except (TimeoutError, httpx.TimeoutException):
         raise HTTPException(504, "The assistant took too long to reply") from None
     except (httpx.HTTPError, ValidationError, ValueError):
@@ -73,7 +92,15 @@ async def request_reply(actor_id: int, org_id: int, prompt: str, history: list[d
 
 async def reply_while_connected(request: Request, actor_id: int, org_id: int, prompt: str,
                                 history: list[dict[str, str]] | None = None) -> str:
-    task = asyncio.create_task(request_reply(actor_id, org_id, prompt, history))
+    return await while_connected(request, request_reply(actor_id, org_id, prompt, history))
+
+
+async def intent_while_connected(request: Request, actor_id: int, org_id: int, prompt: str) -> ScopedIntent:
+    return await while_connected(request, exchange(actor_id, org_id, prompt, 3, "intent", ScopedIntent))
+
+
+async def while_connected[T](request: Request, operation: Coroutine[None, None, T]) -> T:
+    task = asyncio.create_task(operation)
     try:
         while not task.done():
             if await request.is_disconnected():
