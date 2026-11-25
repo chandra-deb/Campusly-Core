@@ -56,16 +56,18 @@ def require_local_assistant() -> None:
         raise HTTPException(404, "Personal assistant is unavailable")
 
 
-async def request_reply(actor_id: int, org_id: int, prompt: str, history: list[dict[str, str]] | None = None) -> str:
-    version = 1 if history is None else 4
-    result = await exchange(actor_id, org_id, prompt, version, "reply", ScopedReply, history)
+async def request_reply(actor_id: int, org_id: int, prompt: str, history: list[dict[str, str]] | None = None,
+                        *, preferences: list[dict[str, str]] | None = None) -> str:
+    version = 5 if preferences else (1 if history is None else 4)
+    result = await exchange(actor_id, org_id, prompt, version, "reply", ScopedReply, history, preferences=preferences)
     if "\x00" in result.reply or not result.reply.strip() or len(result.reply.encode()) > MAX_REPLY_BYTES:
         raise HTTPException(502, "The assistant is unavailable")
     return result.reply
 
 
 async def exchange[T: BaseModel](actor_id: int, org_id: int, prompt: str, version: int, endpoint: str,
-                   schema: type[T], history: list[dict[str, str]] | None = None) -> T:
+                   schema: type[T], history: list[dict[str, str]] | None = None,
+                   *, preferences: list[dict[str, str]] | None = None) -> T:
     if not settings.PERSONAL_ASSISTANT_KEY:
         raise HTTPException(404, "Personal assistant is unavailable")
 
@@ -74,6 +76,7 @@ async def exchange[T: BaseModel](actor_id: int, org_id: int, prompt: str, versio
         "version": version, "actor_id": actor_id, "org_id": org_id,
         "expires_ms": int(time.time() * 1000) + budget * 1000, "prompt": prompt,
         **({"history": history} if history is not None else {}),
+        **({"preferences": preferences} if preferences else {}),
     }, ensure_ascii=False).encode()
     signature = hmac.digest(settings.PERSONAL_ASSISTANT_KEY.get_secret_value().encode(), payload, "sha256").hex()
     address = f"http://127.0.0.1:{settings.PERSONAL_ASSISTANT_PORT}/internal/v{version}/personal/{endpoint}"
@@ -104,8 +107,10 @@ async def exchange[T: BaseModel](actor_id: int, org_id: int, prompt: str, versio
 
 
 async def reply_while_connected(request: Request, actor_id: int, org_id: int, prompt: str,
-                                history: list[dict[str, str]] | None = None) -> str:
-    return await while_connected(request, request_reply(actor_id, org_id, prompt, history))
+                                history: list[dict[str, str]] | None = None, *,
+                                preferences: list[dict[str, str]] | None = None) -> str:
+    options = {"preferences": preferences} if preferences else {}
+    return await while_connected(request, request_reply(actor_id, org_id, prompt, history, **options))
 
 
 async def intent_while_connected(request: Request, actor_id: int, org_id: int, prompt: str) -> ScopedIntent:
