@@ -10,7 +10,7 @@ from typing import Literal
 
 import httpx
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.config import settings
 
@@ -34,7 +34,8 @@ class ScopedIntent(BaseModel):
     version: int
     actor_id: int
     org_id: int
-    intent: Literal["chat", "managed_organizations"]
+    intent: Literal["chat", "managed_organizations", "activity_details"]
+    activity: str = Field(default="", max_length=255, pattern=r"^[^\x00]*$")
 
 
 def require_local_assistant() -> None:

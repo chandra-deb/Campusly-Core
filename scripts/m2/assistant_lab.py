@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from contextlib import ExitStack, chdir
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from scripts.m2.lab import free_port, process, wait_ready
 from tests.database import temporary_postgres
-from tests.factories import assign_president, create_organization, create_student, create_user
+from app.models.activity_session import ActivitySession
+from app.models.enums import ActivityType
+from tests.factories import assign_president, create_activity, create_organization, create_student, create_user
 from tests.migrations import migrate
 
 
@@ -28,7 +31,14 @@ async def seed(url):
         async with AsyncSession(engine, expire_on_commit=False) as db:
             org = await create_organization(db, name="Sample Workshop Society")
             second_org = await create_organization(db, name="Sample Debate Society")
-            await create_organization(db, name="Unrelated Society")
+            unrelated = await create_organization(db, name="Unrelated Society")
+            start = (datetime.now(timezone.utc) + timedelta(days=7)).replace(hour=6, minute=0, second=0, microsecond=0)
+            workshop = await create_activity(db, org=org, title="Sample Python Workshop",
+                                             activity_type=ActivityType.WORKSHOP, start_date=start)
+            db.add(ActivitySession(activity_id=workshop.id, session_number=1, session_date=start.date(),
+                                   start_time=start, end_time=start + timedelta(hours=2), location="Room 12"))
+            await create_activity(db, org=unrelated, title="Unrelated Workshop",
+                                  activity_type=ActivityType.WORKSHOP, start_date=start - timedelta(days=1))
             actors = []
             for number in range(202601101, 202601103):
                 login = str(number)

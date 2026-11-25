@@ -49,3 +49,63 @@ async def test_reads_live_presidencies_without_saving_them(
     await db_session.commit()
     reply = await client.post(path + "/reply", headers=headers, json=payload)
     assert [s["label"] for s in reply.json()["sources"]] == ["Workshop Society"]
+
+
+@pytest.mark.asyncio
+async def test_activity_lookup_is_grounded_and_scoped(
+    client, db_session, student_profile, student_token, enabled, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.activity_session import ActivitySession
+    from app.models.enums import ActivityType, SessionStatus
+    from tests.factories import create_activity
+
+    home = await create_organization(db_session, name="Sample Science Society")
+    foreign = await create_organization(db_session, name="Sample Language Society")
+    await assign_president(db_session, student=student_profile, organization=home)
+    start = datetime.now(timezone.utc) + timedelta(days=2)
+    workshop = await create_activity(db_session, org=home, title="Python Workshop", start_date=start,
+                                     activity_type=ActivityType.WORKSHOP)
+    workshop_id = workshop.id
+    db_session.add(ActivitySession(activity_id=workshop.id, session_number=1, session_date=start.date(),
+                                   start_time=start, end_time=start + timedelta(hours=1), location="Room 12"))
+    earlier = start - timedelta(days=1)
+    db_session.add(ActivitySession(activity_id=workshop.id, session_number=2, session_date=earlier.date(),
+                                   start_time=earlier, end_time=earlier + timedelta(hours=1), location="Old Room",
+                                   status=SessionStatus.CANCELLED))
+    await create_activity(db_session, org=foreign, title="Other Tenant Workshop", start_date=earlier,
+                          activity_type=ActivityType.WORKSHOP)
+    await create_activity(db_session, org=home, title="No Venue")
+    await create_activity(db_session, org=home, title="Ambiguous")
+    await create_activity(db_session, org=home, title="Ambiguous")
+    await db_session.commit()
+
+    async def classify(request, actor, org, prompt):
+        return personal_assistant.ScopedIntent(version=3, actor_id=actor, org_id=org, intent="activity_details",
+                                               activity="" if prompt == "Next workshop" else prompt)
+
+    monkeypatch.setattr(personal_assistant, "intent_while_connected", classify)
+    headers = {"Authorization": f"Bearer {student_token}"}
+    root = f"/api/organizations/{home.id}/personal-assistant/v1"
+    conversation = await client.post(root + "/conversation", headers=headers)
+    url = f"{root}/conversations/{conversation.json()['id']}/reply"
+
+    async def ask(prompt):
+        response = await client.post(url, headers=headers,
+                                     json={"turn_id": str(uuid4()), "prompt": prompt, "campusly": True})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    upcoming = await ask("Next workshop")
+    assert upcoming["sources"] == [{"kind": "activity", "id": workshop_id, "label": "Python Workshop"}]
+    assert "Published" in upcoming["reply"]
+    assert "Venue: Room 12." in upcoming["reply"]
+    assert "Old Room" not in upcoming["reply"]
+    assert start.strftime("%Y-%m-%d %H:%M UTC") in upcoming["reply"]
+    denied = await ask("Other Tenant Workshop")
+    assert "could not find" in denied["reply"] and "sources" not in denied
+    missing = await ask("No Venue")
+    assert "No session or venue is recorded." in missing["reply"]
+    ambiguous = await ask("Ambiguous")
+    assert "Several activities" in ambiguous["reply"] and "sources" not in ambiguous
