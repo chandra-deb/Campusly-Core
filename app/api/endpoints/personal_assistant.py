@@ -202,8 +202,7 @@ async def saved_reply(org_id: int, conversation_id: UUID, president: President, 
     version = conversation.turn_count
     if version >= conversations.MAX_TURNS:
         raise HTTPException(409, "Conversation is full")
-    recent = await conversations.history(session, conversation_id, recent=True)
-    context = [{"prompt": turn.prompt, "reply": turn.reply} for turn in recent]
+    context = await conversations.recent_context(session, conversation_id, prompt)
     await session.rollback()
 
     if data.campusly:
