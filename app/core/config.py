@@ -5,7 +5,7 @@ Loads settings from environment variables.
 from typing import List, Literal, Optional
 from pathlib import Path
 import os
-from pydantic import model_validator, Field
+from pydantic import model_validator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Get the project root directory (where .env file is located)
@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     CHAT_LINK_KEY: Optional[str] = None
     CHAT_SUBSCRIBE_KEY: Optional[str] = None
     CHAT_ADMISSION_URL: Optional[str] = None
+    PERSONAL_ASSISTANT_KEY: Optional[SecretStr] = None
+    PERSONAL_ASSISTANT_PORT: int = Field(8765, ge=1, le=65535)
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
