@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 
+from fastapi import HTTPException
 from sqlalchemy import case, exists, func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -20,6 +21,10 @@ MAX_ORGANIZATIONS = 20
 
 
 async def resolve(session: AsyncSession, actor_id: int, org_id: int, intent: ScopedIntent) -> dict:
+    if intent.intent == "activity_draft":
+        if intent.draft is None:
+            raise HTTPException(502, "The assistant did not return a usable draft")
+        return {"reply": "Review and edit the activity draft.", "draft": intent.draft.model_dump()}
     if intent.intent in {"activity_details", "activity_statistics"}:
         activity, message = await find_activity(session, org_id, intent.activity)
         if activity is None:
