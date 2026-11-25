@@ -34,7 +34,7 @@ class ScopedIntent(BaseModel):
     version: int
     actor_id: int
     org_id: int
-    intent: Literal["chat", "managed_organizations", "activity_details"]
+    intent: Literal["chat", "managed_organizations", "activity_details", "activity_statistics"]
     activity: str = Field(default="", max_length=255, pattern=r"^[^\x00]*$")
 
 

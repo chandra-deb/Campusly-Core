@@ -20,7 +20,10 @@ from scripts.m2.lab import free_port, process, wait_ready
 from tests.database import temporary_postgres
 from app.models.activity_session import ActivitySession
 from app.models.enums import ActivityType
-from tests.factories import assign_president, create_activity, create_organization, create_student, create_user
+from tests.factories import (
+    assign_president, create_activity, create_organization, create_registration, create_student, create_user,
+    create_waitlist_entry,
+)
 from tests.migrations import migrate
 
 
@@ -48,6 +51,9 @@ async def seed(url):
                 if not actors:
                     await assign_president(db, student=student, organization=org)
                     await assign_president(db, student=student, organization=second_org)
+                    await create_registration(db, student=student, activity=workshop)
+                else:
+                    await create_waitlist_entry(db, student=student, activity=workshop)
                 actors.append(login)
             await db.commit()
             return dict(org=org.id, actors=actors, password=password)
