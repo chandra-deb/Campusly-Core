@@ -2,7 +2,8 @@
 Notification service — decides WHEN and WHAT to tell a student.
 
 Currently supports two events:
-- Waitlist promotion: a waitlisted student just became REGISTERED.
+- Waitlist promotion: a waitlisted student just became REGISTERED, notified by
+  SMS, email and browser push (each channel uses the same promotion notice).
 - Activity published: broadcast to all Webpushr subscribers (one API call).
 
 Design notes:
@@ -12,9 +13,10 @@ Design notes:
   withdraw/cancel request never waits for, or fails because of, an SMS/push.
 - Each notification opens its own DB session, because the request session is
   closed by the time the background task runs.
-- Not every student has a phone number; those students are silently skipped.
-- Browser push is supplementary: students without a Webpushr subscription
-  simply receive nothing. It never affects the SMS result. Pushes are handed
+- Not every student has a phone number, verified email or Webpushr tag; each
+  missing destination skips only that channel.
+- Email and browser push are supplementary: they never affect the SMS result.
+  Pushes are handed
   to the rate-limited Webpushr queue (one send per second, with retry on
   rate_limit) rather than sent inline, so a burst of promotions stacks up
   and drains instead of being dropped by the provider.
@@ -27,6 +29,8 @@ from app.core.config import settings
 from app.core.database import async_session_maker
 from app.models.activity import Activity
 from app.models.student import Student
+from app.models.user import User
+from app.services.email_service import send_waitlist_promoted_email
 from app.services.sms_service import normalize_phone, send_sms
 from app.services.webpushr_service import enqueue_push, enqueue_broadcast
 
@@ -117,28 +121,33 @@ async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
     """
     Notify a student that they were promoted from the waitlist to registered.
 
-    Sends an SMS (when they have a valid phone number) and, independently, a
-    one-by-one browser push to their CAMS user id (when Webpushr is enabled and
-    the frontend has tagged that subscriber).
+    Sends the same promotion notice through every applicable channel:
+    - SMS to a valid phone number,
+    - email to the address on the student's user account,
+    - a one-by-one browser push to the CAMS user id tagged in Webpushr.
 
-    Returns True if an SMS was accepted by the gateway. Returns False when the
-    student has no (valid) phone number or SMS sending failed. Push results do
-    not affect this value. Never raises.
+    Each channel is best-effort: a missing phone/email/user id skips only that
+    channel, and provider failures are logged rather than raised. Email and push
+    never change the return value, which stays SMS-based for compatibility.
     """
     try:
         async with async_session_maker() as session:
             student = await session.get(Student, student_id)
             activity = await session.get(Activity, activity_id)
+            user_id = getattr(student, "user_id", None)
+            user = await session.get(User, user_id) if user_id else None
 
         if not student or not activity:
             logger.warning(
-                f"Promotion SMS skipped: student {student_id} or activity {activity_id} not found"
+                f"Promotion notification skipped: student {student_id} or activity {activity_id} not found"
             )
             return False
 
+        # One notice for all channels, so SMS, email and push say the same thing.
+        message = build_waitlist_promoted_message(activity.title)
+
         phone = normalize_phone(student.phone)
         if phone:
-            message = build_waitlist_promoted_message(activity.title)
             sms_sent = await send_sms(phone, message)
         else:
             logger.info(
@@ -146,21 +155,32 @@ async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
             )
             sms_sent = False
 
+        email = getattr(user, "email", None)
+        if email:
+            try:
+                await send_waitlist_promoted_email(str(email), message)
+            except Exception as e:
+                logger.error(
+                    f"Failed to send promotion email (student={student_id}): {e}",
+                    exc_info=True,
+                )
+        else:
+            logger.info(
+                f"Promotion email skipped for student {student_id}: no user email"
+            )
+
         # Browser push goes to the CAMS user id the frontend tagged in Webpushr.
-        # It is best-effort and independent of the SMS (a student with no phone
-        # should still get the push), so it never changes the SMS-based return.
         # enqueue_push is fast (no network I/O here): the Webpushr worker drains
         # the queue at one send per second, retrying rate-limited sends.
-        user_id = getattr(student, "user_id", None)
         if user_id:
-            title, message, target_url = build_waitlist_promoted_push(activity.title)
-            await enqueue_push(str(user_id), title, message, target_url)
+            title, push_message, target_url = build_waitlist_promoted_push(activity.title)
+            await enqueue_push(str(user_id), title, push_message, target_url)
 
         return sms_sent
 
     except Exception as e:
         logger.error(
-            f"Failed to send promotion SMS (student={student_id}, activity={activity_id}): {e}",
+            f"Failed to send promotion notification (student={student_id}, activity={activity_id}): {e}",
             exc_info=True,
         )
         return False
