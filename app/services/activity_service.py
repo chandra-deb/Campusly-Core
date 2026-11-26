@@ -43,6 +43,7 @@ from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_H
 from app.exceptions import ValidationError, NotFoundError
 from app.services.scheduler_service import (
     schedule_waitlist_expiration,
+    schedule_attendance_reminder,
     schedule_priority_finalization,
     schedule_block_consumption,
 )
@@ -855,7 +856,12 @@ class ActivityService:
         session.add(activity)
         await session.commit()
         await session.refresh(activity)
-        
+
+        # Informational reminder for registered students, three hours before
+        # start. Scheduled for every activity, including team mode.
+        assert activity.id is not None, "Activity must have an ID after commit"
+        schedule_attendance_reminder(activity.id, activity.start_date)
+
         if activity.registration_mode == "TEAM":
             from app.services.team_scheduler import schedule_team_activity
             try:

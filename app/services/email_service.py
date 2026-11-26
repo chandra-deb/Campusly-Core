@@ -219,6 +219,18 @@ async def send_verification_email(to: str, code: str) -> bool:
     return await _send_email(to, subject, html_content)
 
 
+async def _send_text_email(to: str, subject: str, message: str) -> bool:
+    """Wrap a plain-text notice in escaped HTML and send it via the provider."""
+    html_content = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <p style="font-size: 16px; line-height: 1.5; color: #1f2937;">
+            {html.escape(message)}
+        </p>
+    </div>
+    """
+    return await _send_email(to, subject, html_content)
+
+
 async def send_waitlist_promoted_email(to: str, message: str) -> bool:
     """
     Email the waitlist-promotion notice to a student.
@@ -230,15 +242,17 @@ async def send_waitlist_promoted_email(to: str, message: str) -> bool:
     Never raises; returns whether the provider accepted the message, matching
     the other email helpers.
     """
-    subject = f"{settings.APP_NAME} — Registration update"
-    html_content = f"""
-    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <p style="font-size: 16px; line-height: 1.5; color: #1f2937;">
-            {html.escape(message)}
-        </p>
-    </div>
+    return await _send_text_email(to, f"{settings.APP_NAME} — Registration update", message)
+
+
+async def send_activity_reminder_email(to: str, message: str) -> bool:
     """
-    return await _send_email(to, subject, html_content)
+    Email the three-hours-before activity reminder to a registered student.
+
+    Like the promotion email, this reuses the same plain-text notice as SMS so
+    the channels cannot drift. Never raises.
+    """
+    return await _send_text_email(to, f"{settings.APP_NAME} — Activity reminder", message)
 
 
 async def send_password_reset_email(to: str, code: str) -> bool:

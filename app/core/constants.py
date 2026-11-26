@@ -9,6 +9,11 @@ Application-wide constants.
 WITHDRAWAL_LOCKDOWN_HOURS = 1
 REGISTRATION_LOCKDOWN_DAYS = 0
 
+# Informational reminder sent to registered students this many hours before
+# the activity starts. It leaves a two-hour window to withdraw before the
+# withdrawal lock and waitlist expiry at WITHDRAWAL_LOCKDOWN_HOURS.
+ATTENDANCE_REMINDER_HOURS_BEFORE = 3
+
 # Attendance windows may open this many minutes before the session starts.
 # This allows presidents to begin early check-in; students can scan as soon
 # as the window opens (scan validation only requires now >= opens_at).
