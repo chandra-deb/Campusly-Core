@@ -9,6 +9,7 @@ Usage:
     await send_password_reset_email("user@example.com", "371024")
 """
 import asyncio
+import html
 import logging
 from typing import Coroutine
 
@@ -212,6 +213,28 @@ async def send_verification_email(to: str, code: str) -> bool:
         <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;">
         <p style="color: #9ca3af; font-size: 12px;">
             If you didn't create an account, you can safely ignore this email.
+        </p>
+    </div>
+    """
+    return await _send_email(to, subject, html_content)
+
+
+async def send_waitlist_promoted_email(to: str, message: str) -> bool:
+    """
+    Email the waitlist-promotion notice to a student.
+
+    `message` is the exact plain-text notice already used by the SMS, so every
+    channel says the same thing. It is HTML-escaped here because the activity
+    title is part of it and email bodies are rendered as HTML.
+
+    Never raises; returns whether the provider accepted the message, matching
+    the other email helpers.
+    """
+    subject = f"{settings.APP_NAME} — Registration update"
+    html_content = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+        <p style="font-size: 16px; line-height: 1.5; color: #1f2937;">
+            {html.escape(message)}
         </p>
     </div>
     """
