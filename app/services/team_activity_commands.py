@@ -80,6 +80,18 @@ class TeamActivityCommandService(TeamRegistrationService):
             await self.reconcile()
         self.session.add(self.activity)
         await self.session.flush()
+
+        # Keep the informational reminder in step with cancellations and
+        # schedule corrections. Local import avoids a module-level cycle.
+        from app.services.scheduler_service import (
+            cancel_attendance_reminder,
+            schedule_attendance_reminder,
+        )
+        if self.activity.status == ActivityStatus.CANCELLED:
+            cancel_attendance_reminder(self.activity.id)
+        else:
+            schedule_attendance_reminder(self.activity.id, self.activity.start_date)
+
         after = {'status': self.activity.status, 'start_date': self.activity.start_date.isoformat(),
             'end_date': self.activity.end_date.isoformat() if self.activity.end_date else None,
             'boundary_effective_at': self.activity.team_boundary_effective_at.isoformat() if self.activity.team_boundary_effective_at else None}

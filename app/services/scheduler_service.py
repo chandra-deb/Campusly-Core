@@ -4,8 +4,9 @@ Scheduler service - Background job scheduling and execution logic.
 Handles:
 - Scheduling waitlist expiration when activity is published
 - Executing waitlist expiration 1 hour before activity starts
+- Scheduling an informational reminder for registered students 3 hours before start
 - Scheduling priority registration finalization at registration close + 60 seconds
-- Re-scheduling pending expirations/finalizations on server restart
+- Re-scheduling pending expirations/reminders/finalizations on server restart
 
 Design Decisions:
 - Jobs run in background thread but use async for DB operations
@@ -28,7 +29,10 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from app.core.scheduler import scheduler
 from app.core.database import async_session_maker
-from app.core.constants import WITHDRAWAL_LOCKDOWN_HOURS
+from app.core.constants import (
+    ATTENDANCE_REMINDER_HOURS_BEFORE,
+    WITHDRAWAL_LOCKDOWN_HOURS,
+)
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
@@ -38,6 +42,8 @@ from app.services.block_service import BlockService
 from app.services.priority_policy import PRIORITY_ALLOCATION_DELAY, final_position_at, application_sort_key
 from app.services.registration_policy import require_individual
 from app.exceptions import ValidationError
+
+logger = logging.getLogger(__name__)
 
 BLOCK_SWEEPER_JOB_ID = "block_sweeper"
 BLOCK_SWEEPER_INTERVAL_MINUTES = 5
@@ -134,6 +140,108 @@ def cancel_waitlist_expiration(activity_id: int) -> bool:
         return True
     
     return False
+
+
+def get_attendance_reminder_job_id(activity_id: int) -> str:
+    """Job id for the three-hours-before reminder of an activity."""
+    return f"attendance_reminder_{activity_id}"
+
+
+def schedule_attendance_reminder(
+    activity_id: int,
+    activity_start: datetime,
+) -> Optional[str]:
+    """
+    Schedule the informational reminder for REGISTERED students at start - 3h.
+
+    This mirrors `schedule_waitlist_expiration`: in-memory DateTrigger job,
+    skipped when the trigger time is already past, replaced on re-scheduling.
+    A missed restart is not recovered (the same limitation as other jobs).
+    """
+    job_id = get_attendance_reminder_job_id(activity_id)
+
+    activity_start = ensure_timezone_aware(activity_start)
+    if activity_start is None:
+        return None
+
+    run_date = activity_start - timedelta(hours=ATTENDANCE_REMINDER_HOURS_BEFORE)
+    if run_date <= datetime.now(timezone.utc):
+        print(f"⚠️ Skipping job {job_id}: run_date {run_date} is in the past")
+        return None
+
+    existing_job = scheduler.get_job(job_id)
+    if existing_job:
+        scheduler.remove_job(job_id)
+
+    scheduler.add_job(
+        func=send_attendance_reminders,
+        trigger=DateTrigger(run_date=run_date, timezone=timezone.utc),
+        id=job_id,
+        args=[activity_id],
+        name=f"Remind registered students for activity {activity_id}",
+        replace_existing=True,
+    )
+    return job_id
+
+
+def cancel_attendance_reminder(activity_id: int) -> bool:
+    """Cancel a scheduled reminder, e.g. when an activity is cancelled."""
+    job_id = get_attendance_reminder_job_id(activity_id)
+    existing_job = scheduler.get_job(job_id)
+    if existing_job:
+        scheduler.remove_job(job_id)
+        print(f"🚫 Cancelled job {job_id}")
+        return True
+    return False
+
+
+async def send_attendance_reminders(activity_id: int) -> int:
+    """
+    Job body: notify every currently REGISTERED student of one activity.
+
+    Waitlisted, withdrawn, cancelled and rejected students are deliberately
+    excluded. Reads its own session and dispatches each notification as a
+    background task, so a student's missing phone number or a provider failure
+    cannot stop the others. Never raises.
+    """
+    try:
+        async with async_session_maker() as session:
+            activity = await session.get(Activity, activity_id)
+            if not activity or activity.status not in (
+                ActivityStatus.PUBLISHED,
+                ActivityStatus.ACTIVE,
+            ):
+                logger.info(
+                    "Activity reminder skipped for activity %s (missing or not published/active)",
+                    activity_id,
+                )
+                return 0
+
+            stmt = select(ActivityRegistration.student_id).where(
+                ActivityRegistration.activity_id == activity_id,
+                ActivityRegistration.status == RegistrationStatus.REGISTERED,
+            )
+            student_ids = [row for row in (await session.exec(stmt)).all()]
+    except Exception:
+        logger.exception("Failed to load reminder recipients for activity %s", activity_id)
+        return 0
+
+    from app.services.notification_service import notify_activity_reminder_background
+
+    for student_id in student_ids:
+        try:
+            notify_activity_reminder_background(student_id, activity_id)
+        except Exception:
+            logger.exception(
+                "Failed to queue activity reminder student=%s activity=%s",
+                student_id,
+                activity_id,
+            )
+
+    logger.info(
+        "Queued %s activity reminders for activity %s", len(student_ids), activity_id
+    )
+    return len(student_ids)
 
 
 async def expire_waitlist_for_activity(activity_id: int) -> int:
@@ -404,7 +512,8 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     Since APScheduler uses in-memory jobstore, all jobs are lost on restart.
     This function queries the database for:
     1. PUBLISHED activities with start_date > now + lock_hours → waitlist expiration
-    2. Unfinished published/active priority activities, including overdue allocation jobs
+    2. Activities starting > 3h from now → three-hours-before reminder (all modes)
+    3. Unfinished published/active priority activities, including overdue allocation jobs
     
     Args:
         session: Database session
@@ -419,6 +528,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     future_threshold = now + timedelta(hours=WITHDRAWAL_LOCKDOWN_HOURS)
     
     waitlist_scheduled = 0
+    reminder_scheduled = 0
     priority_scheduled = 0
     
     # =========================================================================
@@ -445,9 +555,23 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
         
         if job_id:
             waitlist_scheduled += 1
-    
+
     # =========================================================================
-    # 2. Re-schedule priority finalization jobs
+    # 2. Re-schedule three-hours-before reminder jobs (all registration modes)
+    # =========================================================================
+    reminder_threshold = now + timedelta(hours=ATTENDANCE_REMINDER_HOURS_BEFORE)
+    reminder_stmt = (
+        select(Activity)
+        .where(Activity.status.in_([ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE]))  # type: ignore[arg-type]
+        .where(Activity.start_date > reminder_threshold)  # type: ignore[arg-type]
+    )
+    for activity in (await session.exec(reminder_stmt)).all():
+        assert activity.id is not None, "Activity must have an ID"
+        if schedule_attendance_reminder(activity.id, activity.start_date):
+            reminder_scheduled += 1
+
+    # =========================================================================
+    # 3. Re-schedule priority finalization jobs
     # =========================================================================
     # Recover unfinished shared priority jobs, including the buffer and overdue jobs.
     priority_stmt = (
@@ -478,7 +602,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
             priority_scheduled += 1
     
     # =========================================================================
-    # 3. Student blocks: consumption jobs + sweeper + startup catch-up
+    # 4. Student blocks: consumption jobs + sweeper + startup catch-up
     # =========================================================================
     block_stmt = (
         select(Activity)
@@ -507,16 +631,20 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
     except Exception as exc:
         print(f"⚠️ Block catch-up sweep failed on startup: {exc}")
     
-    total_scheduled = waitlist_scheduled + priority_scheduled + block_scheduled
-    
+    total_scheduled = (
+        waitlist_scheduled + reminder_scheduled + priority_scheduled + block_scheduled
+    )
+
     print(f"🔄 Re-scheduled {total_scheduled} pending jobs on startup:")
     print(f"   - Waitlist expirations: {waitlist_scheduled}")
+    print(f"   - Activity reminders: {reminder_scheduled}")
     print(f"   - Priority finalizations: {priority_scheduled}")
     print(f"   - Block consumptions: {block_scheduled} (catch-up updated {block_orgs_updated} orgs)")
-    
+
     return {
         "total": total_scheduled,
         "waitlist_expirations": waitlist_scheduled,
+        "activity_reminders": reminder_scheduled,
         "priority_finalizations": priority_scheduled,
         "block_consumptions": block_scheduled,
         "block_catch_up_orgs": block_orgs_updated,

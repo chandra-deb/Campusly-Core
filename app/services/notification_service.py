@@ -1,9 +1,11 @@
 """
 Notification service — decides WHEN and WHAT to tell a student.
 
-Currently supports two events:
+Currently supports three events:
 - Waitlist promotion: a waitlisted student just became REGISTERED, notified by
   SMS, email and browser push (each channel uses the same promotion notice).
+- Activity reminder: an informational notice to REGISTERED students three hours
+  before the activity starts, through the same three channels.
 - Activity published: broadcast to all Webpushr subscribers (one API call).
 
 Design notes:
@@ -30,7 +32,10 @@ from app.core.database import async_session_maker
 from app.models.activity import Activity
 from app.models.student import Student
 from app.models.user import User
-from app.services.email_service import send_waitlist_promoted_email
+from app.services.email_service import (
+    send_activity_reminder_email,
+    send_waitlist_promoted_email,
+)
 from app.services.sms_service import normalize_phone, send_sms
 from app.services.webpushr_service import enqueue_push, enqueue_broadcast
 
@@ -38,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_TITLE_LENGTH = 40
 _PUSH_TITLE = "Registration update"
+_REMINDER_PUSH_TITLE = "Activity reminder"
 _PUBLISH_PUSH_TITLE = "New activity"
 
 # Strong references so background tasks aren't garbage-collected mid-flight.
@@ -97,6 +103,41 @@ def build_waitlist_promoted_push(activity_title: str) -> tuple[str, str, str]:
         _PUSH_TITLE,
         f'You were promoted from the waitlist and are now registered for "{title}". '
         "Open the app if you can attend.",
+        settings.FRONTEND_BASE_URL,
+    )
+
+
+def build_attendance_reminder_message(activity_title: str) -> str:
+    """
+    Build the informational three-hours-before notice sent to registered students.
+
+    Plain ASCII only (same GSM-friendly reason as the promotion SMS): non-GSM
+    characters halve the per-segment budget. The notice says when it is, how to
+    release the spot, when withdrawal locks, and warns that repeated no-shows
+    may affect future registration. It never claims a block has been applied.
+    """
+    title = activity_title.strip()
+    if len(title) > _MAX_TITLE_LENGTH:
+        title = title[: _MAX_TITLE_LENGTH - 3].rstrip() + "..."
+
+    return (
+        f'Campusly: You are registered for "{title}", starting in about 3 hours. '
+        "If you cannot attend, withdraw in the app before the 1-hour cutoff so "
+        "someone else can take the spot. Repeated no-shows may block future "
+        f"registration: {settings.FRONTEND_BASE_URL}"
+    )
+
+
+def build_attendance_reminder_push(activity_title: str) -> tuple[str, str, str]:
+    """Build the short browser-push companion to the reminder notice."""
+    title = activity_title.strip()
+    if len(title) > _MAX_TITLE_LENGTH:
+        title = title[: _MAX_TITLE_LENGTH - 3].rstrip() + "..."
+
+    return (
+        _REMINDER_PUSH_TITLE,
+        f'Registered for "{title}" in about 3 hours. Cannot attend? Withdraw '
+        "before the 1-hour cutoff. No-shows may block future registration.",
         settings.FRONTEND_BASE_URL,
     )
 
@@ -189,6 +230,71 @@ async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
 def notify_waitlist_promoted_background(student_id: int, activity_id: int) -> None:
     """Fire-and-forget version of `notify_waitlist_promoted`. Call AFTER commit."""
     _run_in_background(notify_waitlist_promoted(student_id, activity_id))
+
+
+async def notify_activity_reminder(student_id: int, activity_id: int) -> bool:
+    """
+    Send the informational three-hours-before reminder to one registered student.
+
+    Same three channels as a promotion, same best-effort rules: a missing phone,
+    user email or Webpushr tag skips only that channel, and provider failures
+    are logged rather than raised. The return value stays SMS-based.
+    """
+    try:
+        async with async_session_maker() as session:
+            student = await session.get(Student, student_id)
+            activity = await session.get(Activity, activity_id)
+            user_id = getattr(student, "user_id", None)
+            user = await session.get(User, user_id) if user_id else None
+
+        if not student or not activity:
+            logger.warning(
+                f"Activity reminder skipped: student {student_id} or activity {activity_id} not found"
+            )
+            return False
+
+        message = build_attendance_reminder_message(activity.title)
+
+        phone = normalize_phone(student.phone)
+        if phone:
+            sms_sent = await send_sms(phone, message)
+        else:
+            logger.info(
+                f"Activity reminder SMS skipped for student {student_id}: no valid phone number"
+            )
+            sms_sent = False
+
+        email = getattr(user, "email", None)
+        if email:
+            try:
+                await send_activity_reminder_email(str(email), message)
+            except Exception as e:
+                logger.error(
+                    f"Failed to send activity reminder email (student={student_id}): {e}",
+                    exc_info=True,
+                )
+        else:
+            logger.info(
+                f"Activity reminder email skipped for student {student_id}: no user email"
+            )
+
+        if user_id:
+            title, push_message, target_url = build_attendance_reminder_push(activity.title)
+            await enqueue_push(str(user_id), title, push_message, target_url)
+
+        return sms_sent
+
+    except Exception as e:
+        logger.error(
+            f"Failed to send activity reminder (student={student_id}, activity={activity_id}): {e}",
+            exc_info=True,
+        )
+        return False
+
+
+def notify_activity_reminder_background(student_id: int, activity_id: int) -> None:
+    """Fire-and-forget version of `notify_activity_reminder`. Call AFTER commit."""
+    _run_in_background(notify_activity_reminder(student_id, activity_id))
 
 
 async def notify_activity_published(activity_id: int, activity_title: str) -> bool:
