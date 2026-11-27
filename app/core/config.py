@@ -82,7 +82,20 @@ class Settings(BaseSettings):
     # Resend Email Configuration
     RESEND_API_KEY: str = ""
     RESEND_FROM_EMAIL: str = "onboarding@resend.dev"
-    
+
+    # Notification email throttling (in-process queue, like Webpushr pushes)
+    # Promotions and reminders are drained one at a time, spaced by this
+    # interval, so a burst does not exceed the provider's send rate.
+    EMAIL_SEND_INTERVAL_SEC: float = 1.0
+    # A rate_limit response is retried this many times with exponential backoff
+    # (delay = EMAIL_RETRY_BASE_DELAY_SEC * 2^(attempt-1)) before being dropped.
+    EMAIL_MAX_RETRIES: int = 3
+    EMAIL_RETRY_BASE_DELAY_SEC: float = 2.0
+    # Max queued emails (0 = unlimited). When full, new emails are dropped+logged.
+    EMAIL_QUEUE_MAXSIZE: int = 10000
+    # On shutdown, wait this long for the queue to drain before cancelling it.
+    EMAIL_SHUTDOWN_DRAIN_SEC: float = 10.0
+
     # Email Verification & Password Reset
     EMAIL_VERIFICATION_EXPIRE_MINUTES: int = 10
     REQUIRE_EMAIL_VERIFICATION_FOR_LOGIN: bool = False
