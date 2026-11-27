@@ -79,7 +79,7 @@ def _patch_notification_deps(monkeypatch, objects):
         notification_service, "async_session_maker", lambda: _FakeSessionContext(objects)
     )
     monkeypatch.setattr(notification_service, "send_sms", fake_send_sms)
-    monkeypatch.setattr(notification_service, "send_waitlist_promoted_email", fake_send_email)
+    monkeypatch.setattr(notification_service, "enqueue_waitlist_promoted_email", fake_send_email)
     monkeypatch.setattr(notification_service, "enqueue_push", fake_send_push)
     return sms_sent, emails, pushes
 
@@ -138,7 +138,7 @@ async def test_promotion_email_failure_does_not_affect_sms_or_push(monkeypatch):
         raise RuntimeError("provider down")
 
     monkeypatch.setattr(
-        notification_service, "send_waitlist_promoted_email", failing_send_email
+        notification_service, "enqueue_waitlist_promoted_email", failing_send_email
     )
 
     assert await notification_service.notify_waitlist_promoted(1, 7) is True

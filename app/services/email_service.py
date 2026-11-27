@@ -7,10 +7,20 @@ Switch providers using `EMAIL_PROVIDER` in environment settings.
 Usage:
     await send_verification_email("user@example.com", "482917")
     await send_password_reset_email("user@example.com", "371024")
+
+Notification emails (waitlist promotion and activity reminder) are queued
+instead of sent inline. A single in-process worker drains the queue at
+`EMAIL_SEND_INTERVAL_SEC` (default 1s), mirroring the Webpushr push queue, and
+retries a provider `rate_limit` response with exponential backoff. This keeps
+a burst of promotions/reminders from exceeding the email provider's send rate.
+Authentication emails (verification, password reset) stay immediate: they are
+user-triggered, low volume and latency-sensitive.
 """
 import asyncio
 import html
 import logging
+from dataclasses import dataclass
+from enum import Enum
 from typing import Coroutine
 
 import httpx
@@ -18,6 +28,30 @@ import resend
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+class _EmailOutcome(str, Enum):
+    SUCCESS = "success"
+    RATE_LIMITED = "rate_limited"
+    FAILURE = "failure"
+
+
+@dataclass
+class _EmailJob:
+    to: str
+    subject: str
+    html_content: str
+    attempts: int = 0
+
+
+# Module-level queue/worker state, created lazily on first enqueue (or started
+# from the app lifespan) and recreated if the event loop changes.
+_email_queue: asyncio.Queue | None = None
+_email_worker_task: asyncio.Task | None = None
+_email_worker_loop: asyncio.AbstractEventLoop | None = None
+
+# Sentinel telling the worker to stop after draining queued jobs.
+_STOP = object()
 
 # Strong references to background tasks so they aren't garbage-collected
 # before completion. Each task removes itself from the set when done.
@@ -52,11 +86,19 @@ def _handle_email_task_done(task: asyncio.Task) -> None:
         logger.error(f"Background email task failed: {exc}", exc_info=exc)
 
 
-async def _send_email(to: str, subject: str, html_content: str) -> bool:
-    """
-    Send an email using the configured provider.
+def _looks_rate_limited(status_code: int, body: object) -> bool:
+    """Classify a provider response/exception as a rate limit rather than a hard failure."""
+    if status_code == 429:
+        return True
+    text = str(body).lower()
+    return "rate limit" in text or "rate_limit" in text or "too many requests" in text
 
-    Provider is selected via `settings.EMAIL_PROVIDER`.
+
+async def _send_email_detailed(to: str, subject: str, html_content: str) -> _EmailOutcome:
+    """Provider dispatch that distinguishes rate limits from hard failures.
+
+    The queue worker uses this so it can retry only rate-limited sends. Other
+    callers use `_send_email`, the boolean wrapper below.
     """
     provider = settings.EMAIL_PROVIDER.lower()
 
@@ -67,27 +109,24 @@ async def _send_email(to: str, subject: str, html_content: str) -> bool:
         return await _send_email_resend(to, subject, html_content)
 
     logger.error(f"Unsupported EMAIL_PROVIDER: {settings.EMAIL_PROVIDER}")
-    return False
+    return _EmailOutcome.FAILURE
 
 
-async def _send_email_sendcloud(to: str, subject: str, html_content: str) -> bool:
+async def _send_email(to: str, subject: str, html_content: str) -> bool:
+    """Send an email using the configured provider. Never raises.
+
+    Provider is selected via `settings.EMAIL_PROVIDER`. Kept boolean for the
+    existing direct (non-queued) callers; the queue uses `_send_email_detailed`.
     """
-    Send an email via SendCloud API.
-    
-    This is the low-level function that actually calls the SendCloud HTTP API.
-    All other email functions should use this.
-    
-    Args:
-        to: Recipient email address
-        subject: Email subject line
-        html_content: HTML body of the email
-    
-    Returns:
-        True if email was sent successfully, False otherwise
-    
-    Note:
-        We don't raise exceptions on failure — email sending should not
-        block the main flow. The caller decides how to handle False.
+    return await _send_email_detailed(to, subject, html_content) is _EmailOutcome.SUCCESS
+
+
+async def _send_email_sendcloud(
+    to: str, subject: str, html_content: str
+) -> _EmailOutcome:
+    """Send an email via SendCloud API and classify the outcome.
+
+    Never raises: failures are logged so email sending cannot block the flow.
     """
     # In local/dev environment, log the email instead of sending
     if not settings.SENDCLOUD_API_USER or not settings.SENDCLOUD_API_KEY:
@@ -97,9 +136,9 @@ async def _send_email_sendcloud(to: str, subject: str, html_content: str) -> boo
             f"  Subject: {subject}\n"
             f"  Body: {html_content}"
         )
-        # Return True in dev so the flow continues (you can test with logs)
-        return True
-    
+        # Continue in dev so flows can be tested with logs only.
+        return _EmailOutcome.SUCCESS
+
     payload = {
         "apiUser": settings.SENDCLOUD_API_USER,
         "apiKey": settings.SENDCLOUD_API_KEY,
@@ -109,7 +148,7 @@ async def _send_email_sendcloud(to: str, subject: str, html_content: str) -> boo
         "subject": subject,
         "html": html_content,
     }
-    
+
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.post(settings.SENDCLOUD_API_URL, data=payload)
@@ -123,34 +162,39 @@ async def _send_email_sendcloud(to: str, subject: str, html_content: str) -> boo
 
             if send_ok:
                 logger.info(f"Email sent successfully to {to}: {subject}")
-                return True
-            else:
-                logger.error(
-                    f"SendCloud API error sending to {to}: "
+                return _EmailOutcome.SUCCESS
+
+            if _looks_rate_limited(response.status_code, result):
+                logger.warning(
+                    f"SendCloud rate limit sending to {to}: "
                     f"status={response.status_code}, body={result}"
                 )
-                return False
-                
+                return _EmailOutcome.RATE_LIMITED
+
+            logger.error(
+                f"SendCloud API error sending to {to}: "
+                f"status={response.status_code}, body={result}"
+            )
+            return _EmailOutcome.FAILURE
+
     except httpx.TimeoutException:
         logger.error(f"Timeout sending email to {to}")
-        return False
+        return _EmailOutcome.FAILURE
     except ValueError:
         logger.error(
-            f"Invalid JSON response from SendCloud when sending to {to}: "
-            f"status={response.status_code}, body={response.text[:500]}"
+            f"Invalid JSON response from SendCloud when sending to {to}"
         )
-        return False
+        return _EmailOutcome.FAILURE
     except Exception as e:
         logger.error(f"Unexpected error sending email to {to}: {e}")
-        return False
+        return _EmailOutcome.FAILURE
 
 
-async def _send_email_resend(to: str, subject: str, html_content: str) -> bool:
-    """
-    Send an email via Resend API.
+async def _send_email_resend(to: str, subject: str, html_content: str) -> _EmailOutcome:
+    """Send an email via Resend API and classify the outcome.
 
-    Uses Resend Python SDK. The SDK call is synchronous, so we run it in a
-    thread to avoid blocking the event loop.
+    Uses the Resend Python SDK. The SDK call is synchronous, so it runs in a
+    thread to avoid blocking the event loop. Never raises.
     """
     if not settings.RESEND_API_KEY:
         logger.warning(
@@ -159,7 +203,7 @@ async def _send_email_resend(to: str, subject: str, html_content: str) -> bool:
             f"  Subject: {subject}\n"
             f"  Body: {html_content}"
         )
-        return True
+        return _EmailOutcome.SUCCESS
 
     resend.api_key = settings.RESEND_API_KEY
 
@@ -174,13 +218,19 @@ async def _send_email_resend(to: str, subject: str, html_content: str) -> bool:
         result = await asyncio.to_thread(resend.Emails.send, payload)
         if isinstance(result, dict) and result.get("id"):
             logger.info(f"Email sent successfully via Resend to {to}: {subject}")
-            return True
+            return _EmailOutcome.SUCCESS
 
         logger.error(f"Resend API unexpected response for {to}: {result}")
-        return False
+        return _EmailOutcome.FAILURE
     except Exception as e:
+        # Resend SDK raises on 429; inspect status code / message so the queue
+        # can back off instead of treating it as a permanent failure.
+        status = getattr(e, "status_code", None) or getattr(e, "status", None)
+        if status == 429 or _looks_rate_limited(0, e):
+            logger.warning(f"Resend rate limit sending to {to}: {e}")
+            return _EmailOutcome.RATE_LIMITED
         logger.error(f"Unexpected error sending email via Resend to {to}: {e}")
-        return False
+        return _EmailOutcome.FAILURE
 
 
 async def send_verification_email(to: str, code: str) -> bool:
@@ -219,16 +269,20 @@ async def send_verification_email(to: str, code: str) -> bool:
     return await _send_email(to, subject, html_content)
 
 
-async def _send_text_email(to: str, subject: str, message: str) -> bool:
-    """Wrap a plain-text notice in escaped HTML and send it via the provider."""
-    html_content = f"""
+def _plain_text_html(message: str) -> str:
+    """Wrap a plain-text notice in escaped HTML (activity titles are user data)."""
+    return f"""
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
         <p style="font-size: 16px; line-height: 1.5; color: #1f2937;">
             {html.escape(message)}
         </p>
     </div>
     """
-    return await _send_email(to, subject, html_content)
+
+
+async def _send_text_email(to: str, subject: str, message: str) -> bool:
+    """Wrap a plain-text notice in escaped HTML and send it via the provider."""
+    return await _send_email(to, subject, _plain_text_html(message))
 
 
 async def send_waitlist_promoted_email(to: str, message: str) -> bool:
@@ -253,6 +307,136 @@ async def send_activity_reminder_email(to: str, message: str) -> bool:
     the channels cannot drift. Never raises.
     """
     return await _send_text_email(to, f"{settings.APP_NAME} — Activity reminder", message)
+
+
+# ---------------------------------------------------------------------------
+# Rate-limited notification email queue
+# ---------------------------------------------------------------------------
+
+async def enqueue_email(to: str, subject: str, html_content: str) -> bool:
+    """Queue an email for rate-limited delivery. Returns True if queued."""
+    if not to:
+        logger.warning("Email skipped: empty recipient")
+        return False
+    _ensure_email_worker()
+    queue = _email_queue
+    assert queue is not None
+    if queue.maxsize and queue.full():
+        logger.error(f"Email queue full ({queue.maxsize}); dropping email to {to}")
+        return False
+    await queue.put(_EmailJob(to, subject, html_content))
+    logger.info(f"Email queued to {to} (depth={queue.qsize()})")
+    return True
+
+
+async def enqueue_waitlist_promoted_email(to: str, message: str) -> bool:
+    """Queue the waitlist-promotion notice for rate-limited delivery."""
+    return await enqueue_email(
+        to, f"{settings.APP_NAME} — Registration update", _plain_text_html(message)
+    )
+
+
+async def enqueue_activity_reminder_email(to: str, message: str) -> bool:
+    """Queue the three-hours-before reminder for rate-limited delivery."""
+    return await enqueue_email(
+        to, f"{settings.APP_NAME} — Activity reminder", _plain_text_html(message)
+    )
+
+
+def queued_email_count() -> int:
+    """Number of emails still waiting in the queue (tests/monitoring)."""
+    return _email_queue.qsize() if _email_queue is not None else 0
+
+
+def _ensure_email_worker() -> None:
+    """Start the queue worker for the running loop if it isn't already running."""
+    global _email_queue, _email_worker_task, _email_worker_loop
+    loop = asyncio.get_running_loop()
+    if (
+        _email_queue is not None
+        and _email_worker_loop is loop
+        and _email_worker_task is not None
+        and not _email_worker_task.done()
+    ):
+        return
+    _email_queue = asyncio.Queue(maxsize=settings.EMAIL_QUEUE_MAXSIZE)
+    _email_worker_loop = loop
+    _email_worker_task = asyncio.create_task(_email_worker())
+    logger.info(
+        f"Email queue worker started (interval={settings.EMAIL_SEND_INTERVAL_SEC}s)"
+    )
+
+
+def start_email_worker() -> None:
+    """Start the worker at app startup so it is ready before the first email."""
+    _ensure_email_worker()
+
+
+async def _deliver_email_with_retry(job: _EmailJob) -> None:
+    """Send one email, retrying only rate_limit with exponential backoff."""
+    while True:
+        outcome = await _send_email_detailed(job.to, job.subject, job.html_content)
+        if outcome is not _EmailOutcome.RATE_LIMITED:
+            return
+        if job.attempts >= settings.EMAIL_MAX_RETRIES:
+            logger.error(
+                f"Email to {job.to} exhausted {settings.EMAIL_MAX_RETRIES} "
+                "rate-limit retries; dropping"
+            )
+            return
+        job.attempts += 1
+        delay = settings.EMAIL_RETRY_BASE_DELAY_SEC * (2 ** (job.attempts - 1))
+        logger.warning(
+            f"Email to {job.to} rate limited; "
+            f"retry {job.attempts}/{settings.EMAIL_MAX_RETRIES} in {delay:.1f}s"
+        )
+        await asyncio.sleep(delay)
+
+
+async def _email_worker() -> None:
+    """Drain the queue serially, spacing sends by the configured interval."""
+    queue = _email_queue
+    assert queue is not None
+    try:
+        while True:
+            job = await queue.get()
+            try:
+                if job is _STOP:
+                    return
+                await _deliver_email_with_retry(job)
+            finally:
+                queue.task_done()
+
+            interval = max(0.0, settings.EMAIL_SEND_INTERVAL_SEC)
+            if interval:
+                await asyncio.sleep(interval)
+    except asyncio.CancelledError:
+        logger.info("Email queue worker cancelled")
+        raise
+
+
+async def stop_email_worker() -> None:
+    """Let queued emails drain (up to EMAIL_SHUTDOWN_DRAIN_SEC), then stop."""
+    global _email_worker_task, _email_queue, _email_worker_loop
+    task = _email_worker_task
+    if task is not None and not task.done() and _email_queue is not None:
+        try:
+            _email_queue.put_nowait(_STOP)
+        except asyncio.QueueFull:
+            pass  # too many pending emails; fall through to timeout/cancel
+        try:
+            await asyncio.wait_for(task, timeout=settings.EMAIL_SHUTDOWN_DRAIN_SEC)
+        except asyncio.TimeoutError:
+            logger.warning("Email queue did not drain in time; cancelling worker")
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    _email_worker_task = None
+    _email_queue = None
+    _email_worker_loop = None
+    logger.info("Email queue worker stopped")
 
 
 async def send_password_reset_email(to: str, code: str) -> bool:

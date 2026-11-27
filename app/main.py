@@ -36,6 +36,7 @@ from app.api.exception_handlers import sqlalchemy_enum_lookup_handler
 import sqlalchemy.exc
 from app.services.scheduler_service import reschedule_all_pending_expirations
 from app.services.webpushr_service import start_push_worker, stop_push_worker
+from app.services.email_service import start_email_worker, stop_email_worker
 import redis.asyncio as redis
 
 
@@ -80,6 +81,10 @@ async def lifespan(app: FastAPI):
     start_push_worker()
     print("✅ Webpushr push queue started")
 
+    # Start the rate-limited notification email queue worker
+    start_email_worker()
+    print("✅ Notification email queue started")
+
     yield
     
     # Shutdown
@@ -92,7 +97,11 @@ async def lifespan(app: FastAPI):
     # Let queued pushes drain, then stop the worker and close its HTTP client
     await stop_push_worker()
     print("✅ Webpushr push queue stopped")
-    
+
+    # Let queued notification emails drain, then stop the worker
+    await stop_email_worker()
+    print("✅ Notification email queue stopped")
+
     await close_db()
     print("✅ Database connections closed")
 

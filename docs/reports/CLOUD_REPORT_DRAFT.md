@@ -35,6 +35,23 @@ Reference the Mermaid diagrams in `docs/engineering/ARCHITECTURE.md`, with expli
 **To write at M1:** database schema, idempotent writes, access checks, cursor-based history.  
 **To write at M2:** gateway/Redis design and alternatives; only include implemented configurations.
 
+### Notification delivery pacing (IMPLEMENTED / TESTED; NOT MEASURED)
+
+Existing staging behavior, maintained and extended on 2026-11-27: browser push
+and notification email are both drained by a single in-process worker at a
+configured interval (default 1 send/second), retrying provider `rate_limit`
+responses with exponential backoff. Promotion and reminder emails now use the
+email queue; SMS and authentication emails remain immediate. This is an
+engineering safeguard, **not** a measured provider limit — no burst experiment
+or throughput number has been run, so no performance claim is made here.
+
+Evidence: [ADR-0026](../decisions/0026-rate-limited-notification-email.md),
+[engineering log](../engineering-log/2026-11-27-notification-email-rate-limit.md),
+`tests/test_notifications/test_email_rate_limit.py`, and
+`tests/test_notifications/test_webpushr_push.py`. Claim status: implementation
+and queue unit tests verified locally; real-provider rate-limit behavior is
+PENDING.
+
 ## 4. Methodology — PROPOSED; not run
 
 See `docs/engineering/RESEARCH_PROTOCOL.md` for baseline conditions, workloads, metrics and failure injection. Add exact code revision, machine specifications, software versions, run commands, warmup, repetitions, variable controls, timing method and measurement uncertainty before running.

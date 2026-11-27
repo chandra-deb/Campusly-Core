@@ -18,10 +18,9 @@ Design notes:
 - Not every student has a phone number, verified email or Webpushr tag; each
   missing destination skips only that channel.
 - Email and browser push are supplementary: they never affect the SMS result.
-  Pushes are handed
-  to the rate-limited Webpushr queue (one send per second, with retry on
-  rate_limit) rather than sent inline, so a burst of promotions stacks up
-  and drains instead of being dropped by the provider.
+  Both are handed to their rate-limited queues (one send per second each, with
+  retry on rate_limit) rather than sent inline, so a burst of promotions
+  stacks up and drains instead of being dropped by the provider.
 """
 import asyncio
 import logging
@@ -33,8 +32,8 @@ from app.models.activity import Activity
 from app.models.student import Student
 from app.models.user import User
 from app.services.email_service import (
-    send_activity_reminder_email,
-    send_waitlist_promoted_email,
+    enqueue_activity_reminder_email,
+    enqueue_waitlist_promoted_email,
 )
 from app.services.sms_service import normalize_phone, send_sms
 from app.services.webpushr_service import enqueue_push, enqueue_broadcast
@@ -164,8 +163,9 @@ async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
 
     Sends the same promotion notice through every applicable channel:
     - SMS to a valid phone number,
-    - email to the address on the student's user account,
-    - a one-by-one browser push to the CAMS user id tagged in Webpushr.
+    - email to the address on the student's user account (rate-limited queue),
+    - a one-by-one browser push to the CAMS user id tagged in Webpushr
+      (rate-limited queue).
 
     Each channel is best-effort: a missing phone/email/user id skips only that
     channel, and provider failures are logged rather than raised. Email and push
@@ -199,7 +199,7 @@ async def notify_waitlist_promoted(student_id: int, activity_id: int) -> bool:
         email = getattr(user, "email", None)
         if email:
             try:
-                await send_waitlist_promoted_email(str(email), message)
+                await enqueue_waitlist_promoted_email(str(email), message)
             except Exception as e:
                 logger.error(
                     f"Failed to send promotion email (student={student_id}): {e}",
@@ -267,7 +267,7 @@ async def notify_activity_reminder(student_id: int, activity_id: int) -> bool:
         email = getattr(user, "email", None)
         if email:
             try:
-                await send_activity_reminder_email(str(email), message)
+                await enqueue_activity_reminder_email(str(email), message)
             except Exception as e:
                 logger.error(
                     f"Failed to send activity reminder email (student={student_id}): {e}",
