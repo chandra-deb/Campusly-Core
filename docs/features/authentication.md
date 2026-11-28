@@ -71,3 +71,9 @@ Protected endpoints use FastAPI dependencies to:
 - add device/session management
 - add rate limiting for login and code entry attempts
 - add audit logging for security-sensitive auth events
+
+### Refresh-token security update (2026-11-28)
+
+Refresh tokens carry a random identifier and are consumed once using an atomic Redis write. They are bound to the current password hash via a keyed digest, so a password change invalidates previously issued refresh tokens. Refresh tokens issued before this change lack the binding and require a new login. Existing access tokens remain valid until expiry, including on the student fast path; immediate access-token revocation is not implemented. Redis availability is required for refresh; loss of blacklist data can permit reuse until expiry. Staging and production require a non-default signing key of at least 32 characters; provision a strong, unique key before rollout. Changing an existing key invalidates all signed tokens.
+
+Focused verification: `pytest -q tests/test_auth/test_refresh_security.py` covers uniqueness, concurrent consumption and password-change rejection using fakeredis. Production Redis failure and restart behavior, deployment configuration, and owner acceptance are not measured.

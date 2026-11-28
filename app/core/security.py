@@ -105,7 +105,8 @@ def create_refresh_token(data: dict, expires_delta: timedelta | None = None) -> 
     else:
         expire = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     
-    to_encode.update({"exp": expire, "type": "refresh"})
+    from secrets import token_urlsafe
+    to_encode.update({"exp": expire, "type": "refresh", "jti": token_urlsafe(32)})
     encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     return encoded_jwt
 
@@ -142,6 +143,7 @@ def create_tokens_for_user(
     user_id: str,
     student_id: int | None = None,
     student_email: str | None = None,
+    password_hash: str | None = None,
 ) -> tuple[str, str]:
     """
     Create both access and refresh tokens for a user.
@@ -161,8 +163,18 @@ def create_tokens_for_user(
         access_payload["student_email"] = student_email
         
     access_token = create_access_token(data=access_payload)
-    refresh_token = create_refresh_token(data={"sub": user_id})
+    refresh_payload = {"sub": user_id}
+    if password_hash is not None:
+        refresh_payload["password_version"] = password_version(password_hash)
+    refresh_token = create_refresh_token(data=refresh_payload)
     return access_token, refresh_token
+
+
+def password_version(password_hash: str) -> str:
+    """Bind refresh tokens to the current password without exposing its hash."""
+    import hashlib
+    import hmac
+    return hmac.new(settings.SECRET_KEY.encode(), password_hash.encode(), hashlib.sha256).hexdigest()
 
 
 def generate_verification_code() -> str:
