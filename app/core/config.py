@@ -179,6 +179,9 @@ class Settings(BaseSettings):
     @model_validator(mode='after')
     def validate_production_security(self) -> 'Settings':
         """Enforce security constraints in production."""
+        if self.ENVIRONMENT in ("staging", "production"):
+            if self.SECRET_KEY == "your-secret-key-change-in-production" or len(self.SECRET_KEY) < 32:
+                raise ValueError("A unique SECRET_KEY of at least 32 characters is required for staging and production.")
         if self.ENVIRONMENT == "production":
             assert self.DEBUG is False, "DEBUG must be False in production."
             assert self.SECRET_KEY != "your-secret-key-change-in-production", "Default SECRET_KEY usage in production."

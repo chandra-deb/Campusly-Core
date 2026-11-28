@@ -296,7 +296,7 @@ async def authenticate_and_create_tokens(
     
     # Create tokens
     access_token, refresh_token = create_tokens_for_user(
-        user.id, student_id, student_email
+        user.id, student_id, student_email, user.password_hash
     )
     
     return access_token, refresh_token
@@ -331,10 +331,6 @@ async def refresh_user_tokens(
     token_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
     blacklist_key = f"cams:blacklist:refresh:{token_hash}"
     
-    is_revoked = await redis_client.get(blacklist_key)
-    if is_revoked:
-        raise AuthenticationError("Refresh token has been revoked or already used")
-    
     # Extract user ID
     user_id: str | None = payload.get("sub")
     if not user_id:
@@ -348,6 +344,12 @@ async def refresh_user_tokens(
     # Check if user is active
     if not user.is_active:
         raise AuthenticationError("User account is inactive")
+
+    from app.core.security import password_version
+    import hmac
+    version = payload.get("password_version")
+    if not isinstance(version, str) or not hmac.compare_digest(version, password_version(user.password_hash)):
+        raise AuthenticationError("Refresh token is no longer valid; please log in again")
     
     # Fetch student_id if user is a student
     student_id = None
@@ -358,17 +360,16 @@ async def refresh_user_tokens(
         )
         student_id = result.first()
     
+    # Atomically consume the old token before returning a replacement.
+    exp_timestamp = payload.get("exp")
+    ttl = int(exp_timestamp) - int(time.time()) if exp_timestamp else 0
+    if ttl <= 0 or not await redis_client.set(blacklist_key, "1", ex=ttl, nx=True):
+        raise AuthenticationError("Refresh token has been revoked or already used")
+
     # Create new access token and new refresh token (token rotation)
     access_token, new_refresh_token = create_tokens_for_user(
-        user.id, student_id, student_email
+        user.id, student_id, student_email, user.password_hash
     )
-    
-    # Blocklist the old refresh token
-    exp_timestamp = payload.get("exp")
-    if exp_timestamp:
-        ttl = int(exp_timestamp) - int(time.time())
-        if ttl > 0:
-            await redis_client.setex(blacklist_key, ttl, "1")
     
     return access_token, new_refresh_token
 
