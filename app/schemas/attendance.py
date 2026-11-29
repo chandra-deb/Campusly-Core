@@ -268,7 +268,7 @@ class AttendanceMarkRequest(BaseModel):
 
 class ManualMarkRequest(BaseModel):
     """
-    Request for a volunteer to manually mark attendance for a registered student.
+    Request for a volunteer to manually mark attendance for a student.
 
     Used when a student cannot scan the QR code themselves (dead phone, failed
     camera, no data, etc.). The volunteer types the student's university ID.
@@ -278,7 +278,7 @@ class ManualMarkRequest(BaseModel):
         ...,
         min_length=1,
         max_length=50,
-        description="University student ID of the registered student (e.g., STU-2023-0042)"
+        description="University student ID (e.g., STU-2023-0042)"
     )
 
     model_config = {
