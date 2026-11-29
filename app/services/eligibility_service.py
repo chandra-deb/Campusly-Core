@@ -4,6 +4,7 @@ from sqlmodel import select, func
 from sqlalchemy.orm import selectinload
 from fastapi import UploadFile
 import io
+from datetime import datetime, timezone
 
 from app.models.activity import Activity
 from app.models.student import Student
@@ -38,8 +39,9 @@ class EligibilityService:
 
         # Create windows mapping
         windows_by_session = {}
+        now = datetime.now(timezone.utc)
         for act_session in activity.sessions:
-            if act_session.id:
+            if act_session.id and AttendanceService.is_session_completion_final(activity, act_session, now):
                 windows_by_session[act_session.id] = list(act_session.attendance_windows)
 
         # Parse file using pandas (supports both CSV and Excel)
