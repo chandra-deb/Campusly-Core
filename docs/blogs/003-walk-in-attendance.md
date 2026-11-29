@@ -8,12 +8,14 @@ attendance checks. Asking spectators to reserve a seat first would change how
 people attend the match.
 
 We kept the registration record and moved its creation to the first verified
-QR scan. The next check-in adds a mark to a different window. A student who
+check-in. An assigned volunteer can look up and mark a student whose phone is
+unavailable. The next check-in adds a mark to a different window. A student who
 makes the closing check only appears as one of two. A student who makes both
 finishes at two of two.
 
-Two requests can reach the server for the same first QR scan. PostgreSQL keeps
-one registration, one mark for that window, and one volunteer log.
+Two requests can reach the server if a QR scan arrives while a volunteer is
+marking the same student. PostgreSQL keeps one registration, one mark for that
+window, and one volunteer log.
 A write failure rolls back all three
 changes. The [backend tests](../../tests/test_walk_in_attendance.py) exercise
 that behavior on independent connections.
