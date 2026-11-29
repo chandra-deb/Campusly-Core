@@ -4,6 +4,16 @@
 
 The attendance system allows presidents to create QR-based attendance windows during activity sessions, and students to mark their attendance by scanning QR codes. Multiple windows per session enable anti-cheating measures.
 
+## Walk-in activities
+
+Choose `WALK_IN` when creating an open-entry activity. An assigned volunteer
+can display a rotating QR or verify a student manually during an open
+`VOLUNTEER` window. The first verified check-in records the student's
+participation in the activity and marks that window. Later check-ins add one
+mark per window. A student completes a session by attending every window.
+Organizers can review progress throughout the session and see completion
+after it ends. See the [walk-in API contract](../decisions/0027-walk-in-attendance.md#frontend-api-contract).
+
 ## Problem
 
 Traditional paper-based attendance is:
@@ -17,7 +27,7 @@ Traditional paper-based attendance is:
 Digital QR-based attendance with:
 - Multiple scan windows per session (anti-cheating)
 - Time-bound QR codes that auto-expire
-- Registration verification before scanning
+- Advance registration verification for registered-entry activities
 - Real-time attendance tracking
 
 ---
