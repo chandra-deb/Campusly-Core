@@ -8,7 +8,7 @@ Design Notes:
 - Fixed 20-second rotation interval (not configurable, increased for testing)
 - Uses HMAC-SHA256 for token generation
 - Grace period of ±1 interval for clock drift tolerance
-- Tokens are 16 characters (first 16 hex chars of HMAC digest)
+- Tokens are 2 characters (first 2 hex chars of HMAC digest)
 """
 
 import hmac
@@ -56,14 +56,14 @@ def generate_token_for_interval(
         interval: The TOTP interval number
         
     Returns:
-        16-character hex token
+        2-character hex token
     """
     payload = f"{volunteer_id}:{window_id}:{interval}"
     token = hmac.new(
         secret_key.encode('utf-8'),
         payload.encode('utf-8'),
         hashlib.sha256
-    ).hexdigest()[:16]
+    ).hexdigest()[:2]
     return token
 
 
@@ -89,7 +89,7 @@ def generate_current_token(
         window_id: The attendance window ID
         
     Returns:
-        16-character hex token for the current interval
+        2-character hex token for the current interval
     """
     interval = get_current_interval()
     return generate_token_for_interval(secret_key, volunteer_id, window_id, interval)
