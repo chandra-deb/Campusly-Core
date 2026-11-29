@@ -15,6 +15,7 @@ from sqlalchemy import literal_column
 from app.models.organization import Organization
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
+from app.models.venue import Venue
 from app.models.activity_registration import ActivityRegistration
 from app.models.student import Student
 from app.models.session_volunteer import SessionVolunteer
@@ -30,6 +31,7 @@ from app.models.enums import (
     WaitlistStatus,
     UserRegistrationState,
     ActivityRegistrationState,
+    GeofenceMode,
 )
 from app.schemas.activity import (
     ActivityCreateRequest,
@@ -40,6 +42,7 @@ from app.schemas.activity import (
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
 )
+from app.schemas.venue import GeofenceSetRequest
 from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError
 from app.services.scheduler_service import (
@@ -404,6 +407,55 @@ class ActivityService:
         
         return activity_session
     
+    @staticmethod
+    async def set_session_geofence(
+        session: AsyncSession,
+        activity_id: int,
+        session_id: int,
+        request: GeofenceSetRequest,
+        updated_by: str,
+    ) -> ActivitySession:
+        """Set or clear a session's check-in zone.
+
+        Unlike ``update_session`` this deliberately allows live sessions: a
+        misplaced pin must be correctable while a walk-in event is running.
+        Coordinates are copied from a venue so later venue edits do not move
+        an already-configured or live event.
+        """
+        activity_session = await session.get(ActivitySession, session_id)
+        if not activity_session or activity_session.activity_id != activity_id:
+            raise NotFoundError(f"Session {session_id} does not belong to activity {activity_id}")
+
+        if request.mode == GeofenceMode.OFF:
+            activity_session.geofence_mode = GeofenceMode.OFF.value
+            activity_session.venue_id = None
+            activity_session.latitude = None
+            activity_session.longitude = None
+            activity_session.radius_m = None
+        else:
+            if request.venue_id is not None:
+                venue = await session.get(Venue, request.venue_id)
+                if not venue or not venue.is_active:
+                    raise ValidationError("This venue is not available.")
+                latitude, longitude, radius_m = venue.latitude, venue.longitude, venue.default_radius_m
+                activity_session.venue_id = venue.id
+                activity_session.location = venue.name
+            else:
+                latitude, longitude, radius_m = request.latitude, request.longitude, request.radius_m
+                activity_session.venue_id = None
+            activity_session.geofence_mode = request.mode
+            activity_session.latitude = latitude
+            activity_session.longitude = longitude
+            activity_session.radius_m = radius_m
+
+        activity_session.geofence_updated_at = datetime.now(timezone.utc)
+        activity_session.geofence_updated_by = updated_by
+
+        session.add(activity_session)
+        await session.commit()
+        await session.refresh(activity_session)
+        return activity_session
+
     @staticmethod
     async def delete_session(
         session: AsyncSession,
