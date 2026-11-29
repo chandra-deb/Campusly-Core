@@ -1460,7 +1460,7 @@ class RegistrationService:
                 id=reg.id,  # type: ignore
                 activity_id=reg.activity_id,
                 student_id=reg.student_id,
-                status=reg.status, source=reg.source, ticket_number=reg.ticket_number,
+                status=reg.status, ticket_number=reg.ticket_number,
                 final_position_at=final_position_at(reg.activity) if reg.activity else None,
                 allocation_finalized=bool(reg.activity and reg.activity.priority_finalized_at),
                 priority_finalized_at=reg.activity.priority_finalized_at if reg.activity else None,
@@ -1577,7 +1577,6 @@ class RegistrationService:
                 student_department=reg.student.department if reg.student else "Unknown",
                 student_academic_level=reg.student.academic_level if reg.student else None,
                 status=reg.status,
-                source=reg.source,
                 registered_at=reg.registered_at,
                 withdrawn_at=reg.withdrawn_at,
                 cancelled_at=reg.cancelled_at,
@@ -1626,7 +1625,6 @@ class RegistrationService:
         
         return ActivityRegistrationsResponse(
             registration_mode=activity.registration_mode,
-            entry_mode=activity.entry_mode,
             activity_id=activity_id,
             activity_title=activity.title,
             max_participants=activity.max_participants,
@@ -1686,16 +1684,6 @@ class RegistrationService:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
         # Fetch confirmed participants and pending priority applications separately.
-        if activity.entry_mode == ActivityEntryMode.WALK_IN:
-            from app.services.activity_service import ActivityService
-
-            return ActivityParticipantsResponse(
-                activity_id=activity_id,
-                activity_title=activity.title,
-                entry_mode=activity.entry_mode,
-                participant_count=await ActivityService._count_registrations(session, activity_id),
-            )
-
         reg_stmt = (
             select(ActivityRegistration)
             .options(
