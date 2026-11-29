@@ -29,7 +29,7 @@ from app.models import (
     Student,
     User,
 )
-from app.models.enums import ActivityEntryMode, ActivityStatus, SessionStatus, AttendanceMode, RegistrationStatus
+from app.models.enums import ActivityStatus, SessionStatus, AttendanceMode, RegistrationStatus
 from app.schemas.volunteer import (
     AssignVolunteersResponse,
     VolunteerInfoResponse,
@@ -1431,11 +1431,14 @@ class VolunteerService:
         activity_id: int,
         query: str,
         limit: int = 20,
-        *,
-        attendance_session: ActivitySession | None = None,
     ) -> StudentSearchResponse:
         """
-        Search activity registrants or resolve an exact ID during walk-in check-in.
+        Search students who are REGISTERED for a given activity.
+
+        Unlike the general student search (used by presidents to assign
+        volunteers), this only returns students with an active registration
+        for the activity — so volunteers can never see or mark students who
+        did not register.
 
         Args:
             session: Database session
@@ -1450,36 +1453,23 @@ class VolunteerService:
         await ensure_team_registration_current(session, activity_id)
 
         search_pattern = f"%{query}%"
+
         stmt = (
             select(Student)
             .options(selectinload(Student.user))
             .join(User, Student.user_id == User.id)
-        )
-        if attendance_session and attendance_session.activity.entry_mode == ActivityEntryMode.WALK_IN:
-            now = datetime.now(timezone.utc)
-            if (
-                attendance_session.activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
-                or attendance_session.status == SessionStatus.CANCELLED
-                or now > attendance_session.end_time
-            ):
-                return StudentSearchResponse(query=query, results=[], total=0)
-            open_window = select(AttendanceWindow.id).where(
-                AttendanceWindow.session_id == attendance_session.id,
-                AttendanceWindow.attendance_mode == AttendanceMode.VOLUNTEER,
-                AttendanceWindow.is_active == True,  # noqa: E712
-                AttendanceWindow.opens_at <= now,
-                AttendanceWindow.closes_at >= now,
-            ).exists()
-            stmt = stmt.where(Student.student_id == query.strip(), open_window)
-        else:
-            stmt = (
-                stmt.join(ActivityRegistration, ActivityRegistration.student_id == Student.id)
-                .where(ActivityRegistration.activity_id == activity_id)
-                .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
-                .where(User.name.ilike(search_pattern) | Student.student_id.ilike(search_pattern))
+            .join(ActivityRegistration, ActivityRegistration.student_id == Student.id)  # type: ignore
+            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+            .where(
+                (User.name.ilike(search_pattern)) |
+                (Student.student_id.ilike(search_pattern))
             )
+            .order_by(User.name)
+            .limit(limit)
+        )
 
-        result = await session.exec(stmt.order_by(User.name).limit(limit))
+        result = await session.exec(stmt)
         students = list(result.all())
 
         results = []
