@@ -91,6 +91,37 @@ The registration is unique by activity and student. A mark is unique by window
 and student. When a mark cannot be saved, PostgreSQL rolls back any registration
 created in the same transaction. See [ADR-0027](../decisions/0027-walk-in-attendance.md).
 
+### Geofenced check-in
+
+A president first selects a saved venue or captures the current phone location.
+The center and radius are copied onto the session; the `venues` table itself is
+only a preset catalog. Every check-in path evaluates the device location on the
+server before the attendance mark is inserted.
+
+```mermaid
+sequenceDiagram
+    participant O as Organizer (cams-h5)
+    participant S as FastAPI sessions API
+    participant V as Participant device
+    participant A as FastAPI attendance service
+    participant P as PostgreSQL
+    O->>S: PATCH session geofence (venue_id or coords)
+    S->>P: Copy venue center/radius onto session
+    V->>A: Check-in token + WGS-84 location + accuracy
+    A->>P: Read session geofence
+    A->>A: Haversine distance; apply accuracy/staleness policy
+    alt ENFORCED and failed
+        A-->>V: 400 with OUTSIDE_GEOFENCE / LOCATION_* code
+    else ADVISORY or passed
+        A->>P: Insert attendance check with distance and result
+        A-->>V: Attendance recorded
+    end
+```
+
+The geofence result is stored on `attendance_checks` as audit metadata; raw
+student coordinates are not retained. See
+[ADR-0028](../decisions/0028-venue-geofence.md).
+
 ### President Creates Window
 
 ```

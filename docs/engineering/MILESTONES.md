@@ -39,3 +39,14 @@ User-authorized backend product work. The [backend evidence](../engineering-log/
 and [report draft](../reports/WALK_IN_ATTENDANCE_REPORT_DRAFT.md) support review.
 
 - [ ] Owner reviews the first QR and manual check-ins and existing live progress behavior.
+
+## Venue geofence backend
+
+User-authorized backend product work, independent of the messaging milestones.
+The [backend evidence](../engineering-log/2026-11-29-venue-geofence.md) and
+[report draft](../reports/VENUE_GEOFENCE_REPORT_DRAFT.md) support review.
+
+- [ ] Owner reviews the venue permission model and the ADVISORY-first rollout.
+- [ ] cams-h5 UI (venue dropdown, current-location capture, radius, test, error states) is still pending and is not claimed by this backend change.
+- [ ] **Deferred (owner decision 2026-11-30, fix in a later slice):** setting a session geofence by `venue_id` does not check that the venue belongs to the activity's organization. An org president can copy another org's venue name and coordinates into their session, which is then readable by any authenticated user (`GET /api/activities/{id}`). Campus venues (`org_id = NULL`) are unaffected. Until fixed, restrict pilot use to campus/own-org venues or the endpoint to admins.
+- [ ] **Deferred (owner decision 2026-11-30):** `ENFORCED` mode is not safe to enable yet. A check-in that omits `location_captured_at` skips the 60-second staleness check, so stale coordinates can pass. The pilot stays in `ADVISORY` only until this is fixed and radii are calibrated on real devices.
