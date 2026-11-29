@@ -14,12 +14,12 @@ from app.core.security import create_access_token
 from app.exceptions import ConflictError
 from app.models import Activity, ActivityRegistration, ActivitySession, AttendanceCheck, SessionVolunteer, VolunteerScanLog
 from app.models.enums import ActivityEntryMode, ActivityStatus, ActivityType, RegistrationSource
-from app.services import attendance_service
+from app.services import attendance_service, volunteer_service
 from app.services.attendance_service import AttendanceService
 from app.services.registration_service import RegistrationService
 from app.services.scheduler_service import reschedule_all_pending_expirations, send_attendance_reminders
 from app.utils.volunteer_token import generate_current_token, generate_secret_key, generate_token_for_interval
-from tests.factories import assign_president, create_student
+from tests.factories import assign_president, create_registration, create_student
 from tests.migrations import migrate
 
 
@@ -35,6 +35,7 @@ def freeze_attendance_time(monkeypatch, when):
             return when.astimezone(tz) if tz else when.replace(tzinfo=None)
 
     monkeypatch.setattr(attendance_service, "datetime", AttendanceClock)
+    monkeypatch.setattr(volunteer_service, "datetime", AttendanceClock)
 
 
 async def seed_match(db, org, now):
@@ -155,9 +156,6 @@ async def test_walk_in_qr_marks_attendance_with_existing_live_progress(
         "qr_token": opening.json()["qr_token"],
     })
     assert legacy.status_code == 400, legacy.text
-    manual_url = f"/api/sessions/{event_session.id}/volunteer/windows/{window_id}/mark-manual"
-    manual = await client.post(manual_url, headers=owner, json={"student_number": full.student_id})
-    assert manual.status_code == 403, manual.text
     assert (await db_session.exec(select(ActivityRegistration))).all() == []
 
     marked = await client.post("/api/attendance/mark", headers=auth(full), json=qr_payload(window_id))
@@ -197,7 +195,75 @@ async def test_walk_in_qr_marks_attendance_with_existing_live_progress(
     assert history.json()["activities"][0]["attended_sessions"] == 1
 
 
-async def test_first_qr_scan_race_on_independent_connections(postgres_url, monkeypatch):
+@pytest.mark.parametrize("entry_mode", [ActivityEntryMode.WALK_IN, ActivityEntryMode.REGISTERED])
+async def test_manual_lookup_and_first_mark_respect_entry_mode(
+    client, db_session, test_organization, monkeypatch, entry_mode,
+):
+    now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    freeze_attendance_time(monkeypatch, now)
+    activity, event_session, _, president = await seed_match(db_session, test_organization, now)
+    activity.entry_mode = entry_mode
+    student = await create_student(db_session, name="Manual Match Student")
+    other = await create_student(db_session, name="Manual Match Other")
+    is_walk_in = entry_mode == ActivityEntryMode.WALK_IN
+    if not is_walk_in:
+        await create_registration(db_session, student=other, activity=activity)
+
+    owner = auth(president)
+    windows = f"/api/attendance/sessions/{event_session.id}/windows"
+    session_url = f"/api/sessions/{event_session.id}/volunteer"
+    search_url = f"{session_url}/registered-students"
+    live = {"is_live": True, "duration_minutes": 10, "attendance_mode": "VOLUNTEER"}
+    if is_walk_in:
+        before_open = await client.get(search_url, headers=owner, params={"q": "Manual Match"})
+        assert before_open.json()["results"] == []
+    opening = await client.post(windows, headers=owner, json=live)
+    assert opening.status_code == 201, opening.text
+    window_id = opening.json()["id"]
+    mark_url = f"{session_url}/windows/{window_id}/mark-manual"
+
+    results = await client.get(search_url, headers=owner, params={"q": "manual match"})
+    expected_matches = {other.id, student.id} if is_walk_in else {other.id}
+    assert {row["student_id"] for row in results.json()["results"]} == expected_matches
+    outsider = await client.get(search_url, headers=auth(student), params={"q": "Manual Match"})
+    assert outsider.status_code in (403, 404)
+
+    payload = {"student_number": student.student_id}
+    first = await client.post(mark_url, headers=owner, json=payload)
+    assert first.status_code == (200 if is_walk_in else 403), first.text
+    if not is_walk_in:
+        existing = await client.post(mark_url, headers=owner, json={"student_number": other.student_id})
+        assert existing.status_code == 200, existing.text
+        assert (await db_session.exec(select(ActivityRegistration.student_id))).all() == [other.id]
+        return
+
+    number_match = await client.get(search_url, headers=owner, params={"q": student.student_id[-4:]})
+    assert student.id in {row["student_id"] for row in number_match.json()["results"]}
+    wildcard = await client.get(search_url, headers=owner, params={"q": "%%"})
+    assert wildcard.json()["results"] == []
+    duplicate = await client.post(mark_url, headers=owner, json=payload)
+    assert duplicate.status_code == 409, duplicate.text
+    registration = (await db_session.exec(select(ActivityRegistration))).one()
+    assert registration.student_id == student.id
+    assert registration.source == RegistrationSource.WALK_IN
+    first_registration_id = registration.id
+
+    freeze_attendance_time(monkeypatch, now + timedelta(minutes=30))
+    expired = await client.get(search_url, headers=owner, params={"q": "Manual Match"})
+    assert expired.json()["results"] == []
+    second = await client.post(windows, headers=owner, json=live)
+    assert second.status_code == 201, second.text
+    second_url = f"{session_url}/windows/{second.json()['id']}/mark-manual"
+    for attendee in (student, other):
+        marked = await client.post(second_url, headers=owner, json={"student_number": attendee.student_id})
+        assert marked.status_code == 200, marked.text
+    registrations = (await db_session.exec(select(ActivityRegistration))).all()
+    assert len(registrations) == 2
+    assert {reg.student_id: reg.id for reg in registrations}[student.id] == first_registration_id
+    assert (await db_session.exec(select(func.count()).select_from(AttendanceCheck))).one() == 3
+
+
+async def test_first_manual_and_qr_mark_race_on_independent_connections(postgres_url, monkeypatch):
     from app.schemas.attendance import AttendanceWindowCreateRequest
     from tests.factories import create_organization
 
@@ -225,9 +291,8 @@ async def test_first_qr_scan_race_on_independent_connections(postgres_url, monke
         # Force an attendance write failure after the registration INSERT.
         async with maker() as db:
             with pytest.raises(DBAPIError, match="value too long"):
-                await AttendanceService.mark_attendance_volunteer(
-                    db, window.id, volunteer.student_id,
-                    generate_current_token(volunteer.secret_key, volunteer.student_id, window.id), student.id,
+                await AttendanceService.mark_attendance_manual(
+                    db, event_session.id, window.id, volunteer.student_id, student.student_id,
                     device_info="x" * 501,
                 )
         async with maker() as db:
@@ -254,7 +319,13 @@ async def test_first_qr_scan_race_on_independent_connections(postgres_url, monke
                     generate_current_token(volunteer.secret_key, volunteer.student_id, window.id), student.id,
                 )
 
-        results = await asyncio.wait_for(asyncio.gather(qr_scan(), qr_scan(), return_exceptions=True), timeout=10)
+        async def manual_mark():
+            async with maker() as db:
+                return await AttendanceService.mark_attendance_manual(
+                    db, event_session.id, window.id, volunteer.student_id, student.student_id,
+                )
+
+        results = await asyncio.wait_for(asyncio.gather(qr_scan(), manual_mark(), return_exceptions=True), timeout=10)
         assert sum(isinstance(result, ConflictError) for result in results) == 1, results
         assert sum(not isinstance(result, BaseException) for result in results) == 1, results
         async with maker() as db:
