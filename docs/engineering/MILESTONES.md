@@ -38,4 +38,4 @@
 User-authorized backend product work. The [backend evidence](../engineering-log/2026-11-29-walk-in-attendance.md)
 and [report draft](../reports/WALK_IN_ATTENDANCE_REPORT_DRAFT.md) support review.
 
-- [ ] Owner reviews the first QR check-in and existing live progress behavior.
+- [ ] Owner reviews the first QR and manual check-ins and existing live progress behavior.
