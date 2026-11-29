@@ -73,10 +73,10 @@
 
 ```mermaid
 sequenceDiagram
-    participant V as Student scanning volunteer QR
+    participant V as Student or assigned volunteer
     participant A as FastAPI attendance service
     participant P as PostgreSQL
-    V->>A: Submit the rotating QR for one window
+    V->>A: Submit the rotating QR or verify the student manually
     A->>A: Validate student, verifier, window, and activity
     A->>P: Begin transaction and read walk-in participation
     opt First accepted check-in
