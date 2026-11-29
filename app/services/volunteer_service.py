@@ -29,7 +29,7 @@ from app.models import (
     Student,
     User,
 )
-from app.models.enums import ActivityStatus, SessionStatus, AttendanceMode, RegistrationStatus
+from app.models.enums import ActivityEntryMode, ActivityStatus, SessionStatus, AttendanceMode, RegistrationStatus
 from app.schemas.volunteer import (
     AssignVolunteersResponse,
     VolunteerInfoResponse,
@@ -1431,45 +1431,50 @@ class VolunteerService:
         activity_id: int,
         query: str,
         limit: int = 20,
+        *,
+        attendance_session: ActivitySession | None = None,
     ) -> StudentSearchResponse:
-        """
-        Search students who are REGISTERED for a given activity.
-
-        Unlike the general student search (used by presidents to assign
-        volunteers), this only returns students with an active registration
-        for the activity — so volunteers can never see or mark students who
-        did not register.
-
-        Args:
-            session: Database session
-            activity_id: Activity to scope the search to
-            query: Search query (university student number or name)
-            limit: Maximum results to return
-
-        Returns:
-            StudentSearchResponse with matching registered students
-        """
-        from app.services.team_registration_service import ensure_team_registration_current
-        await ensure_team_registration_current(session, activity_id)
-
-        search_pattern = f"%{query}%"
-
+        """Search registrants, or any matching student for an open walk-in attendance window."""
         stmt = (
             select(Student)
             .options(selectinload(Student.user))
             .join(User, Student.user_id == User.id)
-            .join(ActivityRegistration, ActivityRegistration.student_id == Student.id)  # type: ignore
-            .where(ActivityRegistration.activity_id == activity_id)
-            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
-            .where(
-                (User.name.ilike(search_pattern)) |
-                (Student.student_id.ilike(search_pattern))
-            )
-            .order_by(User.name)
-            .limit(limit)
         )
+        if attendance_session and attendance_session.activity.entry_mode == ActivityEntryMode.WALK_IN:
+            search_term = query.strip()
+            if (
+                len(search_term) < 2
+                or attendance_session.activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
+                or attendance_session.status == SessionStatus.CANCELLED
+            ):
+                return StudentSearchResponse(query=query, results=[], total=0)
 
-        result = await session.exec(stmt)
+            now = datetime.now(timezone.utc)
+            open_window = select(AttendanceWindow.id).where(
+                AttendanceWindow.session_id == attendance_session.id,
+                AttendanceWindow.attendance_mode == AttendanceMode.VOLUNTEER,
+                AttendanceWindow.is_active == True,  # noqa: E712
+                AttendanceWindow.opens_at <= now,
+                AttendanceWindow.closes_at >= now,
+            ).exists()
+            stmt = stmt.where(
+                open_window,
+                User.name.icontains(search_term, autoescape=True)
+                | Student.student_id.icontains(search_term, autoescape=True),
+            )
+        else:
+            from app.services.team_registration_service import ensure_team_registration_current
+
+            await ensure_team_registration_current(session, activity_id)
+            search_pattern = f"%{query}%"
+            stmt = (
+                stmt.join(ActivityRegistration, ActivityRegistration.student_id == Student.id)
+                .where(ActivityRegistration.activity_id == activity_id)
+                .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+                .where(User.name.ilike(search_pattern) | Student.student_id.ilike(search_pattern))
+            )
+
+        result = await session.exec(stmt.order_by(User.name).limit(limit))
         students = list(result.all())
 
         results = []
