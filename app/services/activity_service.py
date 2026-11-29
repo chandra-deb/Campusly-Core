@@ -18,11 +18,14 @@ from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
 from app.models.student import Student
 from app.models.session_volunteer import SessionVolunteer
+from app.models.attendance_check import AttendanceCheck
+from app.models.attendance_window import AttendanceWindow
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.stamp_rule import StampRule
 from app.models.competition import CompetitionProfile
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
+    ActivityEntryMode,
     ActivityStatus,
     SessionStatus,
     RegistrationStatus,
@@ -90,6 +93,7 @@ class ActivityService:
             requires_approval=request.requires_approval,
             reviewer_emails=request.reviewer_emails,
             questionnaire_schema=request.questionnaire_schema,
+            entry_mode=request.entry_mode,
             registration_mode=request.registration_mode,
             team_size_min=request.team_size_min, team_size_max=request.team_size_max,
             max_teams=request.max_teams, max_waitlisted_teams=request.max_waitlisted_teams,
@@ -110,6 +114,7 @@ class ActivityService:
             updated_at=datetime.now(timezone.utc)
         )
         
+        ActivityService.validate_walk_in_settings(activity)
         ActivityService.validate_team_settings(activity, enabling=True)
         ActivityService.validate_priority_settings(activity)
         session.add(activity)
@@ -337,6 +342,10 @@ class ActivityService:
             raise ValidationError(
                 "Cannot modify a session that is live or has already occurred"
             )
+        if activity.entry_mode == ActivityEntryMode.WALK_IN and (await session.exec(
+            select(AttendanceWindow.id).where(AttendanceWindow.session_id == session_id)
+        )).first() is not None:
+            raise ValidationError("Remove this walk-in session's unmarked windows before rescheduling it.")
         
         # Check for duplicate session on same date (excluding current session)
         stmt = select(ActivitySession).where(
@@ -445,6 +454,10 @@ class ActivityService:
             raise ValidationError(
                 "Cannot delete a session that is live or has already occurred"
             )
+        if activity.entry_mode == ActivityEntryMode.WALK_IN and (await session.exec(
+            select(AttendanceCheck.id).join(AttendanceWindow).where(AttendanceWindow.session_id == session_id)
+        )).first() is not None:
+            raise ValidationError("Cannot delete a walk-in session with attendance marks.")
         
         # Delete session
         await session.delete(activity_session)
@@ -840,10 +853,13 @@ class ActivityService:
                 "Cannot publish activity without any sessions. Add at least one session first."
             )
         
+        ActivityService.validate_walk_in_settings(activity)
         ActivityService.validate_team_settings(activity, first_session_start=min(s.start_time for s in sessions), publishing=True, enabling=True)
         ActivityService.validate_priority_settings(activity, min(s.start_time for s in sessions))
 
-        if activity.registration_mode == "TEAM":
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            await ActivityService.warm_activity_cache(session, redis_client, activity_id)
+        elif activity.registration_mode == "TEAM":
             # Publish a mode-aware guard before exposing the activity. Failure
             # leaves the draft unexposed; no individual Lua admission is possible.
             await redis_client.hset(f"activity:{activity_id}:config", mapping={"registration_mode": "TEAM"})
@@ -857,9 +873,11 @@ class ActivityService:
         await session.commit()
         await session.refresh(activity)
 
-        # Informational reminder for registered students, three hours before
-        # start. Scheduled for every activity, including team mode.
         assert activity.id is not None, "Activity must have an ID after commit"
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            notify_activity_published_background(activity.id, activity.title)
+            return activity
+
         schedule_attendance_reminder(activity.id, activity.start_date)
 
         if activity.registration_mode == "TEAM":
@@ -942,6 +960,11 @@ class ActivityService:
         activity = result.first()
         
         if not activity:
+            return
+
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            await redis_client.hset(f"activity:{activity_id}:config", mapping={"entry_mode": activity.entry_mode})
+            await redis_client.delete(f"activity:{activity_id}:details", f"activity:{activity_id}:warmed")
             return
 
         if activity.registration_mode == "TEAM":
@@ -1297,6 +1320,27 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
         
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            registration = await ActivityService._get_student_registration(session, activity_id, student_id)
+            user_state = (
+                UserRegistrationState.REGISTERED
+                if registration and registration.status == RegistrationStatus.REGISTERED
+                else UserRegistrationState.NOT_REGISTERED
+            )
+            if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE, ActivityStatus.COMPLETED):
+                activity_state = ActivityRegistrationState.NOT_AVAILABLE
+            elif activity.end_date and ensure_timezone_aware(activity.end_date) <= datetime.now(timezone.utc):
+                activity_state = ActivityRegistrationState.ACTIVITY_ENDED
+            else:
+                activity_state = ActivityRegistrationState.REGISTRATION_CLOSED
+            return StudentRegistrationStatusResponse(
+                user_state=user_state, activity_state=activity_state,
+                actions=RegistrationStatusActions(
+                    can_register=False, can_join_waitlist=False, can_withdraw=False, can_leave_waitlist=False,
+                ),
+                deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
+            )
+
         if activity.registration_mode == "TEAM":
             from app.services.team_registration_service import TeamRegistrationService
             student = await session.get(Student, student_id)
@@ -1690,6 +1734,21 @@ class ActivityService:
         count = result.one()
         return count or 0
 
+
+    @staticmethod
+    def validate_walk_in_settings(activity: Activity) -> None:
+        if activity.entry_mode != ActivityEntryMode.WALK_IN:
+            return
+        if (
+            activity.registration_mode != "INDIVIDUAL"
+            or activity.max_participants is not None
+            or activity.has_waitlist or activity.waitlist_max is not None
+            or activity.requires_approval or activity.questionnaire_schema or activity.reviewer_emails
+            or activity.registration_open or activity.registration_close
+            or activity.is_priority_activity or activity.member_invite_token
+            or activity.required_platform_for_competition
+        ):
+            raise ValidationError("Walk-in activities cannot combine check-in with advance registration settings.")
 
     @staticmethod
     def validate_team_settings(activity, *, first_session_start=None, publishing=False, enabling=False):
