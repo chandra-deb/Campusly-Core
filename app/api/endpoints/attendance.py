@@ -403,6 +403,8 @@ async def mark_attendance(
     user_agent = http_request.headers.get("user-agent")
     
     # Check if this is volunteer mode
+    location = request.to_fix()
+
     if request.type == "volunteer":
         return await AttendanceService.mark_attendance_volunteer(
             session=db,
@@ -410,7 +412,8 @@ async def mark_attendance(
             volunteer_id=request.volunteer_id,  # type: ignore[arg-type]
             token=request.token,
             student_id=student.id,
-            device_info=user_agent
+            device_info=user_agent,
+            location=location,
         )
     
     # Standard mode
@@ -418,7 +421,8 @@ async def mark_attendance(
         session=db,
         token=request.token,
         student_id=student.id,
-        device_info=user_agent
+        device_info=user_agent,
+        location=location,
     )
 
 
@@ -473,7 +477,8 @@ async def scan_qr_code(
         session=db,
         student_id=student.id,
         request=request,
-        device_info=user_agent
+        device_info=user_agent,
+        location=request.to_fix(),
     )
     
     return QRScanSuccessResponse(

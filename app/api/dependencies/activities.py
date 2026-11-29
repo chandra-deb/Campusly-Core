@@ -13,6 +13,7 @@ from app.models.user import User
 from app.models.student import Student
 from app.models.organization_role import OrganizationRole
 from app.models.activity import Activity
+from app.models.venue import Venue
 from app.models.enums import OrgRole, UserType
 from app.exceptions import AuthorizationError, NotFoundError
 
@@ -146,6 +147,37 @@ class ActivityPermissionVerifier:
             raise AuthorizationError(
                 "You must be the President of the owning organization or an assigned Trainer to review applications."
             )
+
+
+    async def verify_venue_create_permission(self, org_id: int | None) -> None:
+        """Admins may create campus venues; presidents may create org venues."""
+        if self.user.user_type == UserType.ADMIN:
+            return
+        if org_id is None:
+            raise AuthorizationError("Only admins can create campus-wide venues.")
+        await self._require_president(org_id, "create venues for this organization")
+
+    async def verify_venue_modification_permission(self, venue: Venue) -> None:
+        """Admins may edit any venue; presidents only their own org's venues."""
+        if self.user.user_type == UserType.ADMIN:
+            return
+        if venue.org_id is None:
+            raise AuthorizationError("Only admins can edit campus-wide venues.")
+        await self._require_president(venue.org_id, "manage this venue")
+
+    async def _require_president(self, org_id: int, action: str) -> None:
+        stmt = select(Student).where(Student.user_id == self.user.id)
+        student = (await self.session.exec(stmt)).first()
+        if not student:
+            raise AuthorizationError("User is not a student")
+        stmt = select(OrganizationRole).where(
+            OrganizationRole.student_id == student.id,
+            OrganizationRole.org_id == org_id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
+            OrganizationRole.is_active == True,  # noqa: E712
+        )
+        if not (await self.session.exec(stmt)).first():
+            raise AuthorizationError(f"You must be the President of this organization to {action}.")
 
 
 async def get_activity_verifier(

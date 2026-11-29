@@ -47,6 +47,7 @@ from app.schemas.activity import (
     ActivityDetailWithStatusResponse,
     ActivityReviewersUpdateRequest,
 )
+from app.schemas.venue import GeofenceSetRequest
 from app.schemas.registration import (
     RegistrationApplicationRequest,
     QuestionnaireAnswersResponse,
@@ -196,6 +197,36 @@ async def update_session(
     await redis_client.delete(f"activity:{activity_id}:details")
     await redis_client.delete(f"activity:{activity_id}:warmed")
     
+    return activity_session
+
+
+@router.patch("/{activity_id}/sessions/{session_id}/geofence", response_model=ActivitySessionResponse)
+async def update_session_geofence(
+    activity_id: int,
+    session_id: int,
+    request: GeofenceSetRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+):
+    """Set or clear the check-in zone for one session.
+
+    Permitted even for live sessions so a misplaced pin can be corrected
+    during a walk-in event. Every change is audited on the session.
+    """
+    await verifier.verify_modification_permission(activity_id)
+
+    activity_session = await ActivityService.set_session_geofence(
+        session=session,
+        activity_id=activity_id,
+        session_id=session_id,
+        request=request,
+        updated_by=current_user.id,
+    )
+
+    await redis_client.delete(f"activity:{activity_id}:details")
+    await redis_client.delete(f"activity:{activity_id}:warmed")
     return activity_session
 
 
