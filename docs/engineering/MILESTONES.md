@@ -32,3 +32,11 @@
 - [ ] Update diagrams based on **actual** code
 - [ ] Draft report introduction/background and blog 001; distinguish design from implementation
 - [ ] Explain and answer questions about the room authorization model
+
+## L2 walk-in attendance
+
+User-authorized backend product work. The [backend evidence](../engineering-log/2026-11-29-walk-in-attendance.md)
+and [report draft](../reports/WALK_IN_ATTENDANCE_REPORT_DRAFT.md) support review.
+
+- [ ] Owner reviews the first-check and session-completion behavior.
+- [ ] Frontend integration verifies the president, student, and volunteer flows.
