@@ -5,7 +5,7 @@ Used by presidents to manage attendance and students to check in.
 from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
-from app.models.enums import AttendanceMode, PlatformType
+from app.models.enums import ActivityEntryMode, AttendanceMode, PlatformType
 
 
 # ==================== Request Schemas ====================
@@ -268,7 +268,7 @@ class AttendanceMarkRequest(BaseModel):
 
 class ManualMarkRequest(BaseModel):
     """
-    Request for a volunteer to manually mark attendance for a registered student.
+    Request for a volunteer to manually verify a student's attendance.
 
     Used when a student cannot scan the QR code themselves (dead phone, failed
     camera, no data, etc.). The volunteer types the student's university ID.
@@ -278,7 +278,7 @@ class ManualMarkRequest(BaseModel):
         ...,
         min_length=1,
         max_length=50,
-        description="University student ID of the registered student (e.g., STU-2023-0042)"
+        description="Exact university student ID (e.g., STU-2023-0042)"
     )
 
     model_config = {
@@ -443,6 +443,7 @@ class AttendanceProgressResponse(BaseModel):
     
     activity_id: int = Field(..., description="Activity ID")
     activity_title: str = Field(..., description="Activity title")
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
     is_competition: bool = Field(False, description="Whether the activity is a competition")
     required_platform: Optional[PlatformType] = Field(None, description="Required platform for the competition, if any")
     sessions: list[SessionAttendanceDetail] = Field(..., description="Per-session details")
@@ -484,10 +485,11 @@ class WindowAttendanceStatsResponse(BaseModel):
     # Activity context
     activity_id: int = Field(..., description="Activity ID")
     activity_name: str = Field(..., description="Activity name")
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
     session_number: int = Field(..., description="Session number")
     
     # Statistics
-    total_registered: int = Field(..., description="Total students registered for activity")
+    total_registered: Optional[int] = Field(..., description="Activity registration count, null for walk-ins")
     total_scanned: int = Field(..., description="Total students who scanned this window")
     
     # Detailed student list
@@ -506,7 +508,7 @@ class WindowSummary(BaseModel):
     is_active: bool = Field(..., description="True if window is currently open")
     is_expired: bool = Field(..., description="True if window has closed")
     total_scanned: int = Field(..., description="Total students who scanned this window")
-    scan_percentage: float = Field(..., description="Percentage of registered students who scanned")
+    scan_percentage: Optional[float] = Field(..., description="Percentage of registered students who scanned, null for walk-ins")
 
 
 class SessionCompletionStats(BaseModel):
@@ -514,12 +516,18 @@ class SessionCompletionStats(BaseModel):
     
     completed_all: int = Field(..., description="Students who attended ALL windows")
     completed_partial: int = Field(..., description="Students who attended SOME windows (1 to n-1)")
-    completed_none: int = Field(..., description="Students who attended NO windows")
+    completed_none: Optional[int] = Field(..., description="Students who attended no windows, null for walk-ins")
+
+
+class SessionAttendeeProgress(BaseModel):
+    student_id: int
+    attended_windows: int
+    is_complete: Optional[bool] = Field(..., description="Null while the session is in progress")
 
 
 class SessionAttendanceStatsResponse(BaseModel):
     """
-    Session-level attendance statistics (aggregate only, no student names).
+    Session-level attendance statistics and walk-in attendee progress.
     Presidents use this for session overview before drilling into window details.
     """
     
@@ -534,11 +542,14 @@ class SessionAttendanceStatsResponse(BaseModel):
     # Activity context
     activity_id: int = Field(..., description="Activity ID")
     activity_name: str = Field(..., description="Activity name")
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
     
     # Aggregate stats
-    total_registered: int = Field(..., description="Total students registered for activity")
+    total_registered: Optional[int] = Field(..., description="Activity registration count, null for walk-ins")
+    unique_checked_in: Optional[int] = Field(None, description="Distinct walk-in students marked in this session")
+    attendees: Optional[list[SessionAttendeeProgress]] = None
     total_windows: int = Field(..., description="Total attendance windows in this session")
-    completion_stats: SessionCompletionStats = Field(..., description="Completion breakdown")
+    completion_stats: Optional[SessionCompletionStats] = Field(..., description="Completion breakdown, null until a walk-in session ends")
     
     # Per-window breakdown (helps identify problem windows)
     windows: list[WindowSummary] = Field(..., description="Per-window attendance summary")
