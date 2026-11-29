@@ -18,8 +18,6 @@ from app.models.activity_session import ActivitySession
 from app.models.activity_registration import ActivityRegistration
 from app.models.student import Student
 from app.models.session_volunteer import SessionVolunteer
-from app.models.attendance_check import AttendanceCheck
-from app.models.attendance_window import AttendanceWindow
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.stamp_rule import StampRule
 from app.models.competition import CompetitionProfile
@@ -342,10 +340,6 @@ class ActivityService:
             raise ValidationError(
                 "Cannot modify a session that is live or has already occurred"
             )
-        if activity.entry_mode == ActivityEntryMode.WALK_IN and (await session.exec(
-            select(AttendanceWindow.id).where(AttendanceWindow.session_id == session_id)
-        )).first() is not None:
-            raise ValidationError("Remove this walk-in session's unmarked windows before rescheduling it.")
         
         # Check for duplicate session on same date (excluding current session)
         stmt = select(ActivitySession).where(
@@ -454,10 +448,6 @@ class ActivityService:
             raise ValidationError(
                 "Cannot delete a session that is live or has already occurred"
             )
-        if activity.entry_mode == ActivityEntryMode.WALK_IN and (await session.exec(
-            select(AttendanceCheck.id).join(AttendanceWindow).where(AttendanceWindow.session_id == session_id)
-        )).first() is not None:
-            raise ValidationError("Cannot delete a walk-in session with attendance marks.")
         
         # Delete session
         await session.delete(activity_session)
