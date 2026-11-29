@@ -1012,11 +1012,12 @@ class AttendanceService:
         device_info: Optional[str] = None
     ) -> AttendanceMarkResponse:
         """
-        Manually mark attendance for a registered student on a volunteer's behalf.
+        Manually mark attendance for a student as an assigned volunteer.
 
         Used when a student cannot scan the QR code themselves (dead phone,
         failed camera, no network, etc.). A volunteer of the session enters the
-        student's university ID and marks the window for them.
+        student's university ID and marks the window for them. For a walk-in,
+        the first verified mark also creates the activity registration.
 
         The resulting AttendanceCheck is recorded as VOLUNTEER_VERIFIED, exactly
         like a volunteer QR scan, and a VolunteerScanLog entry is created for
@@ -1104,8 +1105,11 @@ class AttendanceService:
             )
         activity_id = activity_session.activity_id
 
-        # 6. Student must be registered for the activity
-        is_registered = await AttendanceService.check_student_registration(
+        activity = await session.get(Activity, activity_id)
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
+
+        # 6. Advance-registration activities still require an existing registration.
+        is_registered = walk_in or await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
             activity_id=activity_id
@@ -1184,6 +1188,8 @@ class AttendanceService:
         )
 
         try:
+            if walk_in:
+                await AttendanceService._ensure_walk_in_registration(session, activity, window, student_id)
             session.add(attendance_check)
             await session.flush()
 
