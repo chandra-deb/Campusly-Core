@@ -4,6 +4,7 @@ Handles participation history and student-specific data views.
 """
 import logging
 from collections import defaultdict
+from datetime import datetime, timezone
 import json
 import httpx
 
@@ -183,6 +184,7 @@ class StudentService:
         # Step 4: In-memory computation of completion per activity
         # ------------------------------------------------------------------ #
         summaries: list[ParticipationSummary] = []
+        now = datetime.now(timezone.utc)
 
         for activity_id in activity_ids:
             reg = reg_by_activity[activity_id]
@@ -199,7 +201,8 @@ class StudentService:
                 activity_windows: dict[int, list[AttendanceWindow]] = {}
                 for sess in activity_sessions:
                     assert sess.id is not None
-                    activity_windows[sess.id] = windows_by_session.get(sess.id, [])
+                    if AttendanceService.is_session_completion_final(activity, sess, now):
+                        activity_windows[sess.id] = windows_by_session.get(sess.id, [])
 
                 completed = AttendanceService._get_completed_sessions(
                     scanned_window_ids=scanned_window_ids,
@@ -300,6 +303,7 @@ class StudentService:
             scanned_window_ids = set(check_result.scalars().all())
 
         summaries: list[ParticipationSummary] = []
+        now = datetime.now(timezone.utc)
         for activity_id in activity_ids:
             registration = reg_by_activity[activity_id]
             activity = registration.activity
@@ -310,6 +314,7 @@ class StudentService:
                 activity_session.id: windows_by_session.get(activity_session.id, [])
                 for activity_session in sessions
                 if activity_session.id is not None
+                and AttendanceService.is_session_completion_final(activity, activity_session, now)
             }
             completed = AttendanceService._get_completed_sessions(
                 scanned_window_ids=scanned_window_ids,
