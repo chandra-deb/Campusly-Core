@@ -35,6 +35,7 @@ from app.services.block_service import BlockService
 from app.services.notification_service import notify_waitlist_promoted_background
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
+    ActivityEntryMode,
     ActivityStatus,
     RegistrationStatus,
     WaitlistStatus
@@ -81,7 +82,7 @@ def is_student_priority(student_department: str, priority_departments: list[str]
     return student_department.upper() in [d.upper() for d in priority_departments]
 
 
-from app.services.registration_policy import require_individual, withdrawal_deadline
+from app.services.registration_policy import require_advance_registration, require_individual, withdrawal_deadline
 
 
 class RegistrationService:
@@ -462,6 +463,7 @@ class RegistrationService:
                      raise ValidationError(
                         "Registration not available. Activity might not be published."
                     )
+                require_advance_registration(activity.entry_mode)
                 
                 # Warm up the cache
                 await ActivityService.warm_activity_cache(
@@ -475,6 +477,7 @@ class RegistrationService:
             if not config:
                 raise ValidationError("Failed to initialize registration configuration.")
             
+        require_advance_registration(config.get("entry_mode", ActivityEntryMode.REGISTERED))
         if config.get("registration_mode", "INDIVIDUAL") == "TEAM":
             raise ValidationError("Use the team registration endpoint.", details={"code": "TEAM_REGISTRATION_REQUIRED"})
 
@@ -707,7 +710,7 @@ class RegistrationService:
         try:
             activity = (await session.exec(select(Activity).where(
                 Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-            if not activity or activity.registration_mode == "TEAM":
+            if not activity or activity.registration_mode == "TEAM" or activity.entry_mode == ActivityEntryMode.WALK_IN:
                 await session.rollback()
                 return False
             existing = (await session.exec(select(ActivityRegistration).where(
@@ -1457,7 +1460,7 @@ class RegistrationService:
                 id=reg.id,  # type: ignore
                 activity_id=reg.activity_id,
                 student_id=reg.student_id,
-                status=reg.status, ticket_number=reg.ticket_number,
+                status=reg.status, source=reg.source, ticket_number=reg.ticket_number,
                 final_position_at=final_position_at(reg.activity) if reg.activity else None,
                 allocation_finalized=bool(reg.activity and reg.activity.priority_finalized_at),
                 priority_finalized_at=reg.activity.priority_finalized_at if reg.activity else None,
@@ -1574,6 +1577,7 @@ class RegistrationService:
                 student_department=reg.student.department if reg.student else "Unknown",
                 student_academic_level=reg.student.academic_level if reg.student else None,
                 status=reg.status,
+                source=reg.source,
                 registered_at=reg.registered_at,
                 withdrawn_at=reg.withdrawn_at,
                 cancelled_at=reg.cancelled_at,
@@ -1622,6 +1626,7 @@ class RegistrationService:
         
         return ActivityRegistrationsResponse(
             registration_mode=activity.registration_mode,
+            entry_mode=activity.entry_mode,
             activity_id=activity_id,
             activity_title=activity.title,
             max_participants=activity.max_participants,
@@ -1681,6 +1686,16 @@ class RegistrationService:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
         # Fetch confirmed participants and pending priority applications separately.
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            from app.services.activity_service import ActivityService
+
+            return ActivityParticipantsResponse(
+                activity_id=activity_id,
+                activity_title=activity.title,
+                entry_mode=activity.entry_mode,
+                participant_count=await ActivityService._count_registrations(session, activity_id),
+            )
+
         reg_stmt = (
             select(ActivityRegistration)
             .options(
