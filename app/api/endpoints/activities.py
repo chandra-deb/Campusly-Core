@@ -14,13 +14,13 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
-from app.services.registration_policy import withdrawal_deadline
+from app.services.registration_policy import require_advance_registration, withdrawal_deadline
 from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
-from app.models.enums import ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState, RegistrationMode
+from app.models.enums import ActivityEntryMode, ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState, RegistrationMode
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.scheduler_service import schedule_priority_finalization
@@ -279,6 +279,7 @@ async def update_activity_reviewers(
     """
     activity = await verifier.verify_modification_permission(activity_id)
 
+    require_advance_registration(activity.entry_mode)
     activity.reviewer_emails = request.reviewer_emails
     session.add(activity)
     await session.commit()
@@ -363,8 +364,10 @@ async def get_activity_for_student(
     """
     Get activity details along with the current student's registration status.
     """
-    mode = (await session.exec(select(Activity.registration_mode).where(Activity.id == activity_id))).first()
-    if mode == "TEAM":
+    modes = (await session.exec(
+        select(Activity.registration_mode, Activity.entry_mode).where(Activity.id == activity_id)
+    )).first()
+    if modes and (modes.registration_mode == "TEAM" or modes.entry_mode == ActivityEntryMode.WALK_IN):
         activity = await ActivityService.get_activity_with_details(session, activity_id)
         response = ActivityDetailResponse.model_validate(activity).model_dump()
         response["registration_status"] = await ActivityService.get_student_registration_status(session, activity_id, student_id, activity)
@@ -1205,6 +1208,7 @@ async def update_registration_close(
     # Serialize deadline changes with allocation. Preferences remain immutable.
     activity = (await session.exec(select(Activity).where(Activity.id == activity_id)
         .with_for_update().execution_options(populate_existing=True))).one()
+    require_advance_registration(activity.entry_mode)
     if activity.is_priority_activity and activity.priority_finalized_at:
         raise ValidationError("Cannot change registration close after priority allocation has finalized.")
     if activity.registration_mode == "TEAM":
@@ -1257,8 +1261,9 @@ async def check_eligibility_from_file(
     
     Returns a structured list of students and whether they meet the criteria.
     """
-    # Only President or Admin can do this (requires manage permission)
-    # await verifier.verify_create_permission(activity_id=activity_id, session=session)
+    entry_mode = (await session.exec(select(Activity.entry_mode).where(Activity.id == activity_id))).first()
+    if entry_mode == ActivityEntryMode.WALK_IN:
+        await verifier.verify_modification_permission(activity_id)
     
     return await EligibilityService.check_eligibility(
         session=session,
@@ -1332,6 +1337,7 @@ async def update_registration_settings(
         activity.team_grace_seconds = None
     elif previous_mode != RegistrationMode.TEAM or activity.team_grace_seconds is None:
         activity.team_grace_seconds = settings.TEAM_MEMBERSHIP_GRACE_MINUTES * 60 if settings.TEAM_MEMBERSHIP_GRACE_MINUTES else None
+    ActivityService.validate_walk_in_settings(activity)
     ActivityService.validate_team_settings(activity, enabling=True)
     ActivityService.validate_priority_settings(activity)
     session.add(activity)
