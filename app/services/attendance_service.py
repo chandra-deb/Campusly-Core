@@ -8,9 +8,11 @@ from typing import Optional
 from fastapi import logger
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.attendance_check import AttendanceCheck
@@ -18,7 +20,10 @@ from app.models.activity_registration import ActivityRegistration
 from app.models.student import Student
 from app.models.stamp_rule import StampRule
 from app.models.stamp import Stamp
-from app.models.enums import AttendanceMode, RegistrationStatus, StampRuleType
+from app.models.enums import (
+    ActivityEntryMode, ActivityStatus, AttendanceMode, RegistrationSource,
+    RegistrationStatus, SessionStatus, StampRuleType,
+)
 from app.schemas.attendance import (
     AttendanceWindowCreateRequest, 
     QRScanRequest, 
@@ -116,7 +121,75 @@ class AttendanceService:
         result = await session.exec(stmt)
         registration = result.first()
         return registration is not None
-    
+
+    @staticmethod
+    async def _ensure_walk_in_registration(
+        session: AsyncSession, activity: Activity, window: AttendanceWindow, student_id: int,
+    ) -> None:
+        """Join the same transaction as the verified attendance mark and scan log."""
+        # Shared locks allow concurrent check-ins but serialize with cancellation,
+        # session edits, and closing or deleting the attendance window.
+        await session.refresh(activity, with_for_update={"read": True})
+        window = (await session.exec(
+            select(AttendanceWindow).where(AttendanceWindow.id == window.id)
+            .with_for_update(read=True).execution_options(populate_existing=True)
+        )).first()
+        if not window:
+            raise NotFoundError("Attendance window not found.")
+        activity_session = await session.get(ActivitySession, window.session_id, populate_existing=True)
+        AttendanceService._validate_walk_in_window(activity, activity_session, window)
+
+        status = await AttendanceService._walk_in_registration_status(session, activity, student_id)
+        if status is None:
+            inserted = await session.exec(
+                insert(ActivityRegistration)
+                .values(activity_id=activity.id, student_id=student_id,
+                        status=RegistrationStatus.REGISTERED, source=RegistrationSource.WALK_IN)
+                .on_conflict_do_nothing(constraint="uq_activity_student")
+                .returning(ActivityRegistration.id)
+            )
+            if inserted.first() is None:
+                await AttendanceService._walk_in_registration_status(session, activity, student_id)
+
+    @staticmethod
+    async def _walk_in_registration_status(
+        session: AsyncSession, activity: Activity, student_id: int,
+    ) -> RegistrationStatus | None:
+        from app.services.block_service import BlockService
+
+        stmt = select(ActivityRegistration.status).where(
+            ActivityRegistration.activity_id == activity.id,
+            ActivityRegistration.student_id == student_id,
+        )
+        status = (await session.exec(stmt)).first()
+        if status is None:
+            await BlockService.assert_not_blocked_db(session, activity.org_id, student_id)
+        elif status != RegistrationStatus.REGISTERED:
+            raise AuthorizationError("This student's participation is no longer active.")
+        return status
+
+    @staticmethod
+    def _validate_walk_in_window(
+        activity: Activity, activity_session: ActivitySession | None, window: AttendanceWindow,
+    ) -> None:
+        if (
+            activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
+            or not activity_session or activity_session.status == SessionStatus.CANCELLED
+        ):
+            raise ValidationError("This walk-in activity is unavailable for check-in.")
+        if window.attendance_mode != AttendanceMode.VOLUNTEER:
+            raise ValidationError("Walk-in activities require volunteer verification.")
+        now = datetime.now(timezone.utc)
+        if now < window.opens_at:
+            raise ValidationError("This attendance window is not yet open.")
+        if not window.is_active or now > window.closes_at:
+            raise ValidationError("This attendance window has closed.")
+
+    @staticmethod
+    def _require_static_check_in(activity: Activity | None) -> None:
+        if activity and activity.entry_mode == ActivityEntryMode.WALK_IN:
+            raise ValidationError("Walk-in activities require volunteer verification.")
+
     # ==================== Session Completion Logic ====================
     # 
     # IMPORTANT BUSINESS RULE: A session is "complete" when a student has
@@ -223,6 +296,9 @@ class AttendanceService:
         activity_session = await session.get(ActivitySession, session_id)
         if not activity_session:
             raise NotFoundError(f"Session with id {session_id} not found")
+        activity = await session.get(Activity, activity_session.activity_id)
+        if activity.entry_mode == ActivityEntryMode.WALK_IN and request.attendance_mode != AttendanceMode.VOLUNTEER:
+            raise ValidationError("Walk-in activities require volunteer attendance windows.")
         
         # Determine opens_at and closes_at
         if request.is_live:
@@ -397,6 +473,7 @@ class AttendanceService:
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
             raise NotFoundError("Session not found for this QR code.")
+        AttendanceService._require_static_check_in(await session.get(Activity, activity_session.activity_id))
         
         # 2. Check if student is registered for this activity (403 Forbidden)
         is_registered = await AttendanceService.check_student_registration(
@@ -533,6 +610,12 @@ class AttendanceService:
                 )
             activity_id = activity_session.activity_id
         
+        activity = await session.get(Activity, activity_id)
+        if activity and activity.entry_mode == ActivityEntryMode.WALK_IN:
+            return AttendanceEligibilityResponse(
+                status="invalid_token", message="Scan the volunteer's rotating QR code to check in."
+            )
+
         # 3. Check if student is registered for this activity
         is_registered = await AttendanceService.check_student_registration(
             session=session,
@@ -645,6 +728,8 @@ class AttendanceService:
                 raise ValidationError("Invalid QR code.")
             activity_id = activity_session.activity_id
         
+        AttendanceService._require_static_check_in(await session.get(Activity, activity_id))
+
         # 3. Verify attendance mode (STATIC_QR only)
         if window.attendance_mode != AttendanceMode.STATIC_QR:
             raise ValidationError(
@@ -800,6 +885,8 @@ class AttendanceService:
                 }
             )
         activity_id = activity_session.activity_id
+        activity = await session.get(Activity, activity_id)
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
         
         # 5. Verify attendance mode (VOLUNTEER only)
         if window.attendance_mode != AttendanceMode.VOLUNTEER:
@@ -814,7 +901,7 @@ class AttendanceService:
             )
 
         # 6. Check if student is registered
-        is_registered = await AttendanceService.check_student_registration(
+        is_registered = walk_in or await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
             activity_id=activity_id
@@ -876,6 +963,8 @@ class AttendanceService:
         )
         
         try:
+            if walk_in:
+                await AttendanceService._ensure_walk_in_registration(session, activity, window, student_id)
             session.add(attendance_check)
             await session.flush()
             
@@ -923,11 +1012,12 @@ class AttendanceService:
         device_info: Optional[str] = None
     ) -> AttendanceMarkResponse:
         """
-        Manually mark attendance for a registered student on a volunteer's behalf.
+        Manually mark attendance for a student as an assigned volunteer.
 
         Used when a student cannot scan the QR code themselves (dead phone,
         failed camera, no network, etc.). A volunteer of the session enters the
-        student's university ID and marks the window for them.
+        student's university ID and marks the window for them. For a walk-in,
+        the first verified mark also creates the activity registration.
 
         The resulting AttendanceCheck is recorded as VOLUNTEER_VERIFIED, exactly
         like a volunteer QR scan, and a VolunteerScanLog entry is created for
@@ -1015,8 +1105,11 @@ class AttendanceService:
             )
         activity_id = activity_session.activity_id
 
-        # 6. Student must be registered for the activity
-        is_registered = await AttendanceService.check_student_registration(
+        activity = await session.get(Activity, activity_id)
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
+
+        # 6. Advance-registration activities still require an existing registration.
+        is_registered = walk_in or await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
             activity_id=activity_id
@@ -1095,6 +1188,8 @@ class AttendanceService:
         )
 
         try:
+            if walk_in:
+                await AttendanceService._ensure_walk_in_registration(session, activity, window, student_id)
             session.add(attendance_check)
             await session.flush()
 
@@ -1890,7 +1985,7 @@ class AttendanceService:
         
         # Calculate window status
         now = datetime.now(timezone.utc)
-        
+
         # If no windows, return early with zeros
         if total_windows == 0:
             return SessionAttendanceStatsResponse(

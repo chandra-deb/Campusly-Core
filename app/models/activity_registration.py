@@ -6,9 +6,9 @@ Tracks who registered for which activity, their status, and timestamps.
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, UniqueConstraint, Index, Column, func
-from sqlalchemy import Integer, String, ForeignKey, DateTime, ForeignKeyConstraint
+from sqlalchemy import CheckConstraint, Integer, String, ForeignKey, DateTime, ForeignKeyConstraint
 from sqlalchemy.dialects.postgresql import JSONB
-from app.models.enums import RegistrationStatus
+from app.models.enums import RegistrationSource, RegistrationStatus
 
 if TYPE_CHECKING:
     from app.models.student import Student
@@ -36,6 +36,7 @@ class ActivityRegistration(SQLModel, table=True):
     __table_args__ = (
         # Composite unique constraint: one student can only register once per activity
         UniqueConstraint("activity_id", "student_id", name="uq_activity_student"),
+        CheckConstraint("source IN ('REGISTRATION', 'WALK_IN')", name="ck_activity_registration_source"),
         ForeignKeyConstraint(["team_id", "activity_id"], ["activity_teams.id", "activity_teams.activity_id"], name="fk_registration_team_activity", ondelete="RESTRICT"),
         # Performance index for registration queries
         Index("idx_registrations_activity_student_status", "activity_id", "student_id", "status"),
@@ -66,6 +67,10 @@ class ActivityRegistration(SQLModel, table=True):
     )
     
     # Registration Info
+    source: RegistrationSource = Field(
+        default=RegistrationSource.REGISTRATION,
+        sa_column=Column(String(12), nullable=False, server_default="REGISTRATION"),
+    )
     team_id: Optional[int] = Field(default=None, index=True)
     status: RegistrationStatus = Field(
         default=RegistrationStatus.REGISTERED, 

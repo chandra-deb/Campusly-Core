@@ -35,6 +35,7 @@ from app.services.block_service import BlockService
 from app.services.notification_service import notify_waitlist_promoted_background
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.enums import (
+    ActivityEntryMode,
     ActivityStatus,
     RegistrationStatus,
     WaitlistStatus
@@ -81,7 +82,7 @@ def is_student_priority(student_department: str, priority_departments: list[str]
     return student_department.upper() in [d.upper() for d in priority_departments]
 
 
-from app.services.registration_policy import require_individual, withdrawal_deadline
+from app.services.registration_policy import require_advance_registration, require_individual, withdrawal_deadline
 
 
 class RegistrationService:
@@ -462,6 +463,7 @@ class RegistrationService:
                      raise ValidationError(
                         "Registration not available. Activity might not be published."
                     )
+                require_advance_registration(activity.entry_mode)
                 
                 # Warm up the cache
                 await ActivityService.warm_activity_cache(
@@ -475,6 +477,7 @@ class RegistrationService:
             if not config:
                 raise ValidationError("Failed to initialize registration configuration.")
             
+        require_advance_registration(config.get("entry_mode", ActivityEntryMode.REGISTERED))
         if config.get("registration_mode", "INDIVIDUAL") == "TEAM":
             raise ValidationError("Use the team registration endpoint.", details={"code": "TEAM_REGISTRATION_REQUIRED"})
 
@@ -707,7 +710,7 @@ class RegistrationService:
         try:
             activity = (await session.exec(select(Activity).where(
                 Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-            if not activity or activity.registration_mode == "TEAM":
+            if not activity or activity.registration_mode == "TEAM" or activity.entry_mode == ActivityEntryMode.WALK_IN:
                 await session.rollback()
                 return False
             existing = (await session.exec(select(ActivityRegistration).where(

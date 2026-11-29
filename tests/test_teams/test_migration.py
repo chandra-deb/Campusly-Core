@@ -5,10 +5,11 @@ import pytest
 from sqlalchemy import create_engine, text, MetaData, Table
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlmodel import SQLModel
 from app.models import User, Student, Organization, Activity, ActivityRegistration
 from app.models.team_registration import TeamRegistrationEvent
-from tests.migrations import migrate, downgrade
+from tests.migrations import migrate, downgrade, migration_config
 
 TEAM_TABLES = {'activity_teams', 'activity_team_memberships', 'team_registration_events', 'team_registration_requests'}
 TEAM_COLUMNS = {
@@ -76,11 +77,16 @@ def test_real_alembic_chain_matches_team_models(postgres_url, upgrade_existing):
                 before = connection.execute(text('SELECT id,activity_id,student_id,status,registered_at FROM activity_registrations')).one()
                 connection.commit()
             migrate(connection)
-            assert MigrationContext.configure(connection).get_current_revision() == 'b5e9f2a4c7d1'
+            scripts = ScriptDirectory.from_config(migration_config(connection))
+            head = scripts.get_current_head()
+            assert MigrationContext.configure(connection).get_current_revision() == head
+            assert 'b5e9f2a4c7d1' in {revision.revision for revision in scripts.walk_revisions()}
             if upgrade_existing:
                 assert connection.execute(text('SELECT id,activity_id,student_id,status,registered_at FROM activity_registrations')).one() == before
                 assert connection.execute(text('SELECT registration_mode FROM activities')).scalar_one() == 'INDIVIDUAL'
                 assert connection.execute(text('SELECT team_id FROM activity_registrations')).scalar_one() is None
+                assert connection.execute(text('SELECT entry_mode FROM activities')).scalar_one() == 'REGISTERED'
+                assert connection.execute(text('SELECT source FROM activity_registrations')).scalar_one() == 'REGISTRATION'
             # Alembic's full autogenerate comparison issues `json = json` for
             # pre-existing JSON columns, which PostgreSQL rejects; scope the
             # comparison to team objects and compare the whole catalog below.
@@ -98,6 +104,40 @@ def test_real_alembic_chain_matches_team_models(postgres_url, upgrade_existing):
         with engine.begin() as connection:
             for schema in [deployed,expected]:
                 connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
+
+
+def test_walk_in_migration_rollback_preserves_mode_history(postgres_url):
+    engine = create_engine(postgres_url.set(drivername="postgresql+psycopg2"))
+    schema = f"walk_in_upgrade_{uuid4().hex}"
+    previous = "b5e9f2a4c7d1"
+    try:
+        with engine.connect() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            connection.execute(text(f'SET search_path TO "{schema}"'))
+            connection.commit()
+            migrate(connection, previous)
+            seed_individual_history(connection)
+            connection.commit()
+            migrate(connection)
+            assert connection.execute(text("SELECT entry_mode FROM activities")).scalar_one() == "REGISTERED"
+            assert connection.execute(text("SELECT source FROM activity_registrations")).scalar_one() == "REGISTRATION"
+            connection.commit()
+            downgrade(connection, previous)
+            assert MigrationContext.configure(connection).get_current_revision() == previous
+            connection.commit()
+            migrate(connection)
+            connection.execute(text("UPDATE activities SET entry_mode = 'WALK_IN', max_participants = NULL"))
+            connection.execute(text("UPDATE activity_registrations SET source = 'WALK_IN'"))
+            connection.commit()
+            with pytest.raises(Exception, match="Retain walk-in activity and attendance history"):
+                downgrade(connection, previous)
+            connection.rollback()
+            assert connection.execute(text("SELECT entry_mode FROM activities")).scalar_one() == "WALK_IN"
+            assert connection.execute(text("SELECT source FROM activity_registrations")).scalar_one() == "WALK_IN"
+    finally:
+        with engine.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         engine.dispose()
 
 

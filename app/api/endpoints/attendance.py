@@ -55,7 +55,7 @@ router = APIRouter()
 async def create_attendance_window(
     activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
     request: AttendanceWindowCreateRequest,
-    db: Annotated[AsyncSession, Depends(get_session)]
+    db: Annotated[AsyncSession, Depends(get_session)],
 ):
     """
     Create an attendance window for a session.
@@ -81,8 +81,8 @@ async def create_attendance_window(
     - `400 Bad Request`: Window times fall outside session boundaries or invalid timing
     - `409 Conflict`: Window overlaps with existing windows in the same session
     
-    The QR token is automatically generated and included in the response.
-    Display the QR code on a projector for students to scan.
+    For walk-in activities, choose VOLUNTEER so assigned volunteers can display rotating QR codes.
+    Static attendance windows return a QR token suitable for projection.
     """
     assert activity_session.id is not None, "Session must have an ID"
     
@@ -348,7 +348,7 @@ async def check_attendance_eligibility(
     All states are returned in the response body for easier frontend handling.
     """
     assert student.id is not None, "Student must have an ID"
-    
+
     result = await AttendanceService.check_eligibility(
         session=db,
         token=token,
@@ -387,7 +387,8 @@ async def mark_attendance(
     
     **Validation**:
     - Token must be valid (not expired, correct signature)
-    - Student must be registered for the activity
+    - Advance registration is required for registered-entry activities
+    - The first verified walk-in check-in creates an activity participation record
     - Window must be active and within time range
     - Student must not have already marked this window
     

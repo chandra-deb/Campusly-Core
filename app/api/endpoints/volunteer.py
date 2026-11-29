@@ -337,7 +337,7 @@ async def get_shift_status(
 @router.get(
     "/{session_id}/volunteer/registered-students",
     response_model=StudentSearchResponse,
-    summary="Search students registered for the activity",
+    summary="Find students for manual attendance marking",
 )
 async def search_registered_students(
     volunteer: Annotated[SessionVolunteer, Depends(get_volunteer_assignment)],
@@ -346,31 +346,26 @@ async def search_registered_students(
     limit: Annotated[int, Query(ge=1, le=50, description="Maximum results (default 20)")] = 20,
 ):
     """
-    Search for students **registered for this activity** so the volunteer can
-    manually mark their attendance.
-
-    **Volunteer only.** Unlike the president's general student search, results
-    are restricted to students with an active registration for the activity,
-    so students who did not register never appear.
-
-    Search matches the university student number or the student's name.
+    Assigned volunteers can search by name or university student number.
+    During an open walk-in window, results include students who have not checked
+    in yet. Other activities search the existing registration roster.
     """
-    activity_id = volunteer.session.activity_id
     return await VolunteerService.search_registered_students(
         session=db,
-        activity_id=activity_id,
+        activity_id=volunteer.session.activity_id,
         query=q,
         limit=limit,
+        attendance_session=volunteer.session,
     )
 
 
 @router.post(
     "/{session_id}/volunteer/windows/{window_id}/mark-manual",
     response_model=AttendanceMarkResponse,
-    summary="Manually mark attendance for a registered student",
+    summary="Manually mark attendance for a student",
     responses={
         400: {"description": "Window closed or outside its time range"},
-        403: {"description": "Student not registered for the activity"},
+        403: {"description": "Volunteer or student is not eligible to mark this attendance"},
         404: {"description": "Window, session, or student not found"},
         409: {"description": "Student already marked for this window"},
     }
@@ -383,7 +378,7 @@ async def mark_attendance_manual(
     db: Annotated[AsyncSession, Depends(get_session)],
 ):
     """
-    Manually mark attendance for a registered student (volunteer only).
+    Manually mark attendance for a student (volunteer only).
 
     Use this when a student cannot scan the QR code themselves (dead phone,
     failed camera, no network). The volunteer types the student's university
@@ -391,7 +386,8 @@ async def mark_attendance_manual(
 
     **Validation** (mirrors volunteer QR scanning):
     - Window must belong to the volunteer's session
-    - Student must be registered for the activity
+    - The first valid mark registers a walk-in student
+    - Advance-registration activities require an existing registration
     - Window must be active and within its time range (no grace period)
     - Student must not already be marked for this window
 

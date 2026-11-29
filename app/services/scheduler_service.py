@@ -36,7 +36,7 @@ from app.core.constants import (
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
-from app.models.enums import ActivityStatus, WaitlistStatus, RegistrationStatus
+from app.models.enums import ActivityEntryMode, ActivityStatus, WaitlistStatus, RegistrationStatus
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.services.block_service import BlockService
 from app.services.priority_policy import PRIORITY_ALLOCATION_DELAY, final_position_at, application_sort_key
@@ -207,7 +207,7 @@ async def send_attendance_reminders(activity_id: int) -> int:
     try:
         async with async_session_maker() as session:
             activity = await session.get(Activity, activity_id)
-            if not activity or activity.status not in (
+            if not activity or activity.entry_mode == ActivityEntryMode.WALK_IN or activity.status not in (
                 ActivityStatus.PUBLISHED,
                 ActivityStatus.ACTIVE,
             ):
@@ -539,6 +539,7 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
         select(Activity)
         .where(Activity.status == ActivityStatus.PUBLISHED)  # type: ignore[arg-type]
         .where(Activity.registration_mode == "INDIVIDUAL")
+        .where(Activity.entry_mode == ActivityEntryMode.REGISTERED)
         .where(Activity.start_date > future_threshold)  # type: ignore[arg-type]
     )
     
@@ -557,12 +558,13 @@ async def reschedule_all_pending_expirations(session: AsyncSession) -> dict:
             waitlist_scheduled += 1
 
     # =========================================================================
-    # 2. Re-schedule three-hours-before reminder jobs (all registration modes)
+    # 2. Re-schedule three-hours-before reminders for advance registrations
     # =========================================================================
     reminder_threshold = now + timedelta(hours=ATTENDANCE_REMINDER_HOURS_BEFORE)
     reminder_stmt = (
         select(Activity)
         .where(Activity.status.in_([ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE]))  # type: ignore[arg-type]
+        .where(Activity.entry_mode == ActivityEntryMode.REGISTERED)
         .where(Activity.start_date > reminder_threshold)  # type: ignore[arg-type]
     )
     for activity in (await session.exec(reminder_stmt)).all():
