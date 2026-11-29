@@ -5,7 +5,7 @@
 ## Objective
 
 Support verified attendance for a student audience without advance reservations.
-The first accepted check-in persists participation. Subsequent windows measure
+The first accepted rotating QR scan persists participation. Subsequent windows measure
 whether the student returned for each attendance check.
 
 ## Method
@@ -19,8 +19,8 @@ failure after the registration insert.
 
 ## Evidence
 
-- The match scenario exercises an opening QR check, a president-created second
-  window, manual marks, a late arrival, and completion after the session ends.
+- The match scenario exercises two QR windows, a late arrival, and the existing
+  completion and reporting behavior while the session is still live.
 - Migration and runtime observations are recorded in the
   [engineering log](../engineering-log/2026-11-29-walk-in-attendance.md).
 - Venue attendance, device testing, and production performance are
