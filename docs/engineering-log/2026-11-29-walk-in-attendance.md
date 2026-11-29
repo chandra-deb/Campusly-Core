@@ -4,12 +4,14 @@
 `ebf9957`. The messaging and AI research milestone schedule is independent.
 
 **Implementation** — Walk-in entry mode, source-tagged registrations,
-first-scan registration and attendance, and reminder exclusion.
+registration and attendance on the first QR or manual check-in, and reminder exclusion.
 [ADR-0027](../decisions/0027-walk-in-attendance.md) records the design and API.
 
 **Scope revision** — Owner feedback restored the existing live progress,
-reports, eligibility, and manual attendance workflow. The rotating QR
-marking endpoint registers a walk-in student on their first successful scan.
+reports, and eligibility. A follow-up extended the same first-check-in
+transaction to manual marking for walk-ins. During an open walk-in window,
+assigned volunteers can search by name or student number. Other activities
+use the existing registered-student lookup and marking behavior.
 
 **Failure and recovery** — The independent-connection rollback test
 exposed that asyncpg wraps its string-length failure in SQLAlchemy's
@@ -26,6 +28,12 @@ environment, with disposable PostgreSQL 15 and fake Redis.
   test confirmed that the existing completion counters update during the session.
 - The first implementation passed 649 tests with one opt-in H5 browser test
   skipped. The focused run above covers the simplified implementation.
+- The manual marking follow-up passed 76 tests in 69.01 seconds with
+  `.venv/bin/python -m pytest -q --show-capture=no tests/test_walk_in_attendance.py tests/test_special_checks/test_special_checks.py tests/test_volunteer_current_assignment.py tests/test_registration/test_registration_status.py`.
+  Tests covered new walk-in lookup, regular registration-only lookup and
+  marking, a later window reusing the registration, and the first QR and
+  manual marks racing on PostgreSQL. A forced manual write failure rolled
+  back the registration, attendance mark, and volunteer log.
 
 **Acceptance** — Owner review is pending. Production deploy, device testing,
 and load measurements were outside this run.
