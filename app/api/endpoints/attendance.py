@@ -269,9 +269,7 @@ async def get_window_attendance_stats(
     - All registered students for the activity
     - Who has scanned this window and who hasn't
     - Window timing and status (active/expired)
-    - Total counts for the window
-
-    Walk-in reports list verified attendees for the selected window.
+    - Total counts and percentages
     
     Frontend can filter, search, and sort the student list as needed.
     """
@@ -294,15 +292,15 @@ async def get_session_attendance_stats(
     db: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
-    Get attendance statistics for a session.
+    Get aggregate attendance statistics for a session.
     
     **Permission**: President of the organization that owns this activity
     
     Shows:
     - Session overview (date, location, timing)
-    - Per-window counts and, for advance registrations, scan percentages
-    - Completion statistics once the session ends for walk-ins
-    - Per-student progress by ID for walk-ins
+    - Per-window attendance summary (scan counts and percentages)
+    - Completion statistics (how many completed all/some/no windows)
+    - Does NOT include individual student names (use window stats for that)
     
     Use this for session overview before drilling into window-level details.
     """
@@ -321,11 +319,9 @@ async def get_session_attendance_stats(
     summary="Check attendance eligibility"
 )
 async def check_attendance_eligibility(
-    token: Annotated[str, Query(..., min_length=1, description="Signed QR token or rotating volunteer token")],
+    token: Annotated[str, Query(..., min_length=1, description="Signed JWT token from QR code")],
     student: Annotated[Student, Depends(get_student_profile)],
-    db: Annotated[AsyncSession, Depends(get_session)],
-    window_id: Annotated[int | None, Query(gt=0, description="Window ID from the rotating QR")] = None,
-    volunteer_id: Annotated[int | None, Query(gt=0, description="Volunteer student ID from the rotating QR")] = None,
+    db: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
     Check if student can mark attendance for a given QR token.
@@ -352,16 +348,14 @@ async def check_attendance_eligibility(
     All states are returned in the response body for easier frontend handling.
     """
     assert student.id is not None, "Student must have an ID"
-    if window_id is not None and volunteer_id is not None:
-        return await AttendanceService.check_volunteer_eligibility(db, token, student.id, window_id, volunteer_id)
-    if window_id is not None or volunteer_id is not None:
-        return AttendanceEligibilityResponse(status="invalid_token", message="Both QR identifiers are required.")
 
-    return await AttendanceService.check_eligibility(
+    result = await AttendanceService.check_eligibility(
         session=db,
         token=token,
         student_id=student.id
     )
+    print(result)
+    return result
 
 
 @router.post(
