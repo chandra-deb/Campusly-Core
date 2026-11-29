@@ -13,12 +13,14 @@ window. A separate window represents the next attendance check.
   default to `REGISTERED`. Entry mode is fixed on creation to keep advance
   registrations and walk-in attendance distinct.
 - Use the existing activity registration as the durable participation record.
-  The first successful rotating QR check-in creates it with source `WALK_IN`. PostgreSQL
-  commits the registration, window mark, and volunteer log together. The
-  existing uniqueness constraints arbitrate concurrent requests.
-- Validate the rotating volunteer QR and open window at check-in. Existing
-  organization blocks apply to first check-in. Manual marking uses the existing
-  registered-student workflow.
+  The student's first successful QR scan or volunteer manual mark creates it
+  with source `WALK_IN`, including when the student first attends a later window.
+  PostgreSQL commits the registration, window mark, and volunteer log together.
+  The existing uniqueness constraints arbitrate concurrent requests.
+- During an open walk-in window, an assigned volunteer can look up students
+  by name or university student number, including students without an activity
+  registration. Existing organization blocks apply to first check-in.
+  Advance-registration activities keep their registration-only lookup and marking.
 - Advance registration, capacity, waitlists, applications, team enrollment,
   member invites, and the three-hour reminder are unavailable in walk-in mode.
   The general publication announcement still applies. A verified mark records
@@ -37,6 +39,8 @@ attendance, participation history, and stamp eligibility flows.
 | Identify the mode | Activity list and detail responses include `entry_mode`; student advance registration actions are false |
 | Open a window | `POST /api/attendance/sessions/{session_id}/windows` with `attendance_mode: "VOLUNTEER"` and scheduled or live timing |
 | Check in using QR | Use the existing `POST /api/attendance/mark` with `type: "volunteer"`, `token`, `window_id`, and `volunteer_id` |
+| Find a student for manual marking | `GET /api/sessions/{session_id}/volunteer/registered-students?q={query}` includes matching unregistered students during an open walk-in window |
+| Mark attendance manually | Use the existing `POST /api/sessions/{session_id}/volunteer/windows/{window_id}/mark-manual` with `student_number` |
 
 ## Migration
 
