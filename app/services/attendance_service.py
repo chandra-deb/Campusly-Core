@@ -8,9 +8,11 @@ from typing import Optional
 from fastapi import logger
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.attendance_check import AttendanceCheck
@@ -18,7 +20,10 @@ from app.models.activity_registration import ActivityRegistration
 from app.models.student import Student
 from app.models.stamp_rule import StampRule
 from app.models.stamp import Stamp
-from app.models.enums import AttendanceMode, RegistrationStatus, StampRuleType
+from app.models.enums import (
+    ActivityEntryMode, ActivityStatus, AttendanceMode, RegistrationSource,
+    RegistrationStatus, SessionStatus, StampRuleType,
+)
 from app.schemas.attendance import (
     AttendanceWindowCreateRequest, 
     QRScanRequest, 
@@ -116,6 +121,80 @@ class AttendanceService:
         result = await session.exec(stmt)
         registration = result.first()
         return registration is not None
+
+    @staticmethod
+    async def _ensure_walk_in_registration(
+        session: AsyncSession, activity: Activity, window: AttendanceWindow, student_id: int,
+    ) -> None:
+        """Join the same transaction as the verified attendance mark and scan log."""
+        # Shared locks allow concurrent check-ins but serialize with cancellation,
+        # session edits, and closing or deleting the attendance window.
+        await session.refresh(activity, with_for_update={"read": True})
+        window = (await session.exec(
+            select(AttendanceWindow).where(AttendanceWindow.id == window.id)
+            .with_for_update(read=True).execution_options(populate_existing=True)
+        )).first()
+        if not window:
+            raise NotFoundError("Attendance window not found.")
+        activity_session = await session.get(ActivitySession, window.session_id, populate_existing=True)
+        AttendanceService._validate_walk_in_window(activity, activity_session, window)
+
+        status = await AttendanceService._walk_in_registration_status(session, activity, student_id)
+        if status is None:
+            inserted = await session.exec(
+                insert(ActivityRegistration)
+                .values(activity_id=activity.id, student_id=student_id,
+                        status=RegistrationStatus.REGISTERED, source=RegistrationSource.WALK_IN)
+                .on_conflict_do_nothing(constraint="uq_activity_student")
+                .returning(ActivityRegistration.id)
+            )
+            if inserted.first() is None:
+                await AttendanceService._walk_in_registration_status(session, activity, student_id)
+
+    @staticmethod
+    async def _walk_in_registration_status(
+        session: AsyncSession, activity: Activity, student_id: int,
+    ) -> RegistrationStatus | None:
+        from app.services.block_service import BlockService
+
+        stmt = select(ActivityRegistration.status).where(
+            ActivityRegistration.activity_id == activity.id,
+            ActivityRegistration.student_id == student_id,
+        )
+        status = (await session.exec(stmt)).first()
+        if status is None:
+            await BlockService.assert_not_blocked_db(session, activity.org_id, student_id)
+        elif status != RegistrationStatus.REGISTERED:
+            raise AuthorizationError("This student's participation is no longer active.")
+        return status
+
+    @staticmethod
+    def _validate_walk_in_window(
+        activity: Activity, activity_session: ActivitySession | None, window: AttendanceWindow,
+    ) -> None:
+        if (
+            activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
+            or not activity_session or activity_session.status == SessionStatus.CANCELLED
+        ):
+            raise ValidationError("This walk-in activity is unavailable for check-in.")
+        if window.attendance_mode != AttendanceMode.VOLUNTEER:
+            raise ValidationError("Walk-in activities require volunteer verification.")
+        now = datetime.now(timezone.utc)
+        if now < window.opens_at:
+            raise ValidationError("This attendance window is not yet open.")
+        if not window.is_active or now > min(window.closes_at, activity_session.end_time):
+            raise ValidationError("This attendance window has closed.")
+
+    @staticmethod
+    def _require_static_check_in(activity: Activity | None) -> None:
+        if activity and activity.entry_mode == ActivityEntryMode.WALK_IN:
+            raise ValidationError("Walk-in activities require volunteer verification.")
+
+    @staticmethod
+    def is_session_completion_final(
+        activity: Activity, activity_session: ActivitySession, now: datetime,
+    ) -> bool:
+        return activity.entry_mode != ActivityEntryMode.WALK_IN or now > activity_session.end_time
     
     # ==================== Session Completion Logic ====================
     # 
@@ -223,6 +302,15 @@ class AttendanceService:
         activity_session = await session.get(ActivitySession, session_id)
         if not activity_session:
             raise NotFoundError(f"Session with id {session_id} not found")
+        activity = await session.get(Activity, activity_session.activity_id)
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
+        if walk_in:
+            if request.attendance_mode != AttendanceMode.VOLUNTEER:
+                raise ValidationError("Walk-in activities require volunteer attendance windows.")
+            await session.refresh(activity, with_for_update={"read": True})
+            await session.refresh(activity_session, with_for_update=True)
+            if datetime.now(timezone.utc) >= activity_session.end_time:
+                raise ValidationError("This walk-in session has already ended.")
         
         # Determine opens_at and closes_at
         if request.is_live:
@@ -303,6 +391,9 @@ class AttendanceService:
                     f"Session ends at: {activity_session.end_time.strftime('%H:%M:%S')}."
                 )
         
+        if walk_in and closes_at > activity_session.end_time:
+            raise ValidationError("Walk-in attendance windows must close by the session end.")
+
         # Check for overlapping windows in the same session
         # Overlap condition: (StartA < EndB) and (EndA > StartB)
         # This prevents multiple windows from being active simultaneously in the same session
@@ -397,6 +488,7 @@ class AttendanceService:
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
             raise NotFoundError("Session not found for this QR code.")
+        AttendanceService._require_static_check_in(await session.get(Activity, activity_session.activity_id))
         
         # 2. Check if student is registered for this activity (403 Forbidden)
         is_registered = await AttendanceService.check_student_registration(
@@ -472,6 +564,50 @@ class AttendanceService:
     # ==================== Mobile App Endpoints (Signed Token) ====================
     
     @staticmethod
+    async def check_volunteer_eligibility(
+        session: AsyncSession, token: str, student_id: int, window_id: int, volunteer_id: int,
+    ) -> AttendanceEligibilityResponse:
+        """Check a rotating QR without creating participation or attendance."""
+        from app.services.volunteer_service import VolunteerService
+
+        try:
+            await VolunteerService.validate_volunteer_token(session, window_id, volunteer_id, token)
+        except (NotFoundError, ValidationError) as exc:
+            return AttendanceEligibilityResponse(status="invalid_token", message=str(exc))
+
+        window = await session.get(AttendanceWindow, window_id)
+        activity_session = await session.get(ActivitySession, window.session_id)
+        activity = await session.get(Activity, activity_session.activity_id)
+        if window.attendance_mode != AttendanceMode.VOLUNTEER:
+            return AttendanceEligibilityResponse(status="invalid_token", message="Use a volunteer attendance window.")
+
+        check = (await session.exec(select(AttendanceCheck).where(
+            AttendanceCheck.window_id == window_id, AttendanceCheck.student_id == student_id,
+        ))).first()
+        if check:
+            return AttendanceEligibilityResponse(status="completed", marked_at=check.scanned_at)
+
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            try:
+                await AttendanceService._walk_in_registration_status(session, activity, student_id)
+            except AuthorizationError as exc:
+                return AttendanceEligibilityResponse(status="not_enrolled", message=str(exc))
+        elif not await AttendanceService.check_student_registration(session, student_id, activity.id):
+            return AttendanceEligibilityResponse(status="not_enrolled", message="You are not registered for this activity.")
+
+        now = datetime.now(timezone.utc)
+        if now < window.opens_at:
+            return AttendanceEligibilityResponse(status="window_not_open", message="This attendance window is not yet open.")
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            try:
+                AttendanceService._validate_walk_in_window(activity, activity_session, window)
+            except ValidationError as exc:
+                return AttendanceEligibilityResponse(status="window_closed", message=str(exc))
+        elif not window.is_active or now > window.closes_at:
+            return AttendanceEligibilityResponse(status="window_closed", message="This attendance window has closed.")
+        return AttendanceEligibilityResponse(status="ready")
+
+    @staticmethod
     async def check_eligibility(
         session: AsyncSession,
         token: str,
@@ -533,6 +669,12 @@ class AttendanceService:
                 )
             activity_id = activity_session.activity_id
         
+        activity = await session.get(Activity, activity_id)
+        if activity and activity.entry_mode == ActivityEntryMode.WALK_IN:
+            return AttendanceEligibilityResponse(
+                status="invalid_token", message="Scan the volunteer's rotating QR code to check in."
+            )
+
         # 3. Check if student is registered for this activity
         is_registered = await AttendanceService.check_student_registration(
             session=session,
@@ -645,6 +787,8 @@ class AttendanceService:
                 raise ValidationError("Invalid QR code.")
             activity_id = activity_session.activity_id
         
+        AttendanceService._require_static_check_in(await session.get(Activity, activity_id))
+
         # 3. Verify attendance mode (STATIC_QR only)
         if window.attendance_mode != AttendanceMode.STATIC_QR:
             raise ValidationError(
@@ -800,6 +944,8 @@ class AttendanceService:
                 }
             )
         activity_id = activity_session.activity_id
+        activity = await session.get(Activity, activity_id)
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
         
         # 5. Verify attendance mode (VOLUNTEER only)
         if window.attendance_mode != AttendanceMode.VOLUNTEER:
@@ -814,7 +960,7 @@ class AttendanceService:
             )
 
         # 6. Check if student is registered
-        is_registered = await AttendanceService.check_student_registration(
+        is_registered = walk_in or await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
             activity_id=activity_id
@@ -876,6 +1022,8 @@ class AttendanceService:
         )
         
         try:
+            if walk_in:
+                await AttendanceService._ensure_walk_in_registration(session, activity, window, student_id)
             session.add(attendance_check)
             await session.flush()
             
@@ -1014,9 +1162,11 @@ class AttendanceService:
                 details={"error_code": "SESSION_NOT_FOUND"}
             )
         activity_id = activity_session.activity_id
+        activity = await session.get(Activity, activity_id)
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
 
         # 6. Student must be registered for the activity
-        is_registered = await AttendanceService.check_student_registration(
+        is_registered = walk_in or await AttendanceService.check_student_registration(
             session=session,
             student_id=student_id,
             activity_id=activity_id
@@ -1095,6 +1245,8 @@ class AttendanceService:
         )
 
         try:
+            if walk_in:
+                await AttendanceService._ensure_walk_in_registration(session, activity, window, student_id)
             session.add(attendance_check)
             await session.flush()
 
@@ -1255,7 +1407,25 @@ class AttendanceService:
             raise NotFoundError(f"Window with id {window_id} not found")
         
         # Add the additional time to closes_at
-        window.closes_at = window.closes_at + timedelta(minutes=additional_minutes)
+        closes_at = window.closes_at + timedelta(minutes=additional_minutes)
+        activity_session = await session.get(ActivitySession, window.session_id)
+        activity = await session.get(Activity, activity_session.activity_id)
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+            await session.refresh(activity, with_for_update={"read": True})
+            await session.refresh(activity_session, with_for_update=True)
+            await session.refresh(window, with_for_update=True)
+            closes_at = window.closes_at + timedelta(minutes=additional_minutes)
+            if datetime.now(timezone.utc) >= activity_session.end_time or closes_at > activity_session.end_time:
+                raise ValidationError("Walk-in attendance windows must close by the session end.")
+            overlap = (await session.exec(select(AttendanceWindow.id).where(
+                AttendanceWindow.session_id == window.session_id,
+                AttendanceWindow.id != window_id,
+                AttendanceWindow.opens_at < closes_at,
+                AttendanceWindow.closes_at > window.opens_at,
+            ))).first()
+            if overlap is not None:
+                raise ConflictError("Attendance windows in the same session cannot overlap.")
+        window.closes_at = closes_at
         
         session.add(window)
         await session.commit()
@@ -1288,8 +1458,10 @@ class AttendanceService:
         from app.models.attendance_check import AttendanceCheck
         from app.models.volunteer_scan_log import VolunteerScanLog
         
-        # First verify window exists
-        window = await session.get(AttendanceWindow, window_id)
+        # Serialize deletion with an in-flight walk-in check-in.
+        window = (await session.exec(
+            select(AttendanceWindow).where(AttendanceWindow.id == window_id).with_for_update()
+        )).first()
         if not window:
             raise NotFoundError(f"Window with id {window_id} not found")
         
@@ -1299,6 +1471,12 @@ class AttendanceService:
         )
         checks_result = await session.exec(checks_stmt)
         checks_count = checks_result.one()
+        activity_session = await session.get(ActivitySession, window.session_id)
+        activity = await session.get(Activity, activity_session.activity_id)
+        if activity.entry_mode == ActivityEntryMode.WALK_IN and (
+            checks_count or datetime.now(timezone.utc) >= activity_session.end_time
+        ):
+            raise ConflictError("Cannot delete a marked or finalized walk-in attendance window.")
         
         logs_stmt = select(func.count()).select_from(VolunteerScanLog).where(
             VolunteerScanLog.window_id == window_id
@@ -1403,6 +1581,7 @@ class AttendanceService:
         total_attended = 0
         completed_sessions = 0
         
+        now = datetime.now(timezone.utc)
         for activity_session in sorted(activity.sessions, key=lambda s: s.session_number):
             # Get windows for this session from pre-loaded dict
             windows = windows_by_session.get(activity_session.id, []) if activity_session.id else []
@@ -1435,11 +1614,13 @@ class AttendanceService:
             
             # Use helper method for consistent session completion logic across the codebase
             # This ensures stamp eligibility and student progress use the same definition
-            is_complete = AttendanceService._is_session_complete(
-                session_id=activity_session.id,  # type: ignore
-                scanned_window_ids=scanned_window_ids,
-                windows_by_session=windows_by_session
-            ) if activity_session.id else False
+            is_complete = (
+                activity_session.id is not None
+                and AttendanceService.is_session_completion_final(activity, activity_session, now)
+                and AttendanceService._is_session_complete(
+                    activity_session.id, scanned_window_ids, windows_by_session,
+                )
+            )
             
             if is_complete:
                 completed_sessions += 1
@@ -1474,6 +1655,7 @@ class AttendanceService:
         return {
             "activity_id": activity_id,
             "activity_title": activity.title,
+            "entry_mode": activity.entry_mode,
             "is_competition": activity.required_platform_for_competition is not None,
             "required_platform": activity.required_platform_for_competition,
             "sessions": sessions_data,
@@ -1750,9 +1932,10 @@ class AttendanceService:
         assert activity.id is not None, "Activity must have an ID"
         assert activity.title is not None, "Activity must have a title"
         
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
         # Calculate window status
         now = datetime.now(timezone.utc)
-        is_active = window.opens_at <= now <= window.closes_at
+        is_active = window.opens_at <= now <= window.closes_at and (window.is_active or not walk_in)
         is_expired = now > window.closes_at
         
         # Get all registered students with their scan status using LEFT JOIN
@@ -1782,6 +1965,8 @@ class AttendanceService:
             .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
             .order_by(Student.student_id)  # type: ignore
         )
+        if walk_in:
+            stmt = stmt.where(AttendanceCheck.is_valid == True)  # noqa: E712
         
         result = await session.exec(stmt)
         rows = result.all()
@@ -1810,8 +1995,9 @@ class AttendanceService:
             is_expired=is_expired,
             activity_id=activity.id,
             activity_name=activity.title,
+            entry_mode=activity.entry_mode,
             session_number=window.session.session_number,
-            total_registered=total_registered,
+            total_registered=None if walk_in else total_registered,
             total_scanned=total_scanned,
             students=students
         )
@@ -1842,12 +2028,11 @@ class AttendanceService:
         from app.services.team_registration_service import ensure_team_registration_current
         await ensure_team_registration_current(session, activity_id)
 
-        from app.models.student import Student
-        from app.models.activity import Activity
-        from sqlalchemy import func, case, and_
+        from sqlalchemy import and_
         from sqlalchemy.orm import selectinload
         from app.schemas.attendance import (
             SessionAttendanceStatsResponse,
+            SessionAttendeeProgress,
             SessionCompletionStats,
             WindowSummary
         )
@@ -1861,7 +2046,7 @@ class AttendanceService:
         result = await session.exec(stmt)
         activity_session = result.first()
         
-        if not activity_session:
+        if not activity_session or activity_session.activity_id != activity_id:
             raise NotFoundError(f"Session with id {session_id} not found")
         
         assert activity_session.id is not None, "Session must have an ID"
@@ -1873,6 +2058,7 @@ class AttendanceService:
         
         assert activity.id is not None, "Activity must have an ID"
         assert activity.title is not None, "Activity must have a title"
+        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
         
         # Get all windows for this session
         windows = sorted(activity_session.attendance_windows, key=lambda w: w.window_number)
@@ -1885,32 +2071,11 @@ class AttendanceService:
             .where(ActivityRegistration.activity_id == activity_id)
             .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
         )
-        result = await session.exec(registered_count_stmt)
-        total_registered = result.one()
+        total_registered = None if walk_in else (await session.exec(registered_count_stmt)).one()
         
         # Calculate window status
         now = datetime.now(timezone.utc)
-        
-        # If no windows, return early with zeros
-        if total_windows == 0:
-            return SessionAttendanceStatsResponse(
-                session_id=activity_session.id,
-                session_number=activity_session.session_number,
-                session_date=activity_session.session_date.isoformat(),
-                location=activity_session.location,
-                start_time=activity_session.start_time,
-                end_time=activity_session.end_time,
-                activity_id=activity.id,
-                activity_name=activity.title,
-                total_registered=total_registered,
-                total_windows=0,
-                completion_stats=SessionCompletionStats(
-                    completed_all=0,
-                    completed_partial=0,
-                    completed_none=total_registered
-                ),
-                windows=[]
-            )
+        completion_finalized = AttendanceService.is_session_completion_final(activity, activity_session, now)
         
         # Get scan counts per window
         window_scan_counts_stmt = (
@@ -1921,6 +2086,8 @@ class AttendanceService:
             .where(AttendanceCheck.window_id.in_(window_ids))  # type: ignore
             .group_by(AttendanceCheck.window_id)  # type: ignore
         )
+        if walk_in:
+            window_scan_counts_stmt = window_scan_counts_stmt.where(AttendanceCheck.is_valid == True)  # noqa: E712
         result = await session.exec(window_scan_counts_stmt)
         window_scan_map = {row[0]: row[1] for row in result.all()}
         
@@ -1929,17 +2096,17 @@ class AttendanceService:
         for w in windows:
             assert w.id is not None, "Window must have an ID"
             scan_count = window_scan_map.get(w.id, 0)
-            scan_percentage = (scan_count / total_registered * 100) if total_registered > 0 else 0.0
+            scan_percentage = (scan_count / total_registered * 100) if total_registered else 0.0
             
             window_summaries.append(WindowSummary(
                 window_id=w.id,
                 window_number=w.window_number,
                 opens_at=w.opens_at,
                 closes_at=w.closes_at,
-                is_active=w.opens_at <= now <= w.closes_at,
+                is_active=w.opens_at <= now <= w.closes_at and (w.is_active or not walk_in),
                 is_expired=now > w.closes_at,
                 total_scanned=scan_count,
-                scan_percentage=round(scan_percentage, 1)
+                scan_percentage=None if walk_in else round(scan_percentage, 1)
             ))
         
         # Calculate completion stats:
@@ -1964,6 +2131,10 @@ class AttendanceService:
             .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
             .group_by(ActivityRegistration.student_id)  # type: ignore
         )
+        if walk_in:
+            student_window_counts_stmt = student_window_counts_stmt.where(
+                AttendanceCheck.is_valid == True  # noqa: E712
+            ).order_by(ActivityRegistration.student_id)
         result = await session.exec(student_window_counts_stmt)
         attendance_rows = result.all()
         
@@ -1971,15 +2142,21 @@ class AttendanceService:
         completed_all = 0
         completed_partial = 0
         completed_none = 0
+        attendees = []
         
-        for row in attendance_rows:
-            windows_attended = row[1] or 0
-            if windows_attended == total_windows:
+        for student_id, windows_attended in attendance_rows:
+            is_complete = 0 < windows_attended == total_windows
+            if is_complete:
                 completed_all += 1
             elif windows_attended > 0:
                 completed_partial += 1
             else:
                 completed_none += 1
+            if walk_in:
+                attendees.append(SessionAttendeeProgress(
+                    student_id=student_id, attended_windows=windows_attended,
+                    is_complete=is_complete if completion_finalized else None,
+                ))
         
         return SessionAttendanceStatsResponse(
             session_id=activity_session.id,
@@ -1990,13 +2167,16 @@ class AttendanceService:
             end_time=activity_session.end_time,
             activity_id=activity.id,
             activity_name=activity.title,
+            entry_mode=activity.entry_mode,
             total_registered=total_registered,
+            unique_checked_in=len(attendees) if walk_in else None,
+            attendees=attendees if walk_in else None,
             total_windows=total_windows,
             completion_stats=SessionCompletionStats(
                 completed_all=completed_all,
                 completed_partial=completed_partial,
-                completed_none=completed_none
-            ),
+                completed_none=None if walk_in else completed_none
+            ) if completion_finalized else None,
             windows=window_summaries
         )
     
@@ -2093,7 +2273,11 @@ class AttendanceService:
             checks_by_student[check.student_id].append(check)
         
         # Load all windows grouped by session (for per-session logic)
-        session_ids = [s.id for s in activity.sessions if s.id is not None]
+        now = datetime.now(timezone.utc)
+        session_ids = [
+            s.id for s in activity.sessions
+            if s.id is not None and AttendanceService.is_session_completion_final(activity, s, now)
+        ]
         windows_by_session: dict[int, list[AttendanceWindow]] = {}
         
         if session_ids:
