@@ -69,6 +69,28 @@
 
 ## Sequence Diagrams
 
+### First and later walk-in check-ins
+
+```mermaid
+sequenceDiagram
+    participant V as Student QR or assigned volunteer
+    participant A as FastAPI attendance service
+    participant P as PostgreSQL
+    V->>A: Submit a verified check-in for one window
+    A->>A: Validate student, verifier, window, and activity
+    A->>P: Begin transaction and read walk-in participation
+    opt First accepted check-in
+        A->>P: Insert WALK_IN registration if absent
+    end
+    A->>P: Insert window mark and volunteer scan log
+    A->>P: Commit
+    A-->>V: Attendance recorded
+```
+
+The registration is unique by activity and student. A mark is unique by window
+and student. When a mark cannot be saved, PostgreSQL rolls back any registration
+created in the same transaction. See [ADR-0027](../decisions/0027-walk-in-attendance.md).
+
 ### President Creates Window
 
 ```
