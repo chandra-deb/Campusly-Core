@@ -6,6 +6,7 @@ from datetime import datetime, date, timezone
 from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator, computed_field
 from app.models.enums import (
+    ActivityEntryMode,
     ActivityStatus,
     ActivityType,
     StampRuleType,
@@ -29,6 +30,7 @@ class ActivityCreateRequest(BaseModel):
     category: Optional[str] = Field(None, max_length=100, description="Category (e.g., Technology, Business)")
     type: ActivityType = Field(..., description="Activity type")
     
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
     registration_mode: RegistrationMode = RegistrationMode.INDIVIDUAL
     team_size_min: Optional[int] = Field(None, gt=0)
     team_size_max: Optional[int] = Field(None, gt=0)
@@ -313,6 +315,7 @@ class ActivityResponse(BaseModel):
     category: Optional[str] = Field(None, description="Category")
     type: ActivityType = Field(..., description="Activity type")
     
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
     registration_mode: RegistrationMode = RegistrationMode.INDIVIDUAL
     team_size_min: Optional[int] = Field(None, gt=0)
     team_size_max: Optional[int] = Field(None, gt=0)
