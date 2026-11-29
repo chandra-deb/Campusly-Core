@@ -281,7 +281,19 @@ class ActivitySessionResponse(BaseModel):
     start_time: datetime = Field(..., description="When session starts (UTC)")
     end_time: datetime = Field(..., description="When session ends (UTC)")
     status: str = Field(..., description="Session status")
+    geofence_mode: str = Field(default="OFF", description="OFF, ADVISORY or ENFORCED")
+    venue_id: Optional[int] = Field(default=None, description="Venue this zone was copied from")
+    latitude: Optional[float] = Field(default=None, description="Geofence center latitude (WGS-84)")
+    longitude: Optional[float] = Field(default=None, description="Geofence center longitude (WGS-84)")
+    radius_m: Optional[int] = Field(default=None, description="Geofence radius in meters")
     created_at: datetime = Field(..., description="Creation timestamp")
+
+    @computed_field
+    @property
+    def geofence(self) -> dict:
+        """Effective check-in zone for this session."""
+        from app.schemas.venue import GeofenceInfo
+        return GeofenceInfo.from_session(self).model_dump()
     
     model_config = {"from_attributes": True}
 
