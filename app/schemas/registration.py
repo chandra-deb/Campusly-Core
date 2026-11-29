@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field
 
-from app.models.enums import ActivityEntryMode, RegistrationSource, RegistrationStatus, WaitlistStatus, ActivityStatus, AcademicLevel
+from app.models.enums import RegistrationStatus, WaitlistStatus, ActivityStatus, AcademicLevel
 
 
 # =============================================================================
@@ -45,7 +45,6 @@ class RegistrationResponse(BaseModel):
     activity_id: int
     student_id: int
     status: RegistrationStatus
-    source: RegistrationSource = RegistrationSource.REGISTRATION
     registered_at: datetime
     withdrawn_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
@@ -217,7 +216,6 @@ class ActivityRegistrationInfo(BaseModel):
     student_department: str
     student_academic_level: Optional[AcademicLevel] = None
     status: RegistrationStatus
-    source: RegistrationSource = RegistrationSource.REGISTRATION
     registered_at: datetime
     withdrawn_at: Optional[datetime] = None
     cancelled_at: Optional[datetime] = None
@@ -255,7 +253,6 @@ class ActivityWaitlistInfo(BaseModel):
 
 class ActivityRegistrationsResponse(BaseModel):
     registration_mode: str = "INDIVIDUAL"
-    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
     """
     Response for GET /activities/{id}/registrations (president/admin view).
     Lists all registrations and waitlist entries for an activity.
@@ -356,7 +353,6 @@ class PublicWaitlistEntry(BaseModel):
 
 class ActivityParticipantsResponse(BaseModel):
     registration_mode: str = "INDIVIDUAL"
-    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
     capacity_unit: str = "PERSON"
     max_teams: Optional[int] = None
     max_waitlisted_teams: Optional[int] = None
