@@ -5,8 +5,9 @@
 ## Objective
 
 Support verified attendance for a student audience without advance reservations.
-The first accepted rotating QR scan persists participation. Subsequent windows measure
-whether the student returned for each attendance check.
+The first accepted QR scan or assigned-volunteer manual mark persists
+participation. Subsequent windows measure whether the student returned for
+each attendance check.
 
 ## Method
 
@@ -19,8 +20,10 @@ failure after the registration insert.
 
 ## Evidence
 
-- The match scenario exercises two QR windows, a late arrival, and the existing
-  completion and reporting behavior while the session is still live.
+- The match scenarios exercise QR and manual attendance, a late arrival, and
+  the existing completion and reporting behavior while the session is still live.
+- The manual check verifies that lookup and enrollment expand only for walk-in
+  windows and that a second manual mark reuses the registration.
 - Migration and runtime observations are recorded in the
   [engineering log](../engineering-log/2026-11-29-walk-in-attendance.md).
 - Venue attendance, device testing, and production performance are
