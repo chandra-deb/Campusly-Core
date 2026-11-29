@@ -20,6 +20,23 @@ class RegistrationSource(str, Enum):
     WALK_IN = "WALK_IN"
 
 
+class GeofenceMode(str, Enum):
+    """How a session's check-in geofence is applied."""
+    OFF = "OFF"
+    ADVISORY = "ADVISORY"       # Evaluate and log, but never block a check-in
+    ENFORCED = "ENFORCED"       # Reject a check-in that fails the geofence
+
+
+class GeofenceResult(str, Enum):
+    """Outcome of the geofence evaluation for one check-in."""
+    PASS = "PASS"
+    OUTSIDE = "OUTSIDE"
+    INACCURATE = "INACCURATE"
+    MISSING = "MISSING"
+    STALE = "STALE"
+    OVERRIDE = "OVERRIDE"       # Manual/volunteer override recorded by an operator
+
+
 class TeamStatus(str, Enum):
     CONFIRMED = "CONFIRMED"
     GRACE = "GRACE"
