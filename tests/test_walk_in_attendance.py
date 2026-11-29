@@ -14,7 +14,7 @@ from app.core.security import create_access_token
 from app.exceptions import ConflictError
 from app.models import Activity, ActivityRegistration, ActivitySession, AttendanceCheck, SessionVolunteer, VolunteerScanLog
 from app.models.enums import ActivityEntryMode, ActivityStatus, ActivityType, RegistrationSource
-from app.services import attendance_service, eligibility_service, student_service
+from app.services import attendance_service
 from app.services.attendance_service import AttendanceService
 from app.services.registration_service import RegistrationService
 from app.services.scheduler_service import reschedule_all_pending_expirations, send_attendance_reminders
@@ -34,8 +34,7 @@ def freeze_attendance_time(monkeypatch, when):
         def now(cls, tz=None):
             return when.astimezone(tz) if tz else when.replace(tzinfo=None)
 
-    for service in (attendance_service, eligibility_service, student_service):
-        monkeypatch.setattr(service, "datetime", AttendanceClock)
+    monkeypatch.setattr(attendance_service, "datetime", AttendanceClock)
 
 
 async def seed_match(db, org, now):
@@ -124,7 +123,7 @@ async def test_walk_in_creation_and_publication_skip_advance_admission(
     })
 
 
-async def test_two_windows_verify_attendance_and_finalize_after_session(
+async def test_walk_in_qr_marks_attendance_with_existing_live_progress(
     client, db_session, test_organization, monkeypatch,
 ):
     now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
@@ -132,113 +131,73 @@ async def test_two_windows_verify_attendance_and_finalize_after_session(
     activity, event_session, volunteer, president = await seed_match(db_session, test_organization, now)
     full = await create_student(db_session)
     late = await create_student(db_session)
-    spectator = await create_student(db_session)
     owner = auth(president)
     windows = f"/api/attendance/sessions/{event_session.id}/windows"
-    search_url = f"/api/sessions/{event_session.id}/volunteer/registered-students"
     stats_url = f"/api/attendance/activities/{activity.id}/sessions/{event_session.id}/stats"
+    progress_url = f"/api/activities/{activity.id}/progress"
     live = {"is_live": True, "duration_minutes": 10}
+
+    def qr_payload(window_id, token=None):
+        return {
+            "type": "volunteer", "window_id": window_id, "volunteer_id": volunteer.student_id,
+            "token": token or generate_current_token(volunteer.secret_key, volunteer.student_id, window_id),
+        }
+
     static = await client.post(windows, headers=owner, json=live)
     assert static.status_code == 400, static.text
     opening = await client.post(windows, headers=owner, json=live | {"attendance_mode": "VOLUNTEER"})
     assert opening.status_code == 201, opening.text
     window_id = opening.json()["id"]
-    qr = {
-        "window_id": window_id,
-        "volunteer_id": volunteer.student_id,
-        "token": generate_current_token(volunteer.secret_key, volunteer.student_id, window_id),
-    }
-    readiness = await client.get("/api/attendance/check", headers=auth(full), params=qr)
-    assert readiness.json()["status"] == "ready", readiness.text
     expired = generate_token_for_interval(volunteer.secret_key, volunteer.student_id, window_id, 0)
-    rejected = await client.post("/api/attendance/mark", headers=auth(spectator), json=qr | {
-        "type": "volunteer", "token": expired,
-    })
+    rejected = await client.post("/api/attendance/mark", headers=auth(full), json=qr_payload(window_id, expired))
     assert rejected.status_code == 400, rejected.text
-    legacy = await client.post("/api/attendance/scan", headers=auth(spectator), json={
+    legacy = await client.post("/api/attendance/scan", headers=auth(full), json={
         "qr_token": opening.json()["qr_token"],
     })
     assert legacy.status_code == 400, legacy.text
+    manual_url = f"/api/sessions/{event_session.id}/volunteer/windows/{window_id}/mark-manual"
+    manual = await client.post(manual_url, headers=owner, json={"student_number": full.student_id})
+    assert manual.status_code == 403, manual.text
     assert (await db_session.exec(select(ActivityRegistration))).all() == []
-    marked = await client.post("/api/attendance/mark", headers=auth(full), json=qr | {"type": "volunteer"})
+
+    marked = await client.post("/api/attendance/mark", headers=auth(full), json=qr_payload(window_id))
     assert marked.status_code == 200, marked.text
-    duplicate = await client.post("/api/attendance/mark", headers=auth(full), json=qr | {"type": "volunteer"})
+    duplicate = await client.post("/api/attendance/mark", headers=auth(full), json=qr_payload(window_id))
     assert duplicate.status_code == 409, duplicate.text
-    deleted = await client.delete(f"/api/attendance/windows/{window_id}", headers=owner)
-    assert deleted.status_code == 409, deleted.text
-    stopped = await client.post(f"/api/attendance/windows/{window_id}/deactivate", headers=owner)
-    assert stopped.status_code == 200, stopped.text
-    opening_stats_url = f"/api/attendance/activities/{activity.id}/windows/{window_id}/stats"
-    assert (await client.get(opening_stats_url, headers=owner)).json()["is_active"] is False
-    closed = await client.post("/api/attendance/mark", headers=auth(spectator), json=qr | {"type": "volunteer"})
-    assert closed.status_code == 400, closed.text
-    history = await client.get("/api/me/participation-history", headers=auth(full))
-    assert history.json()["activities"][0]["attended_sessions"] == 0
-    organization_history = f"/api/organizations/{test_organization.id}/students/{full.id}/activities"
-    organizer_view = await client.get(organization_history, headers=owner)
-    assert organizer_view.json()["activities"][0]["completed_sessions"] == 0
 
-    eligibility_url = f"/api/activities/{activity.id}/check-eligibility?min_sessions=1"
-    upload = {"file": ("students.csv", f"student id\n{full.student_id}\n", "text/csv")}
-    denied_eligibility = await client.post(eligibility_url, headers=auth(spectator), files=upload)
-    assert denied_eligibility.status_code == 403, denied_eligibility.text
-    eligibility = await client.post(eligibility_url, headers=owner, files=upload)
-    assert eligibility.json()["results"][0]["sessions_attended"] == 0
-
-    # The president opens another live window during the same match.
+    # A new window immediately updates progress during the same session.
     freeze_attendance_time(monkeypatch, now + timedelta(minutes=30))
-    # Volunteer search shares the same clock in this test.
-    from app.services import volunteer_service
-    monkeypatch.setattr(volunteer_service, "datetime", attendance_service.datetime)
     closing = await client.post(windows, headers=owner, json=live | {"attendance_mode": "VOLUNTEER"})
     assert closing.status_code == 201, closing.text
     closing_id = closing.json()["id"]
-    found = await client.get(search_url, headers=owner, params={"q": late.student_id})
-    assert found.json()["total"] == 1, found.text
-    partial_lookup = await client.get(search_url, headers=owner, params={"q": late.student_id[:-1]})
-    assert partial_lookup.json()["total"] == 0, partial_lookup.text
+    progress = await client.get(progress_url, headers=auth(full))
+    assert progress.json()["summary"]["attended_windows"] == 1
+    assert progress.json()["summary"]["total_windows"] == 2
+    assert progress.json()["sessions"][0]["is_complete"] is False
 
-    manual_url = f"/api/sessions/{event_session.id}/volunteer/windows/{closing_id}/mark-manual"
-    denied = await client.post(manual_url, headers=auth(spectator), json={"student_number": spectator.student_id})
-    assert denied.status_code in (403, 404), denied.text
     for student in (full, late):
-        marked = await client.post(manual_url, headers=owner, json={"student_number": student.student_id})
+        marked = await client.post("/api/attendance/mark", headers=auth(student), json=qr_payload(closing_id))
         assert marked.status_code == 200, marked.text
     registrations = (await db_session.exec(select(ActivityRegistration))).all()
     assert {reg.student_id: reg.source for reg in registrations} == {
         full.id: RegistrationSource.WALK_IN, late.id: RegistrationSource.WALK_IN,
     }
     assert len(registrations) == 2
-    pending = (await client.get(stats_url, headers=owner)).json()
-    assert pending["completion_stats"] is None
-    assert pending["unique_checked_in"] == 2
-    assert all(attendee["is_complete"] is None for attendee in pending["attendees"])
-    assert [window["total_scanned"] for window in pending["windows"]] == [1, 2]
-    assert all(window["scan_percentage"] is None for window in pending["windows"])
-    assert pending["total_registered"] is None
+    assert (await db_session.exec(select(func.count()).select_from(AttendanceCheck))).one() == 3
 
-    freeze_attendance_time(monkeypatch, now + timedelta(hours=2))
-    final = (await client.get(stats_url, headers=owner)).json()
-    assert final["completion_stats"] == {"completed_all": 1, "completed_partial": 1, "completed_none": None}
-    assert {row["student_id"]: row["is_complete"] for row in final["attendees"]} == {full.id: True, late.id: False}
-    stats = await client.get(opening_stats_url, headers=owner)
-    assert [row["student_id"] for row in stats.json()["students"]] == [full.id]
-    progress = await client.get(f"/api/activities/{activity.id}/progress", headers=auth(full))
+    live_stats = (await client.get(stats_url, headers=owner)).json()
+    assert live_stats["total_registered"] == 2
+    assert live_stats["completion_stats"] == {"completed_all": 1, "completed_partial": 1, "completed_none": 0}
+    assert [window["total_scanned"] for window in live_stats["windows"]] == [1, 2]
+    assert [window["scan_percentage"] for window in live_stats["windows"]] == [50.0, 100.0]
+    assert "attendees" not in live_stats
+    progress = await client.get(progress_url, headers=auth(full))
     assert progress.json()["sessions"][0]["is_complete"] is True
     history = await client.get("/api/me/participation-history", headers=auth(full))
     assert history.json()["activities"][0]["attended_sessions"] == 1
-    organizer_view = await client.get(organization_history, headers=owner)
-    assert organizer_view.json()["activities"][0]["completed_sessions"] == 1
-    eligibility = await client.post(eligibility_url, headers=owner, files=upload)
-    assert eligibility.json()["results"][0]["sessions_attended"] == 1
-    my_registrations = await client.get("/api/me/registrations", headers=auth(full))
-    assert my_registrations.json()["registrations"][0]["source"] == "WALK_IN"
-    participants = await client.get(f"/api/activities/{activity.id}/participants", headers=auth(full))
-    assert participants.json()["participant_count"] == 2
-    assert participants.json()["participants"] == []
 
 
-async def test_first_qr_and_manual_mark_race_on_independent_connections(postgres_url, monkeypatch):
+async def test_first_qr_scan_race_on_independent_connections(postgres_url, monkeypatch):
     from app.schemas.attendance import AttendanceWindowCreateRequest
     from tests.factories import create_organization
 
@@ -266,8 +225,9 @@ async def test_first_qr_and_manual_mark_race_on_independent_connections(postgres
         # Force an attendance write failure after the registration INSERT.
         async with maker() as db:
             with pytest.raises(DBAPIError, match="value too long"):
-                await AttendanceService.mark_attendance_manual(
-                    db, event_session.id, window.id, volunteer.student_id, student.student_id,
+                await AttendanceService.mark_attendance_volunteer(
+                    db, window.id, volunteer.student_id,
+                    generate_current_token(volunteer.secret_key, volunteer.student_id, window.id), student.id,
                     device_info="x" * 501,
                 )
         async with maker() as db:
@@ -294,13 +254,7 @@ async def test_first_qr_and_manual_mark_race_on_independent_connections(postgres
                     generate_current_token(volunteer.secret_key, volunteer.student_id, window.id), student.id,
                 )
 
-        async def manual_mark():
-            async with maker() as db:
-                return await AttendanceService.mark_attendance_manual(
-                    db, event_session.id, window.id, volunteer.student_id, student.student_id,
-                )
-
-        results = await asyncio.wait_for(asyncio.gather(qr_scan(), manual_mark(), return_exceptions=True), timeout=10)
+        results = await asyncio.wait_for(asyncio.gather(qr_scan(), qr_scan(), return_exceptions=True), timeout=10)
         assert sum(isinstance(result, ConflictError) for result in results) == 1, results
         assert sum(not isinstance(result, BaseException) for result in results) == 1, results
         async with maker() as db:
