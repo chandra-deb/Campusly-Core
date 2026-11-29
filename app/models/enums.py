@@ -10,6 +10,16 @@ class RegistrationMode(str, Enum):
     TEAM = "TEAM"
 
 
+class ActivityEntryMode(str, Enum):
+    REGISTERED = "REGISTERED"
+    WALK_IN = "WALK_IN"
+
+
+class RegistrationSource(str, Enum):
+    REGISTRATION = "REGISTRATION"
+    WALK_IN = "WALK_IN"
+
+
 class TeamStatus(str, Enum):
     CONFIRMED = "CONFIRMED"
     GRACE = "GRACE"
