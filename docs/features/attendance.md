@@ -6,10 +6,11 @@ The attendance system allows presidents to create QR-based attendance windows du
 
 ## Walk-in activities
 
-Choose `WALK_IN` when creating an open-entry activity. The first valid scan of
-an assigned volunteer's rotating QR registers the student and marks the open
-attendance window. Later scans add a mark for each window. Existing progress
-and reporting update as attendance is recorded. See the
+Choose `WALK_IN` when creating an open-entry activity. The student's first
+valid QR check-in or manual mark by an assigned volunteer registers the
+student and marks the open attendance window. During the window, volunteers
+can search by name or student number. Later check-ins add a mark for each
+window. Existing progress and reporting update as attendance is recorded. See the
 [walk-in API contract](../decisions/0027-walk-in-attendance.md#frontend-api-contract).
 
 ## Problem
