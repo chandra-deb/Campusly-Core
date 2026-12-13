@@ -12,7 +12,7 @@ Design Notes:
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
-from sqlalchemy import DateTime, Integer, ForeignKey
+from sqlalchemy import DateTime, Integer, String, Double, ForeignKey
 from app.models.enums import VerificationMode
 
 if TYPE_CHECKING:
@@ -78,6 +78,25 @@ class AttendanceCheck(SQLModel, table=True):
         default=None,
         max_length=500,
         description="Device information for anti-cheating (User-Agent, device ID, etc.)"
+    )
+
+    # Geofence audit. We store distance and accuracy rather than the student's
+    # raw coordinates: enough to investigate a dispute, with less PII.
+    distance_m: Optional[float] = Field(
+        default=None, sa_column=Column(Double, nullable=True),
+        description="Distance from the session geofence center at check-in",
+    )
+    accuracy_m: Optional[float] = Field(
+        default=None, sa_column=Column(Double, nullable=True),
+        description="Location accuracy reported by the device",
+    )
+    location_captured_at: Optional[datetime] = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True),
+        description="When the device captured the check-in location",
+    )
+    geofence_result: Optional[str] = Field(
+        default=None, max_length=16,
+        description="PASS, OUTSIDE, INACCURATE, MISSING, STALE or OVERRIDE",
     )
     
     is_valid: bool = Field(

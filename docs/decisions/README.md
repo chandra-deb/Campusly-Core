@@ -40,6 +40,8 @@ What are the trade-offs?
 | [0023](./0023-campus-writing-feature.md) | Campus Writing Feature (Reflective Posts) | Accepted | 2026-11-15 |
 | [0024](./0024-waitlist-promotion-email-channel.md) | Email Channel for Waitlist-Promotion Notifications | Accepted | 2026-11-27 |
 | [0025](./0025-attendance-reminder-notification.md) | Three-Hours-Before Attendance Reminder | Accepted | 2026-11-27 |
+| [0027](./0027-walk-in-attendance.md) | Walk-in Attendance | Implemented, owner review | 2026-11-29 |
+| [0028](./0028-venue-geofence.md) | Reusable Venues and Check-in Geofences | Implemented, owner review | 2026-11-29 |
 
 ## Adding a New ADR
 

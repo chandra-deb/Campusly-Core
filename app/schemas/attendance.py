@@ -10,6 +10,24 @@ from app.models.enums import AttendanceMode, PlatformType
 
 # ==================== Request Schemas ====================
 
+class LocationFields(BaseModel):
+    """Optional device location sent with a check-in.
+
+    Coordinates are WGS-84. Location is only collected at the moment of
+    check-in, never in the background.
+    """
+
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+    accuracy_m: Optional[float] = Field(default=None, ge=0, le=10000)
+    location_captured_at: Optional[datetime] = Field(default=None)
+
+    def to_fix(self) -> "LocationFields | None":
+        if self.latitude is None or self.longitude is None:
+            return None
+        return self
+
+
 class AttendanceWindowCreateRequest(BaseModel):
     """
     Create an attendance window for a session.
@@ -69,14 +87,10 @@ class AttendanceWindowCreateRequest(BaseModel):
     }
 
 
-class QRScanRequest(BaseModel):
+class QRScanRequest(LocationFields):
     """Student scans a QR code to mark attendance."""
     
     qr_token: str = Field(..., min_length=1, description="The QR code token")
-    
-    # Optional: Can add geolocation data here if implementing that feature later
-    # latitude: Optional[float] = Field(None, description="Student's latitude")
-    # longitude: Optional[float] = Field(None, description="Student's longitude")
     
     model_config = {
         "json_schema_extra": {
@@ -210,7 +224,7 @@ class AttendanceEligibilityResponse(BaseModel):
     }
 
 
-class AttendanceMarkRequest(BaseModel):
+class AttendanceMarkRequest(LocationFields):
     """
     Request to mark attendance (POST /attendance/mark).
     
@@ -266,7 +280,7 @@ class AttendanceMarkRequest(BaseModel):
     }
 
 
-class ManualMarkRequest(BaseModel):
+class ManualMarkRequest(LocationFields):
     """
     Request for a volunteer to manually mark attendance for a student.
 

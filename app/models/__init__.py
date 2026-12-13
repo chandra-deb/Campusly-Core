@@ -18,6 +18,8 @@ from app.models.enums import (
     ActivityRegistrationState,
     AttendanceMode,
     VerificationMode,
+    GeofenceMode,
+    GeofenceResult,
     SpecialCheckMethod,
     BlockStatus,
 )
@@ -33,6 +35,7 @@ from app.models.organization_role import OrganizationRole
 # Activity models
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
+from app.models.venue import Venue
 from app.models.stamp_rule import StampRule
 
 # Attendance models
@@ -82,6 +85,8 @@ __all__ = [
     "ActivityRegistrationState",
     "AttendanceMode",
     "VerificationMode",
+    "GeofenceMode",
+    "GeofenceResult",
     "SpecialCheckMethod",
     "BlockStatus",
     # Base models
@@ -93,6 +98,7 @@ __all__ = [
     # Activity models
     "Activity",
     "ActivitySession",
+    "Venue",
     "StampRule",
     # Attendance models
     "AttendanceWindow",

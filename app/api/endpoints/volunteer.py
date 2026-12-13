@@ -405,6 +405,7 @@ async def mark_attendance_manual(
         volunteer_id=volunteer.student_id,
         student_number=request.student_number,
         device_info=user_agent,
+        location=request.to_fix(),
     )
 
 

@@ -13,6 +13,20 @@ can search by name or student number. Later check-ins add a mark for each
 window. Existing progress and reporting update as attendance is recorded. See the
 [walk-in API contract](../decisions/0027-walk-in-attendance.md#frontend-api-contract).
 
+## Check-in location
+
+A president can attach a check-in zone to a session from a saved campus venue
+or from the phone's current location. Organizers can add and edit venues that
+belong to their own organization; admins manage campus-wide venues. Editing a
+venue does not move a session that already copied its coordinates.
+
+Check-ins send WGS-84 coordinates, accuracy, and capture time. The server
+computes the distance and either blocks the check-in (`ENFORCED`) or only logs
+the outcome (`ADVISORY`). Start with `ADVISORY` while calibrating a venue, then
+switch outdoor venues to `ENFORCED`. Indoor venues may need a larger radius or
+volunteer marking because GPS accuracy is often poor. See the
+[geofence API contract](../decisions/0028-venue-geofence.md#api-contract).
+
 ## Problem
 
 Traditional paper-based attendance is:
@@ -172,6 +186,11 @@ Benefits:
 | GET | `/sessions/{session_id}/windows` | List windows for session |
 | GET | `/windows/{window_id}` | Get window details + QR |
 | POST | `/windows/{window_id}/close` | Close window early |
+| GET | `/venues` | List campus and own org venues |
+| POST | `/venues` | Add an org venue from a phone location |
+| PATCH | `/venues/{venue_id}` | Edit a venue |
+| DELETE | `/venues/{venue_id}` | Deactivate a venue |
+| PATCH | `/activities/{id}/sessions/{session_id}/geofence` | Set or clear a session check-in zone |
 
 ### Student Endpoints
 
@@ -181,6 +200,9 @@ Benefits:
 | POST | `/attendance/mark` | Mark attendance (after puzzle) |
 | POST | `/attendance/scan` | Scan QR code (legacy, deprecated) |
 | GET | `/attendance/activities/{id}/progress` | View attendance progress |
+
+Check-in requests may include `latitude`, `longitude`, `accuracy_m`, and
+`location_captured_at`. Location is collected only when the student checks in.
 
 ---
 
