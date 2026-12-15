@@ -11,7 +11,7 @@ services:
       - MESSAGING_APP_ID=${MESSAGING_APP_ID:-campusly}
       - MESSAGING_TOKEN_ISSUER=${MESSAGING_TOKEN_ISSUER:-campusly-core-local}
       - MESSAGING_SERVICE_SUB=${MESSAGING_SERVICE_SUB:-cams-core}
-      - MESSAGING_ENGINE_HTTP_URL=${MESSAGING_ENGINE_HTTP_URL:-http://api:8090}
+      - MESSAGING_ENGINE_HTTP_URL=${MESSAGING_COMPOSE_ENGINE_HTTP_URL:-http://messaging-api:8090}
       - MESSAGING_PUBLIC_HTTP_URL=${MESSAGING_PUBLIC_HTTP_URL:-http://127.0.0.1:28094}
       - MESSAGING_PUBLIC_WS_URL=${MESSAGING_PUBLIC_WS_URL:-ws://127.0.0.1:28096/v1/ws}
       - MESSAGING_SIGNING_KID=${MESSAGING_SIGNING_KID:-local-cams-k1}
@@ -26,4 +26,4 @@ services:
 networks:
   messaging_local_net:
     external: true
-    name: ${MESSAGING_DOCKER_NETWORK:-campusly-messaging-cams-local_default}
+    name: ${MESSAGING_DOCKER_NETWORK:-campusly-messaging-cams-api}

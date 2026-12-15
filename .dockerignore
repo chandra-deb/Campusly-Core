@@ -13,6 +13,7 @@ venv/
 .github
 .vscode
 .cursor
+.local/
 docs/
 docs_earlier/
 tests/
