@@ -64,6 +64,9 @@ from app.models.writing import (
     Post, PostActivity, PostLike, PostRead, Comment, Collection,
     CollectionPost, Report, AdminAuditLog,
 )
+from app.models.messaging import (
+    MessagingGroup, MessagingGroupInvite, MessagingGroupInviteRedemption,
+)
 
 
 __all__ = [
@@ -116,6 +119,7 @@ __all__ = [
     "Certificate",
     "Post", "PostActivity", "PostLike", "PostRead", "Comment", "Collection",
     "CollectionPost", "Report", "AdminAuditLog",
+    "MessagingGroup", "MessagingGroupInvite", "MessagingGroupInviteRedemption",
 ]
 
 from app.models.team_registration import (
