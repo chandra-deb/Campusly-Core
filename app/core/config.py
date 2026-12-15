@@ -5,7 +5,7 @@ Loads settings from environment variables.
 from typing import List, Literal, Optional
 from pathlib import Path
 import os
-from pydantic import model_validator, Field
+from pydantic import model_validator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Get the project root directory (where .env file is located)
@@ -149,6 +149,23 @@ class Settings(BaseSettings):
     WEBPUSHR_QUEUE_MAXSIZE: int = 10000
     # On shutdown, wait this long for the queue to drain before cancelling it.
     WEBPUSHR_SHUTDOWN_DRAIN_SEC: float = 10.0
+
+    # Messaging Engine Integration (disabled by default; fail-closed startup when enabled)
+    MESSAGING_ENABLED: bool = False
+    MESSAGING_APP_ID: str = "campusly"
+    MESSAGING_TOKEN_ISSUER: str = "campusly-core-local"
+    MESSAGING_SERVICE_SUB: str = "cams-core"
+    MESSAGING_ENGINE_HTTP_URL: str = "http://127.0.0.1:28094"
+    MESSAGING_PUBLIC_HTTP_URL: str = "http://127.0.0.1:28094"
+    MESSAGING_PUBLIC_WS_URL: str = "ws://127.0.0.1:28096/v1/ws"
+    MESSAGING_SIGNING_KID: str = ""
+    MESSAGING_SIGNING_KEY_FILE: Optional[str] = None
+    MESSAGING_SIGNING_KEY_PEM: Optional[SecretStr] = None
+    MESSAGING_HUMAN_TOKEN_TTL_SECONDS: int = 600
+    MESSAGING_SERVICE_TOKEN_TTL_SECONDS: int = 60
+    MESSAGING_HUMAN_SCOPES: str = (
+        "join send history leave discover invites:write invites:read members:read"
+    )
     
     @property
     def allowed_origins_list(self) -> List[str]:
@@ -184,6 +201,14 @@ class Settings(BaseSettings):
             raise ValueError("TEAM_MEMBERSHIP_GRACE_MINUTES must be positive")
         if self.TEAM_REGISTRATION_ENABLED and self.TEAM_MEMBERSHIP_GRACE_MINUTES is None:
             raise ValueError("Team enablement requires TEAM_MEMBERSHIP_GRACE_MINUTES")
+        return self
+
+    @model_validator(mode='after')
+    def validate_messaging_configuration(self) -> 'Settings':
+        if self.MESSAGING_ENABLED:
+            from app.messaging.tokens import validate_messaging_settings
+
+            validate_messaging_settings(self)
         return self
 
     @model_validator(mode='after')

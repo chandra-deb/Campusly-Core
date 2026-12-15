@@ -37,6 +37,7 @@ import sqlalchemy.exc
 from app.services.scheduler_service import reschedule_all_pending_expirations
 from app.services.webpushr_service import start_push_worker, stop_push_worker
 from app.services.email_service import start_email_worker, stop_email_worker
+from app.messaging.runtime import init_messaging_runtime, close_messaging_runtime
 import redis.asyncio as redis
 
 
@@ -56,6 +57,9 @@ async def lifespan(app: FastAPI):
     """
     # Startup
     print("🚀 Starting CAMS application...")
+    if settings.MESSAGING_ENABLED:
+        init_messaging_runtime(settings)
+        print("✅ Messaging Ed25519 minter validated and initialized")
     await init_db()
     print("✅ Database initialized")
 
@@ -101,6 +105,8 @@ async def lifespan(app: FastAPI):
     # Let queued notification emails drain, then stop the worker
     await stop_email_worker()
     print("✅ Notification email queue stopped")
+
+    await close_messaging_runtime()
 
     await close_db()
     print("✅ Database connections closed")

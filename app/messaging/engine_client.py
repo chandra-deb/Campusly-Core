@@ -1,0 +1,255 @@
+"""Async HTTP client for the standalone Messaging Engine v1 API.
+
+Design invariants:
+    - Mints a fresh least-privilege token per outbound HTTP call (never caches or logs tokens).
+    - Refuses HTTP redirects (follow_redirects=False).
+    - Holds zero database connections or transactions.
+    - Distinguishes concrete HTTP status errors from ambiguous transport timeouts.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Optional
+import uuid
+
+import httpx
+
+from app.messaging.tokens import MessagingTokenMinter
+
+_MAX_MEMBER_PAGES = 500
+_DEFAULT_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0)
+
+
+@dataclass(frozen=True)
+class EngineMember:
+    """A single member row returned by Engine GET /v1/conversations/{id}/members."""
+
+    principal: str
+    kind: str
+    sub: str
+    role: str
+    joined_at: str
+
+
+class EngineError(Exception):
+    """Base error raised by MessagingEngineClient."""
+
+
+class EngineHTTPStatusError(EngineError):
+    """Concrete HTTP non-success response received from the Messaging Engine."""
+
+    def __init__(self, status_code: int, error_code: Optional[str] = None, message: Optional[str] = None) -> None:
+        self.status_code = status_code
+        self.error_code = error_code
+        detail = message or f"Messaging Engine returned HTTP {status_code}"
+        if error_code:
+            detail = f"{detail} ({error_code})"
+        super().__init__(detail)
+
+
+class EngineTimeoutError(EngineError):
+    """Ambiguous transport timeout while awaiting a Messaging Engine response."""
+
+
+class EngineTransportError(EngineError):
+    """Network or protocol transport failure talking to the Messaging Engine."""
+
+
+def _parse_error_code(response: httpx.Response) -> Optional[str]:
+    try:
+        payload = response.json()
+    except Exception:
+        return None
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, str) and err:
+            return err
+    return None
+
+
+def _parse_principal(principal: str) -> tuple[str, str]:
+    kind, sep, sub = principal.partition(":")
+    if not sep or kind not in ("human", "agent", "service") or not sub:
+        raise EngineHTTPStatusError(502, "invalid_engine_response", "Malformed principal in Engine response")
+    return kind, sub
+
+
+class MessagingEngineClient:
+    """Thin async HTTP client for Core -> Messaging Engine calls."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        minter: MessagingTokenMinter,
+        http_client: Optional[httpx.AsyncClient] = None,
+        timeout: httpx.Timeout = _DEFAULT_TIMEOUT,
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._minter = minter
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=timeout,
+        )
+
+    def __repr__(self) -> str:
+        return f"MessagingEngineClient(base_url={self._base_url!r}, minter={self._minter!r})"
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        bearer_token: str,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        empty_body: bool = False,
+    ) -> httpx.Response:
+        url = f"{self._base_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {bearer_token}",
+            "Accept": "application/json",
+        }
+        kwargs: dict[str, Any] = {
+            "headers": headers,
+            "params": params,
+        }
+        if empty_body:
+            kwargs["content"] = b""
+        elif json_body is not None:
+            kwargs["json"] = json_body
+
+        try:
+            return await self._client.request(method, url, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise EngineTimeoutError("Messaging Engine request timed out") from exc
+        except httpx.HTTPError as exc:
+            raise EngineTransportError(f"Messaging Engine transport error: {type(exc).__name__}") from exc
+
+    async def provision_conversation(self, body: dict[str, Any]) -> str:
+        """POST /v1/conversations with a fresh service `provision` token. Returns canonical UUID string."""
+        minted = self._minter.mint_service_token("provision")
+        response = await self._request(
+            "POST",
+            "/v1/conversations",
+            bearer_token=minted.token,
+            json_body=body,
+        )
+        if response.status_code != 200:
+            raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+        try:
+            data = response.json()
+            conv_id = str(uuid.UUID(data["id"]))
+        except Exception as exc:
+            raise EngineHTTPStatusError(502, "invalid_engine_response", "Invalid conversation ID in Engine response") from exc
+        return conv_id
+
+    async def list_all_members_as_service(self, conversation_id: str) -> list[EngineMember]:
+        """Paginate GET /v1/conversations/{id}/members with fresh service `members:read` tokens."""
+        members: list[EngineMember] = []
+        cursor: Optional[str] = None
+        for _ in range(_MAX_MEMBER_PAGES):
+            minted = self._minter.mint_service_token("members:read")
+            params: dict[str, Any] = {"limit": 100}
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await self._request(
+                "GET",
+                f"/v1/conversations/{conversation_id}/members",
+                bearer_token=minted.token,
+                params=params,
+            )
+            if response.status_code != 200:
+                raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+            try:
+                payload = response.json()
+                raw_members = payload["members"]
+                if not isinstance(raw_members, list):
+                    raise TypeError("members must be a list")
+                for item in raw_members:
+                    principal = item["principal"]
+                    kind, sub = _parse_principal(principal)
+                    role = item["role"]
+                    joined_at = item["joined_at"]
+                    members.append(
+                        EngineMember(
+                            principal=principal,
+                            kind=kind,
+                            sub=sub,
+                            role=role,
+                            joined_at=joined_at,
+                        )
+                    )
+                next_cursor = payload.get("next_cursor")
+            except EngineHTTPStatusError:
+                raise
+            except Exception as exc:
+                raise EngineHTTPStatusError(502, "invalid_engine_response", "Invalid member page from Engine") from exc
+
+            if not next_cursor:
+                return members
+            if not isinstance(next_cursor, str) or next_cursor == cursor:
+                raise EngineHTTPStatusError(502, "invalid_engine_response", "Invalid pagination cursor from Engine")
+            cursor = next_cursor
+
+        raise EngineHTTPStatusError(502, "pagination_limit_exceeded", "Member pagination exceeded maximum page cap")
+
+    async def check_human_membership(self, conversation_id: str, user_id: str) -> bool:
+        """O(1) membership check via internal human `members:read` with limit=1."""
+        minted = self._minter.mint_human_token(user_id=user_id, scopes="members:read")
+        response = await self._request(
+            "GET",
+            f"/v1/conversations/{conversation_id}/members",
+            bearer_token=minted.token,
+            params={"limit": 1},
+        )
+        if response.status_code == 200:
+            return True
+        if response.status_code == 404:
+            return False
+        raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+
+    async def add_member(self, conversation_id: str, user_id: str) -> None:
+        """POST /v1/conversations/{id}/members/add omitting `role` (idempotent on existing managers)."""
+        minted = self._minter.mint_service_token("members:write")
+        response = await self._request(
+            "POST",
+            f"/v1/conversations/{conversation_id}/members/add",
+            bearer_token=minted.token,
+            json_body={"kind": "human", "sub": user_id},
+        )
+        if response.status_code != 204:
+            raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+
+    async def set_member_role(self, conversation_id: str, user_id: str, role: str) -> None:
+        """POST /v1/conversations/{id}/members/role with fresh service `members:write` token."""
+        minted = self._minter.mint_service_token("members:write")
+        response = await self._request(
+            "POST",
+            f"/v1/conversations/{conversation_id}/members/role",
+            bearer_token=minted.token,
+            json_body={"kind": "human", "sub": user_id, "role": role},
+        )
+        if response.status_code != 204:
+            raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+
+    async def delete_group(self, conversation_id: str) -> int:
+        """POST /v1/conversations/{id}/delete with zero-byte body and service `conversations:delete` token.
+
+        Returns 204 or 404; raises on other status codes or transport errors.
+        """
+        minted = self._minter.mint_service_token("conversations:delete")
+        response = await self._request(
+            "POST",
+            f"/v1/conversations/{conversation_id}/delete",
+            bearer_token=minted.token,
+            empty_body=True,
+        )
+        if response.status_code in (204, 404):
+            return response.status_code
+        raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
