@@ -1,0 +1,1 @@
+"""Messaging adapter test package."""
