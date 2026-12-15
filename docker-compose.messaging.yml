@@ -1,0 +1,29 @@
+# Local Docker Compose override attaching CAMS backend to the isolated
+# campusly-messaging local stack (deployments/local-cams/compose.yaml).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.override.yml \
+#     -f docker-compose.messaging.yml up -d backend
+services:
+  backend:
+    environment:
+      - MESSAGING_ENABLED=true
+      - MESSAGING_APP_ID=${MESSAGING_APP_ID:-campusly}
+      - MESSAGING_TOKEN_ISSUER=${MESSAGING_TOKEN_ISSUER:-campusly-core-local}
+      - MESSAGING_SERVICE_SUB=${MESSAGING_SERVICE_SUB:-cams-core}
+      - MESSAGING_ENGINE_HTTP_URL=${MESSAGING_ENGINE_HTTP_URL:-http://api:8090}
+      - MESSAGING_PUBLIC_HTTP_URL=${MESSAGING_PUBLIC_HTTP_URL:-http://127.0.0.1:28094}
+      - MESSAGING_PUBLIC_WS_URL=${MESSAGING_PUBLIC_WS_URL:-ws://127.0.0.1:28096/v1/ws}
+      - MESSAGING_SIGNING_KID=${MESSAGING_SIGNING_KID:-local-cams-k1}
+      - MESSAGING_SIGNING_KEY_FILE=/run/secrets/messaging-signing.pem
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:8000,http://127.0.0.1:5173,http://localhost:5173}
+    volumes:
+      - ${MESSAGING_SIGNING_KEY_HOST_PATH:-./.local/messaging/signing.pem}:/run/secrets/messaging-signing.pem:ro
+    networks:
+      - cams_network
+      - messaging_local_net
+
+networks:
+  messaging_local_net:
+    external: true
+    name: ${MESSAGING_DOCKER_NETWORK:-campusly-messaging-cams-local_default}
