@@ -188,7 +188,8 @@ async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
                         org_id=role.org_id,
                         org_name=role.organization.name,
                         role=role.role,
-                        is_active=role.is_active
+                        is_active=role.is_active,
+                        is_acting=role.is_acting
                     )
                 )
     

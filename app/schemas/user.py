@@ -47,6 +47,10 @@ class MeOrganizationRole(BaseModel):
     org_name: str = Field(..., description="Organization name")
     role: OrgRole = Field(..., description="Role type (PRESIDENT, VICE_PRESIDENT, MEMBER)")
     is_active: bool = Field(..., description="Whether role is currently active")
+    is_acting: bool = Field(
+        False,
+        description="True when this PRESIDENT role is a temporary acting delegation",
+    )
     
     model_config = {
         "from_attributes": True,
@@ -55,7 +59,8 @@ class MeOrganizationRole(BaseModel):
                 "org_id": 5,
                 "org_name": "Tech Club",
                 "role": "PRESIDENT",
-                "is_active": True
+                "is_active": True,
+                "is_acting": False
             }
         }
     }
@@ -93,7 +98,10 @@ class MeResponse(BaseModel):
     # Organization roles (only if student has org memberships)
     organization_roles: list[MeOrganizationRole] = Field(
         default_factory=list,
-        description="List of active organization roles (PRESIDENT, VICE_PRESIDENT, MEMBER)"
+        description=(
+            "List of active organization roles (PRESIDENT, VICE_PRESIDENT, MEMBER); "
+            "acting presidents appear as PRESIDENT with is_acting=true"
+        )
     )
     
     model_config = {
@@ -117,7 +125,8 @@ class MeResponse(BaseModel):
                         "org_id": 5,
                         "org_name": "Tech Club",
                         "role": "PRESIDENT",
-                        "is_active": True
+                        "is_active": True,
+                        "is_acting": False
                     }
                 ]
             }

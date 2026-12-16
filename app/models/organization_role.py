@@ -63,6 +63,10 @@ class OrganizationRole(SQLModel, table=True):
     role: OrgRole = Field(
         description="Role type (PRESIDENT, VICE_PRESIDENT, MEMBER)"
     )
+    is_acting: bool = Field(
+        default=False,
+        description="Whether this PRESIDENT role is a temporary acting delegation"
+    )
     
     # Timestamps
     assigned_at: datetime = Field(

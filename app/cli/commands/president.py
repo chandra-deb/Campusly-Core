@@ -109,7 +109,8 @@ def remove_president(
                     .where(
                         OrganizationRole.org_id == org.id,
                         OrganizationRole.role == OrgRole.PRESIDENT,
-                        OrganizationRole.is_active == True
+                        OrganizationRole.is_active == True,
+                        OrganizationRole.is_acting == False,
                     )
                 )
                 result = await session.exec(statement)

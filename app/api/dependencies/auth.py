@@ -389,3 +389,43 @@ async def require_president_of_org(
         )
     
     return student, role, org
+
+
+async def require_real_president_of_org(
+    org_id: int,
+    student: Annotated[Student, Depends(get_student_profile)],
+    session: Annotated[AsyncSession, Depends(get_session)]
+) -> tuple[Student, OrganizationRole, Organization]:
+    """
+    Require current user to be the real (non-acting) president of an organization.
+
+    Used only for granting/revoking acting-president authority so an acting
+    delegate cannot delegate further or revoke themselves.
+    """
+    org = await session.get(Organization, org_id)
+    if not org:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found"
+        )
+
+    assert student.id is not None, "Student ID should not be None for existing student"
+
+    result = await session.exec(
+        select(OrganizationRole).where(
+            OrganizationRole.student_id == student.id,
+            OrganizationRole.org_id == org_id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
+            OrganizationRole.is_active == True,
+            OrganizationRole.is_acting == False,
+        )
+    )
+    role = result.first()
+
+    if not role:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the president of this organization can manage the acting president",
+        )
+
+    return student, role, org
