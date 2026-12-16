@@ -76,6 +76,8 @@ async def assign_president(
         existing_role.role = OrgRole.PRESIDENT
         existing_role.assigned_by = admin_id
         existing_role.is_active = True
+        existing_role.is_acting = False
+        existing_role.deactivated_at = None
         session.add(existing_role)
         await session.commit()
         await session.refresh(existing_role)
@@ -124,6 +126,7 @@ async def get_organization_president(
         OrganizationRole.org_id == org_id,
         OrganizationRole.role == OrgRole.PRESIDENT,
         OrganizationRole.is_active == True,
+        OrganizationRole.is_acting == False,
     )
     result = await session.exec(statement)
     return result.first()
@@ -159,6 +162,7 @@ async def get_president_with_details(
             OrganizationRole.org_id == org_id,
             OrganizationRole.role == OrgRole.PRESIDENT,
             OrganizationRole.is_active == True,
+            OrganizationRole.is_acting == False,
         )
     )
     result = await session.exec(statement)

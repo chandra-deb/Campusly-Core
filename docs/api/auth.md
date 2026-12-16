@@ -268,7 +268,7 @@ Authorization: Bearer <access_token>
 **Behavior:**
 - Returns current user profile
 - Includes student profile when applicable
-- Includes organization role context for UI routing
+- Includes organization role context for UI routing; acting-president delegations appear as `PRESIDENT` roles with `is_acting: true`
 
 **Errors:**
 - `401` — Missing or invalid access token

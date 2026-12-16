@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, Field
 from app.models.enums import OrgRole
@@ -29,6 +30,20 @@ class OrganizationRoleResponse(BaseModel):
     model_config = {"from_attributes": True}
         
 
+
+class ActingPresidentAssignRequest(BaseModel):
+    student_id: int = Field(..., description="CAMS student record ID (students.id)")
+
+class ActingPresidentDetails(BaseModel):
+    student_id: int = Field(..., description="CAMS student record ID (students.id)")
+    university_id: str = Field(..., description="University student ID")
+    name: str = Field(..., description="Student full name")
+    assigned_by_user_id: Optional[str] = Field(None, description="User who assigned this acting president")
+    assigned_at: Optional[datetime] = Field(None, description="When the acting president was assigned")
+
+class ActingPresidentResponse(BaseModel):
+    org_id: int
+    acting_president: Optional[ActingPresidentDetails] = None
 
 class PresidentInfoResponse(BaseModel):
     """Response schema for organization president information."""
