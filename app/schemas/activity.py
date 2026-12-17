@@ -309,6 +309,7 @@ class ActivityResponse(BaseModel):
     
     id: int = Field(..., description="Activity ID")
     org_id: int = Field(..., description="Organization ID")
+    org_name: Optional[str] = Field(None, description="Organization name")
     created_by: str = Field(..., description="Creator user ID")
     title: str = Field(..., description="Activity title")
     description: Optional[str] = Field(None, description="Activity description")
