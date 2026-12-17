@@ -179,6 +179,14 @@ class Activity(SQLModel, table=True):
     def is_priority_activity(self) -> bool:
         return bool(self.priority_departments or self.priority_academic_levels)
 
+    @property
+    def org_name(self) -> Optional[str]:
+        """Organization name when the relationship has been eager-loaded."""
+        from sqlalchemy import inspect as sa_inspect
+        if "organization" in sa_inspect(self).unloaded:
+            return None
+        return self.organization.name if self.organization else None
+
     # Relationships
     organization: Optional["Organization"] = Relationship(back_populates="activities")
     creator: Optional["User"] = Relationship(back_populates="created_activities")

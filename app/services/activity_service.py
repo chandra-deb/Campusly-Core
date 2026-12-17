@@ -822,6 +822,7 @@ class ActivityService:
         """
         # Publication shares the team activity serialization point.
         activity = (await session.exec(select(Activity).where(Activity.id == activity_id)
+            .options(selectinload(Activity.organization))
             .with_for_update().execution_options(populate_existing=True))).first()
         if not activity:
             raise NotFoundError("Activity not found")
@@ -942,6 +943,7 @@ class ActivityService:
             select(Activity)
             .where(Activity.id == activity_id)
             .options(
+                selectinload(Activity.organization),  # type: ignore[arg-type]
                 selectinload(Activity.sessions),
                 selectinload(Activity.stamp_rules)
             )
@@ -1051,6 +1053,7 @@ class ActivityService:
         details = {
             "id": activity.id,
             "org_id": activity.org_id,
+            "org_name": activity.org_name,
             "created_by": activity.created_by,
             "title": activity.title,
             "description": activity.description,
@@ -1204,6 +1207,7 @@ class ActivityService:
             select(Activity)
             .where(Activity.id == activity_id)
             .options(
+                selectinload(Activity.organization),  # type: ignore[arg-type]
                 selectinload(Activity.sessions),  # type: ignore[arg-type]
                 selectinload(Activity.stamp_rules)  # type: ignore[arg-type]
             )
@@ -1243,7 +1247,7 @@ class ActivityService:
         Returns:
             List of Activity objects
         """
-        stmt = select(Activity)
+        stmt = select(Activity).options(selectinload(Activity.organization))
         
         if status:
             stmt = stmt.where(Activity.status == status)
