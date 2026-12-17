@@ -11,7 +11,6 @@ Token contains:
 - type: "attendance" (to distinguish from auth tokens)
 """
 from datetime import datetime, timezone
-from typing import Optional
 from jose import JWTError, jwt
 from pydantic import BaseModel
 
@@ -121,21 +120,3 @@ def decode_attendance_token(token: str) -> AttendanceTokenPayload:
         iat=datetime.fromtimestamp(payload["iat"], tz=timezone.utc),
         type=payload["type"]
     )
-
-
-def generate_deep_link_url(token: str) -> str:
-    """
-    Generate the full deep link URL for the attendance QR code.
-    
-    Args:
-        token: The signed JWT token
-    
-    Returns:
-        Full URL: https://cams.app/attendance?token=...
-    
-    Example:
-        url = generate_deep_link_url(token)
-        # Returns: "https://cams.app/attendance?token=eyJ..."
-        # This URL is encoded in the QR code
-    """
-    return f"https://cams.app/attendance?token={token}"

@@ -40,7 +40,6 @@ from app.utils.datetime_utils import ensure_timezone_aware
 from app.core.attendance_token import (
     create_attendance_token,
     decode_attendance_token,
-    generate_deep_link_url,
     AttendanceTokenPayload
 )
 
