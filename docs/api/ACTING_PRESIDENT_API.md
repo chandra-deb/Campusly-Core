@@ -4,12 +4,13 @@
 
 An organization's real president can temporarily assign **any student** as
 **acting president** of that organization. The role is org-wide, lasts until
-revoked, and only one acting president can be active per organization at a time.
+revoked, and an organization may have **multiple active acting presidents** at
+the same time.
 
-The acting president receives the same powers as the real president for that
+Each acting president receives the same powers as the real president for that
 organization (activities, attendance windows, volunteers, special checks,
 blocks, registrations, etc.), with one exception: only the real president can
-assign or revoke the acting president.
+assign or revoke acting presidents.
 
 ## Data Model
 
@@ -25,14 +26,17 @@ An active acting president is an `organization_roles` row with:
 | `is_active` | `true` while the delegation is active |
 | `assigned_by` | User ID of the president who assigned them |
 | `assigned_at` | Assignment timestamp |
-| `deactivated_at` | Set when revoked or replaced |
+| `deactivated_at` | Set when revoked |
 
-Assigning a new student deactivates the previous active acting-president row
-and inserts a new active row, so the table also keeps a simple history. Any
-existing non-president membership role for the assigned student is left
-untouched.
+Multiple active acting presidents are represented by multiple active
+`organization_roles` rows with distinct `student_id` values. Assigning an
+already active acting president is idempotent and does not create duplicate
+active rows. Re-assigning a previously revoked student inserts a new active row,
+so the table also keeps a simple history. Any existing non-president membership
+role for the assigned student is left untouched. No database migration is
+required for support of multiple acting presidents.
 
-Because the acting president holds an active `PRESIDENT` role, existing
+Because each acting president holds an active `PRESIDENT` role, existing
 president authorization checks grant full org-wide powers automatically.
 Operations that must target the real president only filter
 `OrganizationRole.is_acting == false`.
@@ -40,17 +44,36 @@ Operations that must target the real president only filter
 ## Endpoints
 
 All endpoints require a student access token. `GET` is available to the real
-president and the acting president; `PUT` and `DELETE` require the real
-president.
+president and acting presidents; `PUT` and `DELETE` require the real president.
+All successful responses use the same list shape:
+
+```json
+{
+  "org_id": 5,
+  "acting_presidents": [
+    {
+      "student_id": 42,
+      "university_id": "STU2024001",
+      "name": "Alice Example",
+      "assigned_by_user_id": "president-user-uuid",
+      "assigned_at": "2026-12-16T10:00:00Z"
+    }
+  ]
+}
+```
+
+`acting_presidents` is sorted deterministically by `(assigned_at, id)` ascending
+and is an empty list when there are no active acting presidents.
 
 ### `GET /api/organizations/{org_id}/acting-president`
 
-Returns the current acting president, or `null`.
+Lists all active acting presidents for the organization. Available to the real
+president and any active acting president of the organization.
 
 ### `PUT /api/organizations/{org_id}/acting-president`
 
-Assign any existing student account. Assigning a new student replaces the
-previous acting president.
+Adds another acting president without replacing existing ones. Real president
+only.
 
 Request:
 
@@ -63,35 +86,31 @@ Request:
 `student_id` is the internal CAMS `students.id` (the same `student_id` returned
 by `GET /api/students/search`).
 
-Response:
-
-```json
-{
-  "org_id": 5,
-  "acting_president": {
-    "student_id": 42,
-    "university_id": "STU2024001",
-    "name": "Alice Example",
-    "assigned_by_user_id": "president-user-uuid",
-    "assigned_at": "2026-12-16T10:00:00Z"
-  }
-}
-```
+If the target student is already an active acting president of this
+organization, the call is idempotent and returns the current list without
+creating a duplicate active row.
 
 Errors:
 
 - `403` — caller is not the real president of this organization
-- `404` — target student not found
+- `404` — target student not found (or organization not found)
 - `400` — caller tried to assign the organization's real president
+
+### `DELETE /api/organizations/{org_id}/acting-president/{student_id}`
+
+Revokes that student's active acting-president role for the organization and
+returns the updated list. Other acting presidents remain active. Idempotent: if
+the student is not currently an active acting president, the call still
+succeeds and returns the current list. Real president only.
 
 ### `DELETE /api/organizations/{org_id}/acting-president`
 
-Revokes the acting president immediately (marks the acting role inactive).
-Idempotent; returns `acting_president: null`.
+Revokes **all** active acting presidents for the organization and returns the
+list shape with `acting_presidents: []`. Idempotent. Real president only.
 
 ## Current User Context
 
-`GET /api/auth/me` exposes the acting role through the existing
+`GET /api/auth/me` exposes each acting role through the existing
 `organization_roles` list. Acting roles have `role: "PRESIDENT"` and
 `is_acting: true`:
 
@@ -124,5 +143,5 @@ flowchart LR
     C -- no --> X[403 Forbidden]
 ```
 
-`PUT`/`DELETE /organizations/{org_id}/acting-president` additionally require
+`PUT`/`DELETE /organizations/{org_id}/acting-president...` additionally require
 that the caller's active `PRESIDENT` role has `is_acting == false`.

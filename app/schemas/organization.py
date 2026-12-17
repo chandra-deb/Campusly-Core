@@ -43,7 +43,7 @@ class ActingPresidentDetails(BaseModel):
 
 class ActingPresidentResponse(BaseModel):
     org_id: int
-    acting_president: Optional[ActingPresidentDetails] = None
+    acting_presidents: list[ActingPresidentDetails] = Field(default_factory=list)
 
 class PresidentInfoResponse(BaseModel):
     """Response schema for organization president information."""

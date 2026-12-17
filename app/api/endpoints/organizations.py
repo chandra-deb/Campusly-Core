@@ -1,8 +1,9 @@
 """Organization-level endpoints.
 
-Currently covers the simple org-wide acting-president delegation: the real
-president may assign any student as acting president until revoked, and the
-acting president receives the president's powers for that organization.
+Currently covers org-wide acting-president delegation: the real president may
+assign any student as acting president until revoked, and each acting president
+receives the president's powers for that organization. Multiple acting
+presidents may be active for the same organization at once.
 
 Delegation is stored as an active ``OrganizationRole`` with
 ``role=PRESIDENT`` and ``is_acting=True``, so existing president authorization
@@ -44,11 +45,8 @@ PresidentData = Annotated[
 ]
 
 
-async def _active_acting_role(
-    session: AsyncSession,
-    org_id: int,
-) -> OrganizationRole | None:
-    result = await session.exec(
+def _active_acting_roles_statement(org_id: int):
+    return (
         select(OrganizationRole)
         .options(
             selectinload(OrganizationRole.student)  # pyright: ignore[reportArgumentType]
@@ -60,42 +58,52 @@ async def _active_acting_role(
             OrganizationRole.is_acting == True,  # noqa: E712
             OrganizationRole.is_active == True,  # noqa: E712
         )
-        .order_by(OrganizationRole.assigned_at.desc(), OrganizationRole.id.desc())
+        .order_by(
+            OrganizationRole.assigned_at.asc(),
+            OrganizationRole.id.asc(),
+        )
     )
-    return result.first()
+
+
+async def _active_acting_roles(
+    session: AsyncSession,
+    org_id: int,
+) -> list[OrganizationRole]:
+    result = await session.exec(_active_acting_roles_statement(org_id))
+    return list(result.all())
 
 
 async def _acting_president_response(
     session: AsyncSession,
     org_id: int,
 ) -> ActingPresidentResponse:
-    role = await _active_acting_role(session, org_id)
-    if role is None:
-        return ActingPresidentResponse(org_id=org_id, acting_president=None)
-
+    roles = await _active_acting_roles(session, org_id)
     return ActingPresidentResponse(
         org_id=org_id,
-        acting_president=ActingPresidentDetails(
-            student_id=role.student_id,
-            university_id=role.student.student_id,
-            name=role.student.user.name,
-            assigned_by_user_id=role.assigned_by,
-            assigned_at=role.assigned_at,
-        ),
+        acting_presidents=[
+            ActingPresidentDetails(
+                student_id=role.student_id,
+                university_id=role.student.student_id,
+                name=role.student.user.name,
+                assigned_by_user_id=role.assigned_by,
+                assigned_at=role.assigned_at,
+            )
+            for role in roles
+        ],
     )
 
 
 @router.get(
     "/{org_id}/acting-president",
     response_model=ActingPresidentResponse,
-    summary="Get the organization's acting president",
+    summary="List the organization's acting presidents",
 )
-async def get_acting_president(
+async def get_acting_presidents(
     org_id: int,
     president_data: PresidentData,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    """Get the current acting president (president or acting president only)."""
+    """List active acting presidents (president or acting president only)."""
     _student, _role, _org = president_data
     return await _acting_president_response(session, org_id)
 
@@ -103,7 +111,7 @@ async def get_acting_president(
 @router.put(
     "/{org_id}/acting-president",
     response_model=ActingPresidentResponse,
-    summary="Assign the organization's acting president",
+    summary="Add an acting president for the organization",
 )
 async def assign_acting_president(
     org_id: int,
@@ -113,8 +121,9 @@ async def assign_acting_president(
 ):
     """Assign any student as acting president until revoked.
 
-    Only the real president can call this. Assigning a new student replaces the
-    previous acting president (one active acting president per organization).
+    Only the real president can call this. Assigning a student adds them
+    alongside any existing acting presidents; assigning an already active
+    acting president is idempotent.
     """
     president_student, _role, org = president_data
 
@@ -126,20 +135,19 @@ async def assign_acting_president(
             "The organization's president cannot be assigned as acting president"
         )
 
-    now = datetime.now(timezone.utc)
-    previous = await session.exec(
+    existing = await session.exec(
         select(OrganizationRole).where(
             OrganizationRole.org_id == org_id,
+            OrganizationRole.student_id == target.id,
             OrganizationRole.role == OrgRole.PRESIDENT,
             OrganizationRole.is_acting == True,  # noqa: E712
             OrganizationRole.is_active == True,  # noqa: E712
         )
     )
-    for role in previous.all():
-        role.is_active = False
-        role.deactivated_at = now
-        session.add(role)
+    if existing.first() is not None:
+        return await _acting_president_response(session, org_id)
 
+    now = datetime.now(timezone.utc)
     acting_role = OrganizationRole(
         student_id=target.id,
         org_id=org_id,
@@ -156,16 +164,54 @@ async def assign_acting_president(
 
 
 @router.delete(
+    "/{org_id}/acting-president/{student_id}",
+    response_model=ActingPresidentResponse,
+    summary="Revoke one acting president",
+)
+async def revoke_acting_president_for_student(
+    org_id: int,
+    student_id: int,
+    president_data: RealPresidentData,
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """Revoke one student's active acting-president role (real president only).
+
+    Idempotent: returns the updated list even if the student is not currently
+    an active acting president.
+    """
+    _student, _role, _org = president_data
+
+    now = datetime.now(timezone.utc)
+    current = await session.exec(
+        select(OrganizationRole).where(
+            OrganizationRole.org_id == org_id,
+            OrganizationRole.student_id == student_id,
+            OrganizationRole.role == OrgRole.PRESIDENT,
+            OrganizationRole.is_acting == True,  # noqa: E712
+            OrganizationRole.is_active == True,  # noqa: E712
+        )
+    )
+    for role in current.all():
+        role.is_active = False
+        role.deactivated_at = now
+        session.add(role)
+
+    await session.commit()
+
+    return await _acting_president_response(session, org_id)
+
+
+@router.delete(
     "/{org_id}/acting-president",
     response_model=ActingPresidentResponse,
-    summary="Revoke the organization's acting president",
+    summary="Revoke all acting presidents",
 )
-async def revoke_acting_president(
+async def revoke_all_acting_presidents(
     org_id: int,
     president_data: RealPresidentData,
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    """Revoke the current acting president (real president only). Idempotent."""
+    """Revoke all active acting presidents (real president only). Idempotent."""
     _student, _role, _org = president_data
 
     now = datetime.now(timezone.utc)
