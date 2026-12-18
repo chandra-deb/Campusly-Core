@@ -163,16 +163,35 @@ EMAIL_PROVIDER=sendcloud
 SENDCLOUD_API_USER=
 SENDCLOUD_API_KEY=
 SENDCLOUD_FROM_EMAIL=noreply@yourdomain.com
-SENDCLOUD_FROM_NAME=CAMS
+SENDCLOUD_FROM_NAME=Campusly
 
 # Or use Resend instead
 RESEND_API_KEY=
 RESEND_FROM_EMAIL=onboarding@resend.dev
+RESEND_DAILY_LIMIT=99
+
+# Optional SMTP overflow (used automatically when EMAIL_PROVIDER=resend and
+# SMTP credentials are configured, or set EMAIL_PROVIDER=smtp directly)
+SMTP_HOST=smtp.exmail.qq.com
+SMTP_PORT=465
+SMTP_USER=
+SMTP_PASSWORD=
+SMTP_FROM_EMAIL=
+SMTP_FROM_NAME=Campusly
+
+# Optional branded email header logo (defaults to
+# FRONTEND_BASE_URL/static/icon-192.png)
+EMAIL_LOGO_URL=
 ```
 
 Notes:
 - If email credentials are empty, the app logs email content instead of sending it.
-- `EMAIL_PROVIDER` supports `sendcloud` and `resend`.
+- `EMAIL_PROVIDER` supports `sendcloud`, `resend` and `smtp`.
+- With `EMAIL_PROVIDER=resend` and SMTP credentials configured, Resend is used
+  until `RESEND_DAILY_LIMIT` sends today (UTC), then SMTP takes over for the
+  rest of the day. A Resend rate-limit response also switches to SMTP
+  immediately. The Resend count is shared across workers in Redis; SMTP sends
+  are not capped.
 - Verification codes expire after 24 hours.
 - Password reset codes expire after 1 hour.
 
@@ -255,7 +274,7 @@ Use the helper script to validate the configured email provider:
 python scripts/test_sendcloud.py --to your_email@example.com
 ```
 
-The script routes through the shared email service, so it works with either SendCloud or Resend based on `EMAIL_PROVIDER`.
+The script routes through the shared email service, so it works with SendCloud, Resend (plus its configured SMTP overflow) or SMTP based on `EMAIL_PROVIDER`.
 
 ---
 
@@ -323,6 +342,7 @@ Email verification, password reset, and parts of registration depend on Redis.
 
 - Verify `EMAIL_PROVIDER` is set correctly.
 - Confirm the matching provider credentials are present in `.env`.
+- If using Resend with SMTP overflow, confirm `SMTP_USER`, `SMTP_PASSWORD` and the sender address are set; check logs for the Resend daily limit or SMTP error.
 - If credentials are intentionally empty in local development, check the server logs for the generated verification or reset email content.
 
 ### "Port already in use"
@@ -412,7 +432,13 @@ alembic upgrade head
 | `REDIS_PORT` | `6379` | Redis port |
 | `DEBUG` | `true` | Enable debug mode |
 | `SECRET_KEY` | project default | JWT signing key |
-| `EMAIL_PROVIDER` | `sendcloud` | Active transactional email provider |
+| `EMAIL_PROVIDER` | `sendcloud` | Active transactional email provider (`sendcloud`, `resend`, `smtp`) |
+| `RESEND_DAILY_LIMIT` | `99` | Resend sends per UTC day before SMTP overflow (when SMTP is configured) |
+| `SMTP_HOST` | `smtp.exmail.qq.com` | SMTP server for direct SMTP or Resend overflow |
+| `SMTP_PORT` | `465` | SMTP_SSL port |
+| `SMTP_USER` / `SMTP_PASSWORD` | empty | SMTP mailbox login (client-specific password) |
+| `SMTP_FROM_EMAIL` | `SMTP_USER` | Sender address/alias; `SMTP_FROM_NAME` sets the display name |
+| `EMAIL_LOGO_URL` | `FRONTEND_BASE_URL/static/icon-192.png` | Logo image used in branded transactional emails |
 | `EMAIL_VERIFICATION_EXPIRE_HOURS` | `24` | Verification code TTL |
 | `PASSWORD_RESET_EXPIRE_HOURS` | `1` | Password reset code TTL |
 
