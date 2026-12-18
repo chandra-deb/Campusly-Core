@@ -60,7 +60,7 @@ CAMS (Campus Activity Management System) is a FastAPI-based backend system that 
 | **Migrations** | Alembic | Database schema versioning |
 | **Background Jobs** | APScheduler | Waitlist expiration scheduling |
 | **Auth** | JWT + bcrypt | Token-based authentication and password hashing |
-| **Email Delivery** | SendCloud / Resend | Transactional verification and reset emails |
+| **Email Delivery** | SendCloud / Resend (+ SMTP overflow) | Transactional and notification emails |
 | **API Docs** | OpenAPI/Swagger | Auto-generated at `/docs` |
 
 ---
@@ -185,7 +185,7 @@ Authentication keeps long-lived identity state in PostgreSQL and short-lived ver
 
 - PostgreSQL stores `User`, password hashes, and `email_verified`
 - Redis stores short-lived email verification and password reset codes with TTL
-- `email_service` abstracts provider-specific delivery so auth flows do not depend on one vendor
+- `email_service` abstracts provider-specific delivery so auth flows do not depend on one vendor; when `EMAIL_PROVIDER=resend` and SMTP is configured, a Redis-backed daily counter routes sends to Resend up to `RESEND_DAILY_LIMIT` and then to SMTP for both auth and notification email
 
 ---
 

@@ -377,5 +377,6 @@ Validation errors are returned as:
 
 ## Provider Configuration Notes
 - `EMAIL_PROVIDER` selects the active provider
-- supported values are `sendcloud` and `resend`
+- supported values are `sendcloud`, `resend` and `smtp`
+- with `resend`, configured SMTP credentials enable automatic fallback after `RESEND_DAILY_LIMIT` sends per UTC day or on a Resend rate-limit response
 - if provider credentials are missing in local development, the service logs the email body instead of failing the auth flow

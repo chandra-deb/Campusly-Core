@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     ENVIRONMENT: Literal["local", "staging", "production"] = "local"
 
     # Application
-    APP_NAME: str = "Campus Activity Management System"
+    APP_NAME: str = "Campusly"
     APP_VERSION: str = "0.1.0"
     TEAM_REGISTRATION_ENABLED: bool = False
     TEAM_MEMBERSHIP_GRACE_MINUTES: Optional[int] = None
@@ -70,18 +70,35 @@ class Settings(BaseSettings):
     UNIVERSITY_EMAIL_DOMAIN: str = "nuist.edu.cn"
     
     # Email Provider Configuration
-    EMAIL_PROVIDER: Literal["sendcloud", "resend"] = "sendcloud"
+    EMAIL_PROVIDER: Literal["sendcloud", "resend", "smtp"] = "resend"
 
     # SendCloud Email Configuration
     SENDCLOUD_API_USER: str = ""
     SENDCLOUD_API_KEY: str = ""
     SENDCLOUD_FROM_EMAIL: str = "noreply@yourdomain.com"
-    SENDCLOUD_FROM_NAME: str = "CAMS"
+    SENDCLOUD_FROM_NAME: str = "Campusly"
     SENDCLOUD_API_URL: str = "https://api.sendcloud.net/apiv2/mail/send"
+
+    # Email branding: logo URL defaults to FRONTEND_BASE_URL/static/icon-192.png.
+    EMAIL_LOGO_URL: str = ""
 
     # Resend Email Configuration
     RESEND_API_KEY: str = ""
     RESEND_FROM_EMAIL: str = "onboarding@resend.dev"
+    # When EMAIL_PROVIDER=resend and SMTP credentials are configured, emails
+    # use Resend until this many sends have been counted today (UTC), then use
+    # SMTP for the rest of the day. Resend rate-limit responses also switch to
+    # SMTP immediately. Set to 0 to route all emails to SMTP.
+    RESEND_DAILY_LIMIT: int = 99
+
+    # SMTP Email Configuration (university mailbox overflow / direct provider)
+    SMTP_HOST: str = "smtp.exmail.qq.com"
+    SMTP_PORT: int = 465
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    # Defaults to SMTP_USER when empty; set to the alias allowed by the mailbox.
+    SMTP_FROM_EMAIL: str = ""
+    SMTP_FROM_NAME: str = "Campusly"
 
     # Notification email throttling (in-process queue, like Webpushr pushes)
     # Promotions and reminders are drained one at a time, spaced by this
