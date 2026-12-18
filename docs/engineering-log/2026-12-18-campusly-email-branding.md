@@ -31,6 +31,6 @@ What remains unknown: rendering in Gmail/Outlook/Foxmail in dark mode and with r
 
 Live use-case previews after white-background refinement: sent the real branded templates through SMTP to `SMTP_USER` for verification (`482917`), password reset (`731024`), waitlist promotion and activity reminder using sample activity "Campusly Launch Workshop" (runtime `RESEND_DAILY_LIMIT=0` only for the preview process); all four returned `True`/accepted by SMTP.
 
-Follow-up: removed the inline frontend URL from notification email text (`_email_notice_text` strips `FRONTEND_BASE_URL` and trailing separator) because the "Open Campusly" CTA covers navigation; SMS/push message builders still include the URL. Added a regression test; `tests/test_notifications` → 86 passed in 1.05s. Resent the two notification use-case emails via SMTP (`waitlist_promotion: True`, `activity_reminder: True`).
+Follow-up: removed the inline frontend URL from notification email text (`_email_notice_text` strips only a trailing `FRONTEND_BASE_URL` and its separator) because the "Open Campusly" CTA covers navigation; SMS/push message builders still include the URL. Also stripped the leading `Campusly: ` prefix from email notices and ensured the visible notice ends with sentence punctuation. Added regression tests; `tests/test_notifications` → 92 passed.
 
 Next smallest test: inspect the live preview email in the user's inbox and adjust colors/spacing/content if requested.

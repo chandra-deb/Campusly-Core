@@ -541,14 +541,22 @@ def _email_heading(subject: str) -> str:
 
 
 def _email_notice_text(message: str) -> str:
-    """Drop only an appended trailing frontend URL; the CTA button links there."""
+    """Format a shared notice for email: no brand prefix, trailing URL or missing period."""
+    text = message.strip()
+    for prefix in (f"{settings.APP_NAME}: ", "Campusly: "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+
     url = (settings.FRONTEND_BASE_URL or "").strip()
-    if not url:
-        return message
-    stripped = message.rstrip()
-    if not stripped.endswith(url):
-        return message
-    return stripped[: -len(url)].rstrip(" :\n\t")
+    if url:
+        stripped = text.rstrip()
+        if stripped.endswith(url):
+            text = stripped[: -len(url)].rstrip(" :\n\t")
+
+    if text and not text.endswith((".", "!", "?")):
+        text += "."
+    return text
 
 
 def _plain_text_html(message: str, heading: str = "Notification") -> str:

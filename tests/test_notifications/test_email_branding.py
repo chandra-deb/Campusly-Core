@@ -74,6 +74,8 @@ async def test_notification_email_keeps_escaped_notice_and_adds_branding(monkeyp
     assert "CAMS" not in html_content
     assert "&lt;Script&gt; Club" in html_content
     assert "<Script>" not in html_content
+    assert "Campusly: " not in html_content
+    assert "you are registered for" in html_content
     assert "Activity reminder" in html_content
     assert "https://example.test/static/icon-192.png" in html_content
     assert "Open Campusly" in html_content
@@ -126,8 +128,24 @@ async def test_notification_email_removes_inline_frontend_url(monkeypatch):
     assert "https://example.test/events/1 Hackathon" in html_content
     assert 'href="https://example.test"' in html_content
     assert html_content.count("https://example.test</p>") == 0
-    assert "Please attend if you can</p>" in html_content
+    assert "Campusly: " not in html_content
+    assert "Please attend if you can.</p>" in html_content
     assert "Please attend if you can:" not in html_content
+
+
+async def test_notification_email_adds_final_period_without_url(monkeypatch):
+    monkeypatch.setattr(settings, "APP_NAME", "Campusly")
+    monkeypatch.setattr(settings, "FRONTEND_BASE_URL", "https://example.test")
+    monkeypatch.setattr(settings, "EMAIL_LOGO_URL", "")
+    captured = _capture_send(monkeypatch)
+
+    assert await email_service.send_activity_reminder_email(
+        "student@example.com", "Campusly: Please withdraw in the app now"
+    )
+    _, _, html_content = captured[0]
+
+    assert "Campusly: " not in html_content
+    assert "Please withdraw in the app now.</p>" in html_content
 
 
 async def test_brand_name_with_special_characters_is_escaped_once(monkeypatch):
