@@ -150,6 +150,14 @@ def _patch_session_and_sms(monkeypatch, objects):
         sent.append((to, message))
         return True
 
+    async def fake_claim(*args, **kwargs):
+        return True
+
+    async def fake_mark(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(notification_service, "_claim_delivery", fake_claim)
+    monkeypatch.setattr(notification_service, "_mark_delivery", fake_mark)
     monkeypatch.setattr(
         notification_service, "async_session_maker", lambda: _FakeSessionContext(objects)
     )

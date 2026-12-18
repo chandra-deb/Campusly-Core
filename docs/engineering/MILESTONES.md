@@ -39,3 +39,16 @@ User-authorized backend product work. The [backend evidence](../engineering-log/
 and [report draft](../reports/WALK_IN_ATTENDANCE_REPORT_DRAFT.md) support review.
 
 - [ ] Owner reviews the first QR and manual check-ins and existing live progress behavior.
+
+## L3 Core FCM push notifications
+
+Owner-authorized Core product work across CAMS and cams-h5 (not a new messaging
+research milestone). Evidence: [ADR-0028](../decisions/0028-core-fcm-push-notifications.md),
+[engineering log](../engineering-log/2026-12-18-fcm-push-notifications.md),
+[blog 004](../blogs/004-core-fcm-push-notifications.md), and Cloud report
+§3. Local backend/client tests and H5 build passed; real credential/device
+verification is pending.
+
+- [ ] Owner reviews the push consent/toggle behavior and device API contract.
+- [ ] Mount a real FCM service-account secret and verify real delivery on a staging-like environment.
+- [ ] Build/install a real Android APK and verify notification display, tap and cold start on a device (owner-accepted Google-services/China limitation applies).

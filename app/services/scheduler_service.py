@@ -41,6 +41,11 @@ from app.utils.datetime_utils import ensure_timezone_aware
 from app.services.block_service import BlockService
 from app.services.priority_policy import PRIORITY_ALLOCATION_DELAY, final_position_at, application_sort_key
 from app.services.registration_policy import require_individual
+from app.services.scheduler_claim_service import (
+    build_claim_key,
+    claim_scheduled_job,
+    release_scheduled_job_claim,
+)
 from app.exceptions import ValidationError
 
 logger = logging.getLogger(__name__)
@@ -105,12 +110,15 @@ def schedule_waitlist_expiration(
         scheduler.remove_job(job_id)
         print(f"🔄 Removed existing job {job_id}")
     
-    # Schedule the job
+    # Schedule the job; every worker computes the same claim key for this run.
+    claim_key = build_claim_key(
+        job_id, run_date.astimezone(timezone.utc).isoformat()
+    )
     scheduler.add_job(
         func=expire_waitlist_for_activity,
         trigger=DateTrigger(run_date=run_date, timezone=timezone.utc),
         id=job_id,
-        args=[activity_id],
+        args=[activity_id, claim_key],
         name=f"Expire waitlist for activity {activity_id}",
         replace_existing=True,
     )
@@ -173,11 +181,12 @@ def schedule_attendance_reminder(
     if existing_job:
         scheduler.remove_job(job_id)
 
+    claim_key = build_claim_key(job_id, run_date.astimezone(timezone.utc).isoformat())
     scheduler.add_job(
         func=send_attendance_reminders,
         trigger=DateTrigger(run_date=run_date, timezone=timezone.utc),
         id=job_id,
-        args=[activity_id],
+        args=[activity_id, claim_key],
         name=f"Remind registered students for activity {activity_id}",
         replace_existing=True,
     )
@@ -195,7 +204,9 @@ def cancel_attendance_reminder(activity_id: int) -> bool:
     return False
 
 
-async def send_attendance_reminders(activity_id: int) -> int:
+async def send_attendance_reminders(
+    activity_id: int, claim_key: Optional[str] = None
+) -> int:
     """
     Job body: notify every currently REGISTERED student of one activity.
 
@@ -203,7 +214,19 @@ async def send_attendance_reminders(activity_id: int) -> int:
     excluded. Reads its own session and dispatches each notification as a
     background task, so a student's missing phone number or a provider failure
     cannot stop the others. Never raises.
+
+    When invoked by APScheduler each Gunicorn worker runs the same due job;
+    ``claim_key`` ensures only the worker that wins the DB claim dispatches.
     """
+    if claim_key is not None:
+        job_id = get_attendance_reminder_job_id(activity_id)
+        if not await claim_scheduled_job(job_id, claim_key):
+            logger.info(
+                "Skipping duplicate attendance reminder job for activity %s (%s)",
+                activity_id,
+                claim_key,
+            )
+            return 0
     try:
         async with async_session_maker() as session:
             activity = await session.get(Activity, activity_id)
@@ -244,7 +267,9 @@ async def send_attendance_reminders(activity_id: int) -> int:
     return len(student_ids)
 
 
-async def expire_waitlist_for_activity(activity_id: int) -> int:
+async def expire_waitlist_for_activity(
+    activity_id: int, claim_key: Optional[str] = None
+) -> int:
     """
     Expire all WAITING waitlist entries for an activity.
     
@@ -253,6 +278,7 @@ async def expire_waitlist_for_activity(activity_id: int) -> int:
     
     Args:
         activity_id: The activity whose waitlist entries to expire
+        claim_key: Stable per-run key when invoked by APScheduler across workers
         
     Returns:
         Number of entries expired
@@ -261,6 +287,15 @@ async def expire_waitlist_for_activity(activity_id: int) -> int:
         This operation is idempotent - running it multiple times is safe.
         Only entries with status=WAITING are affected.
     """
+    if claim_key is not None:
+        job_id = get_waitlist_expiration_job_id(activity_id)
+        if not await claim_scheduled_job(job_id, claim_key):
+            logger.info(
+                "Skipping duplicate waitlist expiration job for activity %s (%s)",
+                activity_id,
+                claim_key,
+            )
+            return 0
     print(f"⏰ Job triggered: expire_waitlist_for_activity({activity_id})")
     async with async_session_maker() as session:
         # Use bulk update for efficiency
@@ -309,9 +344,12 @@ def schedule_priority_finalization(activity_id: int, registration_close: datetim
     run_at = max(close + PRIORITY_ALLOCATION_DELAY,
                  datetime.now(timezone.utc) + timedelta(seconds=1))
     job_id = get_priority_finalization_job_id(activity_id)
+    claim_key = build_claim_key(
+        job_id, close.astimezone(timezone.utc).isoformat()
+    )
     scheduler.add_job(
         finalize_priority_registrations, trigger=DateTrigger(run_date=run_at, timezone=timezone.utc),
-        id=job_id, args=[activity_id], replace_existing=True, misfire_grace_time=None,
+        id=job_id, args=[activity_id, claim_key], replace_existing=True, misfire_grace_time=None,
         name=f"Finalize priority registrations for activity {activity_id}",
     )
     return job_id
@@ -373,11 +411,14 @@ def schedule_block_consumption(
     if registration_close <= datetime.now(timezone.utc):
         return None
 
+    claim_key = build_claim_key(
+        job_id, registration_close.astimezone(timezone.utc).isoformat()
+    )
     scheduler.add_job(
         func=consume_activity_for_blocks,
         trigger=DateTrigger(run_date=registration_close, timezone=timezone.utc),
         id=job_id,
-        args=[activity_id],
+        args=[activity_id, claim_key],
         name=f"Count activity {activity_id} toward student blocks",
         replace_existing=True,
     )
@@ -386,13 +427,24 @@ def schedule_block_consumption(
     return job_id
 
 
-async def consume_activity_for_blocks(activity_id: int) -> int:
+async def consume_activity_for_blocks(
+    activity_id: int, claim_key: Optional[str] = None
+) -> int:
     """
     Job: an activity's registration closed - count it toward the org's blocks.
 
     Idempotent: BlockService derives closed activities from the DB and uses
     ON CONFLICT DO NOTHING, so duplicate runs (multiple workers) are safe.
     """
+    if claim_key is not None:
+        job_id = get_block_consumption_job_id(activity_id)
+        if not await claim_scheduled_job(job_id, claim_key):
+            logger.info(
+                "Skipping duplicate block consumption job for activity %s (%s)",
+                activity_id,
+                claim_key,
+            )
+            return 0
     print(f"⏰ Job triggered: consume_activity_for_blocks({activity_id})")
     return await BlockService.consume_activity(activity_id)
 
@@ -408,10 +460,26 @@ async def sweep_expired_blocks() -> int:
     return await BlockService.run_sweep()
 
 
+async def run_block_sweeper_tick() -> int:
+    """Run one sweeper tick only for the worker owning this interval bucket."""
+    bucket = int(
+        datetime.now(timezone.utc).timestamp()
+        // (BLOCK_SWEEPER_INTERVAL_MINUTES * 60)
+    )
+    claim_key = build_claim_key(BLOCK_SWEEPER_JOB_ID, str(bucket))
+    if not await claim_scheduled_job(BLOCK_SWEEPER_JOB_ID, claim_key):
+        return 0
+    try:
+        return await sweep_expired_blocks()
+    except Exception:
+        await release_scheduled_job_claim(claim_key)
+        raise
+
+
 def schedule_block_sweeper() -> None:
     """Register the recurring block sweeper (idempotent via replace_existing)."""
     scheduler.add_job(
-        func=sweep_expired_blocks,
+        func=run_block_sweeper_tick,
         trigger=IntervalTrigger(minutes=BLOCK_SWEEPER_INTERVAL_MINUTES, timezone=timezone.utc),
         id=BLOCK_SWEEPER_JOB_ID,
         name="Sweep expired student blocks",
@@ -420,12 +488,23 @@ def schedule_block_sweeper() -> None:
     print(f"📅 Scheduled {BLOCK_SWEEPER_JOB_ID} every {BLOCK_SWEEPER_INTERVAL_MINUTES} minutes")
 
 
-async def finalize_priority_registrations(activity_id: int) -> dict:
+async def finalize_priority_registrations(
+    activity_id: int, claim_key: Optional[str] = None
+) -> dict:
     """Allocate persisted pending applications once, with outcomes and marker atomic.
 
     The minute is a worker buffer, not a queue-drain guarantee. Late persistence
     is retained for reconciliation by the worker and never reruns allocation.
     """
+    if claim_key is not None:
+        job_id = get_priority_finalization_job_id(activity_id)
+        if not await claim_scheduled_job(job_id, claim_key):
+            logger.info(
+                "Skipping duplicate priority finalization job for activity %s (%s)",
+                activity_id,
+                claim_key,
+            )
+            return {"skipped": True, "reason": "Duplicate scheduled run"}
     try:
         async with async_session_maker() as session:
             activity = (await session.exec(select(Activity).where(
@@ -495,11 +574,14 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
         # The session context rolls back both outcomes and marker. Use the same
         # scheduler/job identity for retry; startup also recovers unfinished work.
         logging.getLogger(__name__).exception("Priority allocation failed: activity=%s", activity_id)
+        if claim_key is not None:
+            await release_scheduled_job_claim(claim_key)
         if scheduler.running:
             scheduler.add_job(
                 finalize_priority_registrations,
                 trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=60)),
-                id=get_priority_finalization_job_id(activity_id), args=[activity_id],
+                id=get_priority_finalization_job_id(activity_id),
+                args=[activity_id] + ([claim_key] if claim_key is not None else []),
                 replace_existing=True, misfire_grace_time=None,
             )
         raise

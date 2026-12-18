@@ -52,6 +52,35 @@ Evidence: [ADR-0026](../decisions/0026-rate-limited-notification-email.md),
 and queue unit tests verified locally; real-provider rate-limit behavior is
 PENDING.
 
+### Core Android FCM push and multi-worker delivery dedupe (IMPLEMENTED / TESTED locally; real delivery PENDING)
+
+Added 2026-12-18 as Core product maintenance (not a messaging research
+milestone). FastAPI stores authenticated Android FCM device tokens
+(`push_devices`) through `/api/notifications/devices` and
+`/api/notifications/devices/unregister`; an FCM HTTP v1 sender with a
+service-account secret file (disabled by default) runs alongside SMS, email and
+Webpushr for waitlist promotion, activity reminders and published-activity
+fan-out to active users with devices. Payloads are data-only generic messages
+with event type and internal numeric activity ID; authentication verification
+and password-reset codes remain email-only and are excluded. A
+`notification_deliveries` ledger claims each event/recipient/channel once
+before provider calls, and `scheduler_job_claims` prevents five Gunicorn
+workers from executing the same due reminder job. This is an engineering
+correctness safeguard, not a measured delivery/latency result.
+
+Evidence: [ADR-0028](../decisions/0028-core-fcm-push-notifications.md),
+[engineering log](../engineering-log/2026-12-18-fcm-push-notifications.md),
+[blog 004](../blogs/004-core-fcm-push-notifications.md), and
+`tests/test_notifications/test_fcm_service.py`,
+`tests/test_notifications/test_fcm_notifications.py`,
+`tests/test_notifications/test_push_devices.py`,
+`tests/test_notifications/test_delivery_ledger.py`,
+`tests/test_scheduler/test_job_claims.py`. Client evidence: cams-h5
+`feat/core-push-notifications` (520 tests, type-check, H5 build and Webpushr
+regression passed). Claim status: implemented and locally tested with mocked
+HTTP/synthetic key/fake devices; real Firebase credentials, Android APK/device
+verification and any delivery metrics remain PENDING / NOT MEASURED.
+
 ## 4. Methodology — PROPOSED; not run
 
 See `docs/engineering/RESEARCH_PROTOCOL.md` for baseline conditions, workloads, metrics and failure injection. Add exact code revision, machine specifications, software versions, run commands, warmup, repetitions, variable controls, timing method and measurement uncertainty before running.

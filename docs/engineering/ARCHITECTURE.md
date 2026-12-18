@@ -11,7 +11,7 @@
 - **Redis Pub/Sub:** ephemeral live fanout across processes; not the only durable path.
 - **Go gateway (later):** authenticated WebSocket connections, scoped room subscriptions, heartbeat, slow-client handling and fanout. No direct writes to business tables.
 - **Future AI worker:** separate durable work consumption, read-only authorized tools first, post replies through FastAPI; messaging continues if AI fails.
-- **Notifications:** existing provider retained behind replaceable interface; do not redesign now.
+- **Notifications:** existing SMS/email/Webpushr providers retained; Core Android FCM push was added as an additional provider behind `notification_service` without redesigning the messaging outbox.
 
 ## Logical deployment
 
@@ -78,6 +78,34 @@ These states must be reconciled with the actual Campusly activity statuses, canc
 - Exact representation of organizers, approved/registered/waitlisted membership, activity cancellations, room creation trigger, retention and moderation policy.
 - Whether room provisioning is automatic at activity publication or enabled explicitly; confirm against staging models before migrations.
 - Current repo paths and internal service interfaces; inspect actual code rather than treating proposed paths as existing.
+
+## Core notification delivery (implemented 2026-12-18; outside messaging outbox)
+
+The existing Core notification boundary delivers waitlist promotions, activity
+reminders and published-activity announcements. FCM push is an extra channel;
+email, SMS and Webpushr behavior stays intact. The ledger and job-claim tables
+give cross-worker idempotency under the current five-Gunicorn-worker deployment.
+
+```mermaid
+flowchart LR
+    W[Gunicorn worker pool] -->|claim job run| JC[(scheduler_job_claims)]
+    W --> N[notification_service]
+    N -->|claim event/recipient/channel| ND[(notification_deliveries)]
+    ND --> SMS[SMS provider]
+    ND --> EM[Email queue -> provider]
+    ND --> WP[Webpushr queue -> provider]
+    ND --> FCM[FCM HTTP v1 sender]
+    FCM -->|OAuth service-account JWT| Google[Google FCM]
+    Google --> App[Android cams-fcm UTS plugin]
+    App -->|one native notification| Tap[Tap / cold-start routing]
+    Tap --> Route[Existing internal app route]
+    AppClient[cams-h5 consent + login lifecycle] -->|register/unregister token| API[Authenticated /api/notifications/devices]
+    API --> PD[(push_devices)]
+```
+
+Routing data contains only generic event type/activity id (and optional
+validated route); no one-time auth codes or PII. See
+[`docs/decisions/0028-core-fcm-push-notifications.md`](../decisions/0028-core-fcm-push-notifications.md).
 
 ## Core benchmark designs
 
