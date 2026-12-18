@@ -114,7 +114,7 @@ Owner decisions for this change:
   HBuilderX compile toolchain: `firebase-messaging:24.1.2`,
   `core-ktx:1.13.1`, `google-services:4.4.3` (Firebase Messaging 25+ requires
   minSdk 23+). Client config reuses
-  `src/nativeResources/android/google-services.json` (project
+  `nativeResources/android/google-services.json` (project
   `campusly-bc142`, package `com.campusly.app`).
 - First-launch consent dialog before login stores the choice locally. The Me
   page exposes an Activity notifications toggle for later changes. Android
