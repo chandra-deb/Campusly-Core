@@ -172,6 +172,14 @@ def _patch_notification_deps(monkeypatch, objects):
         pushes.append((user_id, title, message, target_url))
         return True
 
+    async def fake_claim(*args, **kwargs):
+        return True
+
+    async def fake_mark(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(notification_service, "_claim_delivery", fake_claim)
+    monkeypatch.setattr(notification_service, "_mark_delivery", fake_mark)
     monkeypatch.setattr(
         notification_service, "async_session_maker", lambda: _FakeSessionContext(objects)
     )
@@ -345,7 +353,15 @@ async def test_activity_published_enqueues_one_broadcast(monkeypatch):
         calls.append((title, message, target_url))
         return True
 
+    async def fake_claim(*args, **kwargs):
+        return True
+
+    async def fake_mark(*args, **kwargs):
+        return None
+
     monkeypatch.setattr(notification_service, "enqueue_broadcast", fake_enqueue_broadcast)
+    monkeypatch.setattr(notification_service, "_claim_delivery", fake_claim)
+    monkeypatch.setattr(notification_service, "_mark_delivery", fake_mark)
 
     assert await notification_service.notify_activity_published(7, "Hackathon 2026") is True
     assert len(calls) == 1

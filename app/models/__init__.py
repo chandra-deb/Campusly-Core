@@ -54,6 +54,11 @@ from app.models.competition import CompetitionProfile, CompetitionResult
 from app.models.activity_registration import ActivityRegistration
 from app.models.registration_waitlist import RegistrationWaitlist
 
+# Push notification storage and delivery deduplication
+from app.models.push_device import PushDevice
+from app.models.notification_delivery import NotificationDelivery
+from app.models.scheduler_job_claim import SchedulerJobClaim
+
 # Block models (depend on Organization, Student, Activity)
 from app.models.block import BlockBatch, StudentBlock, BlockBatchActivityServe
 
@@ -107,6 +112,10 @@ __all__ = [
     # Registration models
     "ActivityRegistration",
     "RegistrationWaitlist",
+    # Push notification storage and delivery deduplication
+    "PushDevice",
+    "NotificationDelivery",
+    "SchedulerJobClaim",
     # Block models
     "BlockBatch",
     "StudentBlock",

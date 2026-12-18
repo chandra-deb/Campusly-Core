@@ -50,9 +50,14 @@ def test_schedule_sets_trigger_three_hours_before_start(fake_scheduler):
     assert job_id == "attendance_reminder_7"
     job = fake_scheduler.jobs[job_id]
     assert job["func"] is scheduler_service.send_attendance_reminders
-    assert job["args"] == [7]
+    assert job["args"][0] == 7
+    assert job["args"][1].startswith("attendance_reminder_7:")
     expected = start - timedelta(hours=ATTENDANCE_REMINDER_HOURS_BEFORE)
     assert job["trigger"].run_date == expected
+    # Every Gunicorn worker computes the same claim key for this run.
+    job_id_again = scheduler_service.schedule_attendance_reminder(7, start)
+    assert job_id_again == job_id
+    assert fake_scheduler.jobs[job_id]["args"] == job["args"]
 
 
 def test_schedule_skips_past_trigger(fake_scheduler):

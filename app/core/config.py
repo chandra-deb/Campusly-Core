@@ -112,6 +112,17 @@ class Settings(BaseSettings):
     # Public app URL included in SMS links (no trailing slash).
     FRONTEND_BASE_URL: str = "https://ncams.tech"
 
+    # Firebase Cloud Messaging (FCM HTTP v1, Android app push)
+    # Disabled by default: when off, no OAuth or FCM HTTP requests are made.
+    FCM_ENABLED: bool = False
+    # Path to a Google service-account JSON secret file. Never commit it.
+    FCM_SERVICE_ACCOUNT_FILE: str = "/run/secrets/fcm-service-account.json"
+    # Optional override; defaults to project_id in the service-account file.
+    FCM_PROJECT_ID: str = ""
+    FCM_OAUTH_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+    FCM_API_BASE_URL: str = "https://fcm.googleapis.com"
+    FCM_REQUEST_TIMEOUT_SEC: float = 10.0
+
     # Webpushr Browser Push Notifications (one-by-one, addressed by CAMS user id)
     # Disabled by default: when off, the payload is logged instead of sent.
     WEBPUSHR_ENABLED: bool = False
