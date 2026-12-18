@@ -107,7 +107,7 @@ This keeps setup and administrative bootstrapping simple.
 - auth flows call a shared `email_service`
 - provider selection is controlled by `EMAIL_PROVIDER` (with optional Resend -> SMTP daily-quota fallback when SMTP credentials are configured)
 - transactional emails use the shared Campusly branded HTML layout: gradient `#E63946 → #FF8C42`, app logo from `EMAIL_LOGO_URL` or `FRONTEND_BASE_URL/static/icon-192.png`, and the “Your campus life, one tap away” tagline
-- supported providers are `sendcloud` and `resend`
+- supported providers are `sendcloud`, `resend` and `smtp`
 - email delivery runs in background tasks so registration and recovery endpoints return quickly
 
 ## Future Considerations

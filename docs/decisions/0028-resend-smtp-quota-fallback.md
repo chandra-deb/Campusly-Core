@@ -36,14 +36,19 @@ per-email expiry rules.
     fall back to SMTP for that email immediately.
   - If the quota store is unavailable (Redis error), route to SMTP rather than
     spend untracked Resend quota. When the app Redis client is absent (standalone
-    script/tests), use a process-local daily counter.
+    script/tests), use a process-local daily counter. If `RESEND_API_KEY` is
+    empty while SMTP is configured, route straight to SMTP without reserving
+    quota.
+  - SMTP messages include `Date` and `Message-ID` headers derived from the
+    sender domain for RFC 5322/deliverability hygiene.
   - A Resend hard failure is returned as `FAILURE` without trying SMTP; the
     existing error/drop behavior and logs remain.
 - When `EMAIL_PROVIDER=resend` and SMTP is not configured, Resend behavior is
   unchanged (no counter/fallback). Missing SMTP credentials retain the existing
   local-development behavior of logging the email body instead of sending.
-- SMTP 4xx `SMTPResponseException` codes classify as retryable rate limits for
-  the notification queue; 5xx/authentication/SMTP/connection errors classify as
+- SMTP 4xx `SMTPResponseException` codes and all-4xx
+  `SMTPRecipientsRefused` responses classify as retryable rate limits for the
+  notification queue; 5xx/authentication/SMTP/connection errors classify as
   hard failures. No database migration is required.
 
 ```mermaid

@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     UNIVERSITY_EMAIL_DOMAIN: str = "nuist.edu.cn"
     
     # Email Provider Configuration
-    EMAIL_PROVIDER: Literal["sendcloud", "resend", "smtp"] = "resend"
+    EMAIL_PROVIDER: Literal["sendcloud", "resend", "smtp"] = "sendcloud"
 
     # SendCloud Email Configuration
     SENDCLOUD_API_USER: str = ""

@@ -27,7 +27,7 @@ import smtplib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, formatdate, make_msgid
 from enum import Enum
 from typing import Coroutine
 
@@ -238,9 +238,16 @@ async def _send_email_resend_with_smtp_fallback(
 ) -> _EmailOutcome:
     """Use Resend while today's budget allows, then university SMTP.
 
-    The SMTP path is intentionally uncapped here. If Resend returns a rate
-    limit, mark the rest of the UTC day exhausted and try SMTP for this email.
+    Called only when SMTP fallback is configured. The SMTP path is
+    intentionally uncapped here. If Resend returns a rate limit, mark the rest
+    of the UTC day exhausted and try SMTP for this email.
     """
+    if not settings.RESEND_API_KEY:
+        logger.warning(
+            "Resend API key not configured; routing email to SMTP fallback"
+        )
+        return await _send_email_smtp(to, subject, html_content)
+
     if await _reserve_resend_daily_send():
         outcome = await _send_email_resend(to, subject, html_content)
         if outcome is not _EmailOutcome.RATE_LIMITED:
@@ -250,13 +257,6 @@ async def _send_email_resend_with_smtp_fallback(
             f"Resend rate limit reached; falling back to SMTP for {to}"
         )
         return await _send_email_smtp(to, subject, html_content)
-
-    if not _smtp_configured():
-        logger.error(
-            "Resend daily limit reached and SMTP fallback is not configured; "
-            f"email NOT sent. To: {to}, Subject: {subject}"
-        )
-        return _EmailOutcome.FAILURE
 
     return await _send_email_smtp(to, subject, html_content)
 
@@ -418,6 +418,9 @@ def _send_email_smtp_sync(
         msg["From"] = from_email
     msg["To"] = to
     msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=False)
+    msg_id_domain = from_email.rsplit("@", 1)[-1] if "@" in from_email else None
+    msg["Message-ID"] = make_msgid(domain=msg_id_domain)
     msg.set_content(html_content, subtype="html")
 
     with smtplib.SMTP_SSL(
@@ -469,6 +472,21 @@ async def _send_email_smtp(to: str, subject: str, html_content: str) -> _EmailOu
             f"code={code}, error={getattr(e, 'smtp_error', e)}"
         )
         return _EmailOutcome.FAILURE
+    except smtplib.SMTPRecipientsRefused as e:
+        recipients = getattr(e, "recipients", {}) or {}
+        codes = []
+        for result in recipients.values():
+            try:
+                codes.append(int(result[0]))
+            except (IndexError, TypeError, ValueError):
+                continue
+        if codes and all(400 <= code < 500 for code in codes):
+            logger.warning(
+                f"SMTP transient recipient error sending to {to}: {recipients}"
+            )
+            return _EmailOutcome.RATE_LIMITED
+        logger.error(f"SMTP recipient error sending to {to}: {recipients}")
+        return _EmailOutcome.FAILURE
     except smtplib.SMTPException as e:
         logger.error(f"SMTP error sending to {to}: {e}")
         return _EmailOutcome.FAILURE
@@ -491,13 +509,14 @@ async def send_verification_email(to: str, code: str) -> bool:
     Returns:
         True if sent successfully
     """
-    brand = html.escape(settings.APP_NAME)
-    subject = f"{settings.APP_NAME} — Verify Your Email"
+    brand = settings.APP_NAME
+    escaped_brand = html.escape(brand)
+    subject = f"{brand} — Verify Your Email"
     html_content = render_code_email(
         heading="Verify your email address",
         preheader=f"Your {brand} verification code is ready.",
         intro_html=(
-            f"Welcome to <strong>{brand}</strong>! Thank you for registering. "
+            f"Welcome to <strong>{escaped_brand}</strong>! Thank you for registering. "
             "Use the following code to verify your email address:"
         ),
         code=code,
@@ -522,11 +541,14 @@ def _email_heading(subject: str) -> str:
 
 
 def _email_notice_text(message: str) -> str:
-    """Drop the appended frontend URL from email text; the CTA button links there."""
+    """Drop only an appended trailing frontend URL; the CTA button links there."""
     url = (settings.FRONTEND_BASE_URL or "").strip()
     if not url:
         return message
-    return message.replace(url, "").rstrip(" :\n\t")
+    stripped = message.rstrip()
+    if not stripped.endswith(url):
+        return message
+    return stripped[: -len(url)].rstrip(" :\n\t")
 
 
 def _plain_text_html(message: str, heading: str = "Notification") -> str:
@@ -537,7 +559,7 @@ def _plain_text_html(message: str, heading: str = "Notification") -> str:
         cta_url=settings.FRONTEND_BASE_URL,
         footer_note=(
             "You received this email because of activity on your "
-            f"{html.escape(settings.APP_NAME)} account."
+            f"{settings.APP_NAME} account."
         ),
     )
 
@@ -718,8 +740,8 @@ async def send_password_reset_email(to: str, code: str) -> bool:
     Returns:
         True if sent successfully
     """
-    brand = html.escape(settings.APP_NAME)
-    subject = f"{settings.APP_NAME} — Reset Your Password"
+    brand = settings.APP_NAME
+    subject = f"{brand} — Reset Your Password"
     html_content = render_code_email(
         heading="Reset your password",
         preheader=f"Your {brand} password reset code is ready.",

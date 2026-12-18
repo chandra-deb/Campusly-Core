@@ -113,16 +113,34 @@ async def test_notification_email_removes_inline_frontend_url(monkeypatch):
     captured = _capture_send(monkeypatch)
 
     message = (
-        "Campusly: You were promoted from the waitlist and are now registered "
-        'for "Hackathon 2026". Please attend if you can: https://example.test'
+        "Campusly: You were promoted for "
+        '"https://example.test/events/1 Hackathon". '
+        "Please attend if you can: https://example.test"
     )
     assert await email_service.send_waitlist_promoted_email(
         "student@example.com", message
     )
     _, _, html_content = captured[0]
 
-    # The CTA href and logo URL remain; the visible notice no longer shows the URL.
+    # Only the trailing URL is stripped; URLs inside user-controlled titles remain.
+    assert "https://example.test/events/1 Hackathon" in html_content
     assert 'href="https://example.test"' in html_content
     assert html_content.count("https://example.test</p>") == 0
     assert "Please attend if you can</p>" in html_content
     assert "Please attend if you can:" not in html_content
+
+
+async def test_brand_name_with_special_characters_is_escaped_once(monkeypatch):
+    monkeypatch.setattr(settings, "APP_NAME", "Campus & Co")
+    monkeypatch.setattr(settings, "FRONTEND_BASE_URL", "https://example.test")
+    monkeypatch.setattr(settings, "EMAIL_LOGO_URL", "")
+    captured = _capture_send(monkeypatch)
+
+    assert await email_service.send_verification_email(
+        "student@example.com", "123456"
+    )
+    _, subject, html_content = captured[0]
+
+    assert subject == "Campus & Co — Verify Your Email"
+    assert "Campus &amp; Co" in html_content
+    assert "&amp;amp;" not in html_content

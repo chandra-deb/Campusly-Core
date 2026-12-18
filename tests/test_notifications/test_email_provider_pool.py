@@ -19,6 +19,7 @@ def _reset_quota_fallback():
 def pool_settings(monkeypatch, fake_redis):
     """Configure a small Resend budget plus SMTP fallback backed by fake Redis."""
     monkeypatch.setattr(settings, "EMAIL_PROVIDER", "resend")
+    monkeypatch.setattr(settings, "RESEND_API_KEY", "re_test_key")
     monkeypatch.setattr(settings, "RESEND_DAILY_LIMIT", 2)
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.exmail.qq.com")
     monkeypatch.setattr(settings, "SMTP_PORT", 465)
@@ -167,8 +168,32 @@ async def test_quota_store_failure_routes_to_smtp(monkeypatch, pool_settings):
     assert outcome is email_service._EmailOutcome.SUCCESS
 
 
+async def test_resend_without_api_key_routes_to_smtp(monkeypatch, pool_settings):
+    monkeypatch.setattr(settings, "RESEND_API_KEY", "")
+    calls = []
+
+    async def fake_resend(to, subject, html_content):
+        raise AssertionError("Resend must not be called without an API key")
+
+    async def fake_smtp(to, subject, html_content):
+        calls.append("smtp")
+        return email_service._EmailOutcome.SUCCESS
+
+    monkeypatch.setattr(email_service, "_send_email_resend", fake_resend)
+    monkeypatch.setattr(email_service, "_send_email_smtp", fake_smtp)
+
+    outcome = await email_service._send_email_detailed(
+        "a@example.com", "subject", "body"
+    )
+    assert outcome is email_service._EmailOutcome.SUCCESS
+    assert calls == ["smtp"]
+    key = email_service._resend_quota_key(email_service._resend_quota_day())
+    assert await pool_settings.get(key) is None
+
+
 async def test_memory_quota_fallback_without_redis(monkeypatch):
     monkeypatch.setattr(settings, "EMAIL_PROVIDER", "resend")
+    monkeypatch.setattr(settings, "RESEND_API_KEY", "re_test_key")
     monkeypatch.setattr(settings, "RESEND_DAILY_LIMIT", 1)
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.exmail.qq.com")
     monkeypatch.setattr(settings, "SMTP_USER", "sender@nuist.edu.cn")
@@ -236,8 +261,84 @@ async def test_smtp_provider_builds_and_sends_html_message(
     assert smtp.message["From"] == "Campusly <campusly@nuist.edu.cn>"
     assert smtp.message["To"] == "student@example.com"
     assert smtp.message["Subject"] == "Campusly — Verify"
+    assert smtp.message["Date"]
+    assert smtp.message["Message-ID"].endswith("@nuist.edu.cn>")
     assert smtp.message.get_content_type() == "text/html"
     assert "123456" in smtp.message.get_content()
+
+
+async def test_smtp_provider_dispatch_uses_smtp(monkeypatch, smtp_settings):
+    captured = []
+
+    async def fake_smtp(to, subject, html_content):
+        captured.append((to, subject))
+        return email_service._EmailOutcome.SUCCESS
+
+    monkeypatch.setattr(email_service, "_send_email_smtp", fake_smtp)
+
+    outcome = await email_service._send_email_detailed(
+        "student@example.com", "subject", "body"
+    )
+    assert outcome is email_service._EmailOutcome.SUCCESS
+    assert captured == [("student@example.com", "subject")]
+
+
+async def test_smtp_recipients_refused_4xx_is_rate_limited(
+    monkeypatch, smtp_settings
+):
+    class RefusedSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, message):
+            raise smtplib.SMTPRecipientsRefused(
+                {"student@example.com": (450, b"mailbox busy")}
+            )
+
+    monkeypatch.setattr(email_service.smtplib, "SMTP_SSL", RefusedSMTP)
+
+    outcome = await email_service._send_email_smtp(
+        "student@example.com", "subject", "<p>body</p>"
+    )
+    assert outcome is email_service._EmailOutcome.RATE_LIMITED
+
+
+async def test_smtp_recipients_refused_5xx_is_failure(
+    monkeypatch, smtp_settings
+):
+    class RefusedSMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, message):
+            raise smtplib.SMTPRecipientsRefused(
+                {"student@example.com": (550, b"no such user")}
+            )
+
+    monkeypatch.setattr(email_service.smtplib, "SMTP_SSL", RefusedSMTP)
+
+    outcome = await email_service._send_email_smtp(
+        "student@example.com", "subject", "<p>body</p>"
+    )
+    assert outcome is email_service._EmailOutcome.FAILURE
 
 
 async def test_smtp_transient_response_is_rate_limited(
@@ -289,9 +390,13 @@ async def test_smtp_auth_failure_is_hard_failure(monkeypatch, smtp_settings):
     assert outcome is email_service._EmailOutcome.FAILURE
 
 
-async def test_smtp_missing_credentials_logs_and_returns_success(
-    monkeypatch, caplog
-):
+async def test_smtp_missing_credentials_logs_and_returns_success(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(
+        email_service.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(str(message)),
+    )
     monkeypatch.setattr(settings, "SMTP_USER", "")
     monkeypatch.setattr(settings, "SMTP_PASSWORD", "")
     monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "")
@@ -300,4 +405,4 @@ async def test_smtp_missing_credentials_logs_and_returns_success(
         "student@example.com", "subject", "<p>body</p>"
     )
     assert outcome is email_service._EmailOutcome.SUCCESS
-    assert "SMTP credentials not configured" in caplog.text
+    assert any("SMTP credentials not configured" in message for message in warnings)

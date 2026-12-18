@@ -8,7 +8,7 @@ State before change: commit `807653d` on `staging`. `EMAIL_PROVIDER` supported `
 
 What I changed:
 - `app/core/config.py`: allowed `EMAIL_PROVIDER=smtp`; added `RESEND_DAILY_LIMIT` (default 99) and `SMTP_HOST`/`SMTP_PORT`/`SMTP_USER`/`SMTP_PASSWORD`/`SMTP_FROM_EMAIL`/`SMTP_FROM_NAME`.
-- `app/services/email_service.py`: added atomic Redis Lua daily counter (UTC date key with TTL to next UTC midnight + 60s), process-local fallback when app Redis is absent, Resend-rate-limit pinning + immediate SMTP fallback, clear error when Resend limit is hit and SMTP is not configured, and stdlib `smtplib.SMTP_SSL` + `EmailMessage`/`formataddr` delivery in a worker thread. SMTP 4xx responses are retryable rate limits, 5xx/auth/connection failures are hard failures. Missing SMTP credentials log the body and return success, matching existing local-dev provider behavior. No SMTP quota tracking or categories.
+- `app/services/email_service.py`: added atomic Redis Lua daily counter (UTC date key with TTL to next UTC midnight + 60s), process-local fallback when app Redis is absent, Resend-rate-limit pinning + immediate SMTP fallback, and stdlib `smtplib.SMTP_SSL` + `EmailMessage`/`formataddr`/`formatdate`/`make_msgid` delivery in a worker thread. Missing `RESEND_API_KEY` with SMTP configured routes directly to SMTP without consuming quota. SMTP 4xx responses (including `SMTPRecipientsRefused` with 4xx recipient codes) are retryable rate limits; 5xx/auth/connection failures are hard failures. Missing SMTP credentials log the body and return success, matching existing local-dev provider behavior. No SMTP quota tracking or categories. `EMAIL_PROVIDER` keeps its existing `sendcloud` default.
 - `.env.example`, `.env.staging.example`, `.env.prod.example` and setup/auth/architecture docs updated with the new settings and routing behavior.
 - Added `tests/test_notifications/test_email_provider_pool.py` (10 tests) and `docs/decisions/0028-resend-smtp-quota-fallback.md`.
 
@@ -25,6 +25,8 @@ How I verified the fix: unit tests use fake Redis (`fakeredis`) and patched prov
 Before/after measurements (if any): none; this is a configuration/behavior change, not an experiment.
 
 Diagram updated (path): `docs/decisions/0028-resend-smtp-quota-fallback.md` (Mermaid routing flowchart).
+
+Review follow-up (PR #110): fixed the order-dependent test that relied on `caplog` after Alembic's `fileConfig` disabled existing loggers (test now captures the logger call directly); routed missing-`RESEND_API_KEY` pool sends straight to SMTP without consuming quota; restricted inline URL stripping to a trailing URL; added SMTP `Date`/`Message-ID` headers; restored the `sendcloud` config default and fixed the provider docs list; removed the unreachable missing-fallback branch; classified 4xx `SMTPRecipientsRefused` as transient; removed double-escaping of `APP_NAME`; added tests for direct `smtp` dispatch and these edge cases. Verified `tests/test_auth tests/test_notifications -q` in the previously failing order → 118 passed.
 
 What remains unknown: real Resend reset semantics/timezone under live traffic, Exmail's actual daily limit and whether recipients see the alias sender cleanly (SPF/DKIM), outbound port 465 availability on the deployment host, and real provider 429/421 behavior. No live Resend email was sent during verification.
 
