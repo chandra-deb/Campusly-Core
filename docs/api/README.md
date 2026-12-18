@@ -22,6 +22,7 @@
 | [QUESTIONNAIRE_API.md](./QUESTIONNAIRE_API.md) | Questionnaires integration | Frontend/Mobile developers |
 | [TRAINER_REVIEWERS_API.md](./TRAINER_REVIEWERS_API.md) | Trainer/Reviewer Allowlist and Permissions | Frontend/Backend developers |
 | [ACTING_PRESIDENT_API.md](./ACTING_PRESIDENT_API.md) | Temporary org-wide acting-president delegations (multiple per organization) | Frontend/Backend developers |
+| [PUSH_NOTIFICATIONS_API.md](./PUSH_NOTIFICATIONS_API.md) | Authenticated Android FCM device-token lifecycle and push payload contract | Frontend/Backend developers |
 
 ## 🔗 Base URL
 
@@ -106,6 +107,10 @@ See [auth.md](./auth.md) for the full authentication API.
 
 ### Student (`/me`)
 - `GET /me/registrations` - Get my registrations
+
+### Notifications (`/notifications`)
+- `POST /notifications/devices` - Register/refresh an authenticated Android FCM device token
+- `POST /notifications/devices/unregister` - Unregister the current user's FCM device token
 
 ## 📊 Response Format
 
