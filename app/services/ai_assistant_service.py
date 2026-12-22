@@ -82,6 +82,7 @@ from app.schemas.messaging import (
     ViewerStatusesResponse,
 )
 from app.services.ai_tools_service import PUBLIC_ACTIVITY_STATUSES
+from app.services.registration_service import RegistrationService
 
 logger = logging.getLogger(__name__)
 
@@ -168,11 +169,14 @@ async def resolve_and_authorize_org_activities(
     org_id: Optional[int],
     activity_ids: Sequence[int],
     require_org: bool,
+    existing_group_id: Optional[uuid.UUID] = None,
 ) -> tuple[Optional[int], list[int]]:
     """Validate optional org_id / activity_ids and enforce president-or-activity-creator rule.
 
     Authorization runs BEFORE revealing activity existence/status/org-mismatch to
     unauthorized callers so activity IDs cannot be probed.
+    Non-president activity creators may link or enable assistants only for groups covering
+    activities they created (never org-wide `activity_ids=[]` without linked activities).
     Returns `(resolved_org_id, ordered_unique_activity_ids)`.
     """
     unique_aids: list[int] = []
@@ -245,19 +249,27 @@ async def resolve_and_authorize_org_activities(
         assert org_id is not None
         resolved_org_id = org_id
         if resolved_org_id not in pres_org_ids:
-            has_created_act = (
-                await session.exec(
-                    select(Activity.id)
-                    .where(
-                        Activity.org_id == resolved_org_id,
-                        Activity.created_by == caller.id,
+            has_linked_created_act = None
+            if existing_group_id is not None:
+                has_linked_created_act = (
+                    await session.exec(
+                        select(Activity.id)
+                        .join(
+                            MessagingGroupActivity,
+                            MessagingGroupActivity.activity_id == Activity.id,
+                        )
+                        .where(
+                            MessagingGroupActivity.group_id == existing_group_id,
+                            Activity.org_id == resolved_org_id,
+                            Activity.created_by == caller.id,
+                            Activity.status.notin_(_LINKABLE_EXCLUDED_STATUSES),
+                        )
+                        .limit(1)
                     )
-                    .limit(1)
-                )
-            ).first()
-            if has_created_act is None:
+                ).first()
+            if has_linked_created_act is None:
                 raise AuthorizationError(
-                    "Only the organization president or an activity creator in this organization can enable the assistant"
+                    "Only the organization president can enable an org-wide assistant without linked activities"
                 )
 
     org = (
@@ -502,6 +514,46 @@ class AIAssistantService:
     # Assistant Enablement on an Existing Group
     # ------------------------------------------------------------------
 
+    async def _rollback_enable_binding(
+        self,
+        *,
+        group_id: uuid.UUID,
+        prev_org_id: Optional[int],
+        prev_agent_sub: Optional[str],
+        prev_initial_mode: str,
+        clear_enabled: bool = False,
+    ) -> None:
+        """Restore pre-enablement binding columns if enablement fails before completion."""
+        async with self._open_session() as session:
+            row = (
+                await session.exec(
+                    select(MessagingGroup)
+                    .where(MessagingGroup.id == group_id)
+                    .with_for_update()
+                )
+            ).first()
+            if row is None or row.status != "active":
+                return
+            if not clear_enabled and row.assistant_enabled:
+                return
+            row.assistant_enabled = False
+            row.agent_sub = prev_agent_sub
+            row.assistant_joined_seq = 0
+            row.assistant_initial_mode = prev_initial_mode
+            if prev_org_id is None:
+                has_linked = (
+                    await session.exec(
+                        select(MessagingGroupActivity.activity_id)
+                        .where(MessagingGroupActivity.group_id == group_id)
+                        .limit(1)
+                    )
+                ).first()
+                if has_linked is None:
+                    row.org_id = None
+            row.updated_at = await self._db_now(session)
+            session.add(row)
+            await session.commit()
+
     async def enable_assistant(
         self,
         *,
@@ -512,6 +564,9 @@ class AIAssistantService:
         mode: str = "auto",
     ) -> EnableAssistantResponse:
         """Two-phase lock-first enablement: bind org before Messaging/AI calls to prevent rogue agents."""
+        if self._ai is None:
+            raise ServiceUnavailableError("AI Engine integration is disabled")
+
         group_id, conv_uuid, existing_org_id, _, _ = await self._require_active_group_manager(
             caller=caller, conversation_id=conversation_id
         )
@@ -537,12 +592,16 @@ class AIAssistantService:
                 org_id=target_org_arg if target_org_arg is not None else effective_org_arg,
                 activity_ids=activity_ids,
                 require_org=True,
+                existing_group_id=group_id,
             )
             assert resolved_org_id is not None
             if row.org_id is not None and row.org_id != resolved_org_id:
                 raise ConflictError("Group is already bound to a different organization")
 
             was_already_enabled = row.assistant_enabled
+            prev_org_id = row.org_id
+            prev_agent_sub = row.agent_sub
+            prev_initial_mode = row.assistant_initial_mode
             agent_sub = format_org_agent_sub(resolved_org_id)
             now_ts = await self._db_now(session)
             row.org_id = resolved_org_id
@@ -553,17 +612,69 @@ class AIAssistantService:
             session.add(row)
             await session.commit()
 
-        # HTTP 1 (zero DB tx open): add org agent to Messaging Engine (idempotent 204).
+        # HTTP 1 (zero DB tx open): add org agent to Messaging Engine (idempotent 204),
+        # then capture the room's current last_seq so pre-join history is never exposed to the LLM.
+        joined_seq = 0
         try:
             await self._engine.add_agent_member(str(conv_uuid), agent_sub)
         except EngineHTTPStatusError as exc:
+            if not was_already_enabled:
+                await self._rollback_enable_binding(
+                    group_id=group_id,
+                    prev_org_id=prev_org_id,
+                    prev_agent_sub=prev_agent_sub,
+                    prev_initial_mode=prev_initial_mode,
+                )
             if exc.status_code == 404:
                 raise NotFoundError("Group not found") from None
             raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
         except EngineError:
+            if not was_already_enabled:
+                await self._rollback_enable_binding(
+                    group_id=group_id,
+                    prev_org_id=prev_org_id,
+                    prev_agent_sub=prev_agent_sub,
+                    prev_initial_mode=prev_initial_mode,
+                )
             raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
 
-        # Tx 2: flip assistant_enabled=True and link any requested activities.
+        if not was_already_enabled:
+            try:
+                joined_seq = await self._engine.get_agent_last_seq(str(conv_uuid), agent_sub)
+            except EngineHTTPStatusError as exc:
+                try:
+                    await self._engine.remove_agent_member(str(conv_uuid), agent_sub)
+                except EngineError:
+                    logger.warning(
+                        "Failed to roll back agent member after history read failure: group_id=%s",
+                        str(group_id),
+                    )
+                await self._rollback_enable_binding(
+                    group_id=group_id,
+                    prev_org_id=prev_org_id,
+                    prev_agent_sub=prev_agent_sub,
+                    prev_initial_mode=prev_initial_mode,
+                )
+                if exc.status_code == 404:
+                    raise NotFoundError("Group not found") from None
+                raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
+            except EngineError:
+                try:
+                    await self._engine.remove_agent_member(str(conv_uuid), agent_sub)
+                except EngineError:
+                    logger.warning(
+                        "Failed to roll back agent member after history read error: group_id=%s",
+                        str(group_id),
+                    )
+                await self._rollback_enable_binding(
+                    group_id=group_id,
+                    prev_org_id=prev_org_id,
+                    prev_agent_sub=prev_agent_sub,
+                    prev_initial_mode=prev_initial_mode,
+                )
+                raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
+
+        # Tx 2: flip assistant_enabled=True, persist assistant_joined_seq, and link activities.
         async with self._open_session() as session:
             row = (
                 await session.exec(
@@ -580,6 +691,8 @@ class AIAssistantService:
             now_ts = await self._db_now(session)
             row.assistant_enabled = True
             row.agent_sub = agent_sub
+            if not was_already_enabled:
+                row.assistant_joined_seq = joined_seq
             row.updated_at = now_ts
             session.add(row)
             await session.flush()
@@ -599,76 +712,70 @@ class AIAssistantService:
 
             linked = await load_linked_activities(session, group_id)
             already_synced = row.assistant_synced_at is not None
-            effective_mode = row.assistant_initial_mode
+            effective_mode = row.assistant_last_mode or row.assistant_initial_mode
+            effective_joined_seq = row.assistant_joined_seq
             await session.commit()
 
         # HTTP 2 (zero DB tx open): best-effort AI Engine registration with delete-race guard.
         assistant_synced = already_synced
-        if self._ai is not None:
-            try:
-                await self._ai.register_group(
-                    group_id=str(group_id),
-                    org_id=format_org_id(resolved_org_id),
-                    conversation_id=str(conv_uuid),
-                    agent_sub=agent_sub,
-                    agent_joined_seq=0,
-                    mode=effective_mode,
-                    actor_id=caller.id,
+        try:
+            await self._ai.register_group(
+                group_id=str(group_id),
+                org_id=format_org_id(resolved_org_id),
+                conversation_id=str(conv_uuid),
+                agent_sub=agent_sub,
+                agent_joined_seq=effective_joined_seq,
+                mode=effective_mode,
+                actor_id=caller.id,
+            )
+        except AIEngineConflictError:
+            if not was_already_enabled:
+                await self._rollback_enable_binding(
+                    group_id=group_id,
+                    prev_org_id=prev_org_id,
+                    prev_agent_sub=prev_agent_sub,
+                    prev_initial_mode=prev_initial_mode,
+                    clear_enabled=True,
                 )
-            except AIEngineConflictError:
-                if not was_already_enabled:
-                    async with self._open_session() as session:
-                        row = (
-                            await session.exec(
-                                select(MessagingGroup)
-                                .where(MessagingGroup.id == group_id)
-                                .with_for_update()
-                            )
-                        ).first()
-                        if row is not None and row.status == "active":
-                            row.assistant_enabled = False
-                            row.updated_at = await self._db_now(session)
-                            session.add(row)
-                            await session.commit()
-                    try:
-                        await self._engine.remove_agent_member(str(conv_uuid), agent_sub)
-                    except EngineError:
-                        logger.warning(
-                            "Failed to roll back agent member after AI conflict: group_id=%s",
-                            str(group_id),
-                        )
-                raise ConflictError("Group assistant registration conflict in AI Engine") from None
-            except AIEngineError:
-                logger.warning(
-                    "Deferred AI Engine registration on enable_assistant: group_id=%s",
-                    str(group_id),
-                )
-            else:
-                concurrently_deleted = False
-                async with self._open_session() as session:
-                    row = (
-                        await session.exec(
-                            select(MessagingGroup)
-                            .where(MessagingGroup.id == group_id)
-                            .with_for_update()
-                        )
-                    ).first()
-                    if row is not None and row.status == "active":
-                        row.assistant_synced_at = await self._db_now(session)
-                        session.add(row)
-                        await session.commit()
-                        assistant_synced = True
-                    else:
-                        concurrently_deleted = True
-                if concurrently_deleted:
-                    try:
-                        await self._ai.delete_group(group_id=str(group_id), actor_id=caller.id)
-                    except AIEngineError:
-                        logger.warning(
-                            "Compensating AI delete_group failed after concurrent deletion: group_id=%s",
-                            str(group_id),
-                        )
-                    raise NotFoundError("Group not found")
+                try:
+                    await self._engine.remove_agent_member(str(conv_uuid), agent_sub)
+                except EngineError:
+                    logger.warning(
+                        "Failed to roll back agent member after AI conflict: group_id=%s",
+                        str(group_id),
+                    )
+            raise ConflictError("Group assistant registration conflict in AI Engine") from None
+        except AIEngineError:
+            logger.warning(
+                "Deferred AI Engine registration on enable_assistant: group_id=%s",
+                str(group_id),
+            )
+        else:
+            concurrently_deleted = False
+            async with self._open_session() as session:
+                row = (
+                    await session.exec(
+                        select(MessagingGroup)
+                        .where(MessagingGroup.id == group_id)
+                        .with_for_update()
+                    )
+                ).first()
+                if row is not None and row.status == "active":
+                    row.assistant_synced_at = await self._db_now(session)
+                    session.add(row)
+                    await session.commit()
+                    assistant_synced = True
+                else:
+                    concurrently_deleted = True
+            if concurrently_deleted:
+                try:
+                    await self._ai.delete_group(group_id=str(group_id), actor_id=caller.id)
+                except AIEngineError:
+                    logger.warning(
+                        "Compensating AI delete_group failed after concurrent deletion: group_id=%s",
+                        str(group_id),
+                    )
+                raise NotFoundError("Group not found")
 
         return EnableAssistantResponse(
             conversation_id=str(conv_uuid),
@@ -841,9 +948,9 @@ class AIAssistantService:
             ).first()
             student_id = student.id if student is not None else None
 
-            for act in activities:
-                assert act.id is not None
-                if student_id is None:
+            if student_id is None:
+                for act in activities:
+                    assert act.id is not None
                     statuses.append(
                         ViewerActivityStatusItem(
                             activity_id=act.id,
@@ -853,54 +960,97 @@ class AIAssistantService:
                             detail="Organizer / non-student account",
                         )
                     )
-                    continue
+                return ViewerStatusesResponse(conversation_id=str(conv_uuid), statuses=statuses)
 
-                # 1. Check valid attendance check-in for any session of this activity.
-                checked_in = (
-                    await session.exec(
-                        select(AttendanceCheck.id)
-                        .join(AttendanceWindow, AttendanceWindow.id == AttendanceCheck.window_id)
-                        .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
-                        .where(
-                            ActivitySession.activity_id == act.id,
-                            AttendanceCheck.student_id == student_id,
-                            AttendanceCheck.is_valid == True,  # noqa: E712
-                        )
-                        .limit(1)
-                    )
-                ).first()
-                if checked_in is not None:
-                    statuses.append(
-                        ViewerActivityStatusItem(
-                            activity_id=act.id,
-                            title=act.title,
-                            kind="checked-in",
-                            label="Checked in",
-                            detail="Your attendance is recorded",
-                        )
-                    )
-                    continue
+            act_ids = [act.id for act in activities if act.id is not None]
 
-                # 2. Check whether any check-in window is currently open.
-                open_window = (
-                    await session.exec(
-                        select(AttendanceWindow.id)
-                        .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
-                        .where(
-                            ActivitySession.activity_id == act.id,
-                            ActivitySession.status != SessionStatus.CANCELLED,
-                            AttendanceWindow.is_active == True,  # noqa: E712
-                            AttendanceWindow.opens_at <= now_utc,
-                            AttendanceWindow.closes_at >= now_utc,
-                        )
-                        .limit(1)
+            # Batch-load open windows, valid checks, registrations, teams, and waitlists
+            # (eliminating N+1 queries and preserving multi-session/multi-window check-in priority).
+            open_win_rows = (
+                await session.exec(
+                    select(ActivitySession.activity_id, AttendanceWindow.id)
+                    .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
+                    .where(
+                        ActivitySession.activity_id.in_(act_ids),
+                        ActivitySession.status != SessionStatus.CANCELLED,
+                        AttendanceWindow.is_active == True,  # noqa: E712
+                        AttendanceWindow.opens_at <= now_utc,
+                        AttendanceWindow.closes_at >= now_utc,
                     )
-                ).first()
-                has_open_window = open_window is not None
+                )
+            ).all()
+            open_windows_by_act: dict[int, set[int]] = {}
+            for aid, wid in open_win_rows:
+                if wid is not None:
+                    open_windows_by_act.setdefault(int(aid), set()).add(int(wid))
 
-                # 3. Walk-in activity
+            check_rows = (
+                await session.exec(
+                    select(ActivitySession.activity_id, AttendanceCheck.window_id)
+                    .join(AttendanceWindow, AttendanceWindow.id == AttendanceCheck.window_id)
+                    .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
+                    .where(
+                        ActivitySession.activity_id.in_(act_ids),
+                        AttendanceCheck.student_id == student_id,
+                        AttendanceCheck.is_valid == True,  # noqa: E712
+                    )
+                )
+            ).all()
+            checked_windows_by_act: dict[int, set[int]] = {}
+            for aid, wid in check_rows:
+                if wid is not None:
+                    checked_windows_by_act.setdefault(int(aid), set()).add(int(wid))
+
+            reg_rows = (
+                await session.exec(
+                    select(ActivityRegistration).where(
+                        ActivityRegistration.activity_id.in_(act_ids),
+                        ActivityRegistration.student_id == student_id,
+                    )
+                )
+            ).all()
+            reg_by_act: dict[int, ActivityRegistration] = {r.activity_id: r for r in reg_rows}
+
+            team_rows = (
+                await session.exec(
+                    select(ActivityTeam)
+                    .join(
+                        ActivityTeamMembership,
+                        sa.and_(
+                            ActivityTeamMembership.team_id == ActivityTeam.id,
+                            ActivityTeamMembership.activity_id == ActivityTeam.activity_id,
+                        ),
+                    )
+                    .where(
+                        ActivityTeamMembership.activity_id.in_(act_ids),
+                        ActivityTeamMembership.student_id == student_id,
+                        ActivityTeamMembership.left_at.is_(None),
+                    )
+                )
+            ).all()
+            team_by_act: dict[int, ActivityTeam] = {t.activity_id: t for t in team_rows}
+
+            wl_rows = (
+                await session.exec(
+                    select(RegistrationWaitlist).where(
+                        RegistrationWaitlist.activity_id.in_(act_ids),
+                        RegistrationWaitlist.student_id == student_id,
+                        RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                    )
+                )
+            ).all()
+            wl_by_act: dict[int, RegistrationWaitlist] = {w.activity_id: w for w in wl_rows}
+
+            for act in activities:
+                assert act.id is not None
+                open_win_ids = open_windows_by_act.get(act.id, set())
+                checked_win_ids = checked_windows_by_act.get(act.id, set())
+                has_unchecked_open_window = bool(open_win_ids - checked_win_ids)
+                has_any_valid_check = bool(checked_win_ids)
+
+                # 1. Walk-in activity
                 if act.entry_mode == ActivityEntryMode.WALK_IN:
-                    if has_open_window:
+                    if has_unchecked_open_window:
                         statuses.append(
                             ViewerActivityStatusItem(
                                 activity_id=act.id,
@@ -908,6 +1058,16 @@ class AIAssistantService:
                                 kind="check-in-open",
                                 label="Check-in open",
                                 detail="Walk-in check-in is open now",
+                            )
+                        )
+                    elif has_any_valid_check:
+                        statuses.append(
+                            ViewerActivityStatusItem(
+                                activity_id=act.id,
+                                title=act.title,
+                                kind="checked-in",
+                                label="Checked in",
+                                detail="Your attendance is recorded",
                             )
                         )
                     else:
@@ -922,28 +1082,11 @@ class AIAssistantService:
                         )
                     continue
 
-                # 4. Team activity
+                # 2. Team activity
                 if act.registration_mode == "TEAM":
-                    team_pair = (
-                        await session.exec(
-                            select(ActivityTeam)
-                            .join(
-                                ActivityTeamMembership,
-                                sa.and_(
-                                    ActivityTeamMembership.team_id == ActivityTeam.id,
-                                    ActivityTeamMembership.activity_id == ActivityTeam.activity_id,
-                                ),
-                            )
-                            .where(
-                                ActivityTeamMembership.activity_id == act.id,
-                                ActivityTeamMembership.student_id == student_id,
-                                ActivityTeamMembership.left_at.is_(None),
-                            )
-                            .limit(1)
-                        )
-                    ).first()
+                    team_pair = team_by_act.get(act.id)
                     if team_pair is not None and team_pair.status in CONFIRMED_TEAM_STATUSES:
-                        if has_open_window:
+                        if has_unchecked_open_window:
                             statuses.append(
                                 ViewerActivityStatusItem(
                                     activity_id=act.id,
@@ -951,6 +1094,16 @@ class AIAssistantService:
                                     kind="check-in-open",
                                     label="Check-in open",
                                     detail=f"Team {team_pair.name} — check-in is open now",
+                                )
+                            )
+                        elif has_any_valid_check:
+                            statuses.append(
+                                ViewerActivityStatusItem(
+                                    activity_id=act.id,
+                                    title=act.title,
+                                    kind="checked-in",
+                                    label="Checked in",
+                                    detail="Your attendance is recorded",
                                 )
                             )
                         else:
@@ -964,6 +1117,16 @@ class AIAssistantService:
                                     detail=f"Registered with team {team_pair.name}{suffix}",
                                 )
                             )
+                    elif has_any_valid_check:
+                        statuses.append(
+                            ViewerActivityStatusItem(
+                                activity_id=act.id,
+                                title=act.title,
+                                kind="checked-in",
+                                label="Checked in",
+                                detail="Your attendance is recorded",
+                            )
+                        )
                     elif team_pair is not None and team_pair.status == "WAITLISTED":
                         ahead = int(
                             (
@@ -998,17 +1161,10 @@ class AIAssistantService:
                         )
                     continue
 
-                # 5. Individual activity
-                reg = (
-                    await session.exec(
-                        select(ActivityRegistration).where(
-                            ActivityRegistration.activity_id == act.id,
-                            ActivityRegistration.student_id == student_id,
-                        )
-                    )
-                ).first()
+                # 3. Individual activity
+                reg = reg_by_act.get(act.id)
                 if reg is not None and reg.status == RegistrationStatus.REGISTERED:
-                    if has_open_window:
+                    if has_unchecked_open_window:
                         statuses.append(
                             ViewerActivityStatusItem(
                                 activity_id=act.id,
@@ -1016,6 +1172,16 @@ class AIAssistantService:
                                 kind="check-in-open",
                                 label="Check-in open",
                                 detail="Check-in window is open now",
+                            )
+                        )
+                    elif has_any_valid_check:
+                        statuses.append(
+                            ViewerActivityStatusItem(
+                                activity_id=act.id,
+                                title=act.title,
+                                kind="checked-in",
+                                label="Checked in",
+                                detail="Your attendance is recorded",
                             )
                         )
                     else:
@@ -1028,6 +1194,17 @@ class AIAssistantService:
                                 detail="You are registered for this activity",
                             )
                         )
+                    continue
+                if has_any_valid_check:
+                    statuses.append(
+                        ViewerActivityStatusItem(
+                            activity_id=act.id,
+                            title=act.title,
+                            kind="checked-in",
+                            label="Checked in",
+                            detail="Your attendance is recorded",
+                        )
+                    )
                     continue
                 if reg is not None and reg.status == RegistrationStatus.PENDING_APPROVAL:
                     statuses.append(
@@ -1052,35 +1229,11 @@ class AIAssistantService:
                     )
                     continue
 
-                if act.has_waitlist:
-                    wl = (
-                        await session.exec(
-                            select(RegistrationWaitlist).where(
-                                RegistrationWaitlist.activity_id == act.id,
-                                RegistrationWaitlist.student_id == student_id,
-                                RegistrationWaitlist.status == WaitlistStatus.WAITING,
-                            )
-                        )
-                    ).first()
-                    if wl is not None:
-                        ahead = int(
-                            (
-                                await session.exec(
-                                    select(sa.func.count(RegistrationWaitlist.id)).where(
-                                        RegistrationWaitlist.activity_id == act.id,
-                                        RegistrationWaitlist.status == WaitlistStatus.WAITING,
-                                        sa.or_(
-                                            RegistrationWaitlist.joined_at < wl.joined_at,
-                                            sa.and_(
-                                                RegistrationWaitlist.joined_at == wl.joined_at,
-                                                RegistrationWaitlist.id < wl.id,
-                                            ),
-                                        ),
-                                    )
-                                )
-                            ).one()
-                        )
-                        pos = ahead + 1
+                if act.has_waitlist and act.id in wl_by_act:
+                    pos = await RegistrationService._calculate_waitlist_position(
+                        session, act.id, student_id
+                    )
+                    if pos is not None:
                         statuses.append(
                             ViewerActivityStatusItem(
                                 activity_id=act.id,
@@ -1115,7 +1268,8 @@ class AIAssistantService:
         org_id: int,
         conversation_id: uuid.UUID,
         agent_sub: str,
-        initial_mode: str,
+        effective_mode: str,
+        agent_joined_seq: int,
         actor_id: str,
     ) -> None:
         assert self._ai is not None
@@ -1125,8 +1279,8 @@ class AIAssistantService:
                 org_id=format_org_id(org_id),
                 conversation_id=str(conversation_id),
                 agent_sub=agent_sub,
-                agent_joined_seq=0,
-                mode=initial_mode,
+                agent_joined_seq=agent_joined_seq,
+                mode=effective_mode,
                 actor_id=actor_id,
             )
         except AIEngineConflictError:
@@ -1168,7 +1322,7 @@ class AIAssistantService:
         caller: User,
         conversation_id: str,
         require_manager: bool,
-    ) -> tuple[uuid.UUID, int, uuid.UUID, str, str]:
+    ) -> tuple[uuid.UUID, int, uuid.UUID, str, str, int]:
         """Verify AI enabled, group active+assistant_enabled, caller role, and lazy-sync AI Engine."""
         if self._ai is None:
             raise AssistantProxyHTTPError(
@@ -1199,7 +1353,8 @@ class AIAssistantService:
             group_id = group.id
             org_id = group.org_id
             agent_sub = group.agent_sub
-            initial_mode = group.assistant_initial_mode
+            effective_mode = group.assistant_last_mode or group.assistant_initial_mode
+            joined_seq = group.assistant_joined_seq
             needs_sync = group.assistant_synced_at is None
 
         # Verify caller membership / manager role via Messaging Engine (ZERO DB tx open!).
@@ -1237,11 +1392,12 @@ class AIAssistantService:
                 org_id=org_id,
                 conversation_id=conv_uuid,
                 agent_sub=agent_sub,
-                initial_mode=initial_mode,
+                effective_mode=effective_mode,
+                agent_joined_seq=joined_seq,
                 actor_id=caller.id,
             )
 
-        return group_id, org_id, conv_uuid, agent_sub, initial_mode
+        return group_id, org_id, conv_uuid, agent_sub, effective_mode, joined_seq
 
     @staticmethod
     def _is_group_not_found_response(result: AIEngineProxyResult) -> bool:
@@ -1268,12 +1424,44 @@ class AIAssistantService:
         empty_body: bool = False,
     ) -> AIEngineProxyResult:
         """Authorize caller, ensure AI registration, forward to AI Engine, and self-heal 404 group_not_found."""
-        group_id, org_id, conv_uuid, agent_sub, initial_mode = await self._resolve_proxy_group(
-            caller=caller,
-            conversation_id=conversation_id,
-            require_manager=require_manager,
+        group_id, org_id, conv_uuid, agent_sub, effective_mode, joined_seq = (
+            await self._resolve_proxy_group(
+                caller=caller,
+                conversation_id=conversation_id,
+                require_manager=require_manager,
+            )
         )
         assert self._ai is not None
+
+        # Validate explicit activity_id belongs to the group's organization on manual knowledge writes.
+        if (
+            method in ("POST", "PATCH")
+            and (subpath == "/knowledge" or subpath.startswith("/knowledge/"))
+            and isinstance(json_body, dict)
+            and json_body.get("activity_id") is not None
+        ):
+            raw_aid = json_body["activity_id"]
+            if isinstance(raw_aid, bool) or not isinstance(raw_aid, int) or raw_aid < 1:
+                raise AssistantProxyHTTPError(
+                    422, "invalid_activity_id", "activity_id must be a positive integer"
+                )
+            async with self._open_session() as session:
+                act_ok = (
+                    await session.exec(
+                        select(Activity.id).where(
+                            Activity.id == raw_aid,
+                            Activity.org_id == org_id,
+                            Activity.status.notin_(_LINKABLE_EXCLUDED_STATUSES),
+                        )
+                    )
+                ).first()
+                if act_ok is None:
+                    raise AssistantProxyHTTPError(
+                        422,
+                        "invalid_activity_id",
+                        "Activity does not belong to this group's organization",
+                    )
+
         try:
             result = await self._ai.proxy(
                 method,
@@ -1291,7 +1479,8 @@ class AIAssistantService:
                     org_id=org_id,
                     conversation_id=conv_uuid,
                     agent_sub=agent_sub,
-                    initial_mode=initial_mode,
+                    effective_mode=effective_mode,
+                    agent_joined_seq=joined_seq,
                     actor_id=caller.id,
                 )
                 result = await self._ai.proxy(
@@ -1308,7 +1497,8 @@ class AIAssistantService:
                 503, "assistant_unavailable", "Assistant is temporarily unavailable"
             ) from None
 
-        # Keep persisted initial mode fresh when a manager explicitly changes mode via PATCH /settings.
+        # Persist latest mode separately from assistant_initial_mode so 404 self-heal restores
+        # the latest setting without breaking create_group client_key idempotency.
         if (
             method == "PATCH"
             and subpath == "/settings"
@@ -1327,7 +1517,7 @@ class AIAssistantService:
                         )
                     ).first()
                     if row is not None and row.status == "active":
-                        row.assistant_initial_mode = new_mode
+                        row.assistant_last_mode = new_mode
                         session.add(row)
                         await session.commit()
 

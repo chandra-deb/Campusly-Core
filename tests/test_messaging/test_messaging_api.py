@@ -206,6 +206,31 @@ class FakeMessagingEngine:
             conv["members"].setdefault(principal, "member")
             return httpx.Response(204)
 
+        # POST /v1/conversations/{cid}/members/remove
+        if method == "POST" and path.startswith("/v1/conversations/") and path.endswith("/members/remove"):
+            claims = self._verify_auth(request, "members:write")
+            assert claims["kind"] == "service"
+            cid = path.split("/")[3]
+            conv = self.conversations.get(cid)
+            if conv is None or conv["kind"] != "group":
+                return httpx.Response(404, json={"error": "unavailable"})
+            body = json.loads(request.content.decode("utf-8"))
+            principal = f"{body['kind']}:{body['sub']}"
+            conv["members"].pop(principal, None)
+            return httpx.Response(204)
+
+        # GET /v1/conversations/{cid}/messages
+        if method == "GET" and path.startswith("/v1/conversations/") and path.endswith("/messages"):
+            claims = self._verify_auth(request, "history")
+            cid = path.split("/")[3]
+            conv = self.conversations.get(cid)
+            if conv is None:
+                return httpx.Response(404, json={"error": "unavailable"})
+            caller_principal = f"{claims['kind']}:{claims['sub']}"
+            if caller_principal not in conv["members"]:
+                return httpx.Response(404, json={"error": "unavailable"})
+            return httpx.Response(200, json={"messages": [], "last_seq": conv.get("last_seq", 0)})
+
         # POST /v1/conversations/{cid}/members/role
         if method == "POST" and path.startswith("/v1/conversations/") and path.endswith("/members/role"):
             claims = self._verify_auth(request, "members:write")

@@ -1,6 +1,7 @@
 """End-to-end API tests for assistant enablement, linked activities, viewer statuses, and M2 proxy."""
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timedelta, timezone
 import json
@@ -515,14 +516,30 @@ async def test_org_assistant_creation_auth_outage_lazy_sync_and_gc(
     )
     assert r_bad_empty.status_code == 400
 
+    # Non-president creator CANNOT create an org-wide (activity_ids=[]) assistant group -> 403
+    r_org_wide_denied = await client.post(
+        "/api/messaging/groups",
+        json={
+            "name": "Code Sprint Official",
+            "description": "Q&A chat",
+            "client_key": "cs-ai-orgwide",
+            "org_id": org1.id,
+            "activity_ids": [],
+            "enable_assistant": True,
+            "assistant_mode": "mention_only",
+        },
+        headers={"Authorization": f"Bearer {creator_tok}"},
+    )
+    assert r_org_wide_denied.status_code == 403
+
+    # Mismatched activity_ids on same client_key -> 409
     r_conflict = await client.post(
         "/api/messaging/groups",
         json={
             "name": "Code Sprint Official",
             "description": "Q&A chat",
             "client_key": "cs-ai-1",
-            "org_id": org1.id,
-            "activity_ids": [],
+            "activity_ids": [act1.id],
             "enable_assistant": True,
             "assistant_mode": "mention_only",
         },
@@ -1090,3 +1107,341 @@ async def test_private_viewer_statuses_all_states_and_isolation(
     assert by_act_s2[act_team.id]["kind"] == "waitlist"
     assert by_act_s2[act_team.id]["label"] == "Waitlist #1"
     assert "NullPtr" in by_act_s2[act_team.id]["detail"]
+
+
+async def test_existing_group_join_seq_rollbacks_ai_disabled_and_knowledge_org_scope(
+    client, db_session, full_assistant_env, monkeypatch
+):
+    fake_engine, fake_ai = full_assistant_env
+
+    org1 = Organization(name="Org One", is_active=True)
+    org2 = Organization(name="Org Two", is_active=True)
+    db_session.add_all([org1, org2])
+    await db_session.flush()
+    assert org1.id is not None and org2.id is not None
+
+    pres1_u, pres1_s, pres1_tok = await _make_student(db_session, name="Pres One")
+    pres2_u, pres2_s, pres2_tok = await _make_student(db_session, name="Pres Two")
+    assert pres1_s.id is not None and pres2_s.id is not None
+
+    db_session.add_all(
+        [
+            OrganizationRole(student_id=pres1_s.id, org_id=org1.id, role=OrgRole.PRESIDENT, is_active=True),
+            OrganizationRole(student_id=pres2_s.id, org_id=org2.id, role=OrgRole.PRESIDENT, is_active=True),
+        ]
+    )
+    act1 = Activity(
+        org_id=org1.id,
+        created_by=pres1_u.id,
+        title="Org1 Activity",
+        type=ActivityType.WORKSHOP,
+        status=ActivityStatus.PUBLISHED,
+    )
+    act2 = Activity(
+        org_id=org2.id,
+        created_by=pres2_u.id,
+        title="Org2 Foreign Activity",
+        type=ActivityType.WORKSHOP,
+        status=ActivityStatus.PUBLISHED,
+    )
+    db_session.add_all([act1, act2])
+    await db_session.flush()
+    assert act1.id is not None and act2.id is not None
+
+    # 1. Create plain group with existing pre-join message history (last_seq = 42)
+    r_plain = await client.post(
+        "/api/messaging/groups",
+        json={"name": "Existing History Group", "client_key": "hist-grp-1"},
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_plain.status_code == 201
+    cid = r_plain.json()["conversation_id"]
+    fake_engine.conversations[cid]["last_seq"] = 42
+
+    # 2. Messaging 503 during add_agent_member rolls back org_id & agent_sub cleanly
+    fake_engine.fault_hook = lambda m, p, req: (
+        httpx.Response(503, json={"error": "down"}) if p.endswith("/members/add") else None
+    )
+    r_503 = await client.post(
+        f"/api/messaging/groups/{cid}/assistant/enable",
+        json={"activity_ids": [act1.id], "mode": "mention_only"},
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    fake_engine.fault_hook = None
+    assert r_503.status_code == 503
+    row = (
+        await db_session.exec(
+            select(MessagingGroup).where(MessagingGroup.conversation_id == uuid.UUID(cid))
+        )
+    ).one()
+    await db_session.refresh(row)
+    assert row.assistant_enabled is False
+    assert row.org_id is None
+    assert row.agent_sub is None
+
+    # 3. AI Engine 409 conflict rolls back assistant_enabled, agent_sub, AND removes Messaging agent
+    fake_ai.fault_hook = lambda m, p, req: (
+        httpx.Response(409, json={"error": "group_conflict"}) if m == "PUT" else None
+    )
+    r_409 = await client.post(
+        f"/api/messaging/groups/{cid}/assistant/enable",
+        json={"org_id": org1.id, "mode": "mention_only"},
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    fake_ai.fault_hook = None
+    assert r_409.status_code == 409
+    await db_session.refresh(row)
+    assert row.assistant_enabled is False
+    assert row.agent_sub is None
+    assert row.org_id is None
+    assert f"agent:org-{org1.id}-assistant" not in fake_engine.conversations[cid]["members"]
+
+    # 4. Successful enable captures last_seq=42 as agent_joined_seq
+    r_ok = await client.post(
+        f"/api/messaging/groups/{cid}/assistant/enable",
+        json={"activity_ids": [act1.id], "mode": "mention_only"},
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    gid_str = r_ok.json()["group_id"]
+    assert fake_ai.groups[gid_str]["agent_joined_seq"] == 42
+    assert fake_ai.groups[gid_str]["mode"] == "mention_only"
+
+    # 5. PATCH /settings mode='auto', then wipe AI DB -> 404 self-heal preserves BOTH mode='auto' AND agent_joined_seq=42
+    r_patch = await client.patch(
+        f"/api/messaging/groups/{cid}/assistant/settings",
+        json={"mode": "auto"},
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_patch.status_code == 200
+    fake_ai.groups.clear()
+    r_healed = await client.get(
+        f"/api/messaging/groups/{cid}/assistant/settings",
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_healed.status_code == 200
+    assert r_healed.json()["mode"] == "auto"
+    assert fake_ai.groups[gid_str]["agent_joined_seq"] == 42
+
+    # 5b. Create a new assistant group with client_key, change mode via PATCH /settings,
+    #     and verify idempotent replay with original client_key + original assistant_mode still returns 200!
+    r_cg = await client.post(
+        "/api/messaging/groups",
+        json={
+            "name": "Replay Stable Mode Group",
+            "client_key": "stable-mode-replay-1",
+            "activity_ids": [act1.id],
+            "enable_assistant": True,
+            "assistant_mode": "mention_only",
+        },
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_cg.status_code == 201
+    cg_cid = r_cg.json()["conversation_id"]
+    r_cg_patch = await client.patch(
+        f"/api/messaging/groups/{cg_cid}/assistant/settings",
+        json={"mode": "auto"},
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_cg_patch.status_code == 200
+    r_cg_replay = await client.post(
+        "/api/messaging/groups",
+        json={
+            "name": "Replay Stable Mode Group",
+            "client_key": "stable-mode-replay-1",
+            "activity_ids": [act1.id],
+            "enable_assistant": True,
+            "assistant_mode": "mention_only",
+        },
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_cg_replay.status_code == 200
+    assert r_cg_replay.json()["conversation_id"] == cg_cid
+
+    # 6. Manual knowledge proxy rejects foreign-org activity_id with 422 before hitting AI Engine
+    r_foreign_k = await client.post(
+        f"/api/messaging/groups/{cid}/assistant/knowledge",
+        json={"topic": "venue", "statement": "Hall A", "activity_id": act2.id},
+        headers={"Authorization": f"Bearer {pres1_tok}"},
+    )
+    assert r_foreign_k.status_code == 422
+    assert r_foreign_k.json()["error"] == "invalid_activity_id"
+
+    # 7. When AI_ENGINE_ENABLED=False (ai_client=None), explicit assistant enablement fails closed 503
+    #    while casual group creation continues working cleanly.
+    app.dependency_overrides[get_optional_ai_client] = lambda: None
+    try:
+        r_casual_ok = await client.post(
+            "/api/messaging/groups",
+            json={"name": "Casual While AI Off"},
+            headers={"Authorization": f"Bearer {pres1_tok}"},
+        )
+        assert r_casual_ok.status_code == 201
+        casual_cid = r_casual_ok.json()["conversation_id"]
+
+        r_create_ai_off = await client.post(
+            "/api/messaging/groups",
+            json={"name": "AI While Off", "org_id": org1.id, "enable_assistant": True},
+            headers={"Authorization": f"Bearer {pres1_tok}"},
+        )
+        assert r_create_ai_off.status_code == 503
+
+        r_enable_ai_off = await client.post(
+            f"/api/messaging/groups/{casual_cid}/assistant/enable",
+            json={"org_id": org1.id},
+            headers={"Authorization": f"Bearer {pres1_tok}"},
+        )
+        assert r_enable_ai_off.status_code == 503
+        assert f"agent:org-{org1.id}-assistant" not in fake_engine.conversations[casual_cid]["members"]
+    finally:
+        # Restored by fixture teardown; keep clean
+        pass
+
+
+async def test_viewer_statuses_multi_window_and_priority_waitlist_rank(
+    client, db_session, full_assistant_env
+):
+    fake_engine, _ = full_assistant_env
+
+    org = Organization(name="Multi-Window Org", is_active=True)
+    db_session.add(org)
+    await db_session.flush()
+    assert org.id is not None
+
+    pres_u, pres_s, pres_tok = await _make_student(db_session, name="Pres")
+    stu_a_u, stu_a, stu_a_tok = await _make_student(db_session, name="Student A")
+    stu_b_u, stu_b, stu_b_tok = await _make_student(db_session, name="Student B")
+    assert pres_s.id and stu_a.id and stu_b.id
+
+    db_session.add(
+        OrganizationRole(student_id=pres_s.id, org_id=org.id, role=OrgRole.PRESIDENT, is_active=True)
+    )
+    now = datetime.now(timezone.utc)
+
+    # Multi-window activity: student A scanned Window 1 (closed), Window 2 is OPEN now
+    act_multi = Activity(
+        org_id=org.id,
+        created_by=pres_u.id,
+        title="Two-Window Summit",
+        type=ActivityType.WORKSHOP,
+        status=ActivityStatus.ACTIVE,
+        max_participants=50,
+    )
+    # Priority waitlist activity: A joined earlier with allocation_rank=2; B joined later with allocation_rank=1
+    act_prio = Activity(
+        org_id=org.id,
+        created_by=pres_u.id,
+        title="Priority Lab",
+        type=ActivityType.WORKSHOP,
+        status=ActivityStatus.PUBLISHED,
+        max_participants=1,
+        has_waitlist=True,
+        priority_departments=["CST"],
+    )
+    db_session.add_all([act_multi, act_prio])
+    await db_session.flush()
+    assert act_multi.id and act_prio.id
+
+    sess = ActivitySession(
+        activity_id=act_multi.id,
+        session_number=1,
+        session_date=now.date(),
+        start_time=now - timedelta(hours=3),
+        end_time=now + timedelta(hours=2),
+        status=SessionStatus.ACTIVE,
+    )
+    db_session.add(sess)
+    await db_session.flush()
+    assert sess.id
+
+    win1 = AttendanceWindow(
+        session_id=sess.id,
+        window_number=1,
+        qr_token=f"qr-{uuid.uuid4().hex}",
+        opens_at=now - timedelta(hours=3),
+        closes_at=now - timedelta(hours=2),
+        is_active=True,
+    )
+    win2 = AttendanceWindow(
+        session_id=sess.id,
+        window_number=2,
+        qr_token=f"qr-{uuid.uuid4().hex}",
+        opens_at=now - timedelta(minutes=15),
+        closes_at=now + timedelta(minutes=30),
+        is_active=True,
+    )
+    db_session.add_all([win1, win2])
+    await db_session.flush()
+    assert win1.id and win2.id
+
+    db_session.add(
+        ActivityRegistration(activity_id=act_multi.id, student_id=stu_a.id, status=RegistrationStatus.REGISTERED)
+    )
+    db_session.add(AttendanceCheck(window_id=win1.id, student_id=stu_a.id, is_valid=True))
+
+    db_session.add(
+        RegistrationWaitlist(
+            activity_id=act_prio.id,
+            student_id=stu_a.id,
+            status=WaitlistStatus.WAITING,
+            joined_at=now - timedelta(hours=2),
+            allocation_rank=2,
+        )
+    )
+    db_session.add(
+        RegistrationWaitlist(
+            activity_id=act_prio.id,
+            student_id=stu_b.id,
+            status=WaitlistStatus.WAITING,
+            joined_at=now - timedelta(hours=1),
+            allocation_rank=1,
+        )
+    )
+    await db_session.flush()
+
+    r_g = await client.post(
+        "/api/messaging/groups",
+        json={
+            "name": "Multi & Priority Group",
+            "activity_ids": [act_multi.id, act_prio.id],
+            "enable_assistant": True,
+        },
+        headers={"Authorization": f"Bearer {pres_tok}"},
+    )
+    assert r_g.status_code == 201
+    cid = r_g.json()["conversation_id"]
+    fake_engine.conversations[cid]["members"][f"human:{stu_a_u.id}"] = "member"
+    fake_engine.conversations[cid]["members"][f"human:{stu_b_u.id}"] = "member"
+
+    # Before scanning Window 2, Student A MUST see 'check-in-open' (not stale 'checked-in' from Window 1)
+    # and Waitlist #2 on priority activity
+    r_a1 = await client.get(
+        f"/api/messaging/groups/{cid}/viewer-statuses",
+        headers={"Authorization": f"Bearer {stu_a_tok}"},
+    )
+    assert r_a1.status_code == 200
+    by_a1 = {s["activity_id"]: s for s in r_a1.json()["statuses"]}
+    assert by_a1[act_multi.id]["kind"] == "check-in-open"
+    assert by_a1[act_prio.id]["kind"] == "waitlist"
+    assert by_a1[act_prio.id]["label"] == "Waitlist #2"
+
+    # Student B has allocation_rank=1 despite later joined_at -> Waitlist #1
+    r_b = await client.get(
+        f"/api/messaging/groups/{cid}/viewer-statuses",
+        headers={"Authorization": f"Bearer {stu_b_tok}"},
+    )
+    assert r_b.status_code == 200
+    by_b = {s["activity_id"]: s for s in r_b.json()["statuses"]}
+    assert by_b[act_prio.id]["kind"] == "waitlist"
+    assert by_b[act_prio.id]["label"] == "Waitlist #1"
+
+    # Once Student A scans Window 2 too, status becomes 'checked-in'
+    db_session.add(AttendanceCheck(window_id=win2.id, student_id=stu_a.id, is_valid=True))
+    await db_session.flush()
+    r_a2 = await client.get(
+        f"/api/messaging/groups/{cid}/viewer-statuses",
+        headers={"Authorization": f"Bearer {stu_a_tok}"},
+    )
+    assert r_a2.status_code == 200
+    by_a2 = {s["activity_id"]: s for s in r_a2.json()["statuses"]}
+    assert by_a2[act_multi.id]["kind"] == "checked-in"

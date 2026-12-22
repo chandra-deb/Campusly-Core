@@ -11,6 +11,7 @@ import uuid
 
 import sqlalchemy as sa
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -61,6 +62,14 @@ class MessagingGroup(SQLModel, table=True):
         CheckConstraint(
             "assistant_initial_mode IN ('auto', 'mention_only', 'off')",
             name="ck_mg_assistant_initial_mode",
+        ),
+        CheckConstraint(
+            "assistant_last_mode IS NULL OR assistant_last_mode IN ('auto', 'mention_only', 'off')",
+            name="ck_mg_assistant_last_mode",
+        ),
+        CheckConstraint(
+            "assistant_joined_seq >= 0",
+            name="ck_mg_assistant_joined_seq",
         ),
         CheckConstraint(
             "agent_sub IS NULL OR agent_sub ~ '^[A-Za-z0-9._-]{1,128}$'",
@@ -146,6 +155,14 @@ class MessagingGroup(SQLModel, table=True):
     assistant_initial_mode: str = Field(
         default="auto",
         sa_column=Column(String(16), nullable=False, server_default="auto"),
+    )
+    assistant_last_mode: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(16), nullable=True),
+    )
+    assistant_joined_seq: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default=sa.text("0")),
     )
     assistant_synced_at: Optional[datetime] = Field(
         default=None,

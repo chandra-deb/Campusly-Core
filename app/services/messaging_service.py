@@ -413,6 +413,7 @@ class MessagingService:
         conversation_id_str: str,
         agent_sub: str,
         initial_mode: str,
+        agent_joined_seq: int = 0,
         actor_id: str,
     ) -> bool:
         """Best-effort Core -> AI group registration with concurrent-delete compensation."""
@@ -424,7 +425,7 @@ class MessagingService:
                 org_id=format_org_id(org_id),
                 conversation_id=conversation_id_str,
                 agent_sub=agent_sub,
-                agent_joined_seq=0,
+                agent_joined_seq=agent_joined_seq,
                 mode=initial_mode,
                 actor_id=actor_id,
             )
@@ -600,6 +601,10 @@ class MessagingService:
                 raise ValidationError("client_key must match ^[A-Za-z0-9._-]{1,64}$")
             effective_client_key = client_key
 
+        # Fail closed when AI Engine integration is disabled in configuration.
+        if enable_assistant and self._ai_client is None:
+            raise ServiceUnavailableError("AI Engine integration is disabled")
+
         # Validate org/activity permissions before creating the provisioning row.
         resolved_org_id: Optional[int] = None
         unique_aids: list[int] = []
@@ -655,6 +660,8 @@ class MessagingService:
                     assistant_enabled=enable_assistant,
                     agent_sub=agent_sub,
                     assistant_initial_mode=assistant_mode,
+                    assistant_last_mode=None,
+                    assistant_joined_seq=0,
                     assistant_synced_at=None,
                     created_at=now_ts,
                     updated_at=now_ts,
@@ -713,27 +720,88 @@ class MessagingService:
                 if existing.status == "active":
                     # Never return active_invite on replay without live Engine manager check;
                     # callers fetch current invite via GET /api/messaging/groups/{cid}.
-                    return (
-                        CreateGroupResponse(
-                            conversation_id=str(existing.conversation_id),
-                            name=existing.name,
-                            description=existing.description,
-                            created_at=existing.created_at,
-                            active_invite=None,
-                            org_id=existing.org_id,
-                            assistant_enabled=existing.assistant_enabled,
-                            agent_sub=existing.agent_sub,
-                            assistant_synced=existing.assistant_synced_at is not None,
-                        ),
-                        False,
+                    replay_gid = existing.id
+                    replay_cid = str(existing.conversation_id)
+                    replay_name = existing.name
+                    replay_desc = existing.description
+                    replay_created_at = existing.created_at
+                    replay_org_id = existing.org_id
+                    replay_enabled = existing.assistant_enabled
+                    replay_agent_sub = existing.agent_sub
+                    replay_synced = existing.assistant_synced_at is not None
+                    replay_mode = existing.assistant_last_mode or existing.assistant_initial_mode
+                    replay_joined_seq = existing.assistant_joined_seq
+                    needs_replay_sync = (
+                        replay_enabled
+                        and not replay_synced
+                        and replay_org_id is not None
+                        and replay_agent_sub is not None
                     )
+                    # Close DB session before optional best-effort AI registration below.
+                    replay_resp_data = (
+                        replay_gid,
+                        replay_cid,
+                        replay_name,
+                        replay_desc,
+                        replay_created_at,
+                        replay_org_id,
+                        replay_enabled,
+                        replay_agent_sub,
+                        replay_synced,
+                        replay_mode,
+                        replay_joined_seq,
+                        needs_replay_sync,
+                    )
+                else:
+                    replay_resp_data = None
 
-                if existing.status in ("deleting", "deleted"):
-                    raise NotFoundError("Group no longer exists")
+                if replay_resp_data is None:
+                    if existing.status in ("deleting", "deleted"):
+                        raise NotFoundError("Group no longer exists")
 
-                # existing.status == "provisioning": resume Phase 2 with persisted provision_body.
-                group_id = existing.id
-                provision_body = dict(existing.provision_body)
+                    # existing.status == "provisioning": resume Phase 2 with persisted provision_body.
+                    group_id = existing.id
+                    provision_body = dict(existing.provision_body)
+
+        if "replay_resp_data" in locals() and replay_resp_data is not None:
+            (
+                replay_gid,
+                replay_cid,
+                replay_name,
+                replay_desc,
+                replay_created_at,
+                replay_org_id,
+                replay_enabled,
+                replay_agent_sub,
+                replay_synced,
+                replay_mode,
+                replay_joined_seq,
+                needs_replay_sync,
+            ) = replay_resp_data
+            if needs_replay_sync and replay_org_id is not None and replay_agent_sub is not None:
+                replay_synced = await self._best_effort_sync_ai_group(
+                    group_id=replay_gid,
+                    org_id=replay_org_id,
+                    conversation_id_str=replay_cid,
+                    agent_sub=replay_agent_sub,
+                    initial_mode=replay_mode,
+                    agent_joined_seq=replay_joined_seq,
+                    actor_id=caller.id,
+                )
+            return (
+                CreateGroupResponse(
+                    conversation_id=replay_cid,
+                    name=replay_name,
+                    description=replay_desc,
+                    created_at=replay_created_at,
+                    active_invite=None,
+                    org_id=replay_org_id,
+                    assistant_enabled=replay_enabled,
+                    agent_sub=replay_agent_sub,
+                    assistant_synced=replay_synced,
+                ),
+                False,
+            )
 
         # Phase 2 (HTTP — zero DB transaction open).
         try:
@@ -980,7 +1048,6 @@ class MessagingService:
             if group is None or group.status in ("provisioning", "deleted"):
                 raise NotFoundError("Group not found")
             group_id = group.id
-            group_assistant_enabled = group.assistant_enabled
 
         # Check caller role via Engine service `members:read` (NO DB tx open).
         try:
@@ -1001,7 +1068,7 @@ class MessagingService:
                     if row is not None and row.status != "deleted":
                         if row.status == "deleting" and row.deleting_by_user_id == caller.id:
                             should_return_204 = True
-                        should_clean_ai = row.assistant_enabled
+                        should_clean_ai = row.assistant_enabled or row.assistant_synced_at is not None
                         now_ts = await self._db_now(session)
                         row.status = "deleted"
                         row.deleted_at = now_ts
@@ -1031,6 +1098,8 @@ class MessagingService:
             raise AuthorizationError("Only group managers can delete the group")
 
         # Tx 1: Lock group FOR UPDATE -> status='deleting', revoke all active invites.
+        # Capture AI cleanup flag UNDER the row lock so a concurrent enable_assistant cannot slip past.
+        should_clean_ai = False
         async with self._open_session() as session:
             row = (
                 await session.exec(
@@ -1041,6 +1110,7 @@ class MessagingService:
             ).first()
             if row is None or row.status == "deleted":
                 raise NotFoundError("Group not found")
+            should_clean_ai = row.assistant_enabled or row.assistant_synced_at is not None
             now_ts = await self._db_now(session)
             row.status = "deleting"
             row.deleting_by_user_id = caller.id
@@ -1067,7 +1137,7 @@ class MessagingService:
         await self._finalize_group_deleted(group_id=group_id)
 
         # Best-effort AI Engine cleanup (outages never block group deletion).
-        if group_assistant_enabled:
+        if should_clean_ai:
             await self._best_effort_delete_ai_group(group_id=group_id, actor_id=caller.id)
 
     async def set_member_role(
@@ -1269,7 +1339,9 @@ class MessagingService:
                     )
                 ).first()
                 if row is not None and row.status != "deleted":
-                    was_assistant_enabled = row.assistant_enabled
+                    was_assistant_enabled = (
+                        row.assistant_enabled or row.assistant_synced_at is not None
+                    )
                     now_ts = await self._db_now(session)
                     row.status = "deleting"
                     row.updated_at = now_ts
@@ -1293,7 +1365,9 @@ class MessagingService:
         else:
             async with self._open_session() as session:
                 row = await session.get(MessagingGroup, group_id)
-                was_assistant_enabled = bool(row and row.assistant_enabled)
+                was_assistant_enabled = bool(
+                    row and (row.assistant_enabled or row.assistant_synced_at is not None)
+                )
         await self._finalize_group_deleted(group_id=group_id)
         if was_assistant_enabled:
             await self._best_effort_delete_ai_group(group_id=group_id)

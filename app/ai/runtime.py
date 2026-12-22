@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
+import threading
 from typing import Any, Optional, Tuple
 
 from app.ai.client import AIEngineClient
@@ -11,6 +12,7 @@ from app.ai.tokens import AIToCoreTokenVerifier, CoreToAITokenMinter
 from app.core.config import settings
 from app.exceptions import ServiceUnavailableError
 
+_lock = threading.RLock()
 _minter: Optional[CoreToAITokenMinter] = None
 _client: Optional[AIEngineClient] = None
 _verifier: Optional[AIToCoreTokenVerifier] = None
@@ -85,11 +87,13 @@ def init_ai_runtime(cfg: Any = None) -> Tuple[CoreToAITokenMinter, AIEngineClien
         base_url=target_cfg.AI_ENGINE_HTTP_URL,
         minter=minter,
     )
-    old_client = _client
-    _minter = minter
-    _client = client
-    _verifier = verifier
-    _config_fingerprint = _compute_fingerprint(target_cfg)
+    fp = _compute_fingerprint(target_cfg)
+    with _lock:
+        old_client = _client
+        _minter = minter
+        _client = client
+        _verifier = verifier
+        _config_fingerprint = fp
     if old_client is not None and old_client is not client:
         try:
             loop = asyncio.get_running_loop()
@@ -102,11 +106,12 @@ def init_ai_runtime(cfg: Any = None) -> Tuple[CoreToAITokenMinter, AIEngineClien
 async def close_ai_runtime() -> None:
     """Close shared AI Engine HTTP client and reset singletons."""
     global _minter, _client, _verifier, _config_fingerprint
-    client = _client
-    _minter = None
-    _client = None
-    _verifier = None
-    _config_fingerprint = None
+    with _lock:
+        client = _client
+        _minter = None
+        _client = None
+        _verifier = None
+        _config_fingerprint = None
     if client is not None:
         await client.aclose()
 
@@ -114,10 +119,11 @@ async def close_ai_runtime() -> None:
 def reset_ai_runtime() -> None:
     """Synchronously reset AI runtime singletons (test helper)."""
     global _minter, _client, _verifier, _config_fingerprint
-    _minter = None
-    _client = None
-    _verifier = None
-    _config_fingerprint = None
+    with _lock:
+        _minter = None
+        _client = None
+        _verifier = None
+        _config_fingerprint = None
 
 
 def require_ai_enabled() -> None:
@@ -129,17 +135,18 @@ def require_ai_enabled() -> None:
 def _ensure_initialized() -> Tuple[CoreToAITokenMinter, AIEngineClient, AIToCoreTokenVerifier]:
     require_ai_enabled()
     fp = _compute_fingerprint(settings)
-    if (
-        _minter is not None
-        and _client is not None
-        and _verifier is not None
-        and _config_fingerprint == fp
-    ):
-        return _minter, _client, _verifier
-    try:
-        return init_ai_runtime(settings)
-    except (ValueError, OSError):
-        raise ServiceUnavailableError("AI Engine integration is misconfigured") from None
+    with _lock:
+        if (
+            _minter is not None
+            and _client is not None
+            and _verifier is not None
+            and _config_fingerprint == fp
+        ):
+            return _minter, _client, _verifier
+        try:
+            return init_ai_runtime(settings)
+        except (ValueError, OSError):
+            raise ServiceUnavailableError("AI Engine integration is misconfigured") from None
 
 
 def get_ai_client() -> AIEngineClient:

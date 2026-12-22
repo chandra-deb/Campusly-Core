@@ -52,6 +52,19 @@ def upgrade() -> None:
     )
     op.add_column(
         "messaging_groups",
+        sa.Column("assistant_last_mode", sa.String(length=16), nullable=True),
+    )
+    op.add_column(
+        "messaging_groups",
+        sa.Column(
+            "assistant_joined_seq",
+            sa.BigInteger(),
+            nullable=False,
+            server_default=sa.text("0"),
+        ),
+    )
+    op.add_column(
+        "messaging_groups",
         sa.Column("assistant_synced_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.create_check_constraint(
@@ -63,6 +76,16 @@ def upgrade() -> None:
         "ck_mg_assistant_initial_mode",
         "messaging_groups",
         "assistant_initial_mode IN ('auto', 'mention_only', 'off')",
+    )
+    op.create_check_constraint(
+        "ck_mg_assistant_last_mode",
+        "messaging_groups",
+        "assistant_last_mode IS NULL OR assistant_last_mode IN ('auto', 'mention_only', 'off')",
+    )
+    op.create_check_constraint(
+        "ck_mg_assistant_joined_seq",
+        "messaging_groups",
+        "assistant_joined_seq >= 0",
     )
     op.create_check_constraint(
         "ck_mg_agent_sub_format",
@@ -153,9 +176,13 @@ def downgrade() -> None:
     op.drop_index("idx_mg_agent_sub", table_name="messaging_groups")
     op.drop_index("idx_mg_org_id", table_name="messaging_groups")
     op.drop_constraint("ck_mg_agent_sub_format", "messaging_groups", type_="check")
+    op.drop_constraint("ck_mg_assistant_joined_seq", "messaging_groups", type_="check")
+    op.drop_constraint("ck_mg_assistant_last_mode", "messaging_groups", type_="check")
     op.drop_constraint("ck_mg_assistant_initial_mode", "messaging_groups", type_="check")
     op.drop_constraint("ck_mg_assistant_org", "messaging_groups", type_="check")
     op.drop_column("messaging_groups", "assistant_synced_at")
+    op.drop_column("messaging_groups", "assistant_joined_seq")
+    op.drop_column("messaging_groups", "assistant_last_mode")
     op.drop_column("messaging_groups", "assistant_initial_mode")
     op.drop_column("messaging_groups", "agent_sub")
     op.drop_column("messaging_groups", "assistant_enabled")

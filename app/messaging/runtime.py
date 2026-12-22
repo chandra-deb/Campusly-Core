@@ -47,6 +47,7 @@ def _compute_fingerprint(cfg: Any) -> Tuple[Any, ...]:
         pem_digest,
         getattr(cfg, "MESSAGING_HUMAN_TOKEN_TTL_SECONDS", 0),
         getattr(cfg, "MESSAGING_SERVICE_TOKEN_TTL_SECONDS", 0),
+        getattr(cfg, "MESSAGING_AGENT_TOKEN_TTL_SECONDS", 0),
         getattr(cfg, "MESSAGING_HUMAN_SCOPES", ""),
     )
 
