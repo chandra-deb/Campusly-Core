@@ -179,6 +179,8 @@ class Settings(BaseSettings):
     AI_TOOLS_JWT_ISSUER: str = "campusly-ai"
     AI_TOOLS_PUBLIC_KEYS_DIR: Optional[str] = None
     AI_TOOLS_PUBLIC_KEYS_JSON: Optional[str] = None
+    AI_GROUP_SYNC_SWEEP_INTERVAL_SECONDS: int = Field(default=60, ge=5)
+    AI_DRAFT_REPLY_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
     
     @property
     def allowed_origins_list(self) -> List[str]:

@@ -9,6 +9,7 @@ Design invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any, Optional
 import uuid
 
@@ -16,7 +17,10 @@ import httpx
 
 from app.messaging.tokens import MessagingTokenMinter
 
+logger = logging.getLogger(__name__)
+
 _MAX_MEMBER_PAGES = 500
+_MAX_CONVERSATION_PAGES = 10
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0)
 
 
@@ -198,6 +202,77 @@ class MessagingEngineClient:
             cursor = next_cursor
 
         raise EngineHTTPStatusError(502, "pagination_limit_exceeded", "Member pagination exceeded maximum page cap")
+
+    async def list_user_group_conversations(self, user_id: str) -> list[tuple[str, str]]:
+        """Paginate GET /v1/conversations?kind=group&limit=100 with fresh human `history` tokens.
+
+        Returns `list[(canonical_uuid_str, role)]` where role is `"manager"` or `"member"`.
+        Hard-capped at `_MAX_CONVERSATION_PAGES` pages (1000 groups). Never queries direct rooms.
+        """
+        conversations: list[tuple[str, str]] = []
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        for page_index in range(_MAX_CONVERSATION_PAGES):
+            minted = self._minter.mint_human_token(user_id=user_id, scopes="history")
+            params: dict[str, Any] = {"kind": "group", "limit": 100}
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await self._request(
+                "GET",
+                "/v1/conversations",
+                bearer_token=minted.token,
+                params=params,
+            )
+            if response.status_code != 200:
+                raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+            try:
+                payload = response.json()
+                raw_convs = payload["conversations"]
+                if not isinstance(raw_convs, list):
+                    raise TypeError("conversations must be a list")
+                for item in raw_convs:
+                    if not isinstance(item, dict):
+                        raise TypeError("conversation item must be an object")
+                    kind = item.get("kind")
+                    if kind != "group":
+                        raise ValueError("unexpected or missing conversation kind in group inbox response")
+                    conv_id = str(uuid.UUID(item["id"]))
+                    role = item["role"]
+                    if role not in ("manager", "member"):
+                        raise ValueError("invalid conversation role")
+                    conversations.append((conv_id, role))
+                next_cursor = payload.get("next_cursor")
+            except EngineHTTPStatusError:
+                raise
+            except Exception as exc:
+                raise EngineHTTPStatusError(
+                    502,
+                    "invalid_engine_response",
+                    "Invalid conversation inbox page from Engine",
+                ) from exc
+
+            if not next_cursor:
+                return conversations
+            if (
+                not isinstance(next_cursor, str)
+                or next_cursor == cursor
+                or next_cursor in seen_cursors
+            ):
+                raise EngineHTTPStatusError(
+                    502,
+                    "invalid_engine_response",
+                    "Invalid pagination cursor from Engine",
+                )
+            if cursor is not None:
+                seen_cursors.add(cursor)
+            cursor = next_cursor
+            if page_index == _MAX_CONVERSATION_PAGES - 1:
+                logger.warning(
+                    "Truncated user group inbox pagination at hard cap (%d pages)",
+                    _MAX_CONVERSATION_PAGES,
+                )
+
+        return conversations
 
     async def check_human_membership(self, conversation_id: str, user_id: str) -> bool:
         """O(1) membership check via internal human `members:read` with limit=1."""

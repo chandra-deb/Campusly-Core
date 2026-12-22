@@ -117,11 +117,29 @@ class FakeAIEngine:
         gid = parts[2]
         tail = parts[3:]
 
-        # PUT /v1/groups/{gid}
+        # PUT /v1/groups/{gid} (matches real AI Engine idempotent contract: never overwrites mode)
         if method == "PUT" and not tail:
             claims = self._verify(request, "groups:write")
             body = json.loads(raw_content.decode("utf-8"))
             self.recorded[-1]["claims"] = claims
+            existing = self.groups.get(gid)
+            if existing is not None:
+                if (
+                    existing.get("org_id") != body["org_id"]
+                    or (
+                        existing.get("conversation_id") is not None
+                        and existing.get("conversation_id") != body["conversation_id"]
+                    )
+                    or (
+                        existing.get("agent_sub") is not None
+                        and existing.get("agent_sub") != body["agent_sub"]
+                    )
+                ):
+                    return httpx.Response(409, json={"error": "group_conflict"})
+                return httpx.Response(204)
+            for other_gid, other in self.groups.items():
+                if other_gid != gid and other.get("conversation_id") == body["conversation_id"]:
+                    return httpx.Response(409, json={"error": "group_conflict"})
             self.groups[gid] = {
                 **body,
                 "paused_until": None,

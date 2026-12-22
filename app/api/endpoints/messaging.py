@@ -35,12 +35,15 @@ from app.schemas.messaging import (
     CreateGroupRequest,
     CreateGroupResponse,
     CreateInviteRequest,
+    DraftReplyRequest,
+    DraftReplyResponse,
     EligibleActivitiesResponse,
     EnableAssistantRequest,
     EnableAssistantResponse,
     GroupDetailResponse,
     GroupInviteSummary,
     InvitePreviewResponse,
+    LedGroupsResponse,
     LinkActivityRequest,
     LinkedActivitiesResponse,
     MessagingPrincipal,
@@ -301,6 +304,30 @@ async def list_eligible_activities(
 ) -> EligibleActivitiesResponse:
     """List activities the caller can link to a group or enable the assistant for."""
     return await service.list_eligible_activities(caller=current_user)
+
+
+@router.get("/assistant/led-groups", response_model=LedGroupsResponse)
+async def list_assistant_led_groups(
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> LedGroupsResponse:
+    """List active assistant-enabled groups the authenticated caller manages."""
+    response.headers["Cache-Control"] = "no-store"
+    groups = await service.list_led_groups(caller=current_user)
+    return LedGroupsResponse(groups=groups)
+
+
+@router.post("/assistant/draft-reply", response_model=DraftReplyResponse)
+async def draft_assistant_reply(
+    body: DraftReplyRequest,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> DraftReplyResponse:
+    """Draft a DM reply grounded in activities and knowledge from groups the caller leads."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.draft_reply(caller=current_user, request=body)
 
 
 @router.get("/activities/{activity_id}/groups", response_model=ActivityGroupsResponse)

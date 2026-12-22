@@ -1,10 +1,13 @@
 """Activity-scoped team API. Responses are validated inside the command boundary."""
-from typing import Annotated
+from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi.params import Depends as DependsParam
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import DBAPIError
 import logging
 from sqlmodel.ext.asyncio.session import AsyncSession
+from app.ai.client import AIEngineClient
+from app.ai.runtime import get_optional_ai_client
 from app.api.dependencies.auth import get_current_user
 from app.api.dependencies.core import get_session, get_redis
 from app.models.user import User
@@ -14,6 +17,7 @@ from app.schemas.team_registration import (
     MyTeamResponse, TeamListResponse, TeamCandidatesResponse, TeamEventsResponse,
     TeamActivityCancellation, TeamScheduleCorrection, TeamErrorResponse,
 )
+from app.services.ai_assistant_service import notify_activity_updated
 from app.services.team_registration_service import TeamRegistrationService
 from app.services.team_activity_commands import TeamActivityCommandService
 from app.schemas.activity import ActivityResponse
@@ -148,10 +152,33 @@ async def cancel_activity(activity_id: int, body: TeamActivityCancellation, requ
 
 
 @router.post('/correct-team-schedule', response_model=ActivityResponse)
-async def schedule_correction(activity_id: int, body: TeamScheduleCorrection, request: Request,
-                              session: Session, actor: Actor, key: Key, cache=Depends(get_redis)):
-    return await TeamActivityCommandService(session, actor).command(activity_id, 'schedule_correction', body, key,
-        path=request.url.path, redis_client=cache)
+async def schedule_correction(
+    activity_id: int,
+    body: TeamScheduleCorrection,
+    request: Request,
+    session: Session,
+    actor: Actor,
+    key: Key,
+    cache=Depends(get_redis),
+    ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
+):
+    response = await TeamActivityCommandService(session, actor).command(
+        activity_id, 'schedule_correction', body, key,
+        path=request.url.path, redis_client=cache,
+    )
+    in_tx = getattr(session, "in_transaction", None)
+    if callable(in_tx) and in_tx():
+        if session.new or session.dirty or session.deleted:
+            await session.rollback()
+        else:
+            await session.commit()
+    resolved_ai_client = None if isinstance(ai_client, DependsParam) else ai_client
+    await notify_activity_updated(
+        activity_id=activity_id,
+        reason="team_schedule_corrected",
+        ai_client=resolved_ai_client,
+    )
+    return response
 
 
 @router.get('/team-events', response_model=TeamEventsResponse)

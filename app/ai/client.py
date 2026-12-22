@@ -20,6 +20,8 @@ from app.ai.tokens import CoreToAITokenMinter
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0)
+_DRAFT_TIMEOUT = httpx.Timeout(connect=3.0, read=25.0, write=5.0, pool=5.0)
+_RECHECK_TIMEOUT = httpx.Timeout(connect=1.5, read=2.0, write=2.0, pool=2.0)
 
 
 class AIEngineError(Exception):
@@ -79,6 +81,7 @@ class AIEngineClient:
         params: Optional[dict[str, Any]] = None,
         json_body: Optional[dict[str, Any]] = None,
         empty_body: bool = False,
+        timeout: Optional[httpx.Timeout] = None,
     ) -> httpx.Response:
         token = self._minter.sign(scope, actor_id=actor_id)
         url = f"{self._base_url}{path}"
@@ -90,6 +93,8 @@ class AIEngineClient:
             "headers": headers,
             "params": params,
         }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         if empty_body:
             kwargs["content"] = b""
         elif json_body is not None:
@@ -218,3 +223,117 @@ class AIEngineClient:
             resp.status_code,
         )
         raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    async def update_group_settings(
+        self,
+        *,
+        group_id: str,
+        mode: Optional[str] = None,
+        paused_until: Optional[str] = None,
+        include_paused_until: bool = False,
+        actor_id: Optional[str] = None,
+    ) -> None:
+        """Best-effort PATCH /v1/groups/{group_id}/settings with scope `groups:write`."""
+        body: dict[str, Any] = {}
+        if mode is not None:
+            body["mode"] = mode
+        if include_paused_until or paused_until is not None:
+            body["paused_until"] = paused_until
+        if not body:
+            raise ValueError("update_group_settings requires at least one field")
+
+        resp = await self._request(
+            "PATCH",
+            f"/v1/groups/{group_id}/settings",
+            scope="groups:write",
+            actor_id=actor_id,
+            json_body=body,
+        )
+        if resp.status_code == 200:
+            return
+        logger.warning(
+            "AI Engine update_group_settings unexpected status: group_id=%s status=%s",
+            group_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    async def draft_reply(
+        self,
+        *,
+        actor_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """POST /v1/draft-reply with scope `drafts:write` and dedicated LLM timeout.
+
+        Returns AIEngineProxyResult for 200/409/422/429; maps 401/403/5xx/timeouts/transport
+        errors to AIEngineUnavailableError without logging DM payload contents.
+        """
+        resp = await self._request(
+            "POST",
+            "/v1/draft-reply",
+            scope="drafts:write",
+            actor_id=actor_id,
+            json_body=payload,
+            timeout=_DRAFT_TIMEOUT,
+        )
+        if resp.status_code in (401, 403):
+            logger.error(
+                "AI Engine rejected Core service token on draft_reply: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code in (200, 409, 422, 429):
+            return AIEngineProxyResult(
+                status_code=resp.status_code,
+                body=bytes(resp.content),
+                content_type=resp.headers.get("content-type", "application/json"),
+            )
+        logger.warning(
+            "AI Engine draft_reply unavailable: status=%s",
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    async def recheck_activity_conflicts(
+        self,
+        *,
+        activity_id: int,
+        org_id: str,
+        group_ids: list[str],
+        reason: str,
+        activity_version: Optional[str] = None,
+    ) -> bool:
+        """Best-effort POST /v1/activities/{activity_id}/recheck-conflicts (never raises)."""
+        try:
+            resp = await self._request(
+                "POST",
+                f"/v1/activities/{activity_id}/recheck-conflicts",
+                scope="activities:recheck",
+                actor_id=None,
+                json_body={
+                    "org_id": org_id,
+                    "group_ids": group_ids,
+                    "reason": reason,
+                    "activity_version": activity_version,
+                },
+                timeout=_RECHECK_TIMEOUT,
+            )
+        except Exception as exc:
+            logger.warning(
+                "AI Engine conflict recheck failed: activity_id=%s reason=%s error=%s",
+                activity_id,
+                reason,
+                type(exc).__name__,
+            )
+            return False
+
+        if resp.status_code in (200, 202, 204):
+            return True
+        logger.warning(
+            "AI Engine conflict recheck unexpected status: activity_id=%s reason=%s status=%s",
+            activity_id,
+            reason,
+            resp.status_code,
+        )
+        return False
