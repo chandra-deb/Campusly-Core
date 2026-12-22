@@ -1,0 +1,21 @@
+# Local Docker Compose override enabling CAMS <-> campusly-ai-engine integration.
+#
+# Usage (alongside docker-compose.messaging.yml):
+#   docker compose -f docker-compose.yml -f docker-compose.override.yml \
+#     -f docker-compose.messaging.yml -f docker-compose.ai.yml up -d backend
+services:
+  backend:
+    environment:
+      - AI_ENGINE_ENABLED=true
+      - AI_ENGINE_HTTP_URL=${AI_ENGINE_COMPOSE_HTTP_URL:-http://host.docker.internal:8095}
+      - AI_CORE_JWT_ISSUER=${AI_CORE_JWT_ISSUER:-campusly-core}
+      - AI_CORE_SIGNING_KID=${AI_CORE_SIGNING_KID:-core-local-k1}
+      - AI_CORE_SIGNING_KEY_FILE=/run/secrets/ai-core-private.pem
+      - AI_CORE_TOKEN_TTL_SECONDS=${AI_CORE_TOKEN_TTL_SECONDS:-120}
+      - AI_TOOLS_JWT_ISSUER=${AI_TOOLS_JWT_ISSUER:-campusly-ai}
+      - AI_TOOLS_PUBLIC_KEYS_DIR=/run/secrets/ai-tools-pub
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${AI_CORE_SIGNING_KEY_HOST_PATH:-../campusly-ai-engine/.local/keys/core-private.pem}:/run/secrets/ai-core-private.pem:ro
+      - ${AI_TOOLS_PUBLIC_KEYS_HOST_DIR:-../campusly-ai-engine/.local/keys/ai-pub}:/run/secrets/ai-tools-pub:ro

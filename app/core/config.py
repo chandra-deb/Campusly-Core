@@ -163,9 +163,22 @@ class Settings(BaseSettings):
     MESSAGING_SIGNING_KEY_PEM: Optional[SecretStr] = None
     MESSAGING_HUMAN_TOKEN_TTL_SECONDS: int = 600
     MESSAGING_SERVICE_TOKEN_TTL_SECONDS: int = 60
+    MESSAGING_AGENT_TOKEN_TTL_SECONDS: int = 600
     MESSAGING_HUMAN_SCOPES: str = (
         "join send history leave discover invites:write invites:read members:read"
     )
+
+    # AI Engine Integration (disabled by default; fail-closed startup when enabled)
+    AI_ENGINE_ENABLED: bool = False
+    AI_ENGINE_HTTP_URL: str = "http://127.0.0.1:8095"
+    AI_CORE_JWT_ISSUER: str = "campusly-core"
+    AI_CORE_SIGNING_KID: str = ""
+    AI_CORE_SIGNING_KEY_FILE: Optional[str] = None
+    AI_CORE_SIGNING_KEY_PEM: Optional[SecretStr] = None
+    AI_CORE_TOKEN_TTL_SECONDS: int = 120
+    AI_TOOLS_JWT_ISSUER: str = "campusly-ai"
+    AI_TOOLS_PUBLIC_KEYS_DIR: Optional[str] = None
+    AI_TOOLS_PUBLIC_KEYS_JSON: Optional[str] = None
     
     @property
     def allowed_origins_list(self) -> List[str]:
@@ -209,6 +222,14 @@ class Settings(BaseSettings):
             from app.messaging.tokens import validate_messaging_settings
 
             validate_messaging_settings(self)
+        return self
+
+    @model_validator(mode='after')
+    def validate_ai_configuration(self) -> 'Settings':
+        if self.AI_ENGINE_ENABLED:
+            from app.ai.tokens import validate_ai_settings
+
+            validate_ai_settings(self)
         return self
 
     @model_validator(mode='after')
