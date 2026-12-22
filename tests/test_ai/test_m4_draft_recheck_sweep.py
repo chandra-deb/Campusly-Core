@@ -1338,13 +1338,21 @@ class _BarrierSweepAIClient:
         mode: str = "auto",
         actor_id: Optional[str] = None,
     ) -> None:
-        self.groups[group_id] = {
-            "org_id": org_id,
-            "conversation_id": conversation_id,
-            "agent_sub": agent_sub,
-            "agent_joined_seq": agent_joined_seq,
-            "mode": mode,
-        }
+        existing = self.groups.get(group_id)
+        if existing is None:
+            self.groups[group_id] = {
+                "org_id": org_id,
+                "conversation_id": conversation_id,
+                "agent_sub": agent_sub,
+                "agent_joined_seq": agent_joined_seq,
+                "mode": mode,
+            }
+        elif (
+            existing["org_id"] != org_id
+            or existing["conversation_id"] != conversation_id
+            or existing["agent_sub"] != agent_sub
+        ):
+            raise AIEngineConflictError("AI Engine reported group registration conflict")
         self._put_entered.set()
         await asyncio.wait_for(self._release_put.wait(), timeout=WAIT_TIMEOUT)
 
@@ -1455,7 +1463,9 @@ async def test_sweep_real_postgres_barrier_races_delete_compensation_and_mode_pa
 
         class _BarrierDeleteAIClient(_BarrierSweepAIClient):
             async def register_group(self, **kwargs: Any) -> None:
-                self.groups[kwargs["group_id"]] = dict(kwargs)
+                gid_key = kwargs["group_id"]
+                if gid_key not in self.groups:
+                    self.groups[gid_key] = dict(kwargs)
                 await asyncio.wait_for(barrier_1.wait(), timeout=WAIT_TIMEOUT)
                 await asyncio.wait_for(self._release_put.wait(), timeout=WAIT_TIMEOUT)
 
@@ -1527,7 +1537,9 @@ async def test_sweep_real_postgres_barrier_races_delete_compensation_and_mode_pa
 
         class _BarrierModeAIClient(_BarrierSweepAIClient):
             async def register_group(self, **kwargs: Any) -> None:
-                self.groups[kwargs["group_id"]] = dict(kwargs)
+                gid_key = kwargs["group_id"]
+                if gid_key not in self.groups:
+                    self.groups[gid_key] = dict(kwargs)
                 await asyncio.wait_for(barrier_2.wait(), timeout=WAIT_TIMEOUT)
                 await asyncio.wait_for(self._release_put.wait(), timeout=WAIT_TIMEOUT)
 
@@ -2061,12 +2073,26 @@ async def test_sweep_mode_patch_503_leaves_assistant_synced_at_null(postgres_url
         fail_patch = True
 
         class _PatchFail503AIClient:
+            """Faithful AI Engine double: PUT is idempotent and does NOT update mode on replay."""
+
             def __init__(self) -> None:
                 self.groups: dict[str, dict[str, Any]] = {}
+                self.put_calls: list[tuple[str, str]] = []
                 self.patch_attempts: list[tuple[str, str]] = []
 
             async def register_group(self, **kwargs: Any) -> None:
-                self.groups[kwargs["group_id"]] = dict(kwargs)
+                gid_key = kwargs["group_id"]
+                self.put_calls.append((gid_key, kwargs["mode"]))
+                existing = self.groups.get(gid_key)
+                if existing is None:
+                    self.groups[gid_key] = dict(kwargs)
+                elif (
+                    existing["org_id"] != kwargs["org_id"]
+                    or existing["conversation_id"] != kwargs["conversation_id"]
+                    or existing["agent_sub"] != kwargs["agent_sub"]
+                ):
+                    raise AIEngineConflictError("AI Engine reported group registration conflict")
+                # Matches real Engine PUT /v1/groups/{id}: 204 without mutating existing mode!
                 if fail_patch:
                     await asyncio.wait_for(barrier.wait(), timeout=WAIT_TIMEOUT)
                     await asyncio.wait_for(release_put.wait(), timeout=WAIT_TIMEOUT)
@@ -2120,6 +2146,7 @@ async def test_sweep_mode_patch_503_leaves_assistant_synced_at_null(postgres_url
             "aborted_unavailable": 1,
         }
         assert ai_double.patch_attempts == [(str(gid), "off")]
+        assert ai_double.groups[str(gid)]["mode"] == "auto"
 
         # Crucially: assistant_synced_at MUST remain NULL so the group is NOT stranded on "auto"!
         async with maker() as s:
@@ -2128,7 +2155,8 @@ async def test_sweep_mode_patch_503_leaves_assistant_synced_at_null(postgres_url
             ).one()
             assert row.assistant_synced_at is None
 
-        # Next sweep tick once AI recovers registers with updated mode="off" and marks synced!
+        # Next sweep tick once AI recovers: PUT returns 204 leaving mode="auto", so sweep MUST
+        # reconcile via PATCH /settings {"mode": "off"} before marking assistant_synced_at!
         fail_patch = False
         counts_retry = await sweep_unsynced_assistant_groups(
             ai_client=ai_double,  # type: ignore[arg-type]
@@ -2140,6 +2168,8 @@ async def test_sweep_mode_patch_503_leaves_assistant_synced_at_null(postgres_url
             "compensated_deleted": 0,
             "aborted_unavailable": 0,
         }
+        assert ai_double.put_calls == [(str(gid), "auto"), (str(gid), "off")]
+        assert ai_double.patch_attempts == [(str(gid), "off"), (str(gid), "off")]
         assert ai_double.groups[str(gid)]["mode"] == "off"
         async with maker() as s:
             row = (
@@ -2151,3 +2181,87 @@ async def test_sweep_mode_patch_503_leaves_assistant_synced_at_null(postgres_url
         async with admin_engine.begin() as conn:
             await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await admin_engine.dispose()
+
+
+async def test_proxy_lazy_sync_reconciles_stale_ai_mode_via_patch_settings(
+    client, db_session, m4_env
+):
+    """When AI Engine already holds a stale mode while Core row is unsynced (assistant_synced_at IS NULL),
+    a Leader Panel lazy sync MUST reconcile mode via PATCH /settings before marking synced."""
+    fake_engine, fake_ai, _, _ = m4_env
+    leader, leader_student, leader_tok = await _make_student(db_session, name="Lazy Sync Leader")
+    org = Organization(name="Lazy Sync Org", is_active=True)
+    db_session.add(org)
+    await db_session.flush()
+    assert org.id is not None
+    assert leader_student.id is not None
+    db_session.add(
+        OrganizationRole(
+            org_id=org.id,
+            student_id=leader_student.id,
+            role=OrgRole.PRESIDENT,
+            assigned_by=leader.id,
+        )
+    )
+
+    now = datetime.now(timezone.utc)
+    gid = uuid.uuid4()
+    cid = uuid.uuid4()
+    agent_sub = f"org-{org.id}-assistant"
+
+    # Seed Messaging room with leader as manager
+    _seed_group_in_engine(
+        fake_engine,
+        conv_id=cid,
+        members={
+            f"human:{leader.id}": "manager",
+            f"agent:{agent_sub}": "member",
+        },
+    )
+
+    # Pre-seed AI Engine with stale mode="auto" (as left behind after a prior sweep PATCH 503)
+    fake_ai.groups[str(gid)] = {
+        "org_id": f"org-{org.id}",
+        "conversation_id": str(cid),
+        "agent_sub": agent_sub,
+        "agent_joined_seq": 3,
+        "mode": "auto",
+        "paused_until": None,
+        "knowledge": [],
+        "next_kid": 1,
+    }
+
+    # Core row has assistant_last_mode="off" and assistant_synced_at=None
+    grp = MessagingGroup(
+        id=gid,
+        conversation_id=cid,
+        creator_user_id=leader.id,
+        client_key="lazy-stale-mode",
+        engine_client_key=f"eng-{gid.hex}",
+        name="Lazy Stale Mode Room",
+        description="",
+        provision_body={},
+        status="active",
+        org_id=org.id,
+        assistant_enabled=True,
+        agent_sub=agent_sub,
+        assistant_initial_mode="auto",
+        assistant_last_mode="off",
+        assistant_joined_seq=3,
+        assistant_synced_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db_session.add(grp)
+    await db_session.commit()
+
+    resp = await client.get(
+        f"/api/messaging/groups/{cid}/assistant/settings",
+        headers={"Authorization": f"Bearer {leader_tok}"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["mode"] == "off"
+    assert fake_ai.groups[str(gid)]["mode"] == "off"
+
+    await db_session.refresh(grp)
+    assert grp.assistant_synced_at is not None

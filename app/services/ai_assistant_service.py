@@ -1373,6 +1373,7 @@ class AIAssistantService:
             ) from None
 
         concurrently_deleted = False
+        mode_to_patch: Optional[str] = None
         async with self._open_session() as session:
             row = (
                 await session.exec(
@@ -1382,9 +1383,13 @@ class AIAssistantService:
                 )
             ).first()
             if row is not None and row.status == "active":
-                row.assistant_synced_at = await self._db_now(session)
-                session.add(row)
-                await session.commit()
+                if row.assistant_synced_at is None:
+                    mode_to_patch = row.assistant_last_mode or row.assistant_initial_mode
+                    await session.rollback()
+                else:
+                    row.assistant_synced_at = await self._db_now(session)
+                    session.add(row)
+                    await session.commit()
             else:
                 concurrently_deleted = True
 
@@ -1397,6 +1402,55 @@ class AIAssistantService:
                     str(group_id),
                 )
             raise AssistantProxyHTTPError(404, "group_not_found")
+
+        if mode_to_patch is not None:
+            # AI Engine PUT /v1/groups/{id} is idempotent and does not update mode on an
+            # existing row; reconcile via PATCH /settings before marking synced.
+            try:
+                await self._ai.update_group_settings(
+                    group_id=str(group_id),
+                    mode=mode_to_patch,
+                    actor_id=actor_id,
+                )
+            except AIEngineError:
+                raise AssistantProxyHTTPError(
+                    503, "assistant_unavailable", "Assistant is temporarily unavailable"
+                ) from None
+
+            concurrently_deleted_after_patch = False
+            async with self._open_session() as session:
+                row = (
+                    await session.exec(
+                        select(MessagingGroup)
+                        .where(MessagingGroup.id == group_id)
+                        .with_for_update()
+                    )
+                ).first()
+                if row is not None and row.status == "active":
+                    latest_mode = row.assistant_last_mode or row.assistant_initial_mode
+                    if latest_mode == mode_to_patch:
+                        if row.assistant_synced_at is None:
+                            row.assistant_synced_at = await self._db_now(session)
+                            session.add(row)
+                            await session.commit()
+                        else:
+                            await session.rollback()
+                    else:
+                        row.assistant_synced_at = None
+                        session.add(row)
+                        await session.commit()
+                else:
+                    concurrently_deleted_after_patch = True
+
+            if concurrently_deleted_after_patch:
+                try:
+                    await self._ai.delete_group(group_id=str(group_id), actor_id=actor_id)
+                except AIEngineError:
+                    logger.warning(
+                        "Compensating AI delete_group failed after concurrent deletion during proxy sync: group_id=%s",
+                        str(group_id),
+                    )
+                raise AssistantProxyHTTPError(404, "group_not_found")
 
     async def _resolve_proxy_group(
         self,
@@ -2089,6 +2143,7 @@ async def sweep_unsynced_assistant_groups(
 
         mode_to_patch: Optional[str] = None
         should_compensate = False
+        already_synced_concurrently = False
         async with maker() as session:
             row = (
                 await session.exec(
@@ -2098,19 +2153,15 @@ async def sweep_unsynced_assistant_groups(
                 )
             ).first()
             if row is not None and row.status == "active" and row.assistant_enabled:
-                current_mode = row.assistant_last_mode or row.assistant_initial_mode
-                if current_mode == snap.effective_mode:
-                    db_now = (
-                        await session.execute(sa.select(sa.func.statement_timestamp()))
-                    ).scalar_one()
-                    row.assistant_synced_at = db_now
-                    session.add(row)
-                    await session.commit()
+                if row.assistant_synced_at is not None:
+                    already_synced_concurrently = True
+                    await session.rollback()
                 else:
-                    mode_to_patch = current_mode
+                    mode_to_patch = row.assistant_last_mode or row.assistant_initial_mode
                     await session.rollback()
             else:
                 should_compensate = True
+                await session.rollback()
 
         if should_compensate:
             try:
@@ -2123,10 +2174,12 @@ async def sweep_unsynced_assistant_groups(
             counts["compensated_deleted"] += 1
             continue
 
-        if mode_to_patch is None:
-            counts["synced"] += 1
+        if already_synced_concurrently or mode_to_patch is None:
             continue
 
+        # AI Engine PUT /v1/groups/{id} is strictly idempotent on existing rows (returns 204
+        # without updating mode). Always reconcile mode via PATCH /settings before marking synced
+        # so retries after partial syncs or 503 mode patches never leave AI Engine on a stale mode.
         try:
             await client.update_group_settings(
                 group_id=str(snap.id),
@@ -2160,17 +2213,25 @@ async def sweep_unsynced_assistant_groups(
             if row is not None and row.status == "active" and row.assistant_enabled:
                 latest_mode = row.assistant_last_mode or row.assistant_initial_mode
                 if latest_mode == mode_to_patch:
-                    db_now = (
-                        await session.execute(sa.select(sa.func.statement_timestamp()))
-                    ).scalar_one()
-                    row.assistant_synced_at = db_now
+                    if row.assistant_synced_at is None:
+                        db_now = (
+                            await session.execute(sa.select(sa.func.statement_timestamp()))
+                        ).scalar_one()
+                        row.assistant_synced_at = db_now
+                        session.add(row)
+                        await session.commit()
+                        synced_after_patch = True
+                    else:
+                        await session.rollback()
+                else:
+                    # A concurrent mode change landed while our PATCH was in flight; ensure the
+                    # row remains unsynced so the next sweep reconciles latest_mode.
+                    row.assistant_synced_at = None
                     session.add(row)
                     await session.commit()
-                    synced_after_patch = True
-                else:
-                    await session.rollback()
             else:
                 should_compensate_after_patch = True
+                await session.rollback()
 
         if should_compensate_after_patch:
             try:
