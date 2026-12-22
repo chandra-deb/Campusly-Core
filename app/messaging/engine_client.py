@@ -226,6 +226,53 @@ class MessagingEngineClient:
         if response.status_code != 204:
             raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
 
+    async def add_agent_member(self, conversation_id: str, agent_sub: str) -> None:
+        """POST /v1/conversations/{id}/members/add for a kind='agent' member (idempotent)."""
+        minted = self._minter.mint_service_token("members:write")
+        response = await self._request(
+            "POST",
+            f"/v1/conversations/{conversation_id}/members/add",
+            bearer_token=minted.token,
+            json_body={"kind": "agent", "sub": agent_sub},
+        )
+        if response.status_code != 204:
+            raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+
+    async def remove_agent_member(self, conversation_id: str, agent_sub: str) -> int:
+        """POST /v1/conversations/{id}/members/remove for a kind='agent' member (idempotent 204/404)."""
+        minted = self._minter.mint_service_token("members:write")
+        response = await self._request(
+            "POST",
+            f"/v1/conversations/{conversation_id}/members/remove",
+            bearer_token=minted.token,
+            json_body={"kind": "agent", "sub": agent_sub},
+        )
+        if response.status_code in (204, 404):
+            return response.status_code
+        raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+
+    async def get_agent_last_seq(self, conversation_id: str, agent_sub: str) -> int:
+        """GET /v1/conversations/{id}/messages?limit=1 as the agent to read current `last_seq`."""
+        minted = self._minter.mint_agent_token(agent_sub, ttl_seconds=60)
+        response = await self._request(
+            "GET",
+            f"/v1/conversations/{conversation_id}/messages",
+            bearer_token=minted.token,
+            params={"limit": 1},
+        )
+        if response.status_code != 200:
+            raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+        try:
+            payload = response.json()
+            last_seq = payload["last_seq"]
+            if isinstance(last_seq, bool) or not isinstance(last_seq, int) or last_seq < 0:
+                raise ValueError("last_seq must be a non-negative integer")
+            return last_seq
+        except Exception as exc:
+            raise EngineHTTPStatusError(
+                502, "invalid_engine_response", "Invalid history last_seq from Engine"
+            ) from exc
+
     async def set_member_role(self, conversation_id: str, user_id: str, role: str) -> None:
         """POST /v1/conversations/{id}/members/role with fresh service `members:write` token."""
         minted = self._minter.mint_service_token("members:write")

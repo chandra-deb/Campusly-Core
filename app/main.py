@@ -2,8 +2,9 @@
 Main FastAPI application entry point.
 """
 import logging
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 
 from pydantic import BaseModel
@@ -38,6 +39,13 @@ from app.services.scheduler_service import reschedule_all_pending_expirations
 from app.services.webpushr_service import start_push_worker, stop_push_worker
 from app.services.email_service import start_email_worker, stop_email_worker
 from app.messaging.runtime import init_messaging_runtime, close_messaging_runtime
+from app.ai.runtime import init_ai_runtime, close_ai_runtime
+from app.api.endpoints.ai_tools import (
+    _AIToolAuthError,
+    ai_tool_auth_exception_handler,
+    router as ai_tools_router,
+)
+from app.services.ai_assistant_service import AssistantProxyHTTPError
 import redis.asyncio as redis
 
 
@@ -60,6 +68,9 @@ async def lifespan(app: FastAPI):
     if settings.MESSAGING_ENABLED:
         init_messaging_runtime(settings)
         print("✅ Messaging Ed25519 minter validated and initialized")
+    if settings.AI_ENGINE_ENABLED:
+        init_ai_runtime(settings)
+        print("✅ AI Engine Ed25519 auth & client validated and initialized")
     await init_db()
     print("✅ Database initialized")
 
@@ -106,6 +117,7 @@ async def lifespan(app: FastAPI):
     await stop_email_worker()
     print("✅ Notification email queue stopped")
 
+    await close_ai_runtime()
     await close_messaging_runtime()
 
     await close_db()
@@ -134,6 +146,20 @@ app.add_exception_handler(AuthenticationError, authentication_exception_handler)
 app.add_exception_handler(ConflictError, conflict_exception_handler)
 app.add_exception_handler(ServiceUnavailableError, service_unavailable_exception_handler)
 app.add_exception_handler(RateLimitError, rate_limit_exception_handler)
+app.add_exception_handler(_AIToolAuthError, ai_tool_auth_exception_handler)
+
+
+async def assistant_proxy_http_exception_handler(
+    _request: Request, exc: Exception
+) -> JSONResponse:
+    assert isinstance(exc, AssistantProxyHTTPError)
+    content: dict[str, str] = {"error": exc.code}
+    if exc.message:
+        content["message"] = exc.message
+    return JSONResponse(status_code=exc.status_code, content=content)
+
+
+app.add_exception_handler(AssistantProxyHTTPError, assistant_proxy_http_exception_handler)
 # Handle SQLAlchemy LookupError for Enum mismatches (e.g., DB has unexpected enum values)
 app.add_exception_handler(LookupError, sqlalchemy_enum_lookup_handler)
 # Handle database errors (data truncation, constraint violations, etc.)
@@ -151,6 +177,8 @@ app.add_middleware(
 
 # Include API router
 app.include_router(api_router, prefix="/api")
+# Internal AI-tools router mounted at root `/ai-tools/v1/*` per core-ai-tools.md
+app.include_router(ai_tools_router)
 
 
 @app.get("/")

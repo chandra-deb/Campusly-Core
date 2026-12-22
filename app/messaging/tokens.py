@@ -29,7 +29,9 @@ MESSAGING_AUDIENCE = "campusly-messaging-v1"
 MESSAGING_TOKEN_TYP = "messaging+jwt"
 MESSAGING_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
-FORBIDDEN_HUMAN_SCOPES = frozenset({"conversations:delete", "provision", "members:write"})
+FORBIDDEN_HUMAN_SCOPES = frozenset(
+    {"conversations:delete", "provision", "members:write", "events:consume"}
+)
 ALLOWED_ENGINE_SCOPES = frozenset(
     {
         "provision",
@@ -45,9 +47,12 @@ ALLOWED_ENGINE_SCOPES = frozenset(
         "conversations:delete",
     }
 )
+AGENT_SCOPES = ("events:consume", "history", "send", "members:read")
 
 HUMAN_TTL_MIN_SECONDS = 60
 HUMAN_TTL_MAX_SECONDS = 600
+AGENT_TTL_MIN_SECONDS = 60
+AGENT_TTL_MAX_SECONDS = 600
 SERVICE_TTL_MIN_SECONDS = 10
 SERVICE_TTL_MAX_SECONDS = 300
 
@@ -123,6 +128,14 @@ def validate_messaging_settings(cfg: Any) -> None:
             f"MESSAGING_SERVICE_TOKEN_TTL_SECONDS must be between {SERVICE_TTL_MIN_SECONDS} and {SERVICE_TTL_MAX_SECONDS}"
         )
 
+    agent_ttl = getattr(cfg, "MESSAGING_AGENT_TOKEN_TTL_SECONDS", AGENT_TTL_MAX_SECONDS)
+    if not isinstance(agent_ttl, int) or isinstance(agent_ttl, bool) or not (
+        AGENT_TTL_MIN_SECONDS <= agent_ttl <= AGENT_TTL_MAX_SECONDS
+    ):
+        raise ValueError(
+            f"MESSAGING_AGENT_TOKEN_TTL_SECONDS must be between {AGENT_TTL_MIN_SECONDS} and {AGENT_TTL_MAX_SECONDS}"
+        )
+
     key_file = getattr(cfg, "MESSAGING_SIGNING_KEY_FILE", None)
     key_pem = getattr(cfg, "MESSAGING_SIGNING_KEY_PEM", None)
     has_file = isinstance(key_file, str) and bool(key_file.strip())
@@ -169,6 +182,7 @@ class MessagingTokenMinter:
         service_sub: str,
         human_ttl_seconds: int = 600,
         service_ttl_seconds: int = 60,
+        agent_ttl_seconds: int = 600,
         human_scopes: str | Sequence[str] = (
             "join send history leave discover invites:write invites:read members:read"
         ),
@@ -184,6 +198,8 @@ class MessagingTokenMinter:
             raise ValueError(f"human_ttl_seconds must be in {HUMAN_TTL_MIN_SECONDS}..{HUMAN_TTL_MAX_SECONDS}")
         if not (SERVICE_TTL_MIN_SECONDS <= service_ttl_seconds <= SERVICE_TTL_MAX_SECONDS):
             raise ValueError(f"service_ttl_seconds must be in {SERVICE_TTL_MIN_SECONDS}..{SERVICE_TTL_MAX_SECONDS}")
+        if not (AGENT_TTL_MIN_SECONDS <= agent_ttl_seconds <= AGENT_TTL_MAX_SECONDS):
+            raise ValueError(f"agent_ttl_seconds must be in {AGENT_TTL_MIN_SECONDS}..{AGENT_TTL_MAX_SECONDS}")
 
         self._private_key = private_key
         self._kid = kid
@@ -192,6 +208,7 @@ class MessagingTokenMinter:
         self._service_sub = service_sub
         self._human_ttl_seconds = human_ttl_seconds
         self._service_ttl_seconds = service_ttl_seconds
+        self._agent_ttl_seconds = agent_ttl_seconds
         self._human_scopes = parse_and_validate_human_scopes(human_scopes)
         self._header_b64 = _b64url_encode(
             _compact_json_bytes({"alg": "EdDSA", "typ": MESSAGING_TOKEN_TYP, "kid": self._kid})
@@ -247,6 +264,7 @@ class MessagingTokenMinter:
             service_sub=cfg.MESSAGING_SERVICE_SUB,
             human_ttl_seconds=cfg.MESSAGING_HUMAN_TOKEN_TTL_SECONDS,
             service_ttl_seconds=cfg.MESSAGING_SERVICE_TOKEN_TTL_SECONDS,
+            agent_ttl_seconds=getattr(cfg, "MESSAGING_AGENT_TOKEN_TTL_SECONDS", AGENT_TTL_MAX_SECONDS),
             human_scopes=cfg.MESSAGING_HUMAN_SCOPES,
         )
 
@@ -330,5 +348,28 @@ class MessagingTokenMinter:
             sub=self._service_sub,
             kind="service",
             scope=scope,
+            ttl_seconds=effective_ttl,
+        )
+
+    def mint_agent_token(
+        self,
+        agent_sub: str,
+        *,
+        ttl_seconds: Optional[int] = None,
+    ) -> MintedToken:
+        """Mint a short-lived Ed25519 Messaging Schema v6 agent credential."""
+        if not isinstance(agent_sub, str) or not MESSAGING_IDENTIFIER_RE.fullmatch(agent_sub):
+            raise ValueError("agent_sub must match ^[A-Za-z0-9._-]{1,128}$")
+
+        effective_ttl = self._agent_ttl_seconds if ttl_seconds is None else ttl_seconds
+        if not isinstance(effective_ttl, int) or isinstance(effective_ttl, bool) or not (
+            0 < effective_ttl <= AGENT_TTL_MAX_SECONDS
+        ):
+            raise ValueError(f"Agent token TTL must satisfy 0 < ttl <= {AGENT_TTL_MAX_SECONDS}")
+
+        return self._sign_jws(
+            sub=agent_sub,
+            kind="agent",
+            scope=" ".join(AGENT_SCOPES),
             ttl_seconds=effective_ttl,
         )

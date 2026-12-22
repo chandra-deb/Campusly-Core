@@ -11,6 +11,8 @@ import uuid
 
 import sqlalchemy as sa
 from sqlalchemy import (
+    BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -53,11 +55,41 @@ class MessagingGroup(SQLModel, table=True):
             "engine_client_key ~ '^[A-Za-z0-9._-]{1,128}$'",
             name="ck_mg_engine_client_key_format",
         ),
+        CheckConstraint(
+            "NOT assistant_enabled OR (org_id IS NOT NULL AND agent_sub IS NOT NULL)",
+            name="ck_mg_assistant_org",
+        ),
+        CheckConstraint(
+            "assistant_initial_mode IN ('auto', 'mention_only', 'off')",
+            name="ck_mg_assistant_initial_mode",
+        ),
+        CheckConstraint(
+            "assistant_last_mode IS NULL OR assistant_last_mode IN ('auto', 'mention_only', 'off')",
+            name="ck_mg_assistant_last_mode",
+        ),
+        CheckConstraint(
+            "assistant_joined_seq >= 0",
+            name="ck_mg_assistant_joined_seq",
+        ),
+        CheckConstraint(
+            "agent_sub IS NULL OR agent_sub ~ '^[A-Za-z0-9._-]{1,128}$'",
+            name="ck_mg_agent_sub_format",
+        ),
         Index(
             "idx_mg_creator_provisioning",
             "creator_user_id",
             "created_at",
             postgresql_where=sa.text("status = 'provisioning'"),
+        ),
+        Index(
+            "idx_mg_org_id",
+            "org_id",
+            postgresql_where=sa.text("org_id IS NOT NULL"),
+        ),
+        Index(
+            "idx_mg_agent_sub",
+            "agent_sub",
+            postgresql_where=sa.text("agent_sub IS NOT NULL"),
         ),
     )
 
@@ -103,6 +135,38 @@ class MessagingGroup(SQLModel, table=True):
             ForeignKey("users.id", ondelete="SET NULL"),
             nullable=True,
         ),
+    )
+    org_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("organizations.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+    )
+    assistant_enabled: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default=sa.text("false")),
+    )
+    agent_sub: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(128), nullable=True),
+    )
+    assistant_initial_mode: str = Field(
+        default="auto",
+        sa_column=Column(String(16), nullable=False, server_default="auto"),
+    )
+    assistant_last_mode: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(16), nullable=True),
+    )
+    assistant_joined_seq: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default=sa.text("0")),
+    )
+    assistant_synced_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
     )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
@@ -249,4 +313,76 @@ class MessagingGroupInviteRedemption(SQLModel, table=True):
     redeemed_at: Optional[datetime] = Field(
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+
+
+class MessagingGroupActivity(SQLModel, table=True):
+    """Links an organization-backed messaging group to covered Campusly activities."""
+
+    __tablename__ = "messaging_group_activities"  # type: ignore
+    __table_args__ = (
+        Index("idx_mga_activity_id", "activity_id"),
+    )
+
+    group_id: uuid.UUID = Field(
+        sa_column=Column(
+            PGUUID(as_uuid=True),
+            ForeignKey("messaging_groups.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        ),
+    )
+    activity_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("activities.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        ),
+    )
+    linked_by_user_id: Optional[str] = Field(
+        default=None,
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="SET NULL"),
+            nullable=True,
+        ),
+    )
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class AILeaderNotification(SQLModel, table=True):
+    """Per-group idempotency ledger for AI Engine -> Core leader escalation/conflict notifications."""
+
+    __tablename__ = "ai_leader_notifications"  # type: ignore
+    __table_args__ = (
+        CheckConstraint("kind IN ('escalation', 'conflict')", name="ck_aln_kind"),
+    )
+
+    group_id: uuid.UUID = Field(
+        sa_column=Column(
+            PGUUID(as_uuid=True),
+            ForeignKey("messaging_groups.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        ),
+    )
+    idempotency_key: str = Field(
+        sa_column=Column(String(128), primary_key=True, nullable=False),
+    )
+    kind: str = Field(
+        sa_column=Column(String(32), nullable=False),
+    )
+    message_id: uuid.UUID = Field(
+        sa_column=Column(PGUUID(as_uuid=True), nullable=False),
+    )
+    summary: str = Field(
+        sa_column=Column(String(500), nullable=False),
+    )
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
     )
