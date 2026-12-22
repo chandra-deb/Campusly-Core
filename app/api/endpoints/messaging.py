@@ -9,11 +9,14 @@ All routes:
 """
 from __future__ import annotations
 
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 
+from app.ai.client import AIEngineClient
+from app.ai.runtime import get_optional_ai_client
 from app.api.dependencies.auth import get_current_user, security
 from app.core import database as core_database
 from app.core.config import settings
@@ -26,23 +29,35 @@ from app.messaging.runtime import (
 from app.messaging.tokens import MessagingTokenMinter
 from app.models.user import User
 from app.schemas.messaging import (
+    ActivityGroupsResponse,
     CreateDmRequest,
     CreateDmResponse,
     CreateGroupRequest,
     CreateGroupResponse,
     CreateInviteRequest,
+    EligibleActivitiesResponse,
+    EnableAssistantRequest,
+    EnableAssistantResponse,
     GroupDetailResponse,
     GroupInviteSummary,
     InvitePreviewResponse,
+    LinkActivityRequest,
+    LinkedActivitiesResponse,
     MessagingPrincipal,
     MessagingTokenResponse,
     PrincipalsResponse,
+    ProxyCreateKnowledgeRequest,
+    ProxyResolveConflictRequest,
+    ProxyUpdateKnowledgeRequest,
+    ProxyUpdateSettingsRequest,
     RedeemInviteResponse,
     ResolveGroupsRequest,
     ResolveGroupsResponse,
     ResolvePrincipalsRequest,
     SetMemberRoleRequest,
+    ViewerStatusesResponse,
 )
+from app.services.ai_assistant_service import AIAssistantService
 from app.services.messaging_service import MessagingService
 
 router = APIRouter(
@@ -64,8 +79,16 @@ async def get_messaging_current_user(
 
 def get_messaging_service(
     engine_client: Annotated[MessagingEngineClient, Depends(get_engine_client)],
+    ai_client: Annotated[Optional[AIEngineClient], Depends(get_optional_ai_client)],
 ) -> MessagingService:
-    return MessagingService(engine_client=engine_client)
+    return MessagingService(engine_client=engine_client, ai_client=ai_client)
+
+
+def get_ai_assistant_service(
+    engine_client: Annotated[MessagingEngineClient, Depends(get_engine_client)],
+    ai_client: Annotated[Optional[AIEngineClient], Depends(get_optional_ai_client)],
+) -> AIAssistantService:
+    return AIAssistantService(engine_client=engine_client, ai_client=ai_client)
 
 
 @router.post("/token", response_model=MessagingTokenResponse)
@@ -116,6 +139,10 @@ async def create_group(
         name=body.name,
         description=body.description,
         client_key=body.client_key,
+        org_id=body.org_id,
+        activity_ids=body.activity_ids,
+        enable_assistant=body.enable_assistant,
+        assistant_mode=body.assistant_mode,
     )
     response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
     return group
@@ -260,3 +287,299 @@ async def search_principals(
         limit=limit,
         exclude_self=exclude_self,
     )
+
+
+# ------------------------------------------------------------------
+# Group Assistant Enablement, Linked Activities & Private Viewer Statuses
+# ------------------------------------------------------------------
+
+
+@router.get("/assistant/eligible-activities", response_model=EligibleActivitiesResponse)
+async def list_eligible_activities(
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> EligibleActivitiesResponse:
+    """List activities the caller can link to a group or enable the assistant for."""
+    return await service.list_eligible_activities(caller=current_user)
+
+
+@router.get("/activities/{activity_id}/groups", response_model=ActivityGroupsResponse)
+async def list_activity_groups(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> ActivityGroupsResponse:
+    """List active groups covering `activity_id` where the caller is a current member."""
+    return await service.list_activity_groups(caller=current_user, activity_id=activity_id)
+
+
+@router.post("/groups/{conversation_id}/assistant/enable", response_model=EnableAssistantResponse)
+async def enable_group_assistant(
+    conversation_id: str,
+    body: EnableAssistantRequest,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> EnableAssistantResponse:
+    """Enable the org AI assistant on an existing group (manager + org president or activity creator)."""
+    return await service.enable_assistant(
+        caller=current_user,
+        conversation_id=conversation_id,
+        org_id=body.org_id,
+        activity_ids=body.activity_ids,
+        mode=body.mode,
+    )
+
+
+@router.post("/groups/{conversation_id}/activities", response_model=LinkedActivitiesResponse)
+async def link_group_activity(
+    conversation_id: str,
+    body: LinkActivityRequest,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> LinkedActivitiesResponse:
+    """Link a same-org activity to a group (manager + org president or activity creator)."""
+    return await service.link_activity(
+        caller=current_user,
+        conversation_id=conversation_id,
+        activity_id=body.activity_id,
+    )
+
+
+@router.delete(
+    "/groups/{conversation_id}/activities/{activity_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def unlink_group_activity(
+    conversation_id: str,
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    """Idempotently unlink an activity from a group (manager + org president or activity creator)."""
+    await service.unlink_activity(
+        caller=current_user,
+        conversation_id=conversation_id,
+        activity_id=activity_id,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/groups/{conversation_id}/viewer-statuses", response_model=ViewerStatusesResponse)
+async def get_group_viewer_statuses(
+    conversation_id: str,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> ViewerStatusesResponse:
+    """Return ONLY the authenticated viewer's private status per linked visible activity."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.get_viewer_statuses(
+        caller=current_user,
+        conversation_id=conversation_id,
+    )
+
+
+# ------------------------------------------------------------------
+# Frozen M2 Leader Panel & Settings Proxy Routes (9 Endpoints)
+# ------------------------------------------------------------------
+
+
+def _proxy_response(result) -> Response:
+    if result.status_code == status.HTTP_204_NO_CONTENT:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(
+        content=result.body,
+        status_code=result.status_code,
+        media_type=result.content_type,
+    )
+
+
+@router.get("/groups/{conversation_id}/assistant/settings")
+async def proxy_get_assistant_settings(
+    conversation_id: str,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="GET",
+        subpath="/settings",
+        scope="groups:read",
+        require_manager=False,
+    )
+    return _proxy_response(result)
+
+
+@router.patch("/groups/{conversation_id}/assistant/settings")
+async def proxy_update_assistant_settings(
+    conversation_id: str,
+    body: ProxyUpdateSettingsRequest,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="PATCH",
+        subpath="/settings",
+        scope="groups:write",
+        require_manager=True,
+        include_actor=True,
+        json_body=body.model_dump(mode="json", exclude_unset=True),
+    )
+    return _proxy_response(result)
+
+
+@router.get("/groups/{conversation_id}/assistant/knowledge")
+async def proxy_list_assistant_knowledge(
+    conversation_id: str,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+    source_message_id: Optional[UUID] = Query(default=None),
+    activity_id: Optional[int] = Query(default=None, ge=1),
+    status_filter: Optional[Literal["answer", "pending"]] = Query(default=None, alias="status"),
+    limit: int = Query(default=100, ge=1, le=200),
+    cursor: Optional[int] = Query(default=None, ge=1),
+) -> Response:
+    params: dict[str, object] = {"limit": limit}
+    if source_message_id is not None:
+        params["source_message_id"] = str(source_message_id)
+    if activity_id is not None:
+        params["activity_id"] = activity_id
+    if status_filter is not None:
+        params["status"] = status_filter
+    if cursor is not None:
+        params["cursor"] = cursor
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="GET",
+        subpath="/knowledge",
+        scope="knowledge:read",
+        require_manager=True,
+        params=params,
+    )
+    return _proxy_response(result)
+
+
+@router.post("/groups/{conversation_id}/assistant/knowledge")
+async def proxy_create_assistant_knowledge(
+    conversation_id: str,
+    body: ProxyCreateKnowledgeRequest,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="POST",
+        subpath="/knowledge",
+        scope="knowledge:write",
+        require_manager=True,
+        include_actor=True,
+        json_body=body.model_dump(mode="json"),
+    )
+    return _proxy_response(result)
+
+
+@router.patch("/groups/{conversation_id}/assistant/knowledge/{item_id}")
+async def proxy_update_assistant_knowledge(
+    conversation_id: str,
+    item_id: int,
+    body: ProxyUpdateKnowledgeRequest,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="PATCH",
+        subpath=f"/knowledge/{item_id}",
+        scope="knowledge:write",
+        require_manager=True,
+        include_actor=True,
+        json_body=body.model_dump(mode="json", exclude_unset=True),
+    )
+    return _proxy_response(result)
+
+
+@router.delete("/groups/{conversation_id}/assistant/knowledge/{item_id}")
+async def proxy_delete_assistant_knowledge(
+    conversation_id: str,
+    item_id: int,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="DELETE",
+        subpath=f"/knowledge/{item_id}",
+        scope="knowledge:write",
+        require_manager=True,
+        include_actor=True,
+        empty_body=True,
+    )
+    return _proxy_response(result)
+
+
+@router.get("/groups/{conversation_id}/assistant/escalations")
+async def proxy_list_assistant_escalations(
+    conversation_id: str,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+    status_filter: Literal["open", "closed", "all"] = Query(default="open", alias="status"),
+    limit: int = Query(default=100, ge=1, le=200),
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="GET",
+        subpath="/escalations",
+        scope="escalations:read",
+        require_manager=True,
+        params={"status": status_filter, "limit": limit},
+    )
+    return _proxy_response(result)
+
+
+@router.post("/groups/{conversation_id}/assistant/escalations/{escalation_id}/dismiss")
+async def proxy_dismiss_assistant_escalation(
+    conversation_id: str,
+    escalation_id: int,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="POST",
+        subpath=f"/escalations/{escalation_id}/dismiss",
+        scope="escalations:write",
+        require_manager=True,
+        include_actor=True,
+        empty_body=True,
+    )
+    return _proxy_response(result)
+
+
+@router.post("/groups/{conversation_id}/assistant/conflicts/{conflict_id}/resolve")
+async def proxy_resolve_assistant_conflict(
+    conversation_id: str,
+    conflict_id: int,
+    body: ProxyResolveConflictRequest,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[AIAssistantService, Depends(get_ai_assistant_service)],
+) -> Response:
+    result = await service.proxy_assistant_request(
+        caller=current_user,
+        conversation_id=conversation_id,
+        method="POST",
+        subpath=f"/conflicts/{conflict_id}/resolve",
+        scope="escalations:write",
+        require_manager=True,
+        include_actor=True,
+        json_body=body.model_dump(mode="json"),
+    )
+    return _proxy_response(result)
