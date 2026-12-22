@@ -92,6 +92,143 @@ def _format_stamp_rule(rule: StampRule) -> str:
     return f"{name} ({detail})" if name else detail
 
 
+async def build_public_activity(
+    session: AsyncSession, activity_id: int
+) -> Optional[PublicActivityOut]:
+    """Build strictly allowlisted public activity snapshot using an existing session."""
+    activity = (
+        await session.exec(
+            select(Activity)
+            .options(
+                selectinload(Activity.sessions),
+                selectinload(Activity.stamp_rules),
+            )
+            .where(
+                Activity.id == activity_id,
+                Activity.status.in_(PUBLIC_ACTIVITY_STATUSES),
+            )
+        )
+    ).first()
+    if activity is None or activity.id is None:
+        return None
+
+    visible_sessions = sorted(
+        (s for s in activity.sessions if s.status != SessionStatus.CANCELLED),
+        key=lambda s: (s.session_number, s.start_time),
+    )
+    sessions_out = [
+        ActivitySessionOut(
+            starts_at=s.start_time,
+            ends_at=s.end_time,
+            venue=s.location,
+        )
+        for s in visible_sessions
+    ]
+
+    ordered_rules = sorted(
+        activity.stamp_rules,
+        key=lambda r: (r.display_order, r.id or 0),
+    )
+    stamp_rules_out = [_format_stamp_rule(r) for r in ordered_rules]
+
+    if activity.entry_mode == ActivityEntryMode.WALK_IN:
+        registration_mode = "walk_in"
+        max_participants = None
+        remaining_spots = None
+        has_waitlist = False
+        waitlist_length: Optional[int] = 0
+        team_size_min = None
+        team_size_max = None
+    elif activity.registration_mode == "TEAM":
+        registration_mode = "team"
+        confirmed_teams = int(
+            (
+                await session.exec(
+                    select(sa.func.count(ActivityTeam.id)).where(
+                        ActivityTeam.activity_id == activity.id,
+                        ActivityTeam.status.in_(CONFIRMED_TEAM_STATUSES),
+                    )
+                )
+            ).one()
+        )
+        waitlisted_teams = 0
+        if activity.has_waitlist:
+            waitlisted_teams = int(
+                (
+                    await session.exec(
+                        select(sa.func.count(ActivityTeam.id)).where(
+                            ActivityTeam.activity_id == activity.id,
+                            ActivityTeam.status == "WAITLISTED",
+                        )
+                    )
+                ).one()
+            )
+        max_participants = activity.max_teams
+        remaining_spots = (
+            max(0, activity.max_teams - confirmed_teams)
+            if activity.max_teams is not None
+            else None
+        )
+        has_waitlist = activity.has_waitlist
+        waitlist_length = waitlisted_teams
+        team_size_min = activity.team_size_min
+        team_size_max = activity.team_size_max
+    else:
+        registration_mode = "individual"
+        registered_count = int(
+            (
+                await session.exec(
+                    select(sa.func.count(ActivityRegistration.id)).where(
+                        ActivityRegistration.activity_id == activity.id,
+                        ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                    )
+                )
+            ).one()
+        )
+        waitlist_count = 0
+        if activity.has_waitlist:
+            waitlist_count = int(
+                (
+                    await session.exec(
+                        select(sa.func.count(RegistrationWaitlist.id)).where(
+                            RegistrationWaitlist.activity_id == activity.id,
+                            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                        )
+                    )
+                ).one()
+            )
+        max_participants = activity.max_participants
+        remaining_spots = (
+            max(0, activity.max_participants - registered_count)
+            if activity.max_participants is not None
+            else None
+        )
+        has_waitlist = activity.has_waitlist
+        waitlist_length = waitlist_count
+        team_size_min = None
+        team_size_max = None
+
+    return PublicActivityOut(
+        id=activity.id,
+        org_id=format_org_id(activity.org_id),
+        title=activity.title,
+        description=activity.description,
+        category=activity.category,
+        status=activity.status.value,
+        sessions=sessions_out,
+        registration_open=activity.registration_open,
+        registration_close=activity.registration_close,
+        max_participants=max_participants,
+        remaining_spots=remaining_spots,
+        has_waitlist=has_waitlist,
+        waitlist_length=waitlist_length,
+        registration_mode=registration_mode,
+        team_size_min=team_size_min,
+        team_size_max=team_size_max,
+        stamp_rules=stamp_rules_out,
+    )
+
+
 class AIToolsService:
     """Authoritative business-data read & agent credential service for AI Engine."""
 
@@ -206,137 +343,7 @@ class AIToolsService:
     async def get_public_activity(self, activity_id: int) -> Optional[PublicActivityOut]:
         """Return strictly allowlisted public activity fields, or None for drafts/missing."""
         async with self._open_session() as session:
-            activity = (
-                await session.exec(
-                    select(Activity)
-                    .options(
-                        selectinload(Activity.sessions),
-                        selectinload(Activity.stamp_rules),
-                    )
-                    .where(
-                        Activity.id == activity_id,
-                        Activity.status.in_(PUBLIC_ACTIVITY_STATUSES),
-                    )
-                )
-            ).first()
-            if activity is None or activity.id is None:
-                return None
-
-            visible_sessions = sorted(
-                (s for s in activity.sessions if s.status != SessionStatus.CANCELLED),
-                key=lambda s: (s.session_number, s.start_time),
-            )
-            sessions_out = [
-                ActivitySessionOut(
-                    starts_at=s.start_time,
-                    ends_at=s.end_time,
-                    venue=s.location,
-                )
-                for s in visible_sessions
-            ]
-
-            ordered_rules = sorted(
-                activity.stamp_rules,
-                key=lambda r: (r.display_order, r.id or 0),
-            )
-            stamp_rules_out = [_format_stamp_rule(r) for r in ordered_rules]
-
-            if activity.entry_mode == ActivityEntryMode.WALK_IN:
-                registration_mode = "walk_in"
-                max_participants = None
-                remaining_spots = None
-                has_waitlist = False
-                waitlist_length: Optional[int] = 0
-                team_size_min = None
-                team_size_max = None
-            elif activity.registration_mode == "TEAM":
-                registration_mode = "team"
-                confirmed_teams = int(
-                    (
-                        await session.exec(
-                            select(sa.func.count(ActivityTeam.id)).where(
-                                ActivityTeam.activity_id == activity.id,
-                                ActivityTeam.status.in_(CONFIRMED_TEAM_STATUSES),
-                            )
-                        )
-                    ).one()
-                )
-                waitlisted_teams = 0
-                if activity.has_waitlist:
-                    waitlisted_teams = int(
-                        (
-                            await session.exec(
-                                select(sa.func.count(ActivityTeam.id)).where(
-                                    ActivityTeam.activity_id == activity.id,
-                                    ActivityTeam.status == "WAITLISTED",
-                                )
-                            )
-                        ).one()
-                    )
-                max_participants = activity.max_teams
-                remaining_spots = (
-                    max(0, activity.max_teams - confirmed_teams)
-                    if activity.max_teams is not None
-                    else None
-                )
-                has_waitlist = activity.has_waitlist
-                waitlist_length = waitlisted_teams
-                team_size_min = activity.team_size_min
-                team_size_max = activity.team_size_max
-            else:
-                registration_mode = "individual"
-                registered_count = int(
-                    (
-                        await session.exec(
-                            select(sa.func.count(ActivityRegistration.id)).where(
-                                ActivityRegistration.activity_id == activity.id,
-                                ActivityRegistration.status == RegistrationStatus.REGISTERED,
-                            )
-                        )
-                    ).one()
-                )
-                waitlist_count = 0
-                if activity.has_waitlist:
-                    waitlist_count = int(
-                        (
-                            await session.exec(
-                                select(sa.func.count(RegistrationWaitlist.id)).where(
-                                    RegistrationWaitlist.activity_id == activity.id,
-                                    RegistrationWaitlist.status == WaitlistStatus.WAITING,
-                                )
-                            )
-                        ).one()
-                    )
-                max_participants = activity.max_participants
-                remaining_spots = (
-                    max(0, activity.max_participants - registered_count)
-                    if activity.max_participants is not None
-                    else None
-                )
-                has_waitlist = activity.has_waitlist
-                waitlist_length = waitlist_count
-                team_size_min = None
-                team_size_max = None
-
-            return PublicActivityOut(
-                id=activity.id,
-                org_id=format_org_id(activity.org_id),
-                title=activity.title,
-                description=activity.description,
-                category=activity.category,
-                status=activity.status.value,
-                sessions=sessions_out,
-                registration_open=activity.registration_open,
-                registration_close=activity.registration_close,
-                max_participants=max_participants,
-                remaining_spots=remaining_spots,
-                has_waitlist=has_waitlist,
-                waitlist_length=waitlist_length,
-                registration_mode=registration_mode,
-                team_size_min=team_size_min,
-                team_size_max=team_size_max,
-                stamp_rules=stamp_rules_out,
-            )
+            return await build_public_activity(session, activity_id)
 
     async def search_public_activities(self, *, query: str, limit: int = 5) -> ActivitySearchOut:
         """Search publicly visible activities by title/description (never drafts)."""

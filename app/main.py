@@ -45,7 +45,11 @@ from app.api.endpoints.ai_tools import (
     ai_tool_auth_exception_handler,
     router as ai_tools_router,
 )
-from app.services.ai_assistant_service import AssistantProxyHTTPError
+from apscheduler.triggers.interval import IntervalTrigger
+from app.services.ai_assistant_service import (
+    AssistantProxyHTTPError,
+    sweep_unsynced_assistant_groups,
+)
 import redis.asyncio as redis
 
 
@@ -87,6 +91,18 @@ async def lifespan(app: FastAPI):
     # Start APScheduler
     scheduler.start()
     print("✅ Background scheduler started")
+
+    if settings.AI_ENGINE_ENABLED and settings.MESSAGING_ENABLED:
+        scheduler.add_job(
+            sweep_unsynced_assistant_groups,
+            trigger=IntervalTrigger(seconds=settings.AI_GROUP_SYNC_SWEEP_INTERVAL_SECONDS),
+            id="ai_group_sync_sweep",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            jitter=10,
+        )
+        print("✅ AI group sync sweep scheduled")
     
     # Re-schedule pending waitlist expirations
     async with async_session_maker() as session:
@@ -164,6 +180,41 @@ app.add_exception_handler(AssistantProxyHTTPError, assistant_proxy_http_exceptio
 app.add_exception_handler(LookupError, sqlalchemy_enum_lookup_handler)
 # Handle database errors (data truncation, constraint violations, etc.)
 app.add_exception_handler(sqlalchemy.exc.DBAPIError, database_error_handler)
+
+def _is_no_store_messaging_path(path: str) -> bool:
+    return (
+        path.startswith("/api/messaging/assistant/")
+        or path == "/api/messaging/token"
+        or (path.startswith("/api/messaging/groups/") and path.endswith("/viewer-statuses"))
+    )
+
+
+class _NoStoreMessagingHeadersMiddleware:
+    """Guarantee Cache-Control: no-store on all responses (including 4xx/5xx) for private assistant routes."""
+
+    def __init__(self, app_asgi) -> None:
+        self.app = app_asgi
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or not _is_no_store_messaging_path(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_no_store(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = [
+                    (k, v)
+                    for k, v in message.get("headers", [])
+                    if k.lower() != b"cache-control"
+                ]
+                headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_no_store)
+
+
+app.add_middleware(_NoStoreMessagingHeadersMiddleware)
 
 # Configure CORS
 app.add_middleware(

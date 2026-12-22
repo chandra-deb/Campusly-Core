@@ -11,10 +11,15 @@ Invariants:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
+import re
+import threading
+import time
 from typing import Any, Callable, Optional, Sequence
 import uuid
 
@@ -31,8 +36,10 @@ from app.ai.client import (
     AIEngineProxyResult,
     AIEngineUnavailableError,
 )
+from app.ai.runtime import get_optional_ai_client
 from app.ai.tokens import format_org_agent_sub, format_org_id
 from app.core import database as core_database
+from app.core.config import settings
 from app.exceptions import (
     AuthorizationError,
     ConflictError,
@@ -73,21 +80,96 @@ from app.models.user import User
 from app.schemas.messaging import (
     ActivityGroupItem,
     ActivityGroupsResponse,
+    DraftReplyRequest,
+    DraftReplyResponse,
     EligibleActivitiesResponse,
     EligibleActivityItem,
     EnableAssistantResponse,
+    LedGroupItem,
     LinkedActivitiesResponse,
     LinkedActivitySummary,
     ViewerActivityStatusItem,
     ViewerStatusesResponse,
 )
-from app.services.ai_tools_service import PUBLIC_ACTIVITY_STATUSES
+from app.services.ai_tools_service import (
+    PUBLIC_ACTIVITY_STATUSES,
+    build_public_activity,
+)
 from app.services.registration_service import RegistrationService
 
 logger = logging.getLogger(__name__)
 
 _LINKABLE_EXCLUDED_STATUSES = (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED)
 _ACTIVITY_GROUPS_CONCURRENCY = 8
+_DRAFT_RATE_WINDOW_SECONDS = 60.0
+_MAX_DRAFT_LED_GROUPS = 50
+_SAFE_AI_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+
+
+class _SlidingWindowRateLimiter:
+    """Thread-safe in-memory per-user sliding-window rate limiter using monotonic time."""
+
+    def __init__(self, *, window_seconds: float = _DRAFT_RATE_WINDOW_SECONDS) -> None:
+        self._window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def check_and_record(self, key: str, *, limit: int) -> bool:
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            bucket = self._hits.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._hits[key] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                return False
+            bucket.append(now)
+            # Opportunistically prune empty buckets if the map grows large.
+            if len(self._hits) > 1024:
+                stale_keys = [
+                    k for k, dq in self._hits.items()
+                    if k != key and (not dq or dq[-1] <= cutoff)
+                ]
+                for stale_k in stale_keys:
+                    self._hits.pop(stale_k, None)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+_draft_reply_rate_limiter = _SlidingWindowRateLimiter()
+
+
+def reset_draft_reply_rate_limit() -> None:
+    """Clear in-memory DM draft-reply rate-limit buckets (test helper)."""
+    _draft_reply_rate_limiter.reset()
+
+
+@dataclass(frozen=True)
+class _LedGroupRecord:
+    item: LedGroupItem
+    group_uuid: uuid.UUID
+    conv_uuid: uuid.UUID
+    org_id: int
+    agent_sub: str
+    effective_mode: str
+    assistant_joined_seq: int
+    needs_sync: bool
+
+
+@dataclass(frozen=True)
+class _UnsyncedGroupSnapshot:
+    id: uuid.UUID
+    org_id: int
+    conversation_id: uuid.UUID
+    agent_sub: str
+    effective_mode: str
+    assistant_joined_seq: int
 
 
 class AssistantProxyHTTPError(Exception):
@@ -1522,3 +1604,586 @@ class AIAssistantService:
                         await session.commit()
 
         return result
+
+    # ------------------------------------------------------------------
+    # M4 Live Led-Group Discovery & Leader DM Draft Reply
+    # ------------------------------------------------------------------
+
+    async def _load_led_groups(self, *, caller: User) -> list[_LedGroupRecord]:
+        """Resolve active assistant-enabled groups where caller currently holds `manager` role."""
+        try:
+            convs = await self._engine.list_user_group_conversations(caller.id)
+        except EngineError:
+            raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
+
+        managed_conv_uuids: list[uuid.UUID] = []
+        seen_conv_ids: set[uuid.UUID] = set()
+        for cid, role in convs:
+            if role != "manager":
+                continue
+            conv_uuid = uuid.UUID(cid)
+            if conv_uuid not in seen_conv_ids:
+                seen_conv_ids.add(conv_uuid)
+                managed_conv_uuids.append(conv_uuid)
+
+        if not managed_conv_uuids:
+            return []
+
+        async with self._open_session() as session:
+            rows = (
+                await session.exec(
+                    select(MessagingGroup, Organization.name)
+                    .join(Organization, Organization.id == MessagingGroup.org_id)
+                    .where(
+                        MessagingGroup.conversation_id.in_(managed_conv_uuids),
+                        MessagingGroup.status == "active",
+                        MessagingGroup.assistant_enabled == True,  # noqa: E712
+                        MessagingGroup.org_id.is_not(None),
+                        MessagingGroup.agent_sub.is_not(None),
+                    )
+                    .order_by(MessagingGroup.created_at.desc(), MessagingGroup.id.asc())
+                )
+            ).all()
+
+            if not rows:
+                return []
+
+            group_ids = [grp.id for grp, _ in rows]
+            link_rows = (
+                await session.exec(
+                    select(MessagingGroupActivity.group_id, Activity.id)
+                    .join(Activity, Activity.id == MessagingGroupActivity.activity_id)
+                    .where(
+                        MessagingGroupActivity.group_id.in_(group_ids),
+                        Activity.status.in_(PUBLIC_ACTIVITY_STATUSES),
+                    )
+                    .order_by(Activity.id.asc())
+                )
+            ).all()
+
+        activity_ids_by_group: dict[uuid.UUID, list[int]] = {}
+        for gid, aid in link_rows:
+            if aid is not None:
+                activity_ids_by_group.setdefault(gid, []).append(int(aid))
+
+        records: list[_LedGroupRecord] = []
+        for grp, org_name in rows:
+            assert grp.conversation_id is not None
+            assert grp.org_id is not None
+            assert grp.agent_sub is not None
+            item = LedGroupItem(
+                group_id=str(grp.id),
+                conversation_id=str(grp.conversation_id),
+                name=grp.name,
+                org_id=grp.org_id,
+                org_name=org_name,
+                activity_ids=activity_ids_by_group.get(grp.id, []),
+            )
+            records.append(
+                _LedGroupRecord(
+                    item=item,
+                    group_uuid=grp.id,
+                    conv_uuid=grp.conversation_id,
+                    org_id=grp.org_id,
+                    agent_sub=grp.agent_sub,
+                    effective_mode=grp.assistant_last_mode or grp.assistant_initial_mode,
+                    assistant_joined_seq=grp.assistant_joined_seq,
+                    needs_sync=grp.assistant_synced_at is None,
+                )
+            )
+        return records
+
+    async def list_led_groups(self, *, caller: User) -> list[LedGroupItem]:
+        """Return active assistant-enabled groups the authenticated caller manages."""
+        records = await self._load_led_groups(caller=caller)
+        return [rec.item for rec in records]
+
+    async def _sync_led_groups_for_draft(
+        self,
+        records: list[_LedGroupRecord],
+        *,
+        actor_id: str,
+        force_all: bool = False,
+    ) -> list[_LedGroupRecord]:
+        """Lazy-sync unsynced (or all, on self-heal) led groups before calling AI draft_reply."""
+        usable: list[_LedGroupRecord] = []
+        conflict_count = 0
+        for rec in records:
+            if not force_all and not rec.needs_sync:
+                usable.append(rec)
+                continue
+            try:
+                await self._sync_ai_group_for_proxy(
+                    group_id=rec.group_uuid,
+                    org_id=rec.org_id,
+                    conversation_id=rec.conv_uuid,
+                    agent_sub=rec.agent_sub,
+                    effective_mode=rec.effective_mode,
+                    agent_joined_seq=rec.assistant_joined_seq,
+                    actor_id=actor_id,
+                )
+            except AssistantProxyHTTPError as exc:
+                if exc.status_code == 503:
+                    raise AssistantProxyHTTPError(
+                        503,
+                        "draft_unavailable",
+                        "Draft reply is temporarily unavailable",
+                    ) from None
+                if exc.status_code == 409:
+                    conflict_count += 1
+                    logger.warning(
+                        "Skipping conflicted led group during draft_reply sync: group_id=%s",
+                        str(rec.group_uuid),
+                    )
+                    continue
+                if exc.status_code == 404:
+                    logger.warning(
+                        "Skipping concurrently deleted led group during draft_reply sync: group_id=%s",
+                        str(rec.group_uuid),
+                    )
+                    continue
+                raise
+            usable.append(rec)
+
+        if not usable:
+            if conflict_count > 0:
+                raise AssistantProxyHTTPError(409, "group_conflict")
+            raise AssistantProxyHTTPError(
+                403,
+                "not_a_group_leader",
+                "Only group leaders can draft replies",
+            )
+        return usable
+
+    @staticmethod
+    def _parse_ai_error(result: AIEngineProxyResult, default_code: str) -> str:
+        try:
+            parsed = json.loads(result.body.decode("utf-8"))
+        except Exception:
+            return default_code
+        if not isinstance(parsed, dict):
+            return default_code
+        code = parsed.get("error")
+        if isinstance(code, str) and _SAFE_AI_ERROR_CODE_RE.fullmatch(code):
+            return code
+        return default_code
+
+    @staticmethod
+    def _build_draft_payload(
+        request: DraftReplyRequest,
+        led_groups: list[LedGroupItem],
+    ) -> dict[str, Any]:
+        return {
+            "message_text": request.message_text,
+            "recent_messages": [m.model_dump(mode="json") for m in request.recent_messages],
+            "led_groups": [
+                {
+                    "group_id": g.group_id,
+                    "org_id": format_org_id(g.org_id),
+                    "name": g.name,
+                    "activity_ids": g.activity_ids,
+                }
+                for g in led_groups
+            ],
+            "activity_id": request.activity_id,
+        }
+
+    async def draft_reply(
+        self,
+        *,
+        caller: User,
+        request: DraftReplyRequest,
+    ) -> DraftReplyResponse:
+        """Draft a DM reply grounded exclusively in groups the authenticated caller manages.
+
+        Never logs or persists DM message text.
+        """
+        if self._ai is None:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Assistant is disabled"
+            )
+
+        try:
+            records = await self._load_led_groups(caller=caller)
+        except ServiceUnavailableError:
+            raise AssistantProxyHTTPError(
+                503,
+                "draft_unavailable",
+                "Messaging service temporarily unavailable",
+            ) from None
+
+        if not records:
+            raise AssistantProxyHTTPError(
+                403,
+                "not_a_group_leader",
+                "Only group leaders can draft replies",
+            )
+
+        if not _draft_reply_rate_limiter.check_and_record(
+            caller.id,
+            limit=settings.AI_DRAFT_REPLY_RATE_LIMIT_PER_MINUTE,
+        ):
+            raise AssistantProxyHTTPError(
+                429,
+                "rate_limited",
+                "Too many draft reply requests; please try again shortly",
+            )
+
+        draft_records = records[:_MAX_DRAFT_LED_GROUPS]
+        usable_records = await self._sync_led_groups_for_draft(
+            draft_records,
+            actor_id=caller.id,
+            force_all=False,
+        )
+        led_groups = [rec.item for rec in usable_records]
+        payload = self._build_draft_payload(request, led_groups)
+
+        try:
+            result = await self._ai.draft_reply(actor_id=caller.id, payload=payload)
+            if result.status_code == 409:
+                err_code = self._parse_ai_error(result, "draft_conflict")
+                if err_code == "group_not_synced":
+                    usable_records = await self._sync_led_groups_for_draft(
+                        usable_records,
+                        actor_id=caller.id,
+                        force_all=True,
+                    )
+                    led_groups = [rec.item for rec in usable_records]
+                    payload = self._build_draft_payload(request, led_groups)
+                    result = await self._ai.draft_reply(actor_id=caller.id, payload=payload)
+        except AIEngineUnavailableError:
+            raise AssistantProxyHTTPError(
+                503,
+                "draft_unavailable",
+                "Draft reply is temporarily unavailable",
+            ) from None
+
+        if result.status_code == 429:
+            raise AssistantProxyHTTPError(
+                429,
+                "rate_limited",
+                "Too many draft reply requests; please try again shortly",
+            )
+        if result.status_code == 409:
+            err_code = self._parse_ai_error(result, "draft_conflict")
+            if err_code == "group_not_synced":
+                raise AssistantProxyHTTPError(
+                    503,
+                    "draft_unavailable",
+                    "Draft reply is temporarily unavailable",
+                )
+            raise AssistantProxyHTTPError(
+                409,
+                err_code,
+                "Draft reply could not be generated due to a group conflict",
+            )
+        if result.status_code == 422:
+            err_code = self._parse_ai_error(result, "invalid_draft_request")
+            raise AssistantProxyHTTPError(
+                422,
+                err_code,
+                "Invalid draft reply request",
+            )
+        if result.status_code != 200:
+            raise AssistantProxyHTTPError(
+                503,
+                "draft_unavailable",
+                "Draft reply is temporarily unavailable",
+            )
+
+        try:
+            raw_data = json.loads(result.body.decode("utf-8"))
+            if not isinstance(raw_data, dict):
+                raise ValueError("AI draft_reply payload must be a JSON object")
+            merged = {**raw_data, "save_targets": led_groups}
+            return DraftReplyResponse.model_validate(merged)
+        except Exception as exc:
+            logger.warning(
+                "Invalid AI Engine draft_reply response schema: error=%s",
+                type(exc).__name__,
+            )
+            raise AssistantProxyHTTPError(
+                503,
+                "draft_unavailable",
+                "Draft reply is temporarily unavailable",
+            ) from None
+
+
+# ------------------------------------------------------------------
+# M4 Non-blocking Activity-Edit Conflict Re-check & Outage Sync Sweep
+# ------------------------------------------------------------------
+
+
+async def notify_activity_updated(
+    *,
+    activity_id: int,
+    reason: str,
+    session_maker: Optional[Callable[[], AsyncSession]] = None,
+    ai_client: Optional[AIEngineClient] = None,
+) -> bool:
+    """Notify AI Engine to re-check leader-vs-Core conflicts after a committed activity update.
+
+    Best-effort and strictly non-blocking: swallows all DB/HTTP exceptions and returns False.
+    """
+    try:
+        client = ai_client if ai_client is not None else get_optional_ai_client()
+        if client is None:
+            return False
+
+        maker = session_maker or core_database.async_session_maker
+        async with maker() as session:
+            act_row = (
+                await session.exec(
+                    select(
+                        Activity.id,
+                        Activity.org_id,
+                        Activity.status,
+                    ).where(Activity.id == activity_id)
+                )
+            ).first()
+            if act_row is None:
+                return False
+            _, act_org_id, act_status = act_row
+            if act_status not in PUBLIC_ACTIVITY_STATUSES:
+                return False
+
+            has_any_group = (
+                await session.exec(
+                    select(MessagingGroup.id)
+                    .where(
+                        MessagingGroup.org_id == act_org_id,
+                        MessagingGroup.status == "active",
+                        MessagingGroup.assistant_enabled == True,  # noqa: E712
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if has_any_group is None:
+                return False
+
+            linked_group_ids = list(
+                (
+                    await session.exec(
+                        select(MessagingGroup.id)
+                        .join(
+                            MessagingGroupActivity,
+                            MessagingGroupActivity.group_id == MessagingGroup.id,
+                        )
+                        .where(
+                            MessagingGroupActivity.activity_id == activity_id,
+                            MessagingGroup.org_id == act_org_id,
+                            MessagingGroup.status == "active",
+                            MessagingGroup.assistant_enabled == True,  # noqa: E712
+                        )
+                        .order_by(MessagingGroup.id.asc())
+                    )
+                ).all()
+            )
+
+            pub_snapshot = await build_public_activity(session, activity_id)
+            if pub_snapshot is None:
+                return False
+
+        canonical = json.dumps(pub_snapshot.model_dump(mode="json"), sort_keys=True)
+        version_str = "pub-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+        return await client.recheck_activity_conflicts(
+            activity_id=activity_id,
+            org_id=format_org_id(act_org_id),
+            group_ids=[str(gid) for gid in linked_group_ids],
+            reason=reason,
+            activity_version=version_str,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Activity conflict recheck hook failed: activity_id=%s reason=%s error=%s",
+            activity_id,
+            reason,
+            type(exc).__name__,
+        )
+        return False
+
+
+async def sweep_unsynced_assistant_groups(
+    *,
+    ai_client: Optional[AIEngineClient] = None,
+    session_maker: Optional[Callable[[], AsyncSession]] = None,
+    batch_size: int = 20,
+) -> dict[str, int]:
+    """Periodically sync active assistant-enabled groups whose initial AI registration was deferred.
+
+    Holds zero DB transactions across AI Engine HTTP calls, circuit-breaks on outage,
+    reconciles concurrent mode changes, and compensates concurrent deletions.
+    """
+    counts = {
+        "synced": 0,
+        "skipped_conflict": 0,
+        "compensated_deleted": 0,
+        "aborted_unavailable": 0,
+    }
+    client = ai_client if ai_client is not None else get_optional_ai_client()
+    if client is None:
+        return counts
+
+    maker = session_maker or core_database.async_session_maker
+
+    # Phase 1: short DB read, closed before any HTTP call.
+    snapshots: list[_UnsyncedGroupSnapshot] = []
+    async with maker() as session:
+        rows = (
+            await session.exec(
+                select(MessagingGroup)
+                .where(
+                    MessagingGroup.status == "active",
+                    MessagingGroup.assistant_enabled == True,  # noqa: E712
+                    MessagingGroup.assistant_synced_at.is_(None),
+                    MessagingGroup.org_id.is_not(None),
+                    MessagingGroup.agent_sub.is_not(None),
+                    MessagingGroup.conversation_id.is_not(None),
+                )
+                .order_by(MessagingGroup.updated_at.asc(), MessagingGroup.id.asc())
+                .limit(batch_size)
+            )
+        ).all()
+        for row in rows:
+            assert row.org_id is not None
+            assert row.conversation_id is not None
+            assert row.agent_sub is not None
+            snapshots.append(
+                _UnsyncedGroupSnapshot(
+                    id=row.id,
+                    org_id=row.org_id,
+                    conversation_id=row.conversation_id,
+                    agent_sub=row.agent_sub,
+                    effective_mode=row.assistant_last_mode or row.assistant_initial_mode,
+                    assistant_joined_seq=row.assistant_joined_seq,
+                )
+            )
+
+    # Phase 2 & 3: register each snapshot outside DB tx, then lock row to commit or compensate.
+    for snap in snapshots:
+        try:
+            await client.register_group(
+                group_id=str(snap.id),
+                org_id=format_org_id(snap.org_id),
+                conversation_id=str(snap.conversation_id),
+                agent_sub=snap.agent_sub,
+                agent_joined_seq=snap.assistant_joined_seq,
+                mode=snap.effective_mode,
+                actor_id=None,
+            )
+        except AIEngineUnavailableError:
+            counts["aborted_unavailable"] += 1
+            logger.warning(
+                "Aborting unsynced assistant group sweep (AI Engine unavailable): group_id=%s",
+                str(snap.id),
+            )
+            break
+        except AIEngineConflictError:
+            counts["skipped_conflict"] += 1
+            logger.warning(
+                "Skipping conflicted assistant group in sync sweep: group_id=%s",
+                str(snap.id),
+            )
+            continue
+
+        mode_to_patch: Optional[str] = None
+        should_compensate = False
+        async with maker() as session:
+            row = (
+                await session.exec(
+                    select(MessagingGroup)
+                    .where(MessagingGroup.id == snap.id)
+                    .with_for_update()
+                )
+            ).first()
+            if row is not None and row.status == "active" and row.assistant_enabled:
+                current_mode = row.assistant_last_mode or row.assistant_initial_mode
+                if current_mode == snap.effective_mode:
+                    db_now = (
+                        await session.execute(sa.select(sa.func.statement_timestamp()))
+                    ).scalar_one()
+                    row.assistant_synced_at = db_now
+                    session.add(row)
+                    await session.commit()
+                else:
+                    mode_to_patch = current_mode
+                    await session.rollback()
+            else:
+                should_compensate = True
+
+        if should_compensate:
+            try:
+                await client.delete_group(group_id=str(snap.id), actor_id=None)
+            except AIEngineError:
+                logger.warning(
+                    "Compensating AI delete_group failed during sync sweep: group_id=%s",
+                    str(snap.id),
+                )
+            counts["compensated_deleted"] += 1
+            continue
+
+        if mode_to_patch is None:
+            counts["synced"] += 1
+            continue
+
+        try:
+            await client.update_group_settings(
+                group_id=str(snap.id),
+                mode=mode_to_patch,
+                actor_id=None,
+            )
+        except AIEngineUnavailableError:
+            counts["aborted_unavailable"] += 1
+            logger.warning(
+                "Aborting unsynced assistant group sweep (AI Engine unavailable during mode patch): group_id=%s",
+                str(snap.id),
+            )
+            break
+        except AIEngineError:
+            logger.warning(
+                "AI mode patch failed during sync sweep; leaving unsynced for retry: group_id=%s",
+                str(snap.id),
+            )
+            continue
+
+        should_compensate_after_patch = False
+        synced_after_patch = False
+        async with maker() as session:
+            row = (
+                await session.exec(
+                    select(MessagingGroup)
+                    .where(MessagingGroup.id == snap.id)
+                    .with_for_update()
+                )
+            ).first()
+            if row is not None and row.status == "active" and row.assistant_enabled:
+                latest_mode = row.assistant_last_mode or row.assistant_initial_mode
+                if latest_mode == mode_to_patch:
+                    db_now = (
+                        await session.execute(sa.select(sa.func.statement_timestamp()))
+                    ).scalar_one()
+                    row.assistant_synced_at = db_now
+                    session.add(row)
+                    await session.commit()
+                    synced_after_patch = True
+                else:
+                    await session.rollback()
+            else:
+                should_compensate_after_patch = True
+
+        if should_compensate_after_patch:
+            try:
+                await client.delete_group(group_id=str(snap.id), actor_id=None)
+            except AIEngineError:
+                logger.warning(
+                    "Compensating AI delete_group failed after mode patch during sync sweep: group_id=%s",
+                    str(snap.id),
+                )
+            counts["compensated_deleted"] += 1
+            continue
+
+        if synced_after_patch:
+            counts["synced"] += 1
+
+    return counts

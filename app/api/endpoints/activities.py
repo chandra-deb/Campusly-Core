@@ -6,14 +6,18 @@ Also includes student registration endpoints.
 from typing import Annotated, Optional
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, status, Query
+from fastapi.params import Depends as DependsParam
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel import select
 import redis.asyncio as redis
 import json
 from pydantic import BaseModel, Field
 
+from app.ai.client import AIEngineClient
+from app.ai.runtime import get_optional_ai_client
 from app.api.dependencies.core import get_session, get_redis
 from app.core.config import settings
+from app.services.ai_assistant_service import notify_activity_updated
 from app.services.registration_policy import require_advance_registration, withdrawal_deadline
 from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
 from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
@@ -78,6 +82,21 @@ from app.exceptions import ConflictError, ValidationError, NotFoundError
 
 router = APIRouter()
 
+
+def _resolve_ai_client(ai_client: Optional[AIEngineClient]) -> Optional[AIEngineClient]:
+    """Support both FastAPI DI injection and direct Python unit-test calls."""
+    return None if isinstance(ai_client, DependsParam) else ai_client
+
+
+async def _close_read_transaction(session: AsyncSession) -> None:
+    """Release any autobegun read-only transaction before outbound AI Engine HTTP."""
+    in_tx = getattr(session, "in_transaction", None)
+    if callable(in_tx) and in_tx():
+        if session.new or session.dirty or session.deleted:
+            await session.rollback()
+        else:
+            await session.commit()
+
     
 @router.get("", response_model=list[ActivityResponse])
 async def list_activities(
@@ -136,7 +155,8 @@ async def add_session(
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
-    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """
     Add a session (specific date) to an activity.
@@ -159,8 +179,16 @@ async def add_session(
     # Invalidate Redis cache so students see updated sessions
     await redis_client.delete(f"activity:{activity_id}:details")
     await redis_client.delete(f"activity:{activity_id}:warmed")
+
+    response = ActivitySessionResponse.model_validate(activity_session)
+    await _close_read_transaction(session)
+    await notify_activity_updated(
+        activity_id=activity_id,
+        reason="session_added",
+        ai_client=_resolve_ai_client(ai_client),
+    )
     
-    return activity_session
+    return response
 
 
 @router.patch("/{activity_id}/sessions/{session_id}", response_model=ActivitySessionResponse)
@@ -171,7 +199,8 @@ async def update_session(
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
-    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """
     Update an existing session.
@@ -195,8 +224,16 @@ async def update_session(
     # Invalidate Redis cache so students see updated sessions
     await redis_client.delete(f"activity:{activity_id}:details")
     await redis_client.delete(f"activity:{activity_id}:warmed")
+
+    response = ActivitySessionResponse.model_validate(activity_session)
+    await _close_read_transaction(session)
+    await notify_activity_updated(
+        activity_id=activity_id,
+        reason="session_updated",
+        ai_client=_resolve_ai_client(ai_client),
+    )
     
-    return activity_session
+    return response
 
 
 @router.delete("/{activity_id}/sessions/{session_id}", status_code=status.HTTP_200_OK)
@@ -206,7 +243,8 @@ async def delete_session(
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
-    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """
     Delete a session from an activity.
@@ -227,6 +265,13 @@ async def delete_session(
     # Invalidate Redis cache so students see updated sessions
     await redis_client.delete(f"activity:{activity_id}:details")
     await redis_client.delete(f"activity:{activity_id}:warmed")
+
+    await _close_read_transaction(session)
+    await notify_activity_updated(
+        activity_id=activity_id,
+        reason="session_deleted",
+        ai_client=_resolve_ai_client(ai_client),
+    )
     
     return result
 
@@ -237,7 +282,8 @@ async def add_stamp_rule(
     request: StampRuleCreateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
-    session: Annotated[AsyncSession, Depends(get_session)]
+    session: Annotated[AsyncSession, Depends(get_session)],
+    ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """
     Add a stamp rule to an activity.
@@ -260,7 +306,15 @@ async def add_stamp_rule(
         request=request,
         activity=activity
     )
-    return stamp_rule
+
+    response = StampRuleResponse.model_validate(stamp_rule)
+    await _close_read_transaction(session)
+    await notify_activity_updated(
+        activity_id=activity_id,
+        reason="stamp_rule_added",
+        ai_client=_resolve_ai_client(ai_client),
+    )
+    return response
 
 
 @router.patch("/{activity_id}/reviewers", response_model=ActivityDetailResponse)
@@ -302,7 +356,8 @@ async def publish_activity(
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
-    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """
     Publish an activity, making it visible to students.
@@ -323,7 +378,15 @@ async def publish_activity(
         activity_id=activity_id,
         activity=activity
     )
-    return activity
+
+    response = ActivityResponse.model_validate(activity)
+    await _close_read_transaction(session)
+    await notify_activity_updated(
+        activity_id=activity_id,
+        reason="activity_published",
+        ai_client=_resolve_ai_client(ai_client),
+    )
+    return response
 
 
 @router.get("/{activity_id}", response_model=ActivityDetailResponse)
@@ -1196,7 +1259,8 @@ async def update_registration_close(
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
-    redis_client: Annotated[redis.Redis, Depends(get_redis)]
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """Update close time and reschedule unfinished priority allocation (president/admin)."""
     activity = await verifier.verify_modification_permission(activity_id)
@@ -1230,11 +1294,19 @@ async def update_registration_close(
         activity_id=activity_id
     )
 
-    return {
+    response = {
         "activity_id": activity_id,
         "old_registration_close": old_time.isoformat() if old_time else None,
         "new_registration_close": activity.registration_close.isoformat()
     }
+    await _close_read_transaction(session)
+    await notify_activity_updated(
+        activity_id=activity_id,
+        reason="registration_close_updated",
+        ai_client=_resolve_ai_client(ai_client),
+    )
+
+    return response
 
 from fastapi import UploadFile, File, Form
 from app.services.eligibility_service import EligibilityService
