@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from app.ai.runtime import get_ai_tools_verifier, require_ai_enabled
 from app.ai.tokens import AIToolClaims, InvalidAIToken
+from app.exceptions import AuthorizationError
 from app.messaging.engine_client import MessagingEngineClient
 from app.messaging.runtime import get_engine_client, get_messaging_minter
 from app.messaging.tokens import MessagingTokenMinter
@@ -108,11 +109,19 @@ async def mint_agent_credential(
     _claims: Annotated[AIToolClaims, Depends(require_ai_scope("agents:credential"))],
     service: Annotated[AIToolsService, Depends(get_ai_tools_service)],
 ) -> AgentCredentialOut | JSONResponse:
-    cred = await service.mint_agent_credential(agent_sub)
+    try:
+        cred = await service.mint_agent_credential(agent_sub)
+    except AuthorizationError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"error": "permission_denied", "message": exc.message},
+            headers={"Cache-Control": "no-store"},
+        )
     if cred is None:
         return JSONResponse(
             status_code=status.HTTP_404_NOT_FOUND,
             content={"error": "agent_not_found", "message": "Agent not registered"},
+            headers={"Cache-Control": "no-store"},
         )
     response.headers["Cache-Control"] = "no-store"
     return cred
