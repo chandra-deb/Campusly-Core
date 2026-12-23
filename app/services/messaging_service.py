@@ -378,7 +378,7 @@ class MessagingService:
 
         # Short read-only DB check, closed BEFORE Engine HTTP call.
         resolved = await self.resolve_principals([peer_id])
-        if not resolved.principals:
+        if not resolved.principals or resolved.principals[0].kind != "human":
             raise NotFoundError("User not found")
         peer_profile = resolved.principals[0]
 

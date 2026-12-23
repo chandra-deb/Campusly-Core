@@ -37,6 +37,7 @@ from app.ai.tokens import format_personal_agent_sub
 from app.core import database as core_database
 from app.core.config import settings
 from app.messaging.engine_client import EngineError, MessagingEngineClient
+from app.models.activity import Activity
 from app.models.messaging import AIApprovalReceipt, AIPersonalDm
 from app.models.organization import Organization
 from app.models.user import User
@@ -70,6 +71,7 @@ from app.services.personal_assistant_executor import (
     execute_approved_proposal,
 )
 from app.services.scheduler_service import (
+    cancel_priority_finalization,
     schedule_attendance_reminder,
     schedule_block_consumption,
     schedule_priority_finalization,
@@ -320,15 +322,17 @@ class PersonalAssistantService:
                 await session.exec(
                     select(AIPersonalDm).where(
                         AIPersonalDm.user_id == caller.id,
-                        AIPersonalDm.status == "active",
                     )
                 )
             ).first()
             dm_conv_id = str(existing_dm.conversation_id) if existing_dm is not None else None
             dm_agent_sub = existing_dm.agent_sub if existing_dm is not None else None
             dm_joined_seq = existing_dm.agent_joined_seq if existing_dm is not None else 0
+            dm_status = existing_dm.status if existing_dm is not None else None
             dm_synced = (
-                existing_dm.ai_synced_at is not None if existing_dm is not None else False
+                existing_dm.ai_synced_at is not None and existing_dm.status == "active"
+                if existing_dm is not None
+                else False
             )
 
         org_outs = [
@@ -340,6 +344,14 @@ class PersonalAssistantService:
             )
             for o in orgs
         ]
+
+        # Fail closed BEFORE creating Messaging or DB state when AI Engine is disabled.
+        if (dm_conv_id is None or not dm_synced or dm_status != "active") and self._ai is None:
+            raise AssistantProxyHTTPError(
+                503,
+                "assistant_unavailable",
+                "Personal Assistant is disabled",
+            )
 
         # Lazy canonical Messaging `direct` conversation provisioning (ZERO DB tx open!)
         if dm_conv_id is None:
@@ -395,18 +407,14 @@ class PersonalAssistantService:
                 dm_conv_id = str(dm_row.conversation_id)
                 dm_agent_sub = dm_row.agent_sub
                 dm_joined_seq = dm_row.agent_joined_seq
-                dm_synced = dm_row.ai_synced_at is not None
+                dm_status = dm_row.status
+                dm_synced = dm_row.ai_synced_at is not None and dm_row.status == "active"
 
         assert dm_conv_id is not None and dm_agent_sub is not None
 
-        # Ensure registered with AI Engine (`PUT /v1/personal-dms/{user_id}`, ZERO DB tx open!)
-        if not dm_synced:
-            if self._ai is None:
-                raise AssistantProxyHTTPError(
-                    503,
-                    "assistant_unavailable",
-                    "Personal Assistant is disabled",
-                )
+        # Ensure registered & active with AI Engine (`PUT /v1/personal-dms/{user_id}`, ZERO DB tx open!)
+        if not dm_synced or dm_status != "active":
+            assert self._ai is not None
             try:
                 await self._ai.register_personal_dm(
                     user_id=caller.id,
@@ -440,6 +448,7 @@ class PersonalAssistantService:
                     db_now = (
                         await session.execute(sa.select(sa.func.statement_timestamp()))
                     ).scalar_one()
+                    dm_row.status = "active"
                     dm_row.ai_synced_at = db_now
                     dm_row.updated_at = db_now
                     session.add(dm_row)
@@ -622,7 +631,11 @@ class PersonalAssistantService:
                             enable_assistant=True,
                             assistant_mode="auto",
                         )
-                        group_conversation_id = grp_resp.conversation_id
+                        if (
+                            group_conversation_id is None
+                            or effect.activity_id == outcome.execution_result.activity_id
+                        ):
+                            group_conversation_id = grp_resp.conversation_id
                     except Exception as exc:
                         logger.warning(
                             "Non-blocking V1 activity group creation failed on publish: activity_id=%s error=%s",
@@ -642,16 +655,44 @@ class PersonalAssistantService:
                             effect.activity_id,
                             type(exc).__name__,
                         )
-                if self._redis is not None:
+                elif effect.cancel_priority:
                     try:
-                        await self._redis.delete(
-                            f"activity:{effect.activity_id}:details",
-                            f"activity:{effect.activity_id}:warmed",
-                            f"activity:{effect.activity_id}:config",
+                        cancel_priority_finalization(effect.activity_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking priority cancel failed: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+                if effect.reschedule_block_consumption and effect.registration_close is not None:
+                    try:
+                        schedule_block_consumption(
+                            effect.activity_id, effect.registration_close
                         )
                     except Exception as exc:
                         logger.warning(
-                            "Non-blocking Redis cache invalidation failed: activity_id=%s error=%s",
+                            "Non-blocking block consumption reschedule failed: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+                if self._redis is not None:
+                    try:
+                        async with self._open_session() as session:
+                            act_obj = await session.get(Activity, effect.activity_id)
+                            if act_obj is not None:
+                                await ActivityService.sync_live_activity_cache_after_update(
+                                    session=session,
+                                    redis_client=self._redis,
+                                    activity=act_obj,
+                                )
+                            else:
+                                await self._redis.delete(
+                                    f"activity:{effect.activity_id}:details",
+                                    f"activity:{effect.activity_id}:warmed",
+                                )
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking Redis cache sync failed: activity_id=%s error=%s",
                             effect.activity_id,
                             type(exc).__name__,
                         )
@@ -752,8 +793,9 @@ class PersonalAssistantService:
             )
         if begin_res.status_code == 409:
             err_code, err_msg = _parse_ai_error(begin_res, "proposal_already_decided")
-            # Re-check local receipt in case a concurrent double-tap just committed!
-            if err_code == "proposal_already_decided":
+            # Re-check local receipt in case a concurrent double-tap just committed
+            # or a previous Step 3 finalize blipped leaving AI Engine in `executing`!
+            if err_code in ("proposal_already_decided", "proposal_executing"):
                 async with self._open_session() as session:
                     raced = (
                         await session.exec(
@@ -861,6 +903,13 @@ class PersonalAssistantService:
                 ).first()
 
             assert cancel_receipt is not None
+            if cancel_receipt.decision != "cancel":
+                return await self._handle_existing_receipt(
+                    caller=caller,
+                    proposal_uuid=proposal_uuid,
+                    request=request,
+                    existing_receipt=cancel_receipt,
+                )
             try:
                 return await self.get_proposal(
                     caller=caller, proposal_id=str(proposal_uuid), revision=request.revision
@@ -1083,11 +1132,18 @@ async def sweep_unsynced_proposal_receipts(
     ai_client: Optional[AIEngineClient] = None,
     session_maker: Optional[Callable[[], AsyncSession]] = None,
     batch_size: int = 20,
+    min_age_seconds: int = 15,
+    max_skipped: int = 500,
 ) -> dict[str, int]:
     """Periodically reconcile committed `ai_approval_receipts` where `ai_synced_at IS NULL`.
 
-    Holds zero DB transactions across AI Engine HTTP calls and circuit-breaks immediately
-    when AI Engine is unavailable.
+    Invariants:
+        - Holds zero DB transactions across AI Engine HTTP calls.
+        - Circuit-breaks immediately when AI Engine is unavailable.
+        - Enforces a minimum age grace window (`min_age_seconds`) so the sweep never races
+          with an in-flight `decide_proposal` request running Step 2.5 `create_group` / Step 3.
+        - Uses keyset pagination on `(decided_at, id)` past permanently skipped (`404`/`409`/`422`)
+          rows so poison receipts cannot cause head-of-line starvation of newer receipts.
     """
     counts = {
         "synced": 0,
@@ -1100,72 +1156,106 @@ async def sweep_unsynced_proposal_receipts(
         return counts
 
     maker = session_maker or core_database.async_session_maker
+    last_cursor: Optional[tuple[Any, uuid.UUID]] = None
 
-    # Phase 1: short read-only fetch closed BEFORE any HTTP calls.
-    async with maker() as session:
-        rows = list(
-            (
-                await session.exec(
-                    select(AIApprovalReceipt)
-                    .where(AIApprovalReceipt.ai_synced_at.is_(None))
-                    .order_by(AIApprovalReceipt.decided_at.asc(), AIApprovalReceipt.id.asc())
-                    .limit(batch_size)
+    while counts["synced"] < batch_size and (
+        counts["skipped_not_found"] + counts["skipped_conflict"]
+    ) < max_skipped:
+        # Phase 1: short read-only page fetch closed BEFORE any HTTP calls.
+        async with maker() as session:
+            db_now = (
+                await session.execute(sa.select(sa.func.statement_timestamp()))
+            ).scalar_one()
+            stmt = select(AIApprovalReceipt).where(AIApprovalReceipt.ai_synced_at.is_(None))
+            if min_age_seconds > 0:
+                cutoff = db_now - timedelta(seconds=min_age_seconds)
+                stmt = stmt.where(AIApprovalReceipt.decided_at <= cutoff)
+            if last_cursor is not None:
+                last_decided_at, last_id = last_cursor
+                stmt = stmt.where(
+                    sa.tuple_(AIApprovalReceipt.decided_at, AIApprovalReceipt.id)
+                    > sa.tuple_(last_decided_at, last_id)
                 )
-            ).all()
-        )
-        snapshots = [
-            (r.id, str(r.proposal_id), r.user_id, _receipt_to_finalize_payload(r))
-            for r in rows
-        ]
+            rows = list(
+                (
+                    await session.exec(
+                        stmt.order_by(
+                            AIApprovalReceipt.decided_at.asc(),
+                            AIApprovalReceipt.id.asc(),
+                        ).limit(batch_size)
+                    )
+                ).all()
+            )
+            snapshots = [
+                (
+                    r.id,
+                    r.decided_at,
+                    str(r.proposal_id),
+                    r.user_id,
+                    _receipt_to_finalize_payload(r),
+                )
+                for r in rows
+            ]
 
-    # Phase 2 & 3: push each receipt to AI Engine outside any DB TX, then mark synced.
-    for receipt_id, prop_id_str, user_id, payload in snapshots:
-        try:
-            res = await client.finalize_proposal_decision(
-                proposal_id=prop_id_str,
-                actor_id=user_id,
-                payload=payload,
-            )
-        except AIEngineUnavailableError:
-            counts["aborted_unavailable"] += 1
-            logger.warning(
-                "Aborting unsynced proposal receipt sweep (AI Engine unavailable): receipt_id=%s",
-                str(receipt_id),
-            )
+        if not snapshots:
             break
 
-        if res.status_code == 200:
-            async with maker() as session:
-                row = (
-                    await session.exec(
-                        select(AIApprovalReceipt)
-                        .where(AIApprovalReceipt.id == receipt_id)
-                        .with_for_update()
-                    )
-                ).first()
-                if row is not None and row.ai_synced_at is None:
-                    row.ai_synced_at = (
-                        await session.execute(sa.select(sa.func.statement_timestamp()))
-                    ).scalar_one()
-                    session.add(row)
-                    await session.commit()
-                    counts["synced"] += 1
-                else:
-                    await session.rollback()
-        elif res.status_code == 404:
-            counts["skipped_not_found"] += 1
-            logger.warning(
-                "Skipping unsynced receipt whose proposal no longer exists in AI Engine: receipt_id=%s proposal_id=%s",
-                str(receipt_id),
-                prop_id_str,
-            )
-        else:
-            counts["skipped_conflict"] += 1
-            logger.warning(
-                "Skipping conflicted unsynced proposal receipt: receipt_id=%s proposal_id=%s status=%s",
-                str(receipt_id),
-                prop_id_str,
-                res.status_code,
-            )
+        # Phase 2 & 3: push each receipt to AI Engine outside any DB TX, then mark synced.
+        aborted = False
+        for receipt_id, decided_at, prop_id_str, user_id, payload in snapshots:
+            last_cursor = (decided_at, receipt_id)
+            try:
+                res = await client.finalize_proposal_decision(
+                    proposal_id=prop_id_str,
+                    actor_id=user_id,
+                    payload=payload,
+                )
+            except AIEngineUnavailableError:
+                counts["aborted_unavailable"] += 1
+                logger.warning(
+                    "Aborting unsynced proposal receipt sweep (AI Engine unavailable): receipt_id=%s",
+                    str(receipt_id),
+                )
+                aborted = True
+                break
+
+            if res.status_code == 200:
+                async with maker() as session:
+                    row = (
+                        await session.exec(
+                            select(AIApprovalReceipt)
+                            .where(AIApprovalReceipt.id == receipt_id)
+                            .with_for_update()
+                        )
+                    ).first()
+                    if row is not None and row.ai_synced_at is None:
+                        row.ai_synced_at = (
+                            await session.execute(sa.select(sa.func.statement_timestamp()))
+                        ).scalar_one()
+                        session.add(row)
+                        await session.commit()
+                        counts["synced"] += 1
+                    else:
+                        await session.rollback()
+                if counts["synced"] >= batch_size:
+                    break
+            elif res.status_code == 404:
+                counts["skipped_not_found"] += 1
+                logger.warning(
+                    "Skipping unsynced receipt whose proposal no longer exists in AI Engine: receipt_id=%s proposal_id=%s",
+                    str(receipt_id),
+                    prop_id_str,
+                )
+            else:
+                counts["skipped_conflict"] += 1
+                logger.warning(
+                    "Skipping conflicted unsynced proposal receipt: receipt_id=%s proposal_id=%s status=%s",
+                    str(receipt_id),
+                    prop_id_str,
+                    res.status_code,
+                )
+
+        if aborted:
+            break
 
     return counts

@@ -28,7 +28,11 @@ from app.models.enums import ActivityEntryMode, ActivityStatus, RegistrationStat
 from app.schemas import registration
 from app.services.activity_service import ActivityService
 from app.services.permission_service import POWER_ACTIVITY_EDIT, PermissionService
-from app.services.scheduler_service import schedule_priority_finalization
+from app.services.scheduler_service import (
+    cancel_priority_finalization,
+    schedule_block_consumption,
+    schedule_priority_finalization,
+)
 from app.services.registration_service import RegistrationService
 from app.services.attendance_service import AttendanceService
 from app.services.member_invite_service import MemberInviteService
@@ -176,7 +180,13 @@ async def update_activity(
         message="You must be the President of the owning organization or an Admin to edit this activity.",
     )
 
-    updated, is_live_status, reg_close_changed = await ActivityService.update_activity(
+    (
+        updated,
+        is_live_status,
+        reg_close_changed,
+        priority_changed,
+        old_is_priority,
+    ) = await ActivityService.update_activity(
         session=session,
         activity_id=activity_id,
         request=request,
@@ -193,16 +203,27 @@ async def update_activity(
     if is_live_status:
         if (
             updated.is_priority_activity
-            and reg_close_changed
+            and (reg_close_changed or priority_changed)
             and updated.registration_close is not None
             and updated.priority_finalized_at is None
         ):
             schedule_priority_finalization(activity_id, updated.registration_close)
+        elif old_is_priority and (
+            not updated.is_priority_activity or updated.registration_close is None
+        ):
+            cancel_priority_finalization(activity_id)
 
-        await redis_client.delete(
-            f"activity:{activity_id}:details",
-            f"activity:{activity_id}:warmed",
-            f"activity:{activity_id}:config",
+        if (
+            reg_close_changed
+            and updated.registration_close is not None
+            and updated.entry_mode != ActivityEntryMode.WALK_IN
+        ):
+            schedule_block_consumption(activity_id, updated.registration_close)
+
+        await ActivityService.sync_live_activity_cache_after_update(
+            session=session,
+            redis_client=redis_client,
+            activity=updated,
         )
         await _close_read_transaction(session)
         await notify_activity_updated(

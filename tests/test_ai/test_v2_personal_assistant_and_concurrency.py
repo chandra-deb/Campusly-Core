@@ -10,6 +10,7 @@ import uuid
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import httpx
 from pydantic import SecretStr
+import pytest
 import pytest_asyncio
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -42,7 +43,7 @@ from app.models.enums import (
     SessionStatus,
     UserType,
 )
-from app.models.messaging import AIApprovalReceipt
+from app.models.messaging import AIApprovalReceipt, AIPersonalDm
 from app.models.organization import Organization
 from app.models.organization_role import OrganizationRole
 from app.models.session_volunteer import SessionVolunteer
@@ -471,6 +472,61 @@ async def test_personal_dm_eligibility_lazy_provisioning_and_principal_resolve(
         "org": None,
     }
     assert profs[1]["kind"] == "human"
+
+    # 4b. Regular human DM endpoint MUST reject `pa-<user_id>` agent peer (404, no conversation provisioned)
+    dm_req_before = len(fake_msg.recorded_requests)
+    r_dm_agent = await client.post(
+        "/api/messaging/dm",
+        json={"peer_user_id": f"pa-{pres.id}"},
+        headers=vp_headers,
+    )
+    assert r_dm_agent.status_code == 404
+    assert len(fake_msg.recorded_requests) == dm_req_before
+
+    # 4c. Disabled `ai_personal_dms` row is cleanly reactivated + resynced on open_personal_dm
+    dm_row = (
+        await db_session.exec(select(AIPersonalDm).where(AIPersonalDm.user_id == pres.id))
+    ).first()
+    assert dm_row is not None
+    dm_row.status = "disabled"
+    db_session.add(dm_row)
+    await db_session.flush()
+    r_reactivate = await client.post("/api/messaging/assistant/personal-dm", headers=pres_headers)
+    assert r_reactivate.status_code == 200, r_reactivate.text
+    assert r_reactivate.json()["conversation_id"] == conv_id
+    await db_session.refresh(dm_row)
+    assert dm_row.status == "active"
+
+    # 4d. When AI Engine is disabled (`ai_client=None`), personal-dm fails closed (503) BEFORE
+    #     provisioning a Messaging conversation or inserting an ai_personal_dms row!
+    pres2, pres2_stu = await _mk_student(db_session, name="Pres Disabled AI")
+    assert pres2_stu.id
+    db_session.add(
+        OrganizationRole(
+            student_id=pres2_stu.id,
+            org_id=org.id,
+            role=OrgRole.PRESIDENT,
+            is_active=True,
+        )
+    )
+    await db_session.flush()
+    pres2_headers = {"Authorization": f"Bearer {create_access_token({'sub': pres2.id})}"}
+    prev_override = app.dependency_overrides[get_optional_ai_client]
+    app.dependency_overrides[get_optional_ai_client] = lambda: None
+    try:
+        req_count_disabled = len(fake_msg.recorded_requests)
+        r_ai_off = await client.post(
+            "/api/messaging/assistant/personal-dm", headers=pres2_headers
+        )
+        assert r_ai_off.status_code == 503
+        assert len(fake_msg.recorded_requests) == req_count_disabled
+        assert (
+            await db_session.exec(
+                select(AIPersonalDm).where(AIPersonalDm.user_id == pres2.id)
+            )
+        ).first() is None
+    finally:
+        app.dependency_overrides[get_optional_ai_client] = prev_override
 
     # 5. Revoking president role immediately flips eligible -> False
     role.is_active = False
@@ -1039,14 +1095,23 @@ async def test_c7_hash_mismatch_staleness_rollback_revocation_overlay_and_sweep(
     assert r_get_overlay.json()["allowed_variants"] == []
     assert r_get_overlay.json()["execution_result"]["assigned_volunteer_student_ids"] == [stu_a.id]
 
-    # Sweep circuit-breaks while AI Engine is still returning 503
-    sweep_down = await sweep_unsynced_proposal_receipts(ai_client=ai_client)
+    # Default grace window (min_age_seconds=15) skips freshly committed receipt so sweep never
+    # races with in-flight Step 2.5 `create_group` / Step 3 calls.
+    sweep_fresh = await sweep_unsynced_proposal_receipts(ai_client=ai_client)
+    assert sweep_fresh["synced"] == 0 and sweep_fresh["aborted_unavailable"] == 0
+
+    # With min_age_seconds=0, sweep circuit-breaks while AI Engine is still returning 503
+    sweep_down = await sweep_unsynced_proposal_receipts(
+        ai_client=ai_client, min_age_seconds=0
+    )
     assert sweep_down["aborted_unavailable"] == 1
     assert sweep_down["synced"] == 0
 
     # AI Engine recovers -> sweep reconciles receipt and sets ai_synced_at!
     fake_ai.fail_finalize_status = None
-    sweep_ok = await sweep_unsynced_proposal_receipts(ai_client=ai_client)
+    sweep_ok = await sweep_unsynced_proposal_receipts(
+        ai_client=ai_client, min_age_seconds=0
+    )
     assert sweep_ok["synced"] >= 1
     assert fake_ai.proposals[p_blip]["status"] == "executed"
     receipt_row = (
@@ -1254,3 +1319,253 @@ async def test_nullpool_concurrent_double_tap_approval_idempotency_and_variant_r
         async with admin_engine.begin() as conn:
             await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await admin_engine.dispose()
+
+
+async def test_sweep_poison_starvation_resistance_and_executor_edge_cases(
+    client, db_session, v2_env
+):
+    """Verify receipt sweep paginates past >batch_size 404 poison rows and executor guards edge cases."""
+    _, fake_ai, ai_client = v2_env
+    org = Organization(name="Hardening Org", is_active=True)
+    db_session.add(org)
+    await db_session.flush()
+    assert org.id
+
+    pres, pres_stu = await _mk_student(db_session, name="Pres Hard")
+    vol, vol_stu = await _mk_student(db_session, name="Vol Hard", university_id="STU-HARD-1")
+    outsider, _ = await _mk_student(db_session, name="Outsider")
+    assert pres_stu.id and vol_stu.id
+    db_session.add(
+        OrganizationRole(
+            student_id=pres_stu.id,
+            org_id=org.id,
+            role=OrgRole.PRESIDENT,
+            is_active=True,
+        )
+    )
+    now = datetime.now(timezone.utc)
+    s_start = now + timedelta(days=4)
+    s_end = s_start + timedelta(hours=2)
+    act = Activity(
+        org_id=org.id,
+        created_by=pres.id,
+        title="Edge Case Workshop",
+        type=ActivityType.WORKSHOP,
+        status=ActivityStatus.PUBLISHED,
+        start_date=s_start,
+        end_date=s_end,
+    )
+    db_session.add(act)
+    await db_session.flush()
+    assert act.id
+    sess = ActivitySession(
+        activity_id=act.id,
+        session_number=1,
+        session_date=s_start.date(),
+        start_time=s_start,
+        end_time=s_end,
+        location="Hall C",
+        status=SessionStatus.SCHEDULED,
+    )
+    db_session.add(sess)
+    await db_session.flush()
+    assert sess.id
+    win = AttendanceWindow(
+        session_id=sess.id,
+        window_number=1,
+        qr_token="qr-edge-1",
+        opens_at=s_start,
+        closes_at=s_start + timedelta(minutes=30),
+        is_active=True,
+        attendance_mode=AttendanceMode.VOLUNTEER,
+    )
+    db_session.add(win)
+    await db_session.flush()
+    assert win.id
+
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': pres.id})}"}
+    dm_id = (
+        await client.post("/api/messaging/assistant/personal-dm", headers=headers)
+    ).json()["conversation_id"]
+
+    # 1. Pure attendance/volunteer proposal succeeds even if activity description changed since draft!
+    p_vol = str(uuid.uuid4())
+    fake_ai.seed_proposal(
+        proposal_id=p_vol,
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        expected_versions={str(act.id): "act-oldstale00000000"},
+        actions=[
+            {
+                "type": "assign_session_volunteers",
+                "activity_id": act.id,
+                "session_id": sess.id,
+                "student_ids": [vol_stu.id],
+            },
+            {
+                "type": "extend_attendance_window",
+                "activity_id": act.id,
+                "window_id": win.id,
+                "additional_minutes": 15,
+            },
+        ],
+    )
+    r_vol = await client.post(
+        f"/api/messaging/assistant/proposals/{p_vol}/decisions",
+        json={"revision": 1, "decision": "approve", "variant": "execute"},
+        headers=headers,
+    )
+    assert r_vol.status_code == 200, r_vol.text
+    assert r_vol.json()["status"] == "executed"
+
+    # 2. Moving session to a different date while an attendance window exists on it fails cleanly (422)
+    await db_session.refresh(act)
+    ver_now = compute_activity_version(act, [sess])
+    p_move_sess = str(uuid.uuid4())
+    moved_start = s_start + timedelta(days=2)
+    fake_ai.seed_proposal(
+        proposal_id=p_move_sess,
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        expected_versions={str(act.id): ver_now},
+        actions=[
+            {
+                "type": "update_session",
+                "activity_id": act.id,
+                "session_id": sess.id,
+                "expected_version": ver_now,
+                "session": {
+                    "session_date": moved_start.date().isoformat(),
+                    "start_time": moved_start.isoformat(),
+                    "end_time": (moved_start + timedelta(hours=2)).isoformat(),
+                    "location": "Hall D",
+                },
+            }
+        ],
+    )
+    r_move = await client.post(
+        f"/api/messaging/assistant/proposals/{p_move_sess}/decisions",
+        json={"revision": 1, "decision": "approve", "variant": "execute"},
+        headers=headers,
+    )
+    assert r_move.status_code == 422
+    assert r_move.json()["error"] == "validation_failed"
+
+    # 3. Unauthorized caller + nonexistent org_id + bad hash -> 403 permission_denied (no FK 500 or receipt!)
+    from app.core import database as core_database
+
+    bad_pid = uuid.uuid4()
+    with pytest.raises(ProposalExecutionError) as exc_info:
+        await execute_approved_proposal(
+            session_maker=core_database.async_session_maker,
+            caller=outsider,
+            proposal_id=bad_pid,
+            revision=1,
+            org_id=999999,
+            variant="draft",
+            expected_content_hash="0" * 64,
+            raw_actions=[
+                {
+                    "type": "create_activity_bundle",
+                    "title": "Blocked",
+                    "activity_type": "WORKSHOP",
+                    "sessions": [],
+                }
+            ],
+        )
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.code == "permission_denied"
+    assert (
+        await db_session.exec(
+            select(AIApprovalReceipt).where(AIApprovalReceipt.proposal_id == bad_pid)
+        )
+    ).first() is None
+
+    # 4. Head-of-line starvation resistance: 25 older 404 poison receipts + 1 valid newer receipt
+    base_time = now - timedelta(minutes=30)
+    for i in range(25):
+        poison_pid = uuid.uuid4()
+        db_session.add(
+            AIApprovalReceipt(
+                proposal_id=poison_pid,
+                revision=1,
+                user_id=pres.id,
+                org_id=org.id,
+                decision="approve",
+                variant="execute",
+                content_hash="a" * 64,
+                idempotency_key=f"{poison_pid}:1:execute",
+                execution_status="succeeded",
+                execution_result={
+                    "summary": "Poison",
+                    "activity_id": act.id,
+                    "activity_status": "PUBLISHED",
+                    "created_session_ids": [],
+                    "created_window_ids": [],
+                    "assigned_volunteer_student_ids": [],
+                    "group_conversation_id": None,
+                },
+                ai_synced_at=None,
+                decided_at=base_time + timedelta(seconds=i),
+            )
+        )
+
+    valid_pid = uuid.uuid4()
+    fake_ai.seed_proposal(
+        proposal_id=str(valid_pid),
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        status="executing",
+        actions=[
+            {
+                "type": "assign_session_volunteers",
+                "activity_id": act.id,
+                "session_id": sess.id,
+                "student_ids": [vol_stu.id],
+            }
+        ],
+    )
+    db_session.add(
+        AIApprovalReceipt(
+            proposal_id=valid_pid,
+            revision=1,
+            user_id=pres.id,
+            org_id=org.id,
+            decision="approve",
+            variant="execute",
+            content_hash="b" * 64,
+            idempotency_key=f"{valid_pid}:1:execute",
+            execution_status="succeeded",
+            execution_result={
+                "summary": "Synced past poison",
+                "activity_id": act.id,
+                "activity_status": "PUBLISHED",
+                "created_session_ids": [],
+                "created_window_ids": [],
+                "assigned_volunteer_student_ids": [vol_stu.id],
+                "group_conversation_id": None,
+            },
+            ai_synced_at=None,
+            decided_at=base_time + timedelta(minutes=5),
+        )
+    )
+    await db_session.flush()
+
+    sweep_res = await sweep_unsynced_proposal_receipts(
+        ai_client=ai_client, batch_size=20, min_age_seconds=15
+    )
+    assert sweep_res["skipped_not_found"] >= 25
+    assert sweep_res["synced"] == 1
+    assert fake_ai.proposals[str(valid_pid)]["status"] == "executed"

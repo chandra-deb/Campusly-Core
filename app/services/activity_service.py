@@ -5,7 +5,7 @@ Handles draft creation, sessions, stamp rules, and publishing.
 import json
 import redis.asyncio as redis
 from datetime import datetime, date, timezone, timedelta
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 from sqlmodel import select, col, func
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1132,37 +1132,44 @@ class ActivityService:
                 return count
             """, 3, participants_key, count_key, ticket_seq_key, json.dumps(receipts))
         else:
-            # Count of people currently in the system (Registered + Waiting)
-            # This MUST include both to correctly enforce total capacity (Max + Waitlist)
-            total_in_system = len(registered_ids) + len(waiting_ids)
-            await redis_client.set(count_key, total_in_system)
-
-            # Ticket sequence is the total number of registration attempts
-            # We use this to ensure unique, increasing ticket numbers
-            await redis_client.set(ticket_seq_key, total_in_system)
-
-            # Clear existing participants hash if any
-            await redis_client.delete(participants_key)
-
-            # Populate participants hash with existing data
-            # Note: We assign ticket 0 for pre-warmed users as they are already in DB
-            p_mapping = {}
+            # Preserve any in-flight Redis-only receipts and monotonic ticket_seq
+            # (mirroring the priority branch above) while ensuring all DB rows are present.
+            p_mapping: dict[str, str] = {}
+            now_ts = int(datetime.now(timezone.utc).timestamp())
             for sid in registered_ids:
                 p_mapping[str(sid)] = json.dumps({
                     "status": "REGISTERED",
                     "ticket_number": 0,
-                    "ts": int(datetime.now(timezone.utc).timestamp())
+                    "ts": now_ts,
                 })
-
             for sid in waiting_ids:
                 p_mapping[str(sid)] = json.dumps({
                     "status": "WAITLIST",
                     "ticket_number": 0,
-                    "ts": int(datetime.now(timezone.utc).timestamp())
+                    "ts": now_ts,
                 })
 
-            if p_mapping:
-                await redis_client.hset(participants_key, mapping=p_mapping)
+            await redis_client.eval("""
+                local receipts = cjson.decode(ARGV[1])
+                for sid, receipt in pairs(receipts) do
+                    redis.call('HSETNX', KEYS[1], sid, receipt)
+                end
+                local count = 0
+                local ticket = tonumber(redis.call('GET', KEYS[3]) or '0')
+                for _, receipt in ipairs(redis.call('HVALS', KEYS[1])) do
+                    local r = cjson.decode(receipt)
+                    ticket = math.max(ticket, tonumber(r.ticket_number) or 0)
+                    if r.status == 'REGISTERED' or r.status == 'WAITLIST' then
+                        count = count + 1
+                    end
+                end
+                if ticket < count then
+                    ticket = count
+                end
+                redis.call('SET', KEYS[2], count)
+                redis.call('SET', KEYS[3], ticket)
+                return count
+            """, 3, participants_key, count_key, ticket_seq_key, json.dumps(p_mapping))
 
 
         # 5. Set Warmed Flag
@@ -1803,10 +1810,87 @@ class ActivityService:
             object.__setattr__(activity, name, value)
 
     @staticmethod
+    async def sync_live_activity_cache_after_update(
+        session: AsyncSession,
+        redis_client: redis.Redis,
+        activity: Activity,
+    ) -> None:
+        """Invalidate details/warmed keys and refresh `:config` in-place without wiping `:participants`."""
+        assert activity.id is not None
+        activity_id = activity.id
+        await redis_client.delete(
+            f"activity:{activity_id}:details",
+            f"activity:{activity_id}:warmed",
+        )
+        config_key = f"activity:{activity_id}:config"
+        if not await redis_client.exists(config_key):
+            return
+
+        entry_mode_val = (
+            activity.entry_mode.value
+            if hasattr(activity.entry_mode, "value")
+            else str(activity.entry_mode)
+        )
+        if entry_mode_val == ActivityEntryMode.WALK_IN.value:
+            await redis_client.hset(config_key, mapping={"entry_mode": entry_mode_val})
+            return
+
+        max_p = activity.max_participants if activity.max_participants is not None else -1
+        wl_max = activity.waitlist_max if activity.waitlist_max is not None else -1
+        reg_close = (
+            ensure_timezone_aware(activity.registration_close).isoformat()
+            if activity.registration_close
+            else ""
+        )
+        reg_open = (
+            ensure_timezone_aware(activity.registration_open).isoformat()
+            if activity.registration_open
+            else ""
+        )
+        req_platform = (
+            activity.required_platform_for_competition.value
+            if hasattr(activity.required_platform_for_competition, "value")
+            else (activity.required_platform_for_competition or "")
+        )
+        await redis_client.hset(
+            config_key,
+            mapping={
+                "org_id": activity.org_id,
+                "entry_mode": entry_mode_val,
+                "registration_mode": activity.registration_mode,
+                "max_participants": max_p,
+                "waitlist_max": wl_max,
+                "has_waitlist": 1 if activity.has_waitlist else 0,
+                "registration_close": reg_close,
+                "registration_open": reg_open,
+                "priority_departments": json.dumps(list(activity.priority_departments or [])),
+                "priority_academic_levels": json.dumps(
+                    [
+                        lv.value if hasattr(lv, "value") else str(lv)
+                        for lv in (activity.priority_academic_levels or [])
+                    ]
+                ),
+                "required_platform_for_competition": req_platform,
+            },
+        )
+        if req_platform:
+            profiles_stmt = select(CompetitionProfile).where(
+                CompetitionProfile.platform == req_platform
+            )
+            profiles_result = await session.exec(profiles_stmt)
+            for profile in profiles_result.all():
+                await redis_client.hset(
+                    f"student:{profile.student_id}:platforms",
+                    req_platform,
+                    profile.handle,
+                )
+
+    @staticmethod
     def validate_v2_activity_invariants(
         activity: Activity,
         *,
         earliest_session_start: Optional[datetime] = None,
+        validate_questionnaire: bool = True,
     ) -> None:
         """Enforce all V2 individual/walk-in activity invariants consistently across create/edit/validate."""
         if activity.registration_mode == "TEAM":
@@ -1815,15 +1899,16 @@ class ActivityService:
                 details={"code": "team_mode_unsupported"},
             )
 
-        try:
-            activity.questionnaire_schema = validate_questionnaire_schema(
-                activity.questionnaire_schema
-            )
-        except ValueError as exc:
-            raise ValidationError(
-                str(exc),
-                details={"code": "invalid_questionnaire"},
-            ) from None
+        if validate_questionnaire:
+            try:
+                activity.questionnaire_schema = validate_questionnaire_schema(
+                    activity.questionnaire_schema
+                )
+            except ValueError as exc:
+                raise ValidationError(
+                    str(exc),
+                    details={"code": "invalid_questionnaire"},
+                ) from None
 
         ActivityService.validate_walk_in_settings(activity)
 
@@ -1900,6 +1985,7 @@ class ActivityService:
         is_live_status = activity.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
 
         old_reg_close = ensure_timezone_aware(activity.registration_close)
+        old_is_priority = activity.is_priority_activity
         if is_live_status:
             active_reg_count = int(
                 (
@@ -1954,7 +2040,10 @@ class ActivityService:
                 )
             if "questionnaire_schema" in updates:
                 new_qs = validate_questionnaire_schema(updates["questionnaire_schema"])
-                cur_qs = validate_questionnaire_schema(activity.questionnaire_schema)
+                try:
+                    cur_qs: Any = validate_questionnaire_schema(activity.questionnaire_schema)
+                except ValueError:
+                    cur_qs = activity.questionnaire_schema
                 guarded_checks.append(("questionnaire_schema", new_qs != cur_qs))
             if "priority_departments" in updates:
                 new_pd = list(updates["priority_departments"] or [])
@@ -2101,6 +2190,7 @@ class ActivityService:
         ActivityService.validate_v2_activity_invariants(
             candidate,  # type: ignore[arg-type]
             earliest_session_start=earliest_start,
+            validate_questionnaire=("questionnaire_schema" in updates),
         )
 
         for key, value in normalized_updates.items():
@@ -2113,7 +2203,8 @@ class ActivityService:
 
         new_reg_close = ensure_timezone_aware(activity.registration_close)
         reg_close_changed = new_reg_close != old_reg_close
-        return activity, is_live_status, reg_close_changed
+        priority_changed = activity.is_priority_activity != old_is_priority
+        return activity, is_live_status, reg_close_changed, priority_changed, old_is_priority
 
     @staticmethod
     async def update_activity(
@@ -2121,7 +2212,7 @@ class ActivityService:
         *,
         activity_id: int,
         request: ActivityUpdateRequest,
-    ) -> tuple[Activity, bool, bool]:
+    ) -> tuple[Activity, bool, bool, bool, bool]:
         """Lock, update, sync session dates, and commit an activity patch."""
         activity = (
             await session.exec(
@@ -2134,13 +2225,17 @@ class ActivityService:
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
 
-        activity, is_live_status, reg_close_changed = (
-            await ActivityService.apply_activity_update_in_tx(
-                session,
-                activity=activity,
-                request=request,
-            )
+        (
+            activity,
+            is_live_status,
+            reg_close_changed,
+            priority_changed,
+            old_is_priority,
+        ) = await ActivityService.apply_activity_update_in_tx(
+            session,
+            activity=activity,
+            request=request,
         )
         await session.commit()
         await session.refresh(activity)
-        return activity, is_live_status, reg_close_changed
+        return activity, is_live_status, reg_close_changed, priority_changed, old_is_priority

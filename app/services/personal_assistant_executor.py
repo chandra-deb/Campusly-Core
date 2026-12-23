@@ -13,7 +13,7 @@ Invariants:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 import hmac
 from types import SimpleNamespace
@@ -124,6 +124,8 @@ class PostCommitActivityEffect:
     reason: str
     create_group: bool = False
     reschedule_priority: bool = False
+    cancel_priority: bool = False
+    reschedule_block_consumption: bool = False
     title: str = ""
     description: Optional[str] = None
     org_id: int = 0
@@ -303,6 +305,57 @@ def _check_window_overlap(
     return None
 
 
+def _validate_existing_windows_fit_session(
+    windows: Sequence[Any],
+    *,
+    session_date: date,
+    session_start: datetime,
+    session_end: datetime,
+) -> None:
+    """Ensure existing attendance windows remain within updated session date/time bounds."""
+    sess_start = ensure_timezone_aware(session_start)
+    sess_end = ensure_timezone_aware(session_end)
+    assert sess_start is not None and sess_end is not None
+    earliest_open = sess_start - timedelta(minutes=ATTENDANCE_EARLY_OPENING_MINUTES)
+    latest_close = sess_end + timedelta(hours=1)
+    for win in windows:
+        w_open = ensure_timezone_aware(win.opens_at)
+        w_close = ensure_timezone_aware(win.closes_at)
+        assert w_open is not None and w_close is not None
+        if (
+            w_open.date() != session_date
+            or w_open < earliest_open
+            or w_close > latest_close
+        ):
+            raise ValidationError(
+                f"Cannot update session: existing attendance Window #{win.window_number} "
+                f"would fall outside the updated session bounds.",
+                details={"code": "window_outside_session", "field": "session"},
+            )
+
+
+def _validate_extended_window_bounds(
+    *,
+    session_end: datetime,
+    window_open: datetime,
+    new_close: datetime,
+) -> None:
+    """Ensure an extended attendance window remains within session end + 1h grace and 24h cap."""
+    sess_end = ensure_timezone_aware(session_end)
+    w_open = ensure_timezone_aware(window_open)
+    assert sess_end is not None and w_open is not None
+    if new_close - w_open > timedelta(hours=24):
+        raise ValidationError(
+            "Extended window duration cannot exceed 24 hours.",
+            details={"code": "invalid_window_range", "field": "additional_minutes"},
+        )
+    if new_close > sess_end + timedelta(hours=1):
+        raise ValidationError(
+            "Cannot extend attendance window beyond 1 hour after session end.",
+            details={"code": "window_outside_session", "field": "additional_minutes"},
+        )
+
+
 def _simulate_activity_patch_in_memory(
     *,
     virtual_act: SimpleNamespace,
@@ -357,13 +410,12 @@ def _simulate_activity_patch_in_memory(
                 ("requires_approval", bool(updates["requires_approval"]) != bool(virtual_act.requires_approval))
             )
         if "questionnaire_schema" in updates:
-            guarded.append(
-                (
-                    "questionnaire_schema",
-                    validate_questionnaire_schema(updates["questionnaire_schema"])
-                    != validate_questionnaire_schema(virtual_act.questionnaire_schema),
-                )
-            )
+            new_qs = validate_questionnaire_schema(updates["questionnaire_schema"])
+            try:
+                cur_qs: Any = validate_questionnaire_schema(virtual_act.questionnaire_schema)
+            except ValueError:
+                cur_qs = virtual_act.questionnaire_schema
+            guarded.append(("questionnaire_schema", new_qs != cur_qs))
         if "priority_departments" in updates:
             guarded.append(
                 (
@@ -473,6 +525,7 @@ def _simulate_activity_patch_in_memory(
     ActivityService.validate_v2_activity_invariants(
         virtual_act,  # type: ignore[arg-type]
         earliest_session_start=earliest,
+        validate_questionnaire=("questionnaire_schema" in updates),
     )
 
 
@@ -512,8 +565,14 @@ async def validate_proposal_in_readonly_tx(
     virtual_volunteers_by_session: dict[int, set[int]] = {}
     initial_version_by_act: dict[int, str] = {}
 
-    async def _load_activity_state(act_id: int) -> Optional[SimpleNamespace]:
+    async def _load_activity_state(
+        act_id: int,
+        *,
+        track_expected_version: bool = False,
+    ) -> Optional[SimpleNamespace]:
         if act_id in virtual_activities:
+            if track_expected_version:
+                expected_versions[str(act_id)] = initial_version_by_act[act_id]
             return virtual_activities[act_id]
         act = await session.get(Activity, act_id)
         if act is None:
@@ -531,7 +590,8 @@ async def validate_proposal_in_readonly_tx(
         )
         ver = compute_activity_version(act, sess_rows)
         initial_version_by_act[act_id] = ver
-        expected_versions[str(act_id)] = ver
+        if track_expected_version:
+            expected_versions[str(act_id)] = ver
         hydrated_activities[act_id] = HydratedActivityOut(
             id=act_id,
             title=act.title,
@@ -581,7 +641,8 @@ async def validate_proposal_in_readonly_tx(
             rows = (
                 await session.exec(
                     select(SessionVolunteer.student_id).where(
-                        SessionVolunteer.session_id == sess_id
+                        SessionVolunteer.session_id == sess_id,
+                        SessionVolunteer.is_active == True,  # noqa: E712
                     )
                 )
             ).all()
@@ -701,7 +762,7 @@ async def validate_proposal_in_readonly_tx(
                 warnings.append("Registration close time is in the past.")
 
         elif isinstance(action, UpdateActivityAction):
-            v_act = await _load_activity_state(action.activity_id)
+            v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
             if v_act is None:
                 errors.append(
                     ProposalValidationErrorItem(
@@ -761,7 +822,7 @@ async def validate_proposal_in_readonly_tx(
                 _add_val_err(idx, exc)
 
         elif isinstance(action, PublishActivityAction):
-            v_act = await _load_activity_state(action.activity_id)
+            v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
             if v_act is None:
                 errors.append(
                     ProposalValidationErrorItem(
@@ -822,6 +883,7 @@ async def validate_proposal_in_readonly_tx(
                 ActivityService.validate_v2_activity_invariants(
                     v_act,  # type: ignore[arg-type]
                     earliest_session_start=earliest,
+                    validate_questionnaire=False,
                 )
             except ValidationError as exc:
                 _add_val_err(idx, exc)
@@ -829,7 +891,7 @@ async def validate_proposal_in_readonly_tx(
             v_act.status = ActivityStatus.PUBLISHED
 
         elif isinstance(action, AddSessionAction):
-            v_act = await _load_activity_state(action.activity_id)
+            v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
             if v_act is None:
                 errors.append(
                     ProposalValidationErrorItem(
@@ -885,12 +947,15 @@ async def validate_proposal_in_readonly_tx(
                     )
                 )
                 continue
-            all_starts = [s.start_time for s in v_sessions] + [action.session.start_time]
+            all_starts = [
+                s.start_time for s in v_sessions if s.status != SessionStatus.CANCELLED
+            ] + [action.session.start_time]
             earliest = min(all_starts)
             try:
                 ActivityService.validate_v2_activity_invariants(
                     v_act,  # type: ignore[arg-type]
                     earliest_session_start=earliest,
+                    validate_questionnaire=False,
                 )
             except ValidationError as exc:
                 _add_val_err(idx, exc)
@@ -910,7 +975,7 @@ async def validate_proposal_in_readonly_tx(
             )
 
         elif isinstance(action, UpdateSessionAction):
-            v_act = await _load_activity_state(action.activity_id)
+            v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
             if v_act is None:
                 errors.append(
                     ProposalValidationErrorItem(
@@ -941,6 +1006,20 @@ async def validate_proposal_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.status in (
+                ActivityStatus.COMPLETED,
+                ActivityStatus.CANCELLED,
+                ActivityStatus.ARCHIVED,
+            ):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="activity_not_editable",
+                        message=f"Cannot modify sessions on {v_act.status.value} activity.",
+                    )
+                )
+                continue
             v_sessions = virtual_sessions_by_act[action.activity_id]
             target_sess = next((s for s in v_sessions if s.id == action.session_id), None)
             if target_sess is None:
@@ -954,13 +1033,13 @@ async def validate_proposal_in_readonly_tx(
                 )
                 continue
             _hydrate_sess(target_sess)
-            if target_sess.start_time <= now_utc:
+            if target_sess.status == SessionStatus.CANCELLED or target_sess.start_time <= now_utc:
                 errors.append(
                     ProposalValidationErrorItem(
                         action_index=idx,
                         field="session_id",
                         code="session_not_editable",
-                        message="Cannot modify a session that is live or has already occurred.",
+                        message="Cannot modify a cancelled, live, or past session.",
                     )
                 )
                 continue
@@ -977,12 +1056,24 @@ async def validate_proposal_in_readonly_tx(
                     )
                 )
                 continue
-            other_starts = [s.start_time for s in v_sessions if s.id != action.session_id]
+            other_starts = [
+                s.start_time
+                for s in v_sessions
+                if s.id != action.session_id and s.status != SessionStatus.CANCELLED
+            ]
             earliest = min(other_starts + [action.session.start_time])
             try:
                 ActivityService.validate_v2_activity_invariants(
                     v_act,  # type: ignore[arg-type]
                     earliest_session_start=earliest,
+                    validate_questionnaire=False,
+                )
+                existing_sess_windows = await _load_session_windows(action.session_id)
+                _validate_existing_windows_fit_session(
+                    existing_sess_windows,
+                    session_date=action.session.session_date,
+                    session_start=action.session.start_time,
+                    session_end=action.session.end_time,
                 )
             except ValidationError as exc:
                 _add_val_err(idx, exc)
@@ -993,7 +1084,7 @@ async def validate_proposal_in_readonly_tx(
             target_sess.location = action.session.location
 
         elif isinstance(action, DeleteSessionAction):
-            v_act = await _load_activity_state(action.activity_id)
+            v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
             if v_act is None:
                 errors.append(
                     ProposalValidationErrorItem(
@@ -1024,6 +1115,20 @@ async def validate_proposal_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.status in (
+                ActivityStatus.COMPLETED,
+                ActivityStatus.CANCELLED,
+                ActivityStatus.ARCHIVED,
+            ):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="activity_not_editable",
+                        message=f"Cannot delete sessions from {v_act.status.value} activity.",
+                    )
+                )
+                continue
             v_sessions = virtual_sessions_by_act[action.activity_id]
             target_sess = next((s for s in v_sessions if s.id == action.session_id), None)
             if target_sess is None:
@@ -1037,13 +1142,13 @@ async def validate_proposal_in_readonly_tx(
                 )
                 continue
             _hydrate_sess(target_sess)
-            if target_sess.start_time <= now_utc:
+            if target_sess.status == SessionStatus.CANCELLED or target_sess.start_time <= now_utc:
                 errors.append(
                     ProposalValidationErrorItem(
                         action_index=idx,
                         field="session_id",
                         code="session_not_editable",
-                        message="Cannot delete a session that is live or has already occurred.",
+                        message="Cannot delete a cancelled, live, or past session.",
                     )
                 )
                 continue
@@ -1167,6 +1272,16 @@ async def validate_proposal_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="activity_not_editable",
+                        message=f"Cannot modify attendance windows on {v_act.status.value} activity.",
+                    )
+                )
+                continue
             win_row = (
                 await session.exec(
                     select(AttendanceWindow)
@@ -1196,8 +1311,17 @@ async def validate_proposal_in_readonly_tx(
                 ),
                 None,
             )
-            if sess_ns is not None:
-                _hydrate_sess(sess_ns)
+            if sess_ns is None or sess_ns.status == SessionStatus.CANCELLED:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="window_id",
+                        code="session_not_editable",
+                        message=f"Cannot modify attendance window on cancelled session {win_row.session_id}.",
+                    )
+                )
+                continue
+            _hydrate_sess(sess_ns)
             windows = await _load_session_windows(win_row.session_id)
             v_win = next((w for w in windows if w.id == action.window_id), None)
             if v_win is None:
@@ -1212,6 +1336,15 @@ async def validate_proposal_in_readonly_tx(
                 continue
             if isinstance(action, ExtendAttendanceWindowAction):
                 new_close = v_win.closes_at + timedelta(minutes=action.additional_minutes)
+                try:
+                    _validate_extended_window_bounds(
+                        session_end=sess_ns.end_time,
+                        window_open=v_win.opens_at,
+                        new_close=new_close,
+                    )
+                except ValidationError as exc:
+                    _add_val_err(idx, exc)
+                    continue
                 overlap = _check_window_overlap(
                     windows,
                     opens_at=v_win.opens_at,
@@ -1246,6 +1379,16 @@ async def validate_proposal_in_readonly_tx(
                         field="activity_id",
                         code="activity_not_found",
                         message=f"Activity {action.activity_id} not found.",
+                    )
+                )
+                continue
+            if v_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="activity_not_editable",
+                        message=f"Cannot assign volunteers on {v_act.status.value} activity.",
                     )
                 )
                 continue
@@ -1315,6 +1458,16 @@ async def validate_proposal_in_readonly_tx(
                         field="activity_id",
                         code="activity_not_found",
                         message=f"Activity {action.activity_id} not found.",
+                    )
+                )
+                continue
+            if v_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="activity_not_editable",
+                        message=f"Cannot remove volunteers on {v_act.status.value} activity.",
                     )
                 )
                 continue
@@ -1475,6 +1628,29 @@ async def execute_approved_proposal(
         revision=revision,
         variant=variant,
     )
+
+    # Pre-check C6 access & active org BEFORE any failed-receipt persistence so unauthorized
+    # callers or bogus org_ids cannot write receipts or hit FK IntegrityErrors.
+    async with session_maker() as pre_session:
+        if not await PermissionService.can(pre_session, caller, POWER_PERSONAL_ASSISTANT_USE):
+            raise ProposalExecutionError(
+                status_code=403,
+                code="permission_denied",
+                message="Organizer access is no longer active.",
+                record_failed_receipt=False,
+            )
+        org_pre = await pre_session.get(Organization, org_id)
+        if (
+            org_pre is None
+            or not org_pre.is_active
+            or not await PermissionService._resolve_user_org_powers(pre_session, caller, org_id)
+        ):
+            raise ProposalExecutionError(
+                status_code=403,
+                code="permission_denied",
+                message="Caller is not authorized for this organization.",
+                record_failed_receipt=False,
+            )
 
     if not hmac.compare_digest(recomputed_hash, expected_content_hash.lower()):
         err = ProposalExecutionError(
@@ -1702,14 +1878,24 @@ async def execute_approved_proposal(
                 pre_bundle_versions[aid] = compute_activity_version(act, sess_rows)
                 locked_activities[aid] = act
 
-            # Verify optimistic expected_version on actions that declare it (plus optional map).
-            if expected_versions_map:
+            # Verify optimistic expected_version ONLY on activities touched by actions
+            # that declare `expected_version` (never block attendance/volunteer ops on unrelated edits).
+            versioned_act_ids = {
+                int(a.activity_id)
+                for a in actions
+                if hasattr(a, "expected_version")
+            }
+            if expected_versions_map and versioned_act_ids:
                 for raw_aid, expected_ver in expected_versions_map.items():
                     try:
                         aid_int = int(raw_aid)
                     except (TypeError, ValueError):
                         continue
-                    if aid_int in pre_bundle_versions and pre_bundle_versions[aid_int] != expected_ver:
+                    if (
+                        aid_int in versioned_act_ids
+                        and aid_int in pre_bundle_versions
+                        and pre_bundle_versions[aid_int] != expected_ver
+                    ):
                         raise ProposalExecutionError(
                             status_code=409,
                             code="stale_activity",
@@ -1802,7 +1988,7 @@ async def execute_approved_proposal(
                     except ValidationError as exc:
                         raise ProposalExecutionError(
                             status_code=422,
-                            code=str((exc.details or {}).get("code") or "validation_failed"),
+                            code="validation_failed",
                             message=exc.message,
                             record_failed_receipt=True,
                         ) from None
@@ -1883,13 +2069,17 @@ async def execute_approved_proposal(
                 elif isinstance(action, UpdateActivityAction):
                     act = locked_activities[action.activity_id]
                     try:
-                        _, is_live, reg_close_changed = (
-                            await ActivityService.apply_activity_update_in_tx(
-                                session,
-                                activity=act,
-                                request=action.patch,
-                                now=db_now,
-                            )
+                        (
+                            _,
+                            is_live,
+                            reg_close_changed,
+                            priority_changed,
+                            old_is_priority,
+                        ) = await ActivityService.apply_activity_update_in_tx(
+                            session,
+                            activity=act,
+                            request=action.patch,
+                            now=db_now,
                         )
                     except ValidationError as exc:
                         raise ProposalExecutionError(
@@ -1908,9 +2098,21 @@ async def execute_approved_proposal(
                                 reason="activity_updated",
                                 reschedule_priority=(
                                     act.is_priority_activity
-                                    and reg_close_changed
+                                    and (reg_close_changed or priority_changed)
                                     and act.registration_close is not None
                                     and act.priority_finalized_at is None
+                                ),
+                                cancel_priority=(
+                                    old_is_priority
+                                    and (
+                                        not act.is_priority_activity
+                                        or act.registration_close is None
+                                    )
+                                ),
+                                reschedule_block_consumption=(
+                                    reg_close_changed
+                                    and act.registration_close is not None
+                                    and act.entry_mode != ActivityEntryMode.WALK_IN
                                 ),
                                 registration_close=act.registration_close,
                                 is_priority_activity=act.is_priority_activity,
@@ -1956,6 +2158,7 @@ async def execute_approved_proposal(
                         ActivityService.validate_v2_activity_invariants(
                             act,
                             earliest_session_start=earliest,
+                            validate_questionnaire=False,
                         )
                     except ValidationError as exc:
                         raise ProposalExecutionError(
@@ -2031,7 +2234,8 @@ async def execute_approved_proposal(
                     existing_min = (
                         await session.exec(
                             select(func.min(ActivitySession.start_time)).where(
-                                ActivitySession.activity_id == action.activity_id
+                                ActivitySession.activity_id == action.activity_id,
+                                ActivitySession.status != SessionStatus.CANCELLED,
                             )
                         )
                     ).one()
@@ -2044,6 +2248,7 @@ async def execute_approved_proposal(
                         ActivityService.validate_v2_activity_invariants(
                             act,
                             earliest_session_start=earliest,
+                            validate_questionnaire=False,
                         )
                     except ValidationError as exc:
                         raise ProposalExecutionError(
@@ -2104,6 +2309,17 @@ async def execute_approved_proposal(
                             message="Team registration activities are not supported in V2.",
                             record_failed_receipt=True,
                         )
+                    if act.status in (
+                        ActivityStatus.COMPLETED,
+                        ActivityStatus.CANCELLED,
+                        ActivityStatus.ARCHIVED,
+                    ):
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=f"Cannot modify sessions on {act.status.value} activity.",
+                            record_failed_receipt=True,
+                        )
                     act_sess = await session.get(ActivitySession, action.session_id)
                     if act_sess is None or act_sess.activity_id != action.activity_id:
                         raise ProposalExecutionError(
@@ -2114,11 +2330,11 @@ async def execute_approved_proposal(
                         )
                     sess_start = ensure_timezone_aware(act_sess.start_time)
                     assert sess_start is not None
-                    if sess_start <= db_now:
+                    if act_sess.status == SessionStatus.CANCELLED or sess_start <= db_now:
                         raise ProposalExecutionError(
                             status_code=422,
                             code="validation_failed",
-                            message="Cannot modify a session that is live or has already occurred.",
+                            message="Cannot modify a cancelled, live, or past session.",
                             record_failed_receipt=True,
                         )
                     dup = (
@@ -2142,6 +2358,7 @@ async def execute_approved_proposal(
                             select(func.min(ActivitySession.start_time)).where(
                                 ActivitySession.activity_id == action.activity_id,
                                 ActivitySession.id != action.session_id,
+                                ActivitySession.status != SessionStatus.CANCELLED,
                             )
                         )
                     ).one()
@@ -2150,10 +2367,26 @@ async def execute_approved_proposal(
                         om = ensure_timezone_aware(other_min)
                         assert om is not None
                         earliest = min(earliest, om)
+                    existing_sess_windows = list(
+                        (
+                            await session.exec(
+                                select(AttendanceWindow).where(
+                                    AttendanceWindow.session_id == action.session_id
+                                )
+                            )
+                        ).all()
+                    )
                     try:
                         ActivityService.validate_v2_activity_invariants(
                             act,
                             earliest_session_start=earliest,
+                            validate_questionnaire=False,
+                        )
+                        _validate_existing_windows_fit_session(
+                            existing_sess_windows,
+                            session_date=action.session.session_date,
+                            session_start=action.session.start_time,
+                            session_end=action.session.end_time,
                         )
                     except ValidationError as exc:
                         raise ProposalExecutionError(
@@ -2193,6 +2426,17 @@ async def execute_approved_proposal(
                             message="Team registration activities are not supported in V2.",
                             record_failed_receipt=True,
                         )
+                    if act.status in (
+                        ActivityStatus.COMPLETED,
+                        ActivityStatus.CANCELLED,
+                        ActivityStatus.ARCHIVED,
+                    ):
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=f"Cannot delete sessions from {act.status.value} activity.",
+                            record_failed_receipt=True,
+                        )
                     act_sess = await session.get(ActivitySession, action.session_id)
                     if act_sess is None or act_sess.activity_id != action.activity_id:
                         raise ProposalExecutionError(
@@ -2203,11 +2447,11 @@ async def execute_approved_proposal(
                         )
                     sess_start = ensure_timezone_aware(act_sess.start_time)
                     assert sess_start is not None
-                    if sess_start <= db_now:
+                    if act_sess.status == SessionStatus.CANCELLED or sess_start <= db_now:
                         raise ProposalExecutionError(
                             status_code=422,
                             code="validation_failed",
-                            message="Cannot delete a session that is live or has already occurred.",
+                            message="Cannot delete a cancelled, live, or past session.",
                             record_failed_receipt=True,
                         )
                     if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
@@ -2335,6 +2579,13 @@ async def execute_approved_proposal(
 
                 elif isinstance(action, ExtendAttendanceWindowAction):
                     act = locked_activities[action.activity_id]
+                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=f"Cannot extend attendance window on {act.status.value} activity.",
+                            record_failed_receipt=True,
+                        )
                     win = (
                         await session.exec(
                             select(AttendanceWindow)
@@ -2347,17 +2598,31 @@ async def execute_approved_proposal(
                         win is None
                         or win.session is None
                         or win.session.activity_id != action.activity_id
+                        or win.session.status == SessionStatus.CANCELLED
                     ):
                         raise ProposalExecutionError(
                             status_code=422,
                             code="validation_failed",
-                            message=f"Attendance window {action.window_id} not found on activity {action.activity_id}.",
+                            message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
                             record_failed_receipt=True,
                         )
                     win_open = ensure_timezone_aware(win.opens_at)
                     win_close = ensure_timezone_aware(win.closes_at)
                     assert win_open is not None and win_close is not None
                     new_close = win_close + timedelta(minutes=action.additional_minutes)
+                    try:
+                        _validate_extended_window_bounds(
+                            session_end=win.session.end_time,
+                            window_open=win_open,
+                            new_close=new_close,
+                        )
+                    except ValidationError as exc:
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
                     sibling_windows = list(
                         (
                             await session.exec(
@@ -2391,6 +2656,13 @@ async def execute_approved_proposal(
 
                 elif isinstance(action, ActivateAttendanceWindowAction):
                     act = locked_activities[action.activity_id]
+                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=f"Cannot activate attendance window on {act.status.value} activity.",
+                            record_failed_receipt=True,
+                        )
                     win = (
                         await session.exec(
                             select(AttendanceWindow)
@@ -2403,11 +2675,12 @@ async def execute_approved_proposal(
                         win is None
                         or win.session is None
                         or win.session.activity_id != action.activity_id
+                        or win.session.status == SessionStatus.CANCELLED
                     ):
                         raise ProposalExecutionError(
                             status_code=422,
                             code="validation_failed",
-                            message=f"Attendance window {action.window_id} not found on activity {action.activity_id}.",
+                            message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
                             record_failed_receipt=True,
                         )
                     win.is_active = True
@@ -2419,6 +2692,13 @@ async def execute_approved_proposal(
 
                 elif isinstance(action, DeactivateAttendanceWindowAction):
                     act = locked_activities[action.activity_id]
+                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=f"Cannot deactivate attendance window on {act.status.value} activity.",
+                            record_failed_receipt=True,
+                        )
                     win = (
                         await session.exec(
                             select(AttendanceWindow)
@@ -2431,11 +2711,12 @@ async def execute_approved_proposal(
                         win is None
                         or win.session is None
                         or win.session.activity_id != action.activity_id
+                        or win.session.status == SessionStatus.CANCELLED
                     ):
                         raise ProposalExecutionError(
                             status_code=422,
                             code="validation_failed",
-                            message=f"Attendance window {action.window_id} not found on activity {action.activity_id}.",
+                            message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
                             record_failed_receipt=True,
                         )
                     win.is_active = False
@@ -2447,6 +2728,13 @@ async def execute_approved_proposal(
 
                 elif isinstance(action, AssignSessionVolunteersAction):
                     act = locked_activities[action.activity_id]
+                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=f"Cannot assign volunteers on {act.status.value} activity.",
+                            record_failed_receipt=True,
+                        )
                     act_sess = await session.get(ActivitySession, action.session_id)
                     if (
                         act_sess is None
@@ -2480,20 +2768,21 @@ async def execute_approved_proposal(
                             message=f"Student(s) not found or inactive: {missing}.",
                             record_failed_receipt=True,
                         )
-                    existing_ids = set(
-                        int(sid)
-                        for sid in (
+                    existing_vols = {
+                        v.student_id: v
+                        for v in (
                             await session.exec(
-                                select(SessionVolunteer.student_id).where(
+                                select(SessionVolunteer).where(
                                     SessionVolunteer.session_id == action.session_id,
                                     SessionVolunteer.student_id.in_(action.student_ids),
                                 )
                             )
                         ).all()
-                    )
+                    }
                     newly_added = 0
                     for sid in action.student_ids:
-                        if sid not in existing_ids:
+                        existing_vol = existing_vols.get(sid)
+                        if existing_vol is None:
                             session.add(
                                 SessionVolunteer(
                                     session_id=action.session_id,
@@ -2502,6 +2791,11 @@ async def execute_approved_proposal(
                                     is_active=True,
                                 )
                             )
+                            newly_added += 1
+                        elif not existing_vol.is_active:
+                            existing_vol.is_active = True
+                            existing_vol.assigned_by_user_id = caller.id
+                            session.add(existing_vol)
                             newly_added += 1
                         if sid not in assigned_volunteer_student_ids:
                             assigned_volunteer_student_ids.append(sid)
@@ -2519,6 +2813,13 @@ async def execute_approved_proposal(
 
                 elif isinstance(action, RemoveSessionVolunteerAction):
                     act = locked_activities[action.activity_id]
+                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="validation_failed",
+                            message=f"Cannot remove volunteers on {act.status.value} activity.",
+                            record_failed_receipt=True,
+                        )
                     act_sess = await session.get(ActivitySession, action.session_id)
                     if act_sess is None or act_sess.activity_id != action.activity_id:
                         raise ProposalExecutionError(
@@ -2550,6 +2851,31 @@ async def execute_approved_proposal(
                         f"Removed volunteer from Session {act_sess.session_number}."
                     )
 
+            # Refresh post-commit effect snapshots from final committed-to-be activity state
+            # so bundles like `[publish_activity, update_activity]` never use stale metadata.
+            final_effects: list[PostCommitActivityEffect] = []
+            for eff in post_commit_effects:
+                final_act = locked_activities.get(eff.activity_id)
+                if final_act is not None:
+                    final_effects.append(
+                        replace(
+                            eff,
+                            title=final_act.title,
+                            description=final_act.description,
+                            org_id=final_act.org_id,
+                            entry_mode=(
+                                final_act.entry_mode.value
+                                if hasattr(final_act.entry_mode, "value")
+                                else str(final_act.entry_mode)
+                            ),
+                            start_date=final_act.start_date,
+                            registration_close=final_act.registration_close,
+                            is_priority_activity=final_act.is_priority_activity,
+                        )
+                    )
+                else:
+                    final_effects.append(eff)
+
             # 5. Finalize receipt with execution_result inside the EXACT SAME transaction, then COMMIT.
             result_out = ProposalExecutionResultOut(
                 summary=" ".join(summary_parts) or "Changes applied.",
@@ -2571,7 +2897,7 @@ async def execute_approved_proposal(
                 receipt=receipt_row,
                 execution_result=result_out,
                 idempotent_replay=False,
-                post_commit_effects=post_commit_effects,
+                post_commit_effects=final_effects,
             )
 
     exec_error: Optional[ProposalExecutionError] = None

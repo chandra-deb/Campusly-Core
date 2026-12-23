@@ -430,10 +430,15 @@ async def test_patch_published_activity_guardrails_cache_invalidation_and_rechec
         db_session.add(MessagingGroupActivity(group_id=gid, activity_id=pub.id))
         await db_session.flush()
 
-        # Pre-populate Redis keys to confirm invalidation
+        # Pre-populate Redis keys (including live in-flight registration receipt!) to confirm
+        # details/warmed invalidation + in-place `:config` refresh WITHOUT wiping `:participants`.
         await fake_redis.set(f"activity:{pub.id}:details", '{"title":"stale"}')
         await fake_redis.set(f"activity:{pub.id}:warmed", "1")
         await fake_redis.hset(f"activity:{pub.id}:config", mapping={"max_participants": "2"})
+        in_flight_receipt = json.dumps({"status": "REGISTERED", "ticket_number": 9, "ts": 12345})
+        await fake_redis.hset(f"activity:{pub.id}:participants", "999", in_flight_receipt)
+        await fake_redis.set(f"activity:{pub.id}:count", "3")
+        await fake_redis.set(f"activity:{pub.id}:ticket_seq", "9")
 
         headers = {"Authorization": f"Bearer {create_access_token({'sub': pres.id})}"}
 
@@ -478,10 +483,15 @@ async def test_patch_published_activity_guardrails_cache_invalidation_and_rechec
         assert r_ok.json()["title"] == "Live AI Summit — Extended"
         assert r_ok.json()["max_participants"] == 50
 
-        # Redis cache invalidated
+        # Redis cache invalidated (`details`/`warmed`) + `:config` refreshed in-place WITHOUT
+        # wiping live `:participants`, `:count`, or `:ticket_seq`!
         assert await fake_redis.get(f"activity:{pub.id}:details") is None
         assert await fake_redis.get(f"activity:{pub.id}:warmed") is None
-        assert await fake_redis.hgetall(f"activity:{pub.id}:config") == {}
+        cfg = await fake_redis.hgetall(f"activity:{pub.id}:config")
+        assert cfg["max_participants"] == "50"
+        assert await fake_redis.hget(f"activity:{pub.id}:participants", "999") == in_flight_receipt
+        assert await fake_redis.get(f"activity:{pub.id}:count") == "3"
+        assert await fake_redis.get(f"activity:{pub.id}:ticket_seq") == "9"
 
         # V1 conflict re-check fired!
         assert len(fake_ai.recheck_requests) == 1
@@ -494,3 +504,151 @@ async def test_patch_published_activity_guardrails_cache_invalidation_and_rechec
         await mock_http.aclose()
         reset_ai_runtime()
         reset_messaging_runtime()
+
+
+async def test_patch_legacy_questionnaire_compat_and_live_priority_scheduler(
+    client, db_session, fake_redis, monkeypatch
+):
+    from app.api.endpoints import activities as activities_ep
+
+    org = Organization(name="Legacy Org", is_active=True)
+    db_session.add(org)
+    await db_session.flush()
+    assert org.id
+
+    pres, pres_stu = await _mk_student(db_session, "Legacy Pres")
+    assert pres_stu.id
+    db_session.add(
+        OrganizationRole(
+            student_id=pres_stu.id,
+            org_id=org.id,
+            role=OrgRole.PRESIDENT,
+            is_active=True,
+        )
+    )
+    now = datetime.now(timezone.utc)
+    sess_start = now + timedelta(days=5)
+
+    # 1. Existing pre-V2 activity with legacy questionnaire keys (e.g. `text` instead of `label`/`type`)
+    legacy_act = Activity(
+        org_id=org.id,
+        created_by=pres.id,
+        title="Legacy Workshop",
+        type=ActivityType.WORKSHOP,
+        status=ActivityStatus.PUBLISHED,
+        entry_mode=ActivityEntryMode.REGISTERED,
+        requires_approval=True,
+        questionnaire_schema={"questions": [{"id": "q1", "text": "Internal legacy rubric"}]},
+        registration_open=now - timedelta(hours=1),
+        registration_close=now + timedelta(days=2),
+        published_at=now - timedelta(hours=1),
+    )
+    # 2. Pre-open published activity (future registration_open, 0 registrations) for priority toggling
+    preopen_act = Activity(
+        org_id=org.id,
+        created_by=pres.id,
+        title="Pre-Open Event",
+        type=ActivityType.SEMINAR,
+        status=ActivityStatus.PUBLISHED,
+        entry_mode=ActivityEntryMode.REGISTERED,
+        registration_open=now + timedelta(hours=6),
+        registration_close=now + timedelta(days=2),
+        published_at=now,
+    )
+    db_session.add_all([legacy_act, preopen_act])
+    await db_session.flush()
+    assert legacy_act.id and preopen_act.id
+    db_session.add_all(
+        [
+            ActivitySession(
+                activity_id=legacy_act.id,
+                session_number=1,
+                session_date=sess_start.date(),
+                start_time=sess_start,
+                end_time=sess_start + timedelta(hours=2),
+                location="Room 1",
+                status=SessionStatus.SCHEDULED,
+            ),
+            ActivitySession(
+                activity_id=preopen_act.id,
+                session_number=1,
+                session_date=sess_start.date(),
+                start_time=sess_start,
+                end_time=sess_start + timedelta(hours=2),
+                location="Room 2",
+                status=SessionStatus.SCHEDULED,
+            ),
+        ]
+    )
+    await db_session.flush()
+
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': pres.id})}"}
+
+    # Unrelated PATCH on legacy activity MUST succeed (no invalid_questionnaire error!)
+    r_leg_title = await client.patch(
+        f"/api/activities/{legacy_act.id}",
+        json={"title": "Legacy Workshop Renamed"},
+        headers=headers,
+    )
+    assert r_leg_title.status_code == 200, r_leg_title.text
+    assert r_leg_title.json()["title"] == "Legacy Workshop Renamed"
+
+    # Attempting to overwrite questionnaire_schema post-open returns clean 400 (NOT 500 ValueError)
+    r_leg_q = await client.patch(
+        f"/api/activities/{legacy_act.id}",
+        json={
+            "questionnaire_schema": {
+                "questions": [{"id": "q1", "type": "text", "label": "New", "required": True}]
+            }
+        },
+        headers=headers,
+    )
+    assert r_leg_q.status_code == 400
+
+    # Track scheduler calls when toggling priority & updating registration_close on pre-open live activity
+    scheduled_prio: list[int] = []
+    cancelled_prio: list[int] = []
+    scheduled_block: list[int] = []
+    monkeypatch.setattr(
+        activities_ep,
+        "schedule_priority_finalization",
+        lambda aid, _dt: scheduled_prio.append(aid),
+    )
+    monkeypatch.setattr(
+        activities_ep,
+        "cancel_priority_finalization",
+        lambda aid: cancelled_prio.append(aid),
+    )
+    monkeypatch.setattr(
+        activities_ep,
+        "schedule_block_consumption",
+        lambda aid, _dt: scheduled_block.append(aid),
+    )
+
+    # Enable priority WITHOUT changing registration_close -> MUST schedule priority finalization!
+    r_en = await client.patch(
+        f"/api/activities/{preopen_act.id}",
+        json={"priority_departments": ["CST"]},
+        headers=headers,
+    )
+    assert r_en.status_code == 200, r_en.text
+    assert scheduled_prio == [preopen_act.id]
+
+    # Change registration_close -> reschedules both priority finalization and block consumption
+    r_close = await client.patch(
+        f"/api/activities/{preopen_act.id}",
+        json={"registration_close": (now + timedelta(days=3)).isoformat()},
+        headers=headers,
+    )
+    assert r_close.status_code == 200, r_close.text
+    assert len(scheduled_prio) == 2
+    assert scheduled_block == [preopen_act.id]
+
+    # Disable priority -> MUST cancel priority finalization job!
+    r_dis = await client.patch(
+        f"/api/activities/{preopen_act.id}",
+        json={"priority_departments": []},
+        headers=headers,
+    )
+    assert r_dis.status_code == 200, r_dis.text
+    assert cancelled_prio == [preopen_act.id]

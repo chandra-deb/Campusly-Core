@@ -8,7 +8,7 @@ Security invariants:
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, Sequence
 import uuid
 
@@ -235,16 +235,13 @@ class AIToolsV2Service:
                         sa.or_(Activity.end_date >= from_dt, Activity.start_date >= from_dt)
                     )
                 if to_date is not None:
-                    to_dt = datetime(
+                    next_day_dt = datetime(
                         to_date.year,
                         to_date.month,
                         to_date.day,
-                        23,
-                        59,
-                        59,
                         tzinfo=timezone.utc,
-                    )
-                    act_conds.append(Activity.start_date <= to_dt)
+                    ) + timedelta(days=1)
+                    act_conds.append(Activity.start_date < next_day_dt)
                 stmt = stmt.where(sa.or_(sess_range_exists, sa.and_(*act_conds)))
 
             if upcoming_only:
@@ -894,7 +891,7 @@ class AIToolsV2Service:
         contains_pat = f"%{escaped}%"
 
         rank_expr = sa.case(
-            (Student.student_id.ilike(trimmed, escape="\\"), 0),
+            (Student.student_id.ilike(escaped, escape="\\"), 0),
             (Student.student_id.ilike(prefix_pat, escape="\\"), 1),
             (User.name.ilike(prefix_pat, escape="\\"), 2),
             else_=3,
@@ -950,13 +947,15 @@ class AIToolsV2Service:
     ) -> ValidateProposalOut:
         async with self._open_session() as session:
             try:
+                await session.execute(sa.text("SET TRANSACTION READ ONLY"))
                 actor = await self._load_active_actor(session, actor_id)
                 out = await validate_proposal_in_readonly_tx(
                     session,
                     actor=actor,
                     request=request,
                 )
-                assert not session.new and not session.dirty and not session.deleted
+                if session.new or session.dirty or session.deleted:
+                    raise RuntimeError("Read-only proposal validation dirtied the session")
                 return out
             finally:
                 await session.rollback()

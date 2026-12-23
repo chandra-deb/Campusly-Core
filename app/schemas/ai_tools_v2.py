@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 import hashlib
 import json
+import math
 import re
 from typing import Annotated, Any, Literal, Optional, Sequence
 from uuid import UUID
@@ -110,6 +111,7 @@ def compute_proposal_content_hash(
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
@@ -186,6 +188,7 @@ def compute_activity_version(activity: Any, sessions: Sequence[Any]) -> str:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
     ).encode("utf-8")
     return "act-" + hashlib.sha256(canonical).hexdigest()[:16]
 
@@ -216,6 +219,13 @@ class QuestionnaireQuestion(BaseModel):
         if not trimmed:
             raise ValueError("must not be blank")
         return trimmed
+
+    @field_validator("min", "max", mode="before")
+    @classmethod
+    def _reject_bool_bounds(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("min/max must be a finite number, not a boolean")
+        return value
 
     @model_validator(mode="after")
     def _validate_by_type(self) -> "QuestionnaireQuestion":
@@ -250,6 +260,12 @@ class QuestionnaireQuestion(BaseModel):
             raise ValueError(
                 f"Question '{self.id}' of type '{self.type}' cannot set min/max"
             )
+        for bound_name, bound_val in (("min", self.min), ("max", self.max)):
+            if bound_val is not None:
+                if isinstance(bound_val, bool) or not math.isfinite(float(bound_val)):
+                    raise ValueError(
+                        f"Question '{self.id}' {bound_name} must be a finite number"
+                    )
         if self.min is not None and self.max is not None and self.min > self.max:
             raise ValueError(f"Question '{self.id}' min cannot exceed max")
 

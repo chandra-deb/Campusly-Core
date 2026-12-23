@@ -576,3 +576,150 @@ async def test_ai_tools_v2_routes_context_activities_attendance_students_and_val
     assert vo["errors"][0]["code"] == "window_overlap"
     assert len(vo["hydrated_entities"]["students"]) == 2
     assert len(vo["warnings"]) == 1  # r1_stu already assigned
+
+    # 7e. Pure attendance/volunteer proposal omits `expected_versions` (no spurious staleness!)
+    r_val_vol = await client.post(
+        "/ai-tools/v2/proposals/validate",
+        json={
+            "org_id": org_a.id,
+            "actions": [
+                {
+                    "type": "assign_session_volunteers",
+                    "activity_id": pub_act.id,
+                    "session_id": s_today.id,
+                    "student_ids": [r2_stu.id],
+                }
+            ],
+        },
+        headers={"Authorization": f"Bearer {val_tok}", "X-Campusly-Actor-Id": pres.id},
+    )
+    assert r_val_vol.status_code == 200, r_val_vol.text
+    assert r_val_vol.json()["valid"] is True
+    assert r_val_vol.json()["expected_versions"] == {}
+
+    # 7f. Extending a window beyond session_end + 1h fails validation cleanly
+    r_val_ext_oob = await client.post(
+        "/ai-tools/v2/proposals/validate",
+        json={
+            "org_id": org_a.id,
+            "actions": [
+                {
+                    "type": "extend_attendance_window",
+                    "activity_id": pub_act.id,
+                    "window_id": win1.id,
+                    "additional_minutes": 120,
+                },
+                {
+                    "type": "extend_attendance_window",
+                    "activity_id": pub_act.id,
+                    "window_id": win1.id,
+                    "additional_minutes": 120,
+                },
+                {
+                    "type": "extend_attendance_window",
+                    "activity_id": pub_act.id,
+                    "window_id": win1.id,
+                    "additional_minutes": 120,
+                },
+            ],
+        },
+        headers={"Authorization": f"Bearer {val_tok}", "X-Campusly-Actor-Id": pres.id},
+    )
+    assert r_val_ext_oob.status_code == 200
+    assert r_val_ext_oob.json()["valid"] is False
+    assert r_val_ext_oob.json()["errors"][0]["code"] == "window_outside_session"
+
+    # 7g. Student search safely escapes trailing backslash & SQL LIKE wildcards (no 500)
+    for special_q in ("a\\", "%_", "%%"):
+        r_esc = await client.get(
+            "/ai-tools/v2/students/search",
+            params={"q": special_q, "limit": 5},
+            headers={"Authorization": f"Bearer {stu_tok}", "X-Campusly-Actor-Id": pres.id},
+        )
+        assert r_esc.status_code == 200, f"Query {special_q!r} failed: {r_esc.text}"
+        assert r_esc.json()["total"] == 0
+
+    # 7h. Cancelled activity rejected across update_session, delete_session, extend_window, assign_volunteers
+    cancelled_act = Activity(
+        org_id=org_a.id,
+        created_by=pres.id,
+        title="Cancelled Event",
+        type=ActivityType.WORKSHOP,
+        status=ActivityStatus.CANCELLED,
+        start_date=future_start,
+        end_date=future_end,
+    )
+    db_session.add(cancelled_act)
+    await db_session.flush()
+    assert cancelled_act.id
+    cancelled_sess = ActivitySession(
+        activity_id=cancelled_act.id,
+        session_number=1,
+        session_date=future_start.date(),
+        start_time=future_start,
+        end_time=future_end,
+        location="Room X",
+        status=SessionStatus.SCHEDULED,
+    )
+    db_session.add(cancelled_sess)
+    await db_session.flush()
+    assert cancelled_sess.id
+    cancelled_win = AttendanceWindow(
+        session_id=cancelled_sess.id,
+        window_number=1,
+        qr_token="qr-cancelled-1",
+        opens_at=future_start,
+        closes_at=future_start + timedelta(minutes=30),
+        is_active=True,
+        attendance_mode=AttendanceMode.VOLUNTEER,
+    )
+    db_session.add(cancelled_win)
+    await db_session.flush()
+    assert cancelled_win.id
+    c_ver = (
+        await client.get(
+            f"/ai-tools/v2/activities/{cancelled_act.id}",
+            headers={"Authorization": f"Bearer {read_tok}", "X-Campusly-Actor-Id": pres.id},
+        )
+    ).json()["version"]
+
+    for bad_action in (
+        {
+            "type": "update_session",
+            "activity_id": cancelled_act.id,
+            "session_id": cancelled_sess.id,
+            "expected_version": c_ver,
+            "session": {
+                "session_date": future_start.date().isoformat(),
+                "start_time": future_start.isoformat(),
+                "end_time": future_end.isoformat(),
+                "location": "Room Y",
+            },
+        },
+        {
+            "type": "delete_session",
+            "activity_id": cancelled_act.id,
+            "session_id": cancelled_sess.id,
+            "expected_version": c_ver,
+        },
+        {
+            "type": "extend_attendance_window",
+            "activity_id": cancelled_act.id,
+            "window_id": cancelled_win.id,
+            "additional_minutes": 10,
+        },
+        {
+            "type": "assign_session_volunteers",
+            "activity_id": cancelled_act.id,
+            "session_id": cancelled_sess.id,
+            "student_ids": [r2_stu.id],
+        },
+    ):
+        r_bad = await client.post(
+            "/ai-tools/v2/proposals/validate",
+            json={"org_id": org_a.id, "actions": [bad_action]},
+            headers={"Authorization": f"Bearer {val_tok}", "X-Campusly-Actor-Id": pres.id},
+        )
+        assert r_bad.status_code == 200, r_bad.text
+        assert r_bad.json()["valid"] is False
+        assert r_bad.json()["errors"][0]["code"] == "activity_not_editable"

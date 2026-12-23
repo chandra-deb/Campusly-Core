@@ -173,6 +173,26 @@ def test_questionnaire_and_action_schemas_strict_extra_forbid():
         QuestionnaireQuestion.model_validate(
             {"id": "q1", "type": "single_choice", "label": "Bad", "options": ["OnlyOne"]}
         )
+    with pytest.raises(PydanticValidationError):
+        QuestionnaireQuestion.model_validate(
+            {"id": "q1", "type": "number", "label": "Bad NaN", "min": float("nan")}
+        )
+    with pytest.raises(PydanticValidationError):
+        QuestionnaireQuestion.model_validate(
+            {"id": "q1", "type": "number", "label": "Bad Inf", "max": float("inf")}
+        )
+    with pytest.raises(PydanticValidationError):
+        QuestionnaireQuestion.model_validate(
+            {"id": "q1", "type": "number", "label": "Bad Bool", "min": True}
+        )
+    with pytest.raises(ValueError):
+        compute_proposal_content_hash(
+            proposal_id=uuid.uuid4(),
+            revision=1,
+            org_id=1,
+            variant="execute",
+            actions=[{"type": "x", "val": float("nan")}],
+        )
 
     # ProposalDecisionRequest strict rules
     assert ProposalDecisionRequest(revision=1, decision="approve", variant="publish").variant == "publish"
