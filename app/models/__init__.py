@@ -65,7 +65,9 @@ from app.models.writing import (
     CollectionPost, Report, AdminAuditLog,
 )
 from app.models.messaging import (
+    AIApprovalReceipt,
     AILeaderNotification,
+    AIPersonalDm,
     MessagingGroup,
     MessagingGroupActivity,
     MessagingGroupInvite,
@@ -128,6 +130,8 @@ __all__ = [
     "MessagingGroupInvite",
     "MessagingGroupInviteRedemption",
     "AILeaderNotification",
+    "AIPersonalDm",
+    "AIApprovalReceipt",
 ]
 
 from app.models.team_registration import (

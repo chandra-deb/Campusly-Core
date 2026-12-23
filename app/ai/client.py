@@ -337,3 +337,171 @@ class AIEngineClient:
             resp.status_code,
         )
         return False
+
+    # ------------------------------------------------------------------
+    # V2 Personal Assistant DM & Proposal Lifecycle Methods
+    # ------------------------------------------------------------------
+
+    async def register_personal_dm(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        agent_sub: str,
+        agent_joined_seq: int = 0,
+        actor_id: Optional[str] = None,
+    ) -> None:
+        """Idempotently register a personal DM with AI Engine via PUT /v1/personal-dms/{user_id}."""
+        resp = await self._request(
+            "PUT",
+            f"/v1/personal-dms/{user_id}",
+            scope="personal_dms:write",
+            actor_id=actor_id,
+            json_body={
+                "conversation_id": conversation_id,
+                "agent_sub": agent_sub,
+                "agent_joined_seq": agent_joined_seq,
+            },
+        )
+        if resp.status_code == 204:
+            return
+        if resp.status_code == 409:
+            raise AIEngineConflictError("AI Engine reported personal DM registration conflict")
+        logger.warning(
+            "AI Engine register_personal_dm unexpected status: user_id=%s status=%s",
+            user_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    async def delete_personal_dm(
+        self,
+        *,
+        user_id: str,
+        actor_id: Optional[str] = None,
+    ) -> None:
+        """Idempotently unregister a personal DM in AI Engine via DELETE /v1/personal-dms/{user_id}."""
+        resp = await self._request(
+            "DELETE",
+            f"/v1/personal-dms/{user_id}",
+            scope="personal_dms:write",
+            actor_id=actor_id,
+            empty_body=True,
+        )
+        if resp.status_code in (204, 404):
+            return
+        logger.warning(
+            "AI Engine delete_personal_dm unexpected status: user_id=%s status=%s",
+            user_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    async def get_proposal(
+        self,
+        *,
+        proposal_id: str,
+        actor_id: str,
+        revision: Optional[int] = None,
+    ) -> AIEngineProxyResult:
+        """GET /v1/proposals/{proposal_id} with scope `proposals:read` and mandatory actor_id."""
+        params = {"revision": revision} if revision is not None else None
+        resp = await self._request(
+            "GET",
+            f"/v1/proposals/{proposal_id}",
+            scope="proposals:read",
+            actor_id=actor_id,
+            params=params,
+        )
+        if resp.status_code in (401, 403):
+            logger.error(
+                "AI Engine rejected Core service token on get_proposal: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code in (200, 404, 409, 422):
+            return AIEngineProxyResult(
+                status_code=resp.status_code,
+                body=bytes(resp.content),
+                content_type=resp.headers.get("content-type", "application/json"),
+            )
+        logger.warning(
+            "AI Engine get_proposal unavailable: proposal_id=%s status=%s",
+            proposal_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    async def begin_proposal_decision(
+        self,
+        *,
+        proposal_id: str,
+        actor_id: str,
+        revision: int,
+        decision: str,
+        variant: Optional[str] = None,
+    ) -> AIEngineProxyResult:
+        """POST /v1/proposals/{proposal_id}/begin-decision with scope `proposals:write`."""
+        resp = await self._request(
+            "POST",
+            f"/v1/proposals/{proposal_id}/begin-decision",
+            scope="proposals:write",
+            actor_id=actor_id,
+            json_body={
+                "revision": revision,
+                "decision": decision,
+                "variant": variant,
+            },
+        )
+        if resp.status_code in (401, 403):
+            logger.error(
+                "AI Engine rejected Core service token on begin_proposal_decision: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code in (200, 404, 409, 422):
+            return AIEngineProxyResult(
+                status_code=resp.status_code,
+                body=bytes(resp.content),
+                content_type=resp.headers.get("content-type", "application/json"),
+            )
+        logger.warning(
+            "AI Engine begin_proposal_decision unavailable: proposal_id=%s status=%s",
+            proposal_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    async def finalize_proposal_decision(
+        self,
+        *,
+        proposal_id: str,
+        actor_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """POST /v1/proposals/{proposal_id}/finalize-decision with scope `proposals:write`."""
+        resp = await self._request(
+            "POST",
+            f"/v1/proposals/{proposal_id}/finalize-decision",
+            scope="proposals:write",
+            actor_id=actor_id,
+            json_body=payload,
+        )
+        if resp.status_code in (401, 403):
+            logger.error(
+                "AI Engine rejected Core service token on finalize_proposal_decision: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code in (200, 404, 409, 422):
+            return AIEngineProxyResult(
+                status_code=resp.status_code,
+                body=bytes(resp.content),
+                content_type=resp.headers.get("content-type", "application/json"),
+            )
+        logger.warning(
+            "AI Engine finalize_proposal_decision unavailable: proposal_id=%s status=%s",
+            proposal_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")

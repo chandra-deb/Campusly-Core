@@ -19,9 +19,13 @@ from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.ai.tokens import format_org_id, parse_org_agent_sub
+from app.ai.tokens import (
+    format_org_id,
+    parse_org_agent_sub,
+    parse_personal_agent_sub,
+)
 from app.core import database as core_database
-from app.exceptions import ServiceUnavailableError
+from app.exceptions import AuthorizationError, ServiceUnavailableError
 from app.messaging.engine_client import (
     EngineError,
     EngineHTTPStatusError,
@@ -40,8 +44,13 @@ from app.models.enums import (
 )
 from app.models.messaging import (
     AILeaderNotification,
+    AIPersonalDm,
     MessagingGroup,
     MessagingGroupActivity,
+)
+from app.services.permission_service import (
+    POWER_PERSONAL_ASSISTANT_USE,
+    PermissionService,
 )
 from app.models.organization import Organization
 from app.models.registration_waitlist import RegistrationWaitlist
@@ -320,22 +329,55 @@ class AIToolsService:
         )
 
     async def mint_agent_credential(self, agent_sub: str) -> Optional[AgentCredentialOut]:
-        """Mint a short-lived Messaging Schema v6 agent credential for a registered org agent."""
+        """Mint a short-lived Messaging Schema v6 agent credential for a registered org or personal agent.
+
+        Supports:
+            - V1 org agent `org-<org_id>-assistant` (requires active Organization; 404 otherwise)
+            - V2 personal agent `pa-<user_id>` (requires active `ai_personal_dms` row AND current
+              `PermissionService.can(user, 'personal_assistant.use')`; raises `AuthorizationError`
+              on revoked role so the router returns `403 permission_denied`, or None for 404).
+        """
         org_id = parse_org_agent_sub(agent_sub)
-        if org_id is None:
+        if org_id is not None:
+            async with self._open_session() as session:
+                org = (
+                    await session.exec(
+                        select(Organization.id).where(
+                            Organization.id == org_id,
+                            Organization.is_active == True,  # noqa: E712
+                        )
+                    )
+                ).first()
+                if org is None:
+                    return None
+
+            minted = self._messaging_minter.mint_agent_token(agent_sub)
+            return AgentCredentialOut(token=minted.token, expires_at=minted.expires_at)
+
+        pa_user_id = parse_personal_agent_sub(agent_sub)
+        if pa_user_id is None:
             return None
 
         async with self._open_session() as session:
-            org = (
+            dm = (
                 await session.exec(
-                    select(Organization.id).where(
-                        Organization.id == org_id,
-                        Organization.is_active == True,  # noqa: E712
+                    select(AIPersonalDm).where(
+                        AIPersonalDm.agent_sub == agent_sub,
+                        AIPersonalDm.status == "active",
                     )
                 )
             ).first()
-            if org is None:
+            if dm is None:
                 return None
+
+            user = await session.get(User, dm.user_id)
+            allowed = await PermissionService.can(
+                session,
+                user,
+                POWER_PERSONAL_ASSISTANT_USE,
+            )
+            if not allowed:
+                raise AuthorizationError("Personal assistant permission revoked")
 
         minted = self._messaging_minter.mint_agent_token(agent_sub)
         return AgentCredentialOut(token=minted.token, expires_at=minted.expires_at)

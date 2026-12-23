@@ -1,0 +1,1261 @@
+"""Core Personal Assistant Service: personal DM provisioning, 3-step proposal protocol, and receipt sweep.
+
+Invariants:
+    - Zero database transactions are held open across Messaging Engine or AI Engine HTTP calls.
+    - Every write triggered by `POST /api/messaging/assistant/proposals/{id}/decisions` executes
+      locally inside Core in ONE PostgreSQL transaction (`execute_approved_proposal`), never
+      delegated to AI Engine.
+    - Committed `ai_approval_receipts` rows are authoritative: if Step 3 (`finalize-decision`)
+      blips due to an AI Engine outage, Core still returns `200` with receipt-overlaid
+      `ProposalDetailOut`, overlays receipts on `GET /proposals/{id}`, and reconciles unsynced
+      rows via APScheduler `sweep_unsynced_proposal_receipts`.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+import json
+import logging
+import re
+from typing import Any, Callable, Optional
+import uuid
+
+import redis.asyncio as redis
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.ai.client import (
+    AIEngineClient,
+    AIEngineConflictError,
+    AIEngineError,
+    AIEngineProxyResult,
+    AIEngineUnavailableError,
+)
+from app.ai.runtime import get_optional_ai_client
+from app.ai.tokens import format_personal_agent_sub
+from app.core import database as core_database
+from app.core.config import settings
+from app.messaging.engine_client import EngineError, MessagingEngineClient
+from app.models.activity import Activity
+from app.models.messaging import AIApprovalReceipt, AIPersonalDm
+from app.models.organization import Organization
+from app.models.user import User
+from app.schemas.ai_tools_v2 import (
+    AIBeginDecisionOut,
+    PersonalDmOrgOut,
+    PersonalDmOut,
+    ProposalDecisionRequest,
+    ProposalDecisionSummaryOut,
+    ProposalDetailOut,
+    ProposalErrorOut,
+    ProposalExecutionResultOut,
+    ProposalStatus,
+    build_receipt_idempotency_key,
+    compute_proposal_content_hash,
+)
+from app.services.activity_service import ActivityService
+from app.services.ai_assistant_service import (
+    AssistantProxyHTTPError,
+    notify_activity_updated,
+)
+from app.services.messaging_service import MessagingService
+from app.services.notification_service import notify_activity_published_background
+from app.services.permission_service import (
+    POWER_PERSONAL_ASSISTANT_USE,
+    PermissionService,
+)
+from app.services.personal_assistant_executor import (
+    ProposalExecutionError,
+    ProposalExecutionOutcome,
+    execute_approved_proposal,
+)
+from app.services.scheduler_service import (
+    cancel_priority_finalization,
+    schedule_attendance_reminder,
+    schedule_block_consumption,
+    schedule_priority_finalization,
+    schedule_waitlist_expiration,
+)
+
+logger = logging.getLogger(__name__)
+
+_ASSISTANT_DISPLAY_NAME = "Campusly Assistant"
+_SAFE_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _parse_ai_error(result: AIEngineProxyResult, default_code: str) -> tuple[str, str]:
+    try:
+        parsed = json.loads(result.body.decode("utf-8"))
+    except Exception:
+        return default_code, "Proposal operation failed"
+    if not isinstance(parsed, dict):
+        return default_code, "Proposal operation failed"
+    raw_code = parsed.get("error")
+    code = (
+        raw_code
+        if isinstance(raw_code, str) and _SAFE_ERROR_CODE_RE.fullmatch(raw_code)
+        else default_code
+    )
+    raw_msg = parsed.get("message")
+    msg = raw_msg if isinstance(raw_msg, str) and raw_msg.strip() else code.replace("_", " ")
+    return code, msg[:500]
+
+
+def _receipt_to_finalize_payload(receipt: AIApprovalReceipt) -> dict[str, Any]:
+    error_obj: Optional[dict[str, str]] = None
+    if receipt.error_code:
+        error_obj = {
+            "code": receipt.error_code,
+            "message": receipt.error_message or receipt.error_code,
+        }
+    return {
+        "revision": receipt.revision,
+        "decision": receipt.decision,
+        "variant": receipt.variant,
+        "receipt_id": str(receipt.id),
+        "content_hash": receipt.content_hash,
+        "execution_status": receipt.execution_status,
+        "execution_result": receipt.execution_result,
+        "error": error_obj,
+        "revert_to_pending": False,
+    }
+
+
+def _overlay_receipt_on_proposal(
+    proposal: ProposalDetailOut,
+    receipt: Optional[AIApprovalReceipt],
+    org_name: Optional[str] = None,
+) -> ProposalDetailOut:
+    """Apply Core's authoritative `ai_approval_receipts` row & `org_name` onto a ProposalDetailOut."""
+    updates: dict[str, Any] = {}
+    if org_name:
+        updates["org_name"] = org_name
+
+    if receipt is not None and receipt.revision == proposal.revision:
+        mapped_status: ProposalStatus
+        if receipt.execution_status == "succeeded":
+            mapped_status = "executed"
+        elif receipt.execution_status == "cancelled":
+            mapped_status = "cancelled"
+        else:
+            mapped_status = "failed"
+
+        updates["status"] = mapped_status
+        updates["allowed_variants"] = []
+        updates["decision"] = ProposalDecisionSummaryOut(
+            decision=receipt.decision,  # type: ignore[arg-type]
+            variant=receipt.variant,  # type: ignore[arg-type]
+            decided_at=receipt.decided_at,
+        )
+        if receipt.execution_result is not None:
+            updates["execution_result"] = ProposalExecutionResultOut.model_validate(
+                receipt.execution_result
+            )
+        if receipt.error_code:
+            updates["error"] = ProposalErrorOut(
+                code=receipt.error_code,
+                message=receipt.error_message or receipt.error_code,
+            )
+        if receipt.decided_at > proposal.updated_at:
+            updates["updated_at"] = receipt.decided_at
+
+    if not updates:
+        return proposal
+    return proposal.model_copy(update=updates)
+
+
+def _fallback_proposal_from_receipt(
+    *,
+    begin_data: Optional[AIBeginDecisionOut],
+    receipt: AIApprovalReceipt,
+    org_name: str,
+) -> ProposalDetailOut:
+    """Construct an authoritative `ProposalDetailOut` when AI Engine Step 3 finalize blips."""
+    mapped_status: ProposalStatus = (
+        "executed"
+        if receipt.execution_status == "succeeded"
+        else "cancelled"
+        if receipt.execution_status == "cancelled"
+        else "failed"
+    )
+    actions = begin_data.actions if begin_data is not None else []
+    kind = str(actions[0].get("type", "action")) if actions and isinstance(actions[0], dict) else "action"
+    exec_result = (
+        ProposalExecutionResultOut.model_validate(receipt.execution_result)
+        if receipt.execution_result is not None
+        else None
+    )
+    summary = (
+        exec_result.summary
+        if exec_result is not None
+        else (receipt.error_message or ("Proposal cancelled." if mapped_status == "cancelled" else "Proposal processed."))
+    )
+    title = (
+        str(actions[0].get("title"))
+        if actions and isinstance(actions[0], dict) and isinstance(actions[0].get("title"), str)
+        else summary[:120]
+    )
+    pref_variant = receipt.variant or "execute"
+    return ProposalDetailOut(
+        proposal_id=str(receipt.proposal_id),
+        conversation_id=begin_data.conversation_id if begin_data is not None else "",
+        org_id=receipt.org_id,
+        org_name=org_name,
+        revision=receipt.revision,
+        status=mapped_status,
+        kind=kind,
+        title=title,
+        summary=summary,
+        cloned_from=None,
+        changes_from_previous=[],
+        allowed_variants=[],
+        preferred_variant=pref_variant,  # type: ignore[arg-type]
+        publish_blockers=[],
+        warnings=[],
+        expires_at=receipt.decided_at + timedelta(hours=24),
+        created_at=receipt.decided_at,
+        updated_at=receipt.decided_at,
+        actions=actions,
+        decision=ProposalDecisionSummaryOut(
+            decision=receipt.decision,  # type: ignore[arg-type]
+            variant=receipt.variant,  # type: ignore[arg-type]
+            decided_at=receipt.decided_at,
+        ),
+        execution_result=exec_result,
+        error=(
+            ProposalErrorOut(
+                code=receipt.error_code,
+                message=receipt.error_message or receipt.error_code,
+            )
+            if receipt.error_code
+            else None
+        ),
+    )
+
+
+class PersonalAssistantService:
+    """Orchestrates V2 Personal DM provisioning, live proposal hydration, and 3-step decisions."""
+
+    def __init__(
+        self,
+        *,
+        engine_client: MessagingEngineClient,
+        ai_client: Optional[AIEngineClient] = None,
+        redis_client: Optional[redis.Redis] = None,
+        session_maker: Optional[Callable[[], AsyncSession]] = None,
+    ) -> None:
+        self._engine = engine_client
+        self._ai = ai_client
+        self._redis = redis_client
+        self._session_maker_override = session_maker
+
+    def _open_session(self) -> AsyncSession:
+        maker = self._session_maker_override or core_database.async_session_maker
+        return maker()
+
+    def _session_maker(self) -> Callable[[], AsyncSession]:
+        return self._session_maker_override or core_database.async_session_maker
+
+    async def _get_org_name(self, org_id: int) -> str:
+        async with self._open_session() as session:
+            name = (
+                await session.exec(
+                    select(Organization.name).where(Organization.id == org_id)
+                )
+            ).first()
+            return name or ""
+
+    async def _parse_ai_proposal(
+        self,
+        result: AIEngineProxyResult,
+        *,
+        receipt: Optional[AIApprovalReceipt] = None,
+    ) -> ProposalDetailOut:
+        raw = json.loads(result.body.decode("utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("AI proposal payload must be a JSON object")
+        if "org_name" not in raw or raw["org_name"] is None:
+            raw = {**raw, "org_name": ""}
+        proposal = ProposalDetailOut.model_validate(raw)
+        org_name = proposal.org_name or await self._get_org_name(proposal.org_id)
+        return _overlay_receipt_on_proposal(proposal, receipt, org_name=org_name)
+
+    async def _mark_receipt_synced(self, receipt_id: uuid.UUID) -> None:
+        async with self._open_session() as session:
+            row = (
+                await session.exec(
+                    select(AIApprovalReceipt)
+                    .where(AIApprovalReceipt.id == receipt_id)
+                    .with_for_update()
+                )
+            ).first()
+            if row is not None and row.ai_synced_at is None:
+                row.ai_synced_at = (
+                    await session.execute(sa.select(sa.func.statement_timestamp()))
+                ).scalar_one()
+                session.add(row)
+                await session.commit()
+
+    # ------------------------------------------------------------------
+    # 6.1 POST /api/messaging/assistant/personal-dm
+    # ------------------------------------------------------------------
+
+    async def open_personal_dm(self, *, caller: User) -> PersonalDmOut:
+        """Check C6 eligibility, lazily provision canonical direct DM, and sync to AI Engine."""
+        async with self._open_session() as session:
+            eligible = await PermissionService.can(
+                session, caller, POWER_PERSONAL_ASSISTANT_USE
+            )
+            if not eligible:
+                return PersonalDmOut(
+                    eligible=False,
+                    conversation_id=None,
+                    agent_sub=None,
+                    assistant_name=None,
+                    default_timezone=settings.AI_DEFAULT_TIMEZONE,
+                    organizations=[],
+                )
+            orgs = await PermissionService.list_authorized_organizations(session, caller)
+            existing_dm = (
+                await session.exec(
+                    select(AIPersonalDm).where(
+                        AIPersonalDm.user_id == caller.id,
+                    )
+                )
+            ).first()
+            dm_conv_id = str(existing_dm.conversation_id) if existing_dm is not None else None
+            dm_agent_sub = existing_dm.agent_sub if existing_dm is not None else None
+            dm_joined_seq = existing_dm.agent_joined_seq if existing_dm is not None else 0
+            dm_status = existing_dm.status if existing_dm is not None else None
+            dm_synced = (
+                existing_dm.ai_synced_at is not None and existing_dm.status == "active"
+                if existing_dm is not None
+                else False
+            )
+
+        org_outs = [
+            PersonalDmOrgOut(
+                org_id=o.org_id,
+                name=o.name,
+                role=o.role,
+                is_acting=o.is_acting,
+            )
+            for o in orgs
+        ]
+
+        # Fail closed BEFORE creating Messaging or DB state when AI Engine is disabled.
+        if (dm_conv_id is None or not dm_synced or dm_status != "active") and self._ai is None:
+            raise AssistantProxyHTTPError(
+                503,
+                "assistant_unavailable",
+                "Personal Assistant is disabled",
+            )
+
+        # Lazy canonical Messaging `direct` conversation provisioning (ZERO DB tx open!)
+        if dm_conv_id is None:
+            agent_sub = format_personal_agent_sub(caller.id)
+            provision_body = {
+                "kind": "direct",
+                "visibility": "private",
+                "admission": "managed",
+                "members": [
+                    {"kind": "human", "sub": caller.id},
+                    {"kind": "agent", "sub": agent_sub},
+                ],
+            }
+            try:
+                provisioned_cid = await self._engine.provision_conversation(provision_body)
+            except EngineError:
+                raise AssistantProxyHTTPError(
+                    503,
+                    "messaging_unavailable",
+                    "Messaging service temporarily unavailable",
+                ) from None
+
+            conv_uuid = uuid.UUID(provisioned_cid)
+            async with self._open_session() as session:
+                db_now = (
+                    await session.execute(sa.select(sa.func.statement_timestamp()))
+                ).scalar_one()
+                stmt = (
+                    pg_insert(AIPersonalDm)
+                    .values(
+                        id=uuid.uuid4(),
+                        user_id=caller.id,
+                        conversation_id=conv_uuid,
+                        agent_sub=agent_sub,
+                        status="active",
+                        agent_joined_seq=0,
+                        ai_synced_at=None,
+                        created_at=db_now,
+                        updated_at=db_now,
+                    )
+                    .on_conflict_do_nothing(index_elements=["user_id"])
+                    .returning(AIPersonalDm.id)
+                )
+                await session.execute(stmt)
+                await session.commit()
+
+                dm_row = (
+                    await session.exec(
+                        select(AIPersonalDm).where(AIPersonalDm.user_id == caller.id)
+                    )
+                ).first()
+                assert dm_row is not None
+                dm_conv_id = str(dm_row.conversation_id)
+                dm_agent_sub = dm_row.agent_sub
+                dm_joined_seq = dm_row.agent_joined_seq
+                dm_status = dm_row.status
+                dm_synced = dm_row.ai_synced_at is not None and dm_row.status == "active"
+
+        assert dm_conv_id is not None and dm_agent_sub is not None
+
+        # Ensure registered & active with AI Engine (`PUT /v1/personal-dms/{user_id}`, ZERO DB tx open!)
+        if not dm_synced or dm_status != "active":
+            assert self._ai is not None
+            try:
+                await self._ai.register_personal_dm(
+                    user_id=caller.id,
+                    conversation_id=dm_conv_id,
+                    agent_sub=dm_agent_sub,
+                    agent_joined_seq=dm_joined_seq,
+                    actor_id=caller.id,
+                )
+            except AIEngineConflictError:
+                raise AssistantProxyHTTPError(
+                    409,
+                    "personal_dm_conflict",
+                    "Personal DM registration conflict in AI Engine",
+                ) from None
+            except AIEngineUnavailableError:
+                raise AssistantProxyHTTPError(
+                    503,
+                    "assistant_unavailable",
+                    "Assistant is temporarily unavailable",
+                ) from None
+
+            async with self._open_session() as session:
+                dm_row = (
+                    await session.exec(
+                        select(AIPersonalDm)
+                        .where(AIPersonalDm.user_id == caller.id)
+                        .with_for_update()
+                    )
+                ).first()
+                if dm_row is not None:
+                    db_now = (
+                        await session.execute(sa.select(sa.func.statement_timestamp()))
+                    ).scalar_one()
+                    dm_row.status = "active"
+                    dm_row.ai_synced_at = db_now
+                    dm_row.updated_at = db_now
+                    session.add(dm_row)
+                    await session.commit()
+
+        return PersonalDmOut(
+            eligible=True,
+            conversation_id=dm_conv_id,
+            agent_sub=dm_agent_sub,
+            assistant_name=_ASSISTANT_DISPLAY_NAME,
+            default_timezone=settings.AI_DEFAULT_TIMEZONE,
+            organizations=org_outs,
+        )
+
+    # ------------------------------------------------------------------
+    # 6.2 GET /api/messaging/assistant/proposals/{proposal_id}
+    # ------------------------------------------------------------------
+
+    async def get_proposal(
+        self,
+        *,
+        caller: User,
+        proposal_id: str,
+        revision: Optional[int] = None,
+    ) -> ProposalDetailOut:
+        """Proxy live proposal from AI Engine and overlay authoritative Core receipt truth."""
+        if self._ai is None:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Personal Assistant is disabled"
+            )
+        try:
+            proposal_uuid = uuid.UUID(proposal_id)
+        except (ValueError, TypeError):
+            raise AssistantProxyHTTPError(
+                404, "proposal_not_found", "Proposal not found"
+            ) from None
+
+        async with self._open_session() as session:
+            if not await PermissionService.can(
+                session, caller, POWER_PERSONAL_ASSISTANT_USE
+            ):
+                raise AssistantProxyHTTPError(
+                    403, "permission_denied", "Organizer access is no longer active"
+                )
+            receipts = list(
+                (
+                    await session.exec(
+                        select(AIApprovalReceipt)
+                        .where(
+                            AIApprovalReceipt.proposal_id == proposal_uuid,
+                            AIApprovalReceipt.user_id == caller.id,
+                        )
+                        .order_by(AIApprovalReceipt.revision.desc())
+                    )
+                ).all()
+            )
+
+        try:
+            result = await self._ai.get_proposal(
+                proposal_id=str(proposal_uuid),
+                actor_id=caller.id,
+                revision=revision,
+            )
+        except AIEngineUnavailableError:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Assistant is temporarily unavailable"
+            ) from None
+
+        if result.status_code == 404:
+            raise AssistantProxyHTTPError(
+                404, "proposal_not_found", "Proposal not found"
+            )
+        if result.status_code != 200:
+            code, msg = _parse_ai_error(result, "assistant_unavailable")
+            raise AssistantProxyHTTPError(503, code, msg)
+
+        try:
+            raw = json.loads(result.body.decode("utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Proposal JSON must be an object")
+            if "org_name" not in raw or raw["org_name"] is None:
+                raw = {**raw, "org_name": ""}
+            proposal = ProposalDetailOut.model_validate(raw)
+        except Exception as exc:
+            logger.warning("Invalid AI proposal response schema: error=%s", type(exc).__name__)
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Assistant returned an invalid proposal payload"
+            ) from None
+
+        matching_receipt = next(
+            (r for r in receipts if r.revision == proposal.revision),
+            None,
+        )
+        org_name = proposal.org_name or await self._get_org_name(proposal.org_id)
+        return _overlay_receipt_on_proposal(proposal, matching_receipt, org_name=org_name)
+
+    async def _best_effort_get_proposal_dict(
+        self, *, caller: User, proposal_id: str
+    ) -> Optional[dict[str, Any]]:
+        try:
+            detail = await self.get_proposal(caller=caller, proposal_id=proposal_id)
+            return detail.model_dump(mode="json")
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------
+    # Post-Commit Side Effects (ZERO DB tx open across Redis / Messaging / AI)
+    # ------------------------------------------------------------------
+
+    async def _run_post_commit_effects(
+        self,
+        *,
+        caller: User,
+        outcome: ProposalExecutionOutcome,
+    ) -> None:
+        if outcome.idempotent_replay or not outcome.post_commit_effects:
+            return
+
+        group_conversation_id: Optional[str] = None
+
+        for effect in outcome.post_commit_effects:
+            if effect.kind == "published":
+                try:
+                    if effect.entry_mode != "WALK_IN":
+                        if effect.start_date is not None:
+                            schedule_attendance_reminder(effect.activity_id, effect.start_date)
+                            schedule_waitlist_expiration(effect.activity_id, effect.start_date)
+                        if effect.is_priority_activity and effect.registration_close is not None:
+                            schedule_priority_finalization(
+                                effect.activity_id, effect.registration_close
+                            )
+                        if effect.registration_close is not None:
+                            schedule_block_consumption(
+                                effect.activity_id, effect.registration_close
+                            )
+                    notify_activity_published_background(effect.activity_id, effect.title)
+                except Exception as exc:
+                    logger.warning(
+                        "Non-blocking post-publish scheduling failed: activity_id=%s error=%s",
+                        effect.activity_id,
+                        type(exc).__name__,
+                    )
+
+                if self._redis is not None:
+                    try:
+                        async with self._open_session() as session:
+                            await ActivityService.warm_activity_cache(
+                                session=session,
+                                redis_client=self._redis,
+                                activity_id=effect.activity_id,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking post-publish Redis warm failed: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+
+                await notify_activity_updated(
+                    activity_id=effect.activity_id,
+                    reason=effect.reason,
+                    session_maker=self._session_maker(),
+                    ai_client=self._ai,
+                )
+
+                if effect.create_group and settings.MESSAGING_ENABLED:
+                    try:
+                        msg_svc = MessagingService(
+                            engine_client=self._engine,
+                            session_maker=self._session_maker(),
+                            ai_client=self._ai,
+                        )
+                        grp_resp, _ = await msg_svc.create_group(
+                            caller=caller,
+                            name=(effect.title or f"Activity {effect.activity_id}")[:100],
+                            description=(effect.description or "")[:500],
+                            client_key=f"pa-act-{effect.activity_id}",
+                            org_id=effect.org_id,
+                            activity_ids=[effect.activity_id],
+                            enable_assistant=True,
+                            assistant_mode="auto",
+                        )
+                        if (
+                            group_conversation_id is None
+                            or effect.activity_id == outcome.execution_result.activity_id
+                        ):
+                            group_conversation_id = grp_resp.conversation_id
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking V1 activity group creation failed on publish: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+
+            elif effect.kind == "live_updated":
+                if effect.reschedule_priority and effect.registration_close is not None:
+                    try:
+                        schedule_priority_finalization(
+                            effect.activity_id, effect.registration_close
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking priority reschedule failed: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+                elif effect.cancel_priority:
+                    try:
+                        cancel_priority_finalization(effect.activity_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking priority cancel failed: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+                if effect.reschedule_block_consumption and effect.registration_close is not None:
+                    try:
+                        schedule_block_consumption(
+                            effect.activity_id, effect.registration_close
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking block consumption reschedule failed: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+                if self._redis is not None:
+                    try:
+                        async with self._open_session() as session:
+                            act_obj = await session.get(Activity, effect.activity_id)
+                            if act_obj is not None:
+                                await ActivityService.sync_live_activity_cache_after_update(
+                                    session=session,
+                                    redis_client=self._redis,
+                                    activity=act_obj,
+                                )
+                            else:
+                                await self._redis.delete(
+                                    f"activity:{effect.activity_id}:details",
+                                    f"activity:{effect.activity_id}:warmed",
+                                )
+                    except Exception as exc:
+                        logger.warning(
+                            "Non-blocking Redis cache sync failed: activity_id=%s error=%s",
+                            effect.activity_id,
+                            type(exc).__name__,
+                        )
+                await notify_activity_updated(
+                    activity_id=effect.activity_id,
+                    reason=effect.reason,
+                    session_maker=self._session_maker(),
+                    ai_client=self._ai,
+                )
+
+        if group_conversation_id is not None:
+            outcome.execution_result = outcome.execution_result.model_copy(
+                update={"group_conversation_id": group_conversation_id}
+            )
+            async with self._open_session() as session:
+                row = (
+                    await session.exec(
+                        select(AIApprovalReceipt)
+                        .where(AIApprovalReceipt.id == outcome.receipt.id)
+                        .with_for_update()
+                    )
+                ).first()
+                if row is not None:
+                    row.execution_result = outcome.execution_result.model_dump(mode="json")
+                    session.add(row)
+                    await session.commit()
+                    await session.refresh(row)
+                    outcome.receipt = row
+
+    # ------------------------------------------------------------------
+    # 6.3 POST /api/messaging/assistant/proposals/{proposal_id}/decisions
+    # ------------------------------------------------------------------
+
+    async def decide_proposal(
+        self,
+        *,
+        caller: User,
+        proposal_id: str,
+        request: ProposalDecisionRequest,
+    ) -> ProposalDetailOut:
+        """Execute 3-step protocol: AI begin-decision -> single Core TX -> AI finalize-decision."""
+        if self._ai is None:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Personal Assistant is disabled"
+            )
+        try:
+            proposal_uuid = uuid.UUID(proposal_id)
+        except (ValueError, TypeError):
+            raise AssistantProxyHTTPError(
+                404, "proposal_not_found", "Proposal not found"
+            ) from None
+
+        # Step 0: short read-only DB check (closed BEFORE any outbound HTTP!)
+        async with self._open_session() as session:
+            if not await PermissionService.can(
+                session, caller, POWER_PERSONAL_ASSISTANT_USE
+            ):
+                raise AssistantProxyHTTPError(
+                    403, "permission_denied", "Organizer access is no longer active"
+                )
+            existing_receipt = (
+                await session.exec(
+                    select(AIApprovalReceipt).where(
+                        AIApprovalReceipt.proposal_id == proposal_uuid,
+                        AIApprovalReceipt.revision == request.revision,
+                        AIApprovalReceipt.user_id == caller.id,
+                    )
+                )
+            ).first()
+
+        if existing_receipt is not None:
+            return await self._handle_existing_receipt(
+                caller=caller,
+                proposal_uuid=proposal_uuid,
+                request=request,
+                existing_receipt=existing_receipt,
+            )
+
+        # Step 1: Core -> AI `POST /v1/proposals/{id}/begin-decision` (ZERO DB tx open!)
+        try:
+            begin_res = await self._ai.begin_proposal_decision(
+                proposal_id=str(proposal_uuid),
+                actor_id=caller.id,
+                revision=request.revision,
+                decision=request.decision,
+                variant=request.variant,
+            )
+        except AIEngineUnavailableError:
+            raise AssistantProxyHTTPError(
+                503,
+                "assistant_unavailable",
+                "Assistant is temporarily unavailable; please try again",
+            ) from None
+
+        if begin_res.status_code == 404:
+            raise AssistantProxyHTTPError(
+                404, "proposal_not_found", "Proposal not found"
+            )
+        if begin_res.status_code == 409:
+            err_code, err_msg = _parse_ai_error(begin_res, "proposal_already_decided")
+            # Re-check local receipt in case a concurrent double-tap just committed
+            # or a previous Step 3 finalize blipped leaving AI Engine in `executing`!
+            if err_code in ("proposal_already_decided", "proposal_executing"):
+                async with self._open_session() as session:
+                    raced = (
+                        await session.exec(
+                            select(AIApprovalReceipt).where(
+                                AIApprovalReceipt.proposal_id == proposal_uuid,
+                                AIApprovalReceipt.revision == request.revision,
+                                AIApprovalReceipt.user_id == caller.id,
+                            )
+                        )
+                    ).first()
+                if raced is not None:
+                    return await self._handle_existing_receipt(
+                        caller=caller,
+                        proposal_uuid=proposal_uuid,
+                        request=request,
+                        existing_receipt=raced,
+                    )
+            current_prop = await self._best_effort_get_proposal_dict(
+                caller=caller, proposal_id=str(proposal_uuid)
+            )
+            extra = {"current_proposal": current_prop} if current_prop is not None else None
+            raise AssistantProxyHTTPError(409, err_code, err_msg, extra=extra)
+        if begin_res.status_code == 422:
+            err_code, err_msg = _parse_ai_error(begin_res, "validation_failed")
+            raise AssistantProxyHTTPError(422, err_code, err_msg)
+        if begin_res.status_code != 200:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Assistant is temporarily unavailable"
+            )
+
+        try:
+            begin_data = AIBeginDecisionOut.model_validate(
+                json.loads(begin_res.body.decode("utf-8"))
+            )
+        except Exception as exc:
+            logger.warning("Invalid AI begin-decision payload: error=%s", type(exc).__name__)
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Assistant returned an invalid decision payload"
+            ) from None
+
+        if (
+            begin_data.owner_user_id != caller.id
+            or begin_data.revision != request.revision
+            or begin_data.decision != request.decision
+            or begin_data.variant != request.variant
+        ):
+            raise AssistantProxyHTTPError(
+                409,
+                "proposal_state_mismatch",
+                "Proposal decision payload did not match requested revision or variant",
+            )
+
+        # Branch A: Cancel (AI Engine already transitioned status -> 'cancelled' in Step 1)
+        if request.decision == "cancel":
+            cancel_hash = (
+                begin_data.content_hash.lower()
+                if begin_data.content_hash and _HEX64_RE.fullmatch(begin_data.content_hash.lower())
+                else compute_proposal_content_hash(
+                    proposal_id=proposal_uuid,
+                    revision=request.revision,
+                    org_id=begin_data.org_id,
+                    variant="cancel",
+                    actions=begin_data.actions,
+                )
+            )
+            cancel_idem = build_receipt_idempotency_key(
+                proposal_id=proposal_uuid,
+                revision=request.revision,
+                variant=None,
+            )
+            async with self._open_session() as session:
+                db_now = (
+                    await session.execute(sa.select(sa.func.statement_timestamp()))
+                ).scalar_one()
+                await session.execute(
+                    pg_insert(AIApprovalReceipt)
+                    .values(
+                        id=uuid.uuid4(),
+                        proposal_id=proposal_uuid,
+                        revision=request.revision,
+                        user_id=caller.id,
+                        org_id=begin_data.org_id,
+                        decision="cancel",
+                        variant=None,
+                        content_hash=cancel_hash,
+                        idempotency_key=cancel_idem,
+                        execution_status="cancelled",
+                        execution_result=None,
+                        error_code=None,
+                        error_message=None,
+                        ai_synced_at=db_now,
+                        decided_at=db_now,
+                    )
+                    .on_conflict_do_nothing()
+                )
+                await session.commit()
+                cancel_receipt = (
+                    await session.exec(
+                        select(AIApprovalReceipt).where(
+                            AIApprovalReceipt.proposal_id == proposal_uuid,
+                            AIApprovalReceipt.revision == request.revision,
+                            AIApprovalReceipt.user_id == caller.id,
+                        )
+                    )
+                ).first()
+
+            assert cancel_receipt is not None
+            if cancel_receipt.decision != "cancel":
+                return await self._handle_existing_receipt(
+                    caller=caller,
+                    proposal_uuid=proposal_uuid,
+                    request=request,
+                    existing_receipt=cancel_receipt,
+                )
+            try:
+                return await self.get_proposal(
+                    caller=caller, proposal_id=str(proposal_uuid), revision=request.revision
+                )
+            except AssistantProxyHTTPError:
+                org_name = await self._get_org_name(begin_data.org_id)
+                return _fallback_proposal_from_receipt(
+                    begin_data=begin_data,
+                    receipt=cancel_receipt,
+                    org_name=org_name,
+                )
+
+        # Branch B: Approve — Step 2 single PostgreSQL transaction in Core
+        assert request.variant is not None and begin_data.content_hash is not None
+        try:
+            outcome = await execute_approved_proposal(
+                session_maker=self._session_maker(),
+                caller=caller,
+                proposal_id=proposal_uuid,
+                revision=request.revision,
+                org_id=begin_data.org_id,
+                variant=request.variant,
+                expected_content_hash=begin_data.content_hash,
+                raw_actions=begin_data.actions,
+                expected_versions_map=begin_data.expected_versions,
+            )
+        except ProposalExecutionError as exc:
+            # Step 3 (failure): notify AI Engine (ZERO DB tx open!)
+            finalize_payload: dict[str, Any]
+            if exc.receipt is not None:
+                finalize_payload = _receipt_to_finalize_payload(exc.receipt)
+            else:
+                finalize_payload = {
+                    "revision": request.revision,
+                    "decision": "approve",
+                    "variant": request.variant,
+                    "receipt_id": str(uuid.uuid4()),
+                    "content_hash": begin_data.content_hash,
+                    "execution_status": "failed",
+                    "execution_result": None,
+                    "error": {"code": exc.code, "message": exc.message},
+                    "revert_to_pending": False,
+                }
+            current_prop: Optional[dict[str, Any]] = None
+            try:
+                fin_res = await self._ai.finalize_proposal_decision(
+                    proposal_id=str(proposal_uuid),
+                    actor_id=caller.id,
+                    payload=finalize_payload,
+                )
+                if fin_res.status_code == 200:
+                    if exc.receipt is not None:
+                        await self._mark_receipt_synced(exc.receipt.id)
+                    parsed = await self._parse_ai_proposal(fin_res, receipt=exc.receipt)
+                    current_prop = parsed.model_dump(mode="json")
+            except AIEngineUnavailableError:
+                logger.warning(
+                    "AI Engine unreachable during failure finalize-decision: proposal_id=%s code=%s",
+                    str(proposal_uuid),
+                    exc.code,
+                )
+                if exc.receipt is not None:
+                    org_name = await self._get_org_name(begin_data.org_id)
+                    current_prop = _fallback_proposal_from_receipt(
+                        begin_data=begin_data,
+                        receipt=exc.receipt,
+                        org_name=org_name,
+                    ).model_dump(mode="json")
+
+            extra = {"current_proposal": current_prop} if current_prop is not None else None
+            raise AssistantProxyHTTPError(
+                exc.status_code, exc.code, exc.message, extra=extra
+            ) from None
+        except Exception as exc:
+            # Transient pre-commit failure: revert AI Engine executing -> pending_approval
+            logger.exception(
+                "Transient error during Core proposal execution: proposal_id=%s",
+                str(proposal_uuid),
+            )
+            try:
+                await self._ai.finalize_proposal_decision(
+                    proposal_id=str(proposal_uuid),
+                    actor_id=caller.id,
+                    payload={
+                        "revision": request.revision,
+                        "decision": "approve",
+                        "variant": request.variant,
+                        "receipt_id": str(uuid.uuid4()),
+                        "content_hash": begin_data.content_hash,
+                        "execution_status": "failed",
+                        "execution_result": None,
+                        "error": {
+                            "code": "transient_error",
+                            "message": f"Temporary error ({type(exc).__name__}); please retry.",
+                        },
+                        "revert_to_pending": True,
+                    },
+                )
+            except AIEngineError:
+                logger.warning(
+                    "Failed to revert proposal to pending_approval after transient error: proposal_id=%s",
+                    str(proposal_uuid),
+                )
+            raise AssistantProxyHTTPError(
+                503,
+                "assistant_unavailable",
+                "Temporary error applying changes; please retry",
+            ) from None
+
+        # Step 2.5: Post-commit Redis/APScheduler/Messaging/notify side effects (ZERO DB tx open!)
+        await self._run_post_commit_effects(caller=caller, outcome=outcome)
+
+        # Step 3: Core -> AI `POST /v1/proposals/{id}/finalize-decision` (ZERO DB tx open!)
+        # If AI Engine blips here, Core ALREADY committed the authoritative receipt + writes,
+        # so we leave `ai_synced_at = NULL` for the sweep and still return 200 to H5!
+        try:
+            fin_res = await self._ai.finalize_proposal_decision(
+                proposal_id=str(proposal_uuid),
+                actor_id=caller.id,
+                payload=_receipt_to_finalize_payload(outcome.receipt),
+            )
+            if fin_res.status_code == 200:
+                await self._mark_receipt_synced(outcome.receipt.id)
+                return await self._parse_ai_proposal(fin_res, receipt=outcome.receipt)
+            logger.warning(
+                "AI Engine finalize-decision returned non-200 (leaving receipt unsynced for sweep): proposal_id=%s status=%s",
+                str(proposal_uuid),
+                fin_res.status_code,
+            )
+        except AIEngineUnavailableError:
+            logger.warning(
+                "AI Engine unavailable on finalize-decision (leaving receipt unsynced for sweep): proposal_id=%s",
+                str(proposal_uuid),
+            )
+
+        org_name = await self._get_org_name(begin_data.org_id)
+        return _fallback_proposal_from_receipt(
+            begin_data=begin_data,
+            receipt=outcome.receipt,
+            org_name=org_name,
+        )
+
+    async def _handle_existing_receipt(
+        self,
+        *,
+        caller: User,
+        proposal_uuid: uuid.UUID,
+        request: ProposalDecisionRequest,
+        existing_receipt: AIApprovalReceipt,
+    ) -> ProposalDetailOut:
+        """Handle idempotent replay or conflicting decision against an already-committed receipt."""
+        if (
+            existing_receipt.decision == request.decision
+            and existing_receipt.variant == request.variant
+        ):
+            if existing_receipt.execution_status in ("succeeded", "cancelled"):
+                # Opportunistically reconcile unsynced receipt if AI Engine missed finalize earlier.
+                if existing_receipt.ai_synced_at is None and self._ai is not None:
+                    try:
+                        fin_res = await self._ai.finalize_proposal_decision(
+                            proposal_id=str(proposal_uuid),
+                            actor_id=caller.id,
+                            payload=_receipt_to_finalize_payload(existing_receipt),
+                        )
+                        if fin_res.status_code == 200:
+                            await self._mark_receipt_synced(existing_receipt.id)
+                            return await self._parse_ai_proposal(
+                                fin_res, receipt=existing_receipt
+                            )
+                    except AIEngineUnavailableError:
+                        pass
+                try:
+                    return await self.get_proposal(
+                        caller=caller,
+                        proposal_id=str(proposal_uuid),
+                        revision=request.revision,
+                    )
+                except AssistantProxyHTTPError:
+                    org_name = await self._get_org_name(existing_receipt.org_id)
+                    return _fallback_proposal_from_receipt(
+                        begin_data=None,
+                        receipt=existing_receipt,
+                        org_name=org_name,
+                    )
+
+            err_code = existing_receipt.error_code or "validation_failed"
+            err_msg = existing_receipt.error_message or "Proposal execution previously failed"
+            status_code = (
+                409
+                if err_code in ("stale_activity", "window_overlap", "content_hash_mismatch")
+                else 403
+                if err_code == "permission_denied"
+                else 422
+            )
+            current_prop = await self._best_effort_get_proposal_dict(
+                caller=caller, proposal_id=str(proposal_uuid)
+            )
+            extra = {"current_proposal": current_prop} if current_prop is not None else None
+            raise AssistantProxyHTTPError(status_code, err_code, err_msg, extra=extra)
+
+        current_prop = await self._best_effort_get_proposal_dict(
+            caller=caller, proposal_id=str(proposal_uuid)
+        )
+        extra = {"current_proposal": current_prop} if current_prop is not None else None
+        raise AssistantProxyHTTPError(
+            409,
+            "proposal_already_decided",
+            "This proposal revision has already been decided",
+            extra=extra,
+        )
+
+
+# ------------------------------------------------------------------
+# APScheduler Sweep: Reconcile Unsynced `ai_approval_receipts`
+# ------------------------------------------------------------------
+
+
+async def sweep_unsynced_proposal_receipts(
+    *,
+    ai_client: Optional[AIEngineClient] = None,
+    session_maker: Optional[Callable[[], AsyncSession]] = None,
+    batch_size: int = 20,
+    min_age_seconds: int = 15,
+    max_skipped: int = 500,
+) -> dict[str, int]:
+    """Periodically reconcile committed `ai_approval_receipts` where `ai_synced_at IS NULL`.
+
+    Invariants:
+        - Holds zero DB transactions across AI Engine HTTP calls.
+        - Circuit-breaks immediately when AI Engine is unavailable.
+        - Enforces a minimum age grace window (`min_age_seconds`) so the sweep never races
+          with an in-flight `decide_proposal` request running Step 2.5 `create_group` / Step 3.
+        - Uses keyset pagination on `(decided_at, id)` past permanently skipped (`404`/`409`/`422`)
+          rows so poison receipts cannot cause head-of-line starvation of newer receipts.
+    """
+    counts = {
+        "synced": 0,
+        "skipped_not_found": 0,
+        "skipped_conflict": 0,
+        "aborted_unavailable": 0,
+    }
+    client = ai_client if ai_client is not None else get_optional_ai_client()
+    if client is None:
+        return counts
+
+    maker = session_maker or core_database.async_session_maker
+    last_cursor: Optional[tuple[Any, uuid.UUID]] = None
+
+    while counts["synced"] < batch_size and (
+        counts["skipped_not_found"] + counts["skipped_conflict"]
+    ) < max_skipped:
+        # Phase 1: short read-only page fetch closed BEFORE any HTTP calls.
+        async with maker() as session:
+            db_now = (
+                await session.execute(sa.select(sa.func.statement_timestamp()))
+            ).scalar_one()
+            stmt = select(AIApprovalReceipt).where(AIApprovalReceipt.ai_synced_at.is_(None))
+            if min_age_seconds > 0:
+                cutoff = db_now - timedelta(seconds=min_age_seconds)
+                stmt = stmt.where(AIApprovalReceipt.decided_at <= cutoff)
+            if last_cursor is not None:
+                last_decided_at, last_id = last_cursor
+                stmt = stmt.where(
+                    sa.tuple_(AIApprovalReceipt.decided_at, AIApprovalReceipt.id)
+                    > sa.tuple_(last_decided_at, last_id)
+                )
+            rows = list(
+                (
+                    await session.exec(
+                        stmt.order_by(
+                            AIApprovalReceipt.decided_at.asc(),
+                            AIApprovalReceipt.id.asc(),
+                        ).limit(batch_size)
+                    )
+                ).all()
+            )
+            snapshots = [
+                (
+                    r.id,
+                    r.decided_at,
+                    str(r.proposal_id),
+                    r.user_id,
+                    _receipt_to_finalize_payload(r),
+                )
+                for r in rows
+            ]
+
+        if not snapshots:
+            break
+
+        # Phase 2 & 3: push each receipt to AI Engine outside any DB TX, then mark synced.
+        aborted = False
+        for receipt_id, decided_at, prop_id_str, user_id, payload in snapshots:
+            last_cursor = (decided_at, receipt_id)
+            try:
+                res = await client.finalize_proposal_decision(
+                    proposal_id=prop_id_str,
+                    actor_id=user_id,
+                    payload=payload,
+                )
+            except AIEngineUnavailableError:
+                counts["aborted_unavailable"] += 1
+                logger.warning(
+                    "Aborting unsynced proposal receipt sweep (AI Engine unavailable): receipt_id=%s",
+                    str(receipt_id),
+                )
+                aborted = True
+                break
+
+            if res.status_code == 200:
+                async with maker() as session:
+                    row = (
+                        await session.exec(
+                            select(AIApprovalReceipt)
+                            .where(AIApprovalReceipt.id == receipt_id)
+                            .with_for_update()
+                        )
+                    ).first()
+                    if row is not None and row.ai_synced_at is None:
+                        row.ai_synced_at = (
+                            await session.execute(sa.select(sa.func.statement_timestamp()))
+                        ).scalar_one()
+                        session.add(row)
+                        await session.commit()
+                        counts["synced"] += 1
+                    else:
+                        await session.rollback()
+                if counts["synced"] >= batch_size:
+                    break
+            elif res.status_code == 404:
+                counts["skipped_not_found"] += 1
+                logger.warning(
+                    "Skipping unsynced receipt whose proposal no longer exists in AI Engine: receipt_id=%s proposal_id=%s",
+                    str(receipt_id),
+                    prop_id_str,
+                )
+            else:
+                counts["skipped_conflict"] += 1
+                logger.warning(
+                    "Skipping conflicted unsynced proposal receipt: receipt_id=%s proposal_id=%s status=%s",
+                    str(receipt_id),
+                    prop_id_str,
+                    res.status_code,
+                )
+
+        if aborted:
+            break
+
+    return counts

@@ -1,0 +1,961 @@
+"""Read-only & dry-run validation service for Core's `/ai-tools/v2/*` contract (`AI -> Core`).
+
+Security invariants:
+    - Every method is strictly read-only (zero mutations anywhere in `/ai-tools/v2/*`).
+    - Every user-scoped method requires a verified active actor (`X-Campusly-Actor-Id`)
+      and enforces `C6` `PermissionService` before exposing org or activity data.
+    - All returned DTOs use `extra="forbid"`.
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable, Optional, Sequence
+import uuid
+
+import sqlalchemy as sa
+from sqlalchemy.orm import selectinload
+from sqlmodel import func, select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.core import database as core_database
+from app.core.config import settings
+from app.exceptions import AuthorizationError, NotFoundError, ValidationError
+from app.models.activity import Activity
+from app.models.activity_registration import ActivityRegistration
+from app.models.activity_session import ActivitySession
+from app.models.attendance_check import AttendanceCheck
+from app.models.attendance_window import AttendanceWindow
+from app.models.enums import (
+    ActivityStatus,
+    RegistrationStatus,
+    SessionStatus,
+    UserType,
+    WaitlistStatus,
+)
+from app.models.messaging import MessagingGroup, MessagingGroupActivity
+from app.models.registration_waitlist import RegistrationWaitlist
+from app.models.session_volunteer import SessionVolunteer
+from app.models.student import Student
+from app.models.user import User
+from app.models.volunteer_scan_log import VolunteerScanLog
+from app.schemas.ai_tools_v2 import (
+    ActivityAttendanceReportOut,
+    AttendanceCompletionStatsOut,
+    AttendanceReportSessionOut,
+    AttendanceReportVolunteerOut,
+    AttendanceReportWindowOut,
+    OrgActivitiesListOut,
+    OrgActivityListItemOut,
+    OrgAttendanceReportOut,
+    OrganizerActivityDetailOut,
+    OrganizerContextOut,
+    OrganizerOrgContextOut,
+    OrganizerSessionOut,
+    StudentSearchItemOut,
+    StudentSearchOut,
+    UnscannedStudentOut,
+    ValidateProposalInput,
+    ValidateProposalOut,
+    compute_activity_version,
+)
+from app.services.permission_service import (
+    POWER_ACTIVITY_READ_INTERNAL,
+    POWER_ATTENDANCE_READ_STATS,
+    POWER_PERSONAL_ASSISTANT_USE,
+    PermissionService,
+)
+from app.services.personal_assistant_executor import validate_proposal_in_readonly_tx
+from app.utils.datetime_utils import ensure_timezone_aware
+
+
+def _escape_like(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _enum_str(val: object) -> str:
+    return str(val.value) if hasattr(val, "value") else str(val)
+
+
+class AIToolsV2Service:
+    """Authoritative read-only + dry-run validation service for V2 Personal Assistant."""
+
+    def __init__(
+        self,
+        *,
+        session_maker: Optional[Callable[[], AsyncSession]] = None,
+    ) -> None:
+        self._session_maker_override = session_maker
+
+    def _open_session(self) -> AsyncSession:
+        maker = self._session_maker_override or core_database.async_session_maker
+        return maker()
+
+    async def _load_active_actor(self, session: AsyncSession, actor_id: str) -> User:
+        actor = await session.get(User, actor_id)
+        if actor is None or not actor.is_active:
+            raise AuthorizationError("Actor is inactive or not authorized")
+        return actor
+
+    # ------------------------------------------------------------------
+    # 4.1 GET /ai-tools/v2/users/{user_id}/context
+    # ------------------------------------------------------------------
+
+    async def get_user_context(
+        self,
+        *,
+        user_id: str,
+        actor_id: Optional[str] = None,
+    ) -> Optional[OrganizerContextOut]:
+        if actor_id is not None and actor_id != user_id:
+            raise AuthorizationError("Actor mismatch on user context lookup")
+
+        async with self._open_session() as session:
+            user = await session.get(User, user_id)
+            if user is None or not user.is_active:
+                return None
+
+            eligible = await PermissionService.can(
+                session, user, POWER_PERSONAL_ASSISTANT_USE
+            )
+            orgs = (
+                await PermissionService.list_authorized_organizations(session, user)
+                if eligible
+                else []
+            )
+            return OrganizerContextOut(
+                user_id=user.id,
+                name=user.name,
+                eligible=eligible,
+                is_admin=user.user_type == UserType.ADMIN,
+                default_timezone=settings.AI_DEFAULT_TIMEZONE,
+                organizations=[
+                    OrganizerOrgContextOut(
+                        org_id=o.org_id,
+                        name=o.name,
+                        role=o.role,
+                        is_acting=o.is_acting,
+                        powers=list(o.powers),
+                    )
+                    for o in orgs
+                ],
+            )
+
+    # ------------------------------------------------------------------
+    # 4.2 GET /ai-tools/v2/orgs/{org_id}/activities
+    # ------------------------------------------------------------------
+
+    async def list_org_activities(
+        self,
+        *,
+        actor_id: str,
+        org_id: int,
+        q: Optional[str] = None,
+        statuses: Optional[Sequence[ActivityStatus]] = None,
+        session_date: Optional[date] = None,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+        upcoming_only: bool = False,
+        limit: int = 20,
+    ) -> OrgActivitiesListOut:
+        clamped_limit = max(1, min(50, limit))
+        now_utc = datetime.now(timezone.utc)
+
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            await PermissionService.require(
+                session,
+                actor,
+                POWER_ACTIVITY_READ_INTERNAL,
+                org_id=org_id,
+            )
+
+            stmt = (
+                select(Activity)
+                .options(selectinload(Activity.sessions))
+                .where(Activity.org_id == org_id)
+            )
+            if statuses:
+                stmt = stmt.where(Activity.status.in_(list(statuses)))
+
+            if q is not None and q.strip():
+                trimmed = q.strip()
+                escaped = _escape_like(trimmed)
+                contains_pat = f"%{escaped}%"
+                tokens = [t for t in trimmed.split() if t]
+                token_clauses = []
+                for tok in tokens[:6]:
+                    tp = f"%{_escape_like(tok)}%"
+                    token_clauses.append(
+                        sa.or_(
+                            Activity.title.ilike(tp, escape="\\"),
+                            Activity.category.ilike(tp, escape="\\"),
+                            Activity.description.ilike(tp, escape="\\"),
+                            sa.cast(Activity.type, sa.String).ilike(tp, escape="\\"),
+                        )
+                    )
+                stmt = stmt.where(
+                    sa.or_(
+                        Activity.title.ilike(contains_pat, escape="\\"),
+                        Activity.category.ilike(contains_pat, escape="\\"),
+                        Activity.description.ilike(contains_pat, escape="\\"),
+                        sa.cast(Activity.type, sa.String).ilike(contains_pat, escape="\\"),
+                        sa.and_(*token_clauses),
+                    )
+                )
+
+            if session_date is not None:
+                sess_exists = (
+                    select(ActivitySession.id)
+                    .where(
+                        ActivitySession.activity_id == Activity.id,
+                        ActivitySession.status != SessionStatus.CANCELLED,
+                        ActivitySession.session_date == session_date,
+                    )
+                    .exists()
+                )
+                stmt = stmt.where(sess_exists)
+
+            if from_date is not None or to_date is not None:
+                sess_conds = [
+                    ActivitySession.activity_id == Activity.id,
+                    ActivitySession.status != SessionStatus.CANCELLED,
+                ]
+                if from_date is not None:
+                    sess_conds.append(ActivitySession.session_date >= from_date)
+                if to_date is not None:
+                    sess_conds.append(ActivitySession.session_date <= to_date)
+                sess_range_exists = select(ActivitySession.id).where(*sess_conds).exists()
+
+                act_conds = []
+                if from_date is not None:
+                    from_dt = datetime(
+                        from_date.year, from_date.month, from_date.day, tzinfo=timezone.utc
+                    )
+                    act_conds.append(
+                        sa.or_(Activity.end_date >= from_dt, Activity.start_date >= from_dt)
+                    )
+                if to_date is not None:
+                    next_day_dt = datetime(
+                        to_date.year,
+                        to_date.month,
+                        to_date.day,
+                        tzinfo=timezone.utc,
+                    ) + timedelta(days=1)
+                    act_conds.append(Activity.start_date < next_day_dt)
+                stmt = stmt.where(sa.or_(sess_range_exists, sa.and_(*act_conds)))
+
+            if upcoming_only:
+                upcoming_sess = (
+                    select(ActivitySession.id)
+                    .where(
+                        ActivitySession.activity_id == Activity.id,
+                        ActivitySession.status != SessionStatus.CANCELLED,
+                        ActivitySession.end_time >= now_utc,
+                    )
+                    .exists()
+                )
+                stmt = stmt.where(
+                    sa.or_(upcoming_sess, Activity.start_date >= now_utc)
+                )
+
+            if q is not None and q.strip():
+                prefix_pat = f"{_escape_like(q.strip())}%"
+                contains_pat = f"%{_escape_like(q.strip())}%"
+                rank_expr = sa.case(
+                    (Activity.title.ilike(prefix_pat, escape="\\"), 0),
+                    (Activity.title.ilike(contains_pat, escape="\\"), 1),
+                    else_=2,
+                )
+                stmt = stmt.order_by(rank_expr.asc(), Activity.updated_at.desc(), Activity.id.desc())
+            else:
+                stmt = stmt.order_by(Activity.updated_at.desc(), Activity.id.desc())
+
+            activities = list((await session.exec(stmt.limit(clamped_limit))).all())
+            act_ids = [int(a.id) for a in activities if a.id is not None]
+
+            reg_counts: dict[int, int] = {}
+            if act_ids:
+                reg_rows = (
+                    await session.exec(
+                        select(
+                            ActivityRegistration.activity_id,
+                            func.count(ActivityRegistration.id),
+                        )
+                        .where(
+                            ActivityRegistration.activity_id.in_(act_ids),
+                            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                        )
+                        .group_by(ActivityRegistration.activity_id)
+                    )
+                ).all()
+                reg_counts = {int(aid): int(cnt) for aid, cnt in reg_rows}
+
+            items: list[OrgActivityListItemOut] = []
+            for act in activities:
+                assert act.id is not None
+                active_sessions = [
+                    s for s in act.sessions if s.status != SessionStatus.CANCELLED
+                ]
+                future_starts = [
+                    ensure_timezone_aware(s.start_time)
+                    for s in active_sessions
+                    if ensure_timezone_aware(s.start_time) is not None
+                    and ensure_timezone_aware(s.start_time) >= now_utc  # type: ignore[operator]
+                ]
+                next_sess_at = min(future_starts) if future_starts else None
+                items.append(
+                    OrgActivityListItemOut(
+                        id=act.id,
+                        org_id=act.org_id,
+                        title=act.title,
+                        type=_enum_str(act.type),
+                        category=act.category,
+                        status=_enum_str(act.status),
+                        entry_mode=_enum_str(act.entry_mode),
+                        registration_mode=act.registration_mode,
+                        start_date=act.start_date,
+                        end_date=act.end_date,
+                        max_participants=act.max_participants,
+                        registered_count=reg_counts.get(act.id, 0),
+                        session_count=len(active_sessions),
+                        next_session_at=next_sess_at,
+                        updated_at=act.updated_at,
+                    )
+                )
+
+            return OrgActivitiesListOut(org_id=org_id, activities=items)
+
+    # ------------------------------------------------------------------
+    # 4.3 GET /ai-tools/v2/activities/{activity_id}
+    # ------------------------------------------------------------------
+
+    async def get_organizer_activity_detail(
+        self,
+        *,
+        actor_id: str,
+        activity_id: int,
+    ) -> Optional[OrganizerActivityDetailOut]:
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            await PermissionService.require(
+                session,
+                actor,
+                POWER_PERSONAL_ASSISTANT_USE,
+            )
+
+            act = (
+                await session.exec(
+                    select(Activity)
+                    .options(
+                        selectinload(Activity.organization),
+                        selectinload(Activity.sessions),
+                    )
+                    .where(Activity.id == activity_id)
+                )
+            ).first()
+            if act is None or act.id is None:
+                return None
+
+            await PermissionService.require(
+                session,
+                actor,
+                POWER_ACTIVITY_READ_INTERNAL,
+                resource=act,
+            )
+
+            org_name = act.organization.name if act.organization is not None else ""
+            ordered_sessions = sorted(
+                act.sessions,
+                key=lambda s: (s.session_number, s.id or 0),
+            )
+            sess_ids = [int(s.id) for s in ordered_sessions if s.id is not None]
+
+            win_counts: dict[int, int] = {}
+            vol_counts: dict[int, int] = {}
+            if sess_ids:
+                w_rows = (
+                    await session.exec(
+                        select(AttendanceWindow.session_id, func.count(AttendanceWindow.id))
+                        .where(AttendanceWindow.session_id.in_(sess_ids))
+                        .group_by(AttendanceWindow.session_id)
+                    )
+                ).all()
+                win_counts = {int(sid): int(cnt) for sid, cnt in w_rows}
+
+                v_rows = (
+                    await session.exec(
+                        select(SessionVolunteer.session_id, func.count(SessionVolunteer.id))
+                        .where(SessionVolunteer.session_id.in_(sess_ids))
+                        .group_by(SessionVolunteer.session_id)
+                    )
+                ).all()
+                vol_counts = {int(sid): int(cnt) for sid, cnt in v_rows}
+
+            reg_status_rows = (
+                await session.exec(
+                    select(ActivityRegistration.status, func.count(ActivityRegistration.id))
+                    .where(ActivityRegistration.activity_id == act.id)
+                    .group_by(ActivityRegistration.status)
+                )
+            ).all()
+            reg_map = {st: int(cnt) for st, cnt in reg_status_rows}
+
+            waitlist_count = int(
+                (
+                    await session.exec(
+                        select(func.count(RegistrationWaitlist.id)).where(
+                            RegistrationWaitlist.activity_id == act.id,
+                            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                        )
+                    )
+                ).one()
+            )
+
+            linked_conv: Optional[uuid.UUID] = (
+                await session.exec(
+                    select(MessagingGroup.conversation_id)
+                    .join(
+                        MessagingGroupActivity,
+                        MessagingGroupActivity.group_id == MessagingGroup.id,
+                    )
+                    .where(
+                        MessagingGroupActivity.activity_id == act.id,
+                        MessagingGroup.status == "active",
+                        MessagingGroup.conversation_id.is_not(None),
+                    )
+                    .order_by(MessagingGroup.created_at.desc())
+                    .limit(1)
+                )
+            ).first()
+
+            version_token = compute_activity_version(act, ordered_sessions)
+            levels = [
+                lv.value if hasattr(lv, "value") else str(lv)
+                for lv in (act.priority_academic_levels or [])
+            ]
+            req_plat = (
+                act.required_platform_for_competition.value
+                if act.required_platform_for_competition is not None
+                else None
+            )
+
+            return OrganizerActivityDetailOut(
+                id=act.id,
+                org_id=act.org_id,
+                org_name=org_name,
+                title=act.title,
+                description=act.description,
+                category=act.category,
+                type=_enum_str(act.type),
+                status=_enum_str(act.status),
+                entry_mode=_enum_str(act.entry_mode),
+                registration_mode=act.registration_mode,
+                max_participants=act.max_participants,
+                has_waitlist=act.has_waitlist,
+                waitlist_max=act.waitlist_max,
+                registration_open=act.registration_open,
+                registration_close=act.registration_close,
+                start_date=act.start_date,
+                end_date=act.end_date,
+                priority_departments=list(act.priority_departments or []),
+                priority_academic_levels=levels,
+                required_platform_for_competition=req_plat,
+                requires_approval=act.requires_approval,
+                questionnaire_schema=dict(act.questionnaire_schema or {}),
+                reviewer_emails=list(act.reviewer_emails or []),
+                published_at=act.published_at,
+                updated_at=act.updated_at,
+                registered_count=reg_map.get(RegistrationStatus.REGISTERED, 0),
+                waitlist_count=waitlist_count,
+                pending_approval_count=reg_map.get(RegistrationStatus.PENDING_APPROVAL, 0),
+                version=version_token,
+                sessions=[
+                    OrganizerSessionOut(
+                        id=int(s.id),
+                        session_number=s.session_number,
+                        session_date=s.session_date,
+                        start_time=s.start_time,
+                        end_time=s.end_time,
+                        location=s.location,
+                        status=s.status.value,
+                        window_count=win_counts.get(int(s.id), 0),
+                        volunteer_count=vol_counts.get(int(s.id), 0),
+                    )
+                    for s in ordered_sessions
+                    if s.id is not None
+                ],
+                linked_group_conversation_id=linked_conv,
+            )
+
+    # ------------------------------------------------------------------
+    # 4.4 & 4.5 Attendance Reports
+    # ------------------------------------------------------------------
+
+    async def _build_activity_attendance_report(
+        self,
+        session: AsyncSession,
+        *,
+        activity: Activity,
+        session_id: Optional[int] = None,
+        session_date: Optional[date] = None,
+        include_unscanned_window_id: Optional[int] = None,
+        now_utc: datetime,
+    ) -> ActivityAttendanceReportOut:
+        assert activity.id is not None
+        act_id = activity.id
+
+        sess_stmt = (
+            select(ActivitySession)
+            .options(selectinload(ActivitySession.attendance_windows))
+            .where(ActivitySession.activity_id == act_id)
+            .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
+        )
+        if session_id is not None:
+            sess_stmt = sess_stmt.where(ActivitySession.id == session_id)
+        if session_date is not None:
+            sess_stmt = sess_stmt.where(ActivitySession.session_date == session_date)
+
+        sessions_list = list((await session.exec(sess_stmt)).all())
+        if session_id is not None and not sessions_list:
+            raise NotFoundError(f"Session {session_id} not found for activity {act_id}")
+
+        total_registered = int(
+            (
+                await session.exec(
+                    select(func.count(ActivityRegistration.id)).where(
+                        ActivityRegistration.activity_id == act_id,
+                        ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                    )
+                )
+            ).one()
+        )
+
+        # Validate include_unscanned_window_id belongs to this activity
+        unscanned_students: Optional[list[UnscannedStudentOut]] = None
+        if include_unscanned_window_id is not None:
+            win_check = (
+                await session.exec(
+                    select(AttendanceWindow.id)
+                    .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
+                    .where(
+                        AttendanceWindow.id == include_unscanned_window_id,
+                        ActivitySession.activity_id == act_id,
+                    )
+                )
+            ).first()
+            if win_check is None:
+                raise NotFoundError(
+                    f"Window {include_unscanned_window_id} not found for activity {act_id}"
+                )
+
+            unscanned_rows = (
+                await session.exec(
+                    select(Student.id, Student.student_id, User.name)
+                    .select_from(ActivityRegistration)
+                    .join(Student, Student.id == ActivityRegistration.student_id)
+                    .join(User, User.id == Student.user_id)
+                    .outerjoin(
+                        AttendanceCheck,
+                        sa.and_(
+                            AttendanceCheck.student_id == Student.id,
+                            AttendanceCheck.window_id == include_unscanned_window_id,
+                            AttendanceCheck.is_valid == True,  # noqa: E712
+                        ),
+                    )
+                    .where(
+                        ActivityRegistration.activity_id == act_id,
+                        ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                        AttendanceCheck.id.is_(None),
+                    )
+                    .order_by(Student.student_id.asc())
+                    .limit(50)
+                )
+            ).all()
+            unscanned_students = [
+                UnscannedStudentOut(
+                    student_id=int(sid),
+                    student_number=snum,
+                    name=uname,
+                )
+                for sid, snum, uname in unscanned_rows
+                if sid is not None
+            ]
+
+        all_sess_ids = [int(s.id) for s in sessions_list if s.id is not None]
+        all_win_ids = [
+            int(w.id)
+            for s in sessions_list
+            for w in s.attendance_windows
+            if w.id is not None
+        ]
+
+        # Batch window scan counts
+        win_scan_map: dict[int, int] = {}
+        if all_win_ids:
+            scan_rows = (
+                await session.exec(
+                    select(AttendanceCheck.window_id, func.count(AttendanceCheck.id))
+                    .where(
+                        AttendanceCheck.window_id.in_(all_win_ids),
+                        AttendanceCheck.is_valid == True,  # noqa: E712
+                    )
+                    .group_by(AttendanceCheck.window_id)
+                )
+            ).all()
+            win_scan_map = {int(wid): int(cnt) for wid, cnt in scan_rows}
+
+        # Batch volunteers + volunteer scan counts per session
+        vols_by_session: dict[int, list[SessionVolunteer]] = {}
+        vol_scan_map: dict[int, int] = {}
+        if all_sess_ids:
+            vol_rows = list(
+                (
+                    await session.exec(
+                        select(SessionVolunteer)
+                        .options(
+                            selectinload(SessionVolunteer.student).selectinload(Student.user)
+                        )
+                        .where(SessionVolunteer.session_id.in_(all_sess_ids))
+                        .order_by(SessionVolunteer.created_at.asc(), SessionVolunteer.id.asc())
+                    )
+                ).all()
+            )
+            for v in vol_rows:
+                vols_by_session.setdefault(v.session_id, []).append(v)
+            vol_ids = [int(v.id) for v in vol_rows if v.id is not None]
+            if vol_ids:
+                vs_rows = (
+                    await session.exec(
+                        select(
+                            VolunteerScanLog.session_volunteer_id,
+                            func.count(VolunteerScanLog.id),
+                        )
+                        .where(VolunteerScanLog.session_volunteer_id.in_(vol_ids))
+                        .group_by(VolunteerScanLog.session_volunteer_id)
+                    )
+                ).all()
+                vol_scan_map = {int(vid): int(cnt) for vid, cnt in vs_rows}
+
+        session_reports: list[AttendanceReportSessionOut] = []
+        for act_sess in sessions_list:
+            assert act_sess.id is not None
+            windows = sorted(
+                act_sess.attendance_windows,
+                key=lambda w: (w.window_number, w.id or 0),
+            )
+            sess_win_ids = [int(w.id) for w in windows if w.id is not None]
+            total_windows = len(sess_win_ids)
+
+            if total_windows == 0:
+                comp_stats = AttendanceCompletionStatsOut(
+                    completed_all=0,
+                    completed_partial=0,
+                    completed_none=total_registered,
+                )
+            else:
+                stu_win_rows = (
+                    await session.exec(
+                        select(
+                            ActivityRegistration.student_id,
+                            func.count(sa.distinct(AttendanceCheck.window_id)),
+                        )
+                        .select_from(ActivityRegistration)
+                        .outerjoin(
+                            AttendanceCheck,
+                            sa.and_(
+                                AttendanceCheck.student_id == ActivityRegistration.student_id,
+                                AttendanceCheck.window_id.in_(sess_win_ids),
+                                AttendanceCheck.is_valid == True,  # noqa: E712
+                            ),
+                        )
+                        .where(
+                            ActivityRegistration.activity_id == act_id,
+                            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                        )
+                        .group_by(ActivityRegistration.student_id)
+                    )
+                ).all()
+                comp_all = 0
+                comp_partial = 0
+                comp_none = 0
+                for _, attended_cnt in stu_win_rows:
+                    cnt = int(attended_cnt or 0)
+                    if cnt >= total_windows:
+                        comp_all += 1
+                    elif cnt > 0:
+                        comp_partial += 1
+                    else:
+                        comp_none += 1
+                comp_stats = AttendanceCompletionStatsOut(
+                    completed_all=comp_all,
+                    completed_partial=comp_partial,
+                    completed_none=comp_none,
+                )
+
+            win_outs: list[AttendanceReportWindowOut] = []
+            for w in windows:
+                assert w.id is not None
+                opens = ensure_timezone_aware(w.opens_at)
+                closes = ensure_timezone_aware(w.closes_at)
+                assert opens is not None and closes is not None
+                scanned = win_scan_map.get(w.id, 0)
+                pct = round((scanned / total_registered * 100.0), 1) if total_registered > 0 else 0.0
+                win_outs.append(
+                    AttendanceReportWindowOut(
+                        window_id=w.id,
+                        window_number=w.window_number,
+                        attendance_mode=w.attendance_mode.value,
+                        opens_at=opens,
+                        closes_at=closes,
+                        is_active=bool(w.is_active and opens <= now_utc <= closes),
+                        is_expired=bool(now_utc > closes),
+                        total_scanned=scanned,
+                        scan_percentage=pct,
+                    )
+                )
+
+            vol_outs: list[AttendanceReportVolunteerOut] = []
+            for v in vols_by_session.get(act_sess.id, []):
+                if v.id is None or v.student is None or v.student.user is None:
+                    continue
+                vol_outs.append(
+                    AttendanceReportVolunteerOut(
+                        student_id=v.student_id,
+                        university_id=v.student.student_id,
+                        name=v.student.user.name,
+                        is_active=v.is_active,
+                        is_on_shift=v.is_on_shift,
+                        total_scans=vol_scan_map.get(v.id, 0),
+                    )
+                )
+
+            session_reports.append(
+                AttendanceReportSessionOut(
+                    session_id=act_sess.id,
+                    session_number=act_sess.session_number,
+                    session_date=act_sess.session_date,
+                    location=act_sess.location,
+                    start_time=act_sess.start_time,
+                    end_time=act_sess.end_time,
+                    status=act_sess.status.value,
+                    total_windows=total_windows,
+                    completion_stats=comp_stats,
+                    windows=win_outs,
+                    volunteers=vol_outs,
+                )
+            )
+
+        return ActivityAttendanceReportOut(
+            activity_id=act_id,
+            org_id=activity.org_id,
+            title=activity.title,
+            status=_enum_str(activity.status),
+            entry_mode=_enum_str(activity.entry_mode),
+            total_registered=total_registered,
+            sessions=session_reports,
+            unscanned_students=unscanned_students,
+        )
+
+    async def get_activity_attendance_report(
+        self,
+        *,
+        actor_id: str,
+        activity_id: int,
+        session_id: Optional[int] = None,
+        session_date: Optional[date] = None,
+        include_unscanned_window_id: Optional[int] = None,
+    ) -> ActivityAttendanceReportOut:
+        now_utc = datetime.now(timezone.utc)
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            await PermissionService.require(
+                session, actor, POWER_PERSONAL_ASSISTANT_USE
+            )
+            activity = await session.get(Activity, activity_id)
+            if activity is None:
+                raise NotFoundError(f"Activity {activity_id} not found")
+            await PermissionService.require(
+                session, actor, POWER_ATTENDANCE_READ_STATS, resource=activity
+            )
+            return await self._build_activity_attendance_report(
+                session,
+                activity=activity,
+                session_id=session_id,
+                session_date=session_date,
+                include_unscanned_window_id=include_unscanned_window_id,
+                now_utc=now_utc,
+            )
+
+    async def get_org_attendance_report(
+        self,
+        *,
+        actor_id: str,
+        org_id: int,
+        session_date: Optional[date] = None,
+        activity_ids: Optional[Sequence[int]] = None,
+    ) -> OrgAttendanceReportOut:
+        if session_date is None and not activity_ids:
+            raise ValidationError("At least one of session_date or activity_ids is required")
+
+        now_utc = datetime.now(timezone.utc)
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            await PermissionService.require(
+                session, actor, POWER_ATTENDANCE_READ_STATS, org_id=org_id
+            )
+
+            if activity_ids:
+                unique_aids = list(dict.fromkeys(int(a) for a in activity_ids))
+                if len(unique_aids) > 10:
+                    raise ValidationError("At most 10 activity_ids may be queried at once")
+                acts = list(
+                    (
+                        await session.exec(
+                            select(Activity)
+                            .where(Activity.id.in_(unique_aids))
+                            .order_by(Activity.id.asc())
+                        )
+                    ).all()
+                )
+                for a in acts:
+                    if a.org_id != org_id:
+                        raise AuthorizationError(
+                            "Requested activity does not belong to this organization"
+                        )
+                # Preserve requested ordering for existing activities
+                by_id = {int(a.id): a for a in acts if a.id is not None}
+                target_activities = [by_id[aid] for aid in unique_aids if aid in by_id]
+            else:
+                assert session_date is not None
+                sess_exists = (
+                    select(ActivitySession.id)
+                    .where(
+                        ActivitySession.activity_id == Activity.id,
+                        ActivitySession.status != SessionStatus.CANCELLED,
+                        ActivitySession.session_date == session_date,
+                    )
+                    .exists()
+                )
+                target_activities = list(
+                    (
+                        await session.exec(
+                            select(Activity)
+                            .where(
+                                Activity.org_id == org_id,
+                                Activity.status.notin_(
+                                    (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED)
+                                ),
+                                sess_exists,
+                            )
+                            .order_by(Activity.start_date.asc(), Activity.id.asc())
+                            .limit(20)
+                        )
+                    ).all()
+                )
+
+            reports: list[ActivityAttendanceReportOut] = []
+            for act in target_activities:
+                reports.append(
+                    await self._build_activity_attendance_report(
+                        session,
+                        activity=act,
+                        session_date=session_date,
+                        now_utc=now_utc,
+                    )
+                )
+
+            return OrgAttendanceReportOut(
+                org_id=org_id,
+                session_date=session_date,
+                reports=reports,
+            )
+
+    # ------------------------------------------------------------------
+    # 4.6 GET /ai-tools/v2/students/search
+    # ------------------------------------------------------------------
+
+    async def search_students(
+        self,
+        *,
+        actor_id: str,
+        query: str,
+        limit: int = 10,
+    ) -> StudentSearchOut:
+        trimmed = query.strip()
+        if not (2 <= len(trimmed) <= 100):
+            raise ValidationError("Query must be between 2 and 100 characters")
+        clamped_limit = max(1, min(20, limit))
+
+        escaped = _escape_like(trimmed)
+        prefix_pat = f"{escaped}%"
+        contains_pat = f"%{escaped}%"
+
+        rank_expr = sa.case(
+            (Student.student_id.ilike(escaped, escape="\\"), 0),
+            (Student.student_id.ilike(prefix_pat, escape="\\"), 1),
+            (User.name.ilike(prefix_pat, escape="\\"), 2),
+            else_=3,
+        )
+
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            await PermissionService.require(
+                session, actor, POWER_PERSONAL_ASSISTANT_USE
+            )
+
+            rows = list(
+                (
+                    await session.exec(
+                        select(Student)
+                        .options(selectinload(Student.user))
+                        .join(User, Student.user_id == User.id)
+                        .where(
+                            User.is_active == True,  # noqa: E712
+                            sa.or_(
+                                User.name.ilike(contains_pat, escape="\\"),
+                                Student.student_id.ilike(contains_pat, escape="\\"),
+                            ),
+                        )
+                        .order_by(rank_expr.asc(), User.name.asc(), Student.id.asc())
+                        .limit(clamped_limit)
+                    )
+                ).all()
+            )
+
+            items = [
+                StudentSearchItemOut(
+                    student_id=int(s.id),
+                    university_id=s.student_id,
+                    name=s.user.name,
+                    department=s.department.value,
+                    year=s.year,
+                )
+                for s in rows
+                if s.id is not None and s.user is not None
+            ]
+            return StudentSearchOut(query=trimmed, results=items, total=len(items))
+
+    # ------------------------------------------------------------------
+    # 4.7 POST /ai-tools/v2/proposals/validate
+    # ------------------------------------------------------------------
+
+    async def validate_proposal(
+        self,
+        *,
+        actor_id: str,
+        request: ValidateProposalInput,
+    ) -> ValidateProposalOut:
+        async with self._open_session() as session:
+            try:
+                await session.execute(sa.text("SET TRANSACTION READ ONLY"))
+                actor = await self._load_active_actor(session, actor_id)
+                out = await validate_proposal_in_readonly_tx(
+                    session,
+                    actor=actor,
+                    request=request,
+                )
+                if session.new or session.dirty or session.deleted:
+                    raise RuntimeError("Read-only proposal validation dirtied the session")
+                return out
+            finally:
+                await session.rollback()

@@ -23,7 +23,11 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.ai.client import AIEngineClient, AIEngineError
-from app.ai.tokens import format_org_agent_sub, format_org_id
+from app.ai.tokens import (
+    format_org_agent_sub,
+    format_org_id,
+    parse_personal_agent_sub,
+)
 from app.core import database as core_database
 from app.exceptions import (
     AuthorizationError,
@@ -41,6 +45,7 @@ from app.messaging.engine_client import (
     MessagingEngineClient,
 )
 from app.models.messaging import (
+    AIPersonalDm,
     MessagingGroup,
     MessagingGroupActivity,
     MessagingGroupInvite,
@@ -278,20 +283,40 @@ class MessagingService:
         if not ordered_ids:
             return PrincipalsResponse(principals=[])
 
-        async with self._open_session() as session:
-            result = await session.execute(_PRINCIPAL_RESOLVE_SQL, {"ids": ordered_ids})
-            rows = result.mappings().all()
+        agent_ids = [uid for uid in ordered_ids if parse_personal_agent_sub(uid) is not None]
+        human_ids = [uid for uid in ordered_ids if parse_personal_agent_sub(uid) is None]
 
-        by_id = {
-            row["id"]: PrincipalProfile(
-                id=row["id"],
-                display_name=row["display_name"],
-                avatar_url=None,
-                kind="human",
-                org=row["org"],
-            )
-            for row in rows
-        }
+        by_id: dict[str, PrincipalProfile] = {}
+        async with self._open_session() as session:
+            if human_ids:
+                result = await session.execute(_PRINCIPAL_RESOLVE_SQL, {"ids": human_ids})
+                rows = result.mappings().all()
+                for row in rows:
+                    by_id[row["id"]] = PrincipalProfile(
+                        id=row["id"],
+                        display_name=row["display_name"],
+                        avatar_url=None,
+                        kind="human",
+                        org=row["org"],
+                    )
+            if agent_ids:
+                dm_subs = (
+                    await session.exec(
+                        select(AIPersonalDm.agent_sub).where(
+                            AIPersonalDm.agent_sub.in_(agent_ids),
+                            AIPersonalDm.status == "active",
+                        )
+                    )
+                ).all()
+                for sub in dm_subs:
+                    by_id[sub] = PrincipalProfile(
+                        id=sub,
+                        display_name="Campusly Assistant",
+                        avatar_url=None,
+                        kind="agent",
+                        org=None,
+                    )
+
         return PrincipalsResponse(
             principals=[by_id[uid] for uid in ordered_ids if uid in by_id]
         )
@@ -353,7 +378,7 @@ class MessagingService:
 
         # Short read-only DB check, closed BEFORE Engine HTTP call.
         resolved = await self.resolve_principals([peer_id])
-        if not resolved.principals:
+        if not resolved.principals or resolved.principals[0].kind != "human":
             raise NotFoundError("User not found")
         peer_profile = resolved.principals[0]
 

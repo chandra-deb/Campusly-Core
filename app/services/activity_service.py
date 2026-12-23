@@ -5,7 +5,7 @@ Handles draft creation, sessions, stamp rules, and publishing.
 import json
 import redis.asyncio as redis
 from datetime import datetime, date, timezone, timedelta
-from typing import Optional
+from typing import Any, Optional
 from uuid import uuid4
 from sqlmodel import select, col, func
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -35,11 +35,13 @@ from app.schemas.activity import (
     ActivityCreateRequest,
     ActivitySessionCreateRequest,
     ActivitySessionUpdateRequest,
+    ActivityUpdateRequest,
     StampRuleCreateRequest,
     StudentRegistrationStatusResponse,
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
 )
+from app.schemas.ai_tools_v2 import validate_questionnaire_schema
 from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
 from app.exceptions import ValidationError, NotFoundError
 from app.services.scheduler_service import (
@@ -1130,37 +1132,44 @@ class ActivityService:
                 return count
             """, 3, participants_key, count_key, ticket_seq_key, json.dumps(receipts))
         else:
-            # Count of people currently in the system (Registered + Waiting)
-            # This MUST include both to correctly enforce total capacity (Max + Waitlist)
-            total_in_system = len(registered_ids) + len(waiting_ids)
-            await redis_client.set(count_key, total_in_system)
-
-            # Ticket sequence is the total number of registration attempts
-            # We use this to ensure unique, increasing ticket numbers
-            await redis_client.set(ticket_seq_key, total_in_system)
-
-            # Clear existing participants hash if any
-            await redis_client.delete(participants_key)
-
-            # Populate participants hash with existing data
-            # Note: We assign ticket 0 for pre-warmed users as they are already in DB
-            p_mapping = {}
+            # Preserve any in-flight Redis-only receipts and monotonic ticket_seq
+            # (mirroring the priority branch above) while ensuring all DB rows are present.
+            p_mapping: dict[str, str] = {}
+            now_ts = int(datetime.now(timezone.utc).timestamp())
             for sid in registered_ids:
                 p_mapping[str(sid)] = json.dumps({
                     "status": "REGISTERED",
                     "ticket_number": 0,
-                    "ts": int(datetime.now(timezone.utc).timestamp())
+                    "ts": now_ts,
                 })
-
             for sid in waiting_ids:
                 p_mapping[str(sid)] = json.dumps({
                     "status": "WAITLIST",
                     "ticket_number": 0,
-                    "ts": int(datetime.now(timezone.utc).timestamp())
+                    "ts": now_ts,
                 })
 
-            if p_mapping:
-                await redis_client.hset(participants_key, mapping=p_mapping)
+            await redis_client.eval("""
+                local receipts = cjson.decode(ARGV[1])
+                for sid, receipt in pairs(receipts) do
+                    redis.call('HSETNX', KEYS[1], sid, receipt)
+                end
+                local count = 0
+                local ticket = tonumber(redis.call('GET', KEYS[3]) or '0')
+                for _, receipt in ipairs(redis.call('HVALS', KEYS[1])) do
+                    local r = cjson.decode(receipt)
+                    ticket = math.max(ticket, tonumber(r.ticket_number) or 0)
+                    if r.status == 'REGISTERED' or r.status == 'WAITLIST' then
+                        count = count + 1
+                    end
+                end
+                if ticket < count then
+                    ticket = count
+                end
+                redis.call('SET', KEYS[2], count)
+                redis.call('SET', KEYS[3], ticket)
+                return count
+            """, 3, participants_key, count_key, ticket_seq_key, json.dumps(p_mapping))
 
 
         # 5. Set Warmed Flag
@@ -1799,3 +1808,434 @@ class ActivityService:
                             "waitlisted_team_count": counts.get("WAITLISTED", 0),
                             "registered_member_count": members, "capacity_unit": "TEAM"}.items():
             object.__setattr__(activity, name, value)
+
+    @staticmethod
+    async def sync_live_activity_cache_after_update(
+        session: AsyncSession,
+        redis_client: redis.Redis,
+        activity: Activity,
+    ) -> None:
+        """Invalidate details/warmed keys and refresh `:config` in-place without wiping `:participants`."""
+        assert activity.id is not None
+        activity_id = activity.id
+        await redis_client.delete(
+            f"activity:{activity_id}:details",
+            f"activity:{activity_id}:warmed",
+        )
+        config_key = f"activity:{activity_id}:config"
+        if not await redis_client.exists(config_key):
+            return
+
+        entry_mode_val = (
+            activity.entry_mode.value
+            if hasattr(activity.entry_mode, "value")
+            else str(activity.entry_mode)
+        )
+        if entry_mode_val == ActivityEntryMode.WALK_IN.value:
+            await redis_client.hset(config_key, mapping={"entry_mode": entry_mode_val})
+            return
+
+        max_p = activity.max_participants if activity.max_participants is not None else -1
+        wl_max = activity.waitlist_max if activity.waitlist_max is not None else -1
+        reg_close = (
+            ensure_timezone_aware(activity.registration_close).isoformat()
+            if activity.registration_close
+            else ""
+        )
+        reg_open = (
+            ensure_timezone_aware(activity.registration_open).isoformat()
+            if activity.registration_open
+            else ""
+        )
+        req_platform = (
+            activity.required_platform_for_competition.value
+            if hasattr(activity.required_platform_for_competition, "value")
+            else (activity.required_platform_for_competition or "")
+        )
+        await redis_client.hset(
+            config_key,
+            mapping={
+                "org_id": activity.org_id,
+                "entry_mode": entry_mode_val,
+                "registration_mode": activity.registration_mode,
+                "max_participants": max_p,
+                "waitlist_max": wl_max,
+                "has_waitlist": 1 if activity.has_waitlist else 0,
+                "registration_close": reg_close,
+                "registration_open": reg_open,
+                "priority_departments": json.dumps(list(activity.priority_departments or [])),
+                "priority_academic_levels": json.dumps(
+                    [
+                        lv.value if hasattr(lv, "value") else str(lv)
+                        for lv in (activity.priority_academic_levels or [])
+                    ]
+                ),
+                "required_platform_for_competition": req_platform,
+            },
+        )
+        if req_platform:
+            profiles_stmt = select(CompetitionProfile).where(
+                CompetitionProfile.platform == req_platform
+            )
+            profiles_result = await session.exec(profiles_stmt)
+            for profile in profiles_result.all():
+                await redis_client.hset(
+                    f"student:{profile.student_id}:platforms",
+                    req_platform,
+                    profile.handle,
+                )
+
+    @staticmethod
+    def validate_v2_activity_invariants(
+        activity: Activity,
+        *,
+        earliest_session_start: Optional[datetime] = None,
+        validate_questionnaire: bool = True,
+    ) -> None:
+        """Enforce all V2 individual/walk-in activity invariants consistently across create/edit/validate."""
+        if activity.registration_mode == "TEAM":
+            raise ValidationError(
+                "Team registration activities are not supported for V2 edits.",
+                details={"code": "team_mode_unsupported"},
+            )
+
+        if validate_questionnaire:
+            try:
+                activity.questionnaire_schema = validate_questionnaire_schema(
+                    activity.questionnaire_schema
+                )
+            except ValueError as exc:
+                raise ValidationError(
+                    str(exc),
+                    details={"code": "invalid_questionnaire"},
+                ) from None
+
+        ActivityService.validate_walk_in_settings(activity)
+
+        if not activity.has_waitlist and activity.waitlist_max is not None:
+            raise ValidationError(
+                "Enable waitlist before setting waitlist_max.",
+                details={"code": "invalid_waitlist_config"},
+            )
+
+        opening = ensure_timezone_aware(activity.registration_open)
+        closing = ensure_timezone_aware(activity.registration_close)
+        if opening is not None and closing is not None and opening >= closing:
+            raise ValidationError(
+                "Registration opening must be before registration closing.",
+                details={"code": "invalid_registration_window"},
+            )
+
+        has_questions = bool(
+            isinstance(activity.questionnaire_schema, dict)
+            and activity.questionnaire_schema.get("questions")
+        )
+        if has_questions and activity.is_priority_activity:
+            raise ValidationError(
+                "Priority allocation cannot be combined with a questionnaire.",
+                details={"code": "priority_questionnaire_conflict"},
+            )
+
+        ActivityService.validate_priority_settings(
+            activity,
+            first_session_start=earliest_session_start,
+        )
+
+        effective_start = ensure_timezone_aware(earliest_session_start or activity.start_date)
+        if closing is not None and effective_start is not None:
+            latest_allowed_close = effective_start - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
+            if closing > latest_allowed_close:
+                raise ValidationError(
+                    f"Registration must close at least {REGISTRATION_LOCKDOWN_DAYS} day(s) before the first session starts.",
+                    details={"code": "registration_close_after_session"},
+                )
+
+    @staticmethod
+    async def apply_activity_update_in_tx(
+        session: AsyncSession,
+        *,
+        activity: Activity,
+        request: ActivityUpdateRequest,
+        now: Optional[datetime] = None,
+    ) -> tuple[Activity, bool, bool]:
+        """Apply a guarded V2 activity update within the caller's open transaction (no commit).
+
+        Returns `(activity, is_live_status, registration_close_changed)`.
+        """
+        assert activity.id is not None
+        now_utc = now or datetime.now(timezone.utc)
+
+        if activity.registration_mode == "TEAM":
+            raise ValidationError(
+                "Team registration activities are not supported by PATCH /api/activities/{id}.",
+                details={"code": "team_mode_unsupported"},
+            )
+
+        if activity.status in (
+            ActivityStatus.COMPLETED,
+            ActivityStatus.CANCELLED,
+            ActivityStatus.ARCHIVED,
+        ):
+            raise ValidationError(
+                f"Activities with status '{activity.status.value}' cannot be edited.",
+                details={"code": "activity_not_editable"},
+            )
+
+        updates = request.model_dump(exclude_unset=True)
+        is_live_status = activity.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
+
+        old_reg_close = ensure_timezone_aware(activity.registration_close)
+        old_is_priority = activity.is_priority_activity
+        if is_live_status:
+            active_reg_count = int(
+                (
+                    await session.exec(
+                        select(func.count(ActivityRegistration.id)).where(
+                            ActivityRegistration.activity_id == activity.id,
+                            ActivityRegistration.status.in_(
+                                (
+                                    RegistrationStatus.REGISTERED,
+                                    RegistrationStatus.PENDING_APPROVAL,
+                                    RegistrationStatus.PENDING_PRIORITY,
+                                )
+                            ),
+                        )
+                    )
+                ).one()
+            )
+            current_waitlist_count = int(
+                (
+                    await session.exec(
+                        select(func.count(RegistrationWaitlist.id)).where(
+                            RegistrationWaitlist.activity_id == activity.id,
+                            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                        )
+                    )
+                ).one()
+            )
+
+            reg_open_aware = ensure_timezone_aware(activity.registration_open)
+            reg_has_opened = reg_open_aware is None or reg_open_aware <= now_utc
+
+            if "type" in updates and updates["type"] != activity.type:
+                raise ValidationError(
+                    "Cannot change activity type after publishing.",
+                    details={"code": "field_immutable_live", "field": "type"},
+                )
+            if "entry_mode" in updates and updates["entry_mode"] != activity.entry_mode:
+                raise ValidationError(
+                    "Cannot change entry_mode after publishing.",
+                    details={"code": "field_immutable_live", "field": "entry_mode"},
+                )
+
+            def _norm_levels(vals: object) -> list[str]:
+                if not vals:
+                    return []
+                return [v.value if hasattr(v, "value") else str(v) for v in vals]  # type: ignore[union-attr]
+
+            guarded_checks: list[tuple[str, bool]] = []
+            if "requires_approval" in updates:
+                guarded_checks.append(
+                    ("requires_approval", bool(updates["requires_approval"]) != bool(activity.requires_approval))
+                )
+            if "questionnaire_schema" in updates:
+                new_qs = validate_questionnaire_schema(updates["questionnaire_schema"])
+                try:
+                    cur_qs: Any = validate_questionnaire_schema(activity.questionnaire_schema)
+                except ValueError:
+                    cur_qs = activity.questionnaire_schema
+                guarded_checks.append(("questionnaire_schema", new_qs != cur_qs))
+            if "priority_departments" in updates:
+                new_pd = list(updates["priority_departments"] or [])
+                cur_pd = list(activity.priority_departments or [])
+                guarded_checks.append(("priority_departments", new_pd != cur_pd))
+            if "priority_academic_levels" in updates:
+                new_pl = _norm_levels(updates["priority_academic_levels"])
+                cur_pl = _norm_levels(activity.priority_academic_levels)
+                guarded_checks.append(("priority_academic_levels", new_pl != cur_pl))
+            if "registration_open" in updates:
+                new_ro = ensure_timezone_aware(updates["registration_open"])
+                guarded_checks.append(("registration_open", new_ro != reg_open_aware))
+
+            for field_name, changed in guarded_checks:
+                if changed and (
+                    active_reg_count > 0
+                    or reg_has_opened
+                    or activity.priority_finalized_at is not None
+                ):
+                    raise ValidationError(
+                        f"Cannot modify '{field_name}' after registration has opened or registrations exist.",
+                        details={"code": "field_immutable_live", "field": field_name},
+                    )
+
+            if (
+                "required_platform_for_competition" in updates
+                and updates["required_platform_for_competition"]
+                != activity.required_platform_for_competition
+                and active_reg_count > 0
+            ):
+                raise ValidationError(
+                    "Cannot change required_platform_for_competition once registrations exist.",
+                    details={
+                        "code": "field_immutable_live",
+                        "field": "required_platform_for_competition",
+                    },
+                )
+
+            if "max_participants" in updates:
+                new_max = updates["max_participants"]
+                if new_max is not None and new_max < active_reg_count:
+                    raise ValidationError(
+                        f"Cannot reduce max_participants ({new_max}) below active registration count ({active_reg_count}).",
+                        details={"code": "capacity_below_registered", "field": "max_participants"},
+                    )
+
+            if "has_waitlist" in updates and updates["has_waitlist"] is False and current_waitlist_count > 0:
+                raise ValidationError(
+                    f"Cannot disable waitlist while {current_waitlist_count} student(s) are waiting.",
+                    details={"code": "waitlist_non_empty", "field": "has_waitlist"},
+                )
+
+            if "waitlist_max" in updates:
+                new_wl_max = updates["waitlist_max"]
+                if new_wl_max is not None and new_wl_max < current_waitlist_count:
+                    raise ValidationError(
+                        f"Cannot reduce waitlist_max ({new_wl_max}) below current waitlist count ({current_waitlist_count}).",
+                        details={"code": "waitlist_below_current", "field": "waitlist_max"},
+                    )
+
+            if "registration_close" in updates:
+                new_close = ensure_timezone_aware(updates["registration_close"])
+                if new_close != old_reg_close:
+                    if activity.is_priority_activity and activity.priority_finalized_at is not None:
+                        raise ValidationError(
+                            "Cannot change registration_close after priority allocation has finalized.",
+                            details={"code": "priority_finalized", "field": "registration_close"},
+                        )
+                    if new_close is not None and new_close <= now_utc:
+                        raise ValidationError(
+                            "registration_close must be in the future for published/active activities.",
+                            details={"code": "registration_close_in_past", "field": "registration_close"},
+                        )
+
+        earliest_start = (
+            await session.exec(
+                select(func.min(ActivitySession.start_time)).where(
+                    ActivitySession.activity_id == activity.id,
+                    ActivitySession.status != SessionStatus.CANCELLED,
+                )
+            )
+        ).one()
+
+        # Build normalized candidate values and validate ALL invariants BEFORE mutating
+        # the live SQLAlchemy ORM instance so a failed PATCH never leaves dirty state.
+        normalized_updates: dict[str, object] = {}
+        for key, value in updates.items():
+            if key == "priority_academic_levels":
+                normalized_updates[key] = [
+                    lv.value if hasattr(lv, "value") else lv for lv in (value or [])
+                ]
+            elif key in ("priority_departments", "reviewer_emails"):
+                normalized_updates[key] = list(value or [])
+            elif key == "questionnaire_schema":
+                normalized_updates[key] = validate_questionnaire_schema(value)
+            elif key == "entry_mode":
+                normalized_updates[key] = value.value if hasattr(value, "value") else value
+            else:
+                normalized_updates[key] = value
+
+        if (
+            "has_waitlist" in normalized_updates
+            and normalized_updates["has_waitlist"] is False
+            and "waitlist_max" not in normalized_updates
+        ):
+            normalized_updates["waitlist_max"] = None
+
+        from types import SimpleNamespace
+
+        candidate_depts = normalized_updates.get(
+            "priority_departments", list(activity.priority_departments or [])
+        )
+        candidate_levels = normalized_updates.get(
+            "priority_academic_levels", list(activity.priority_academic_levels or [])
+        )
+        candidate = SimpleNamespace(
+            entry_mode=normalized_updates.get("entry_mode", activity.entry_mode),
+            registration_mode=activity.registration_mode,
+            max_participants=normalized_updates.get("max_participants", activity.max_participants),
+            has_waitlist=normalized_updates.get("has_waitlist", activity.has_waitlist),
+            waitlist_max=normalized_updates.get("waitlist_max", activity.waitlist_max),
+            requires_approval=normalized_updates.get("requires_approval", activity.requires_approval),
+            questionnaire_schema=normalized_updates.get(
+                "questionnaire_schema", dict(activity.questionnaire_schema or {})
+            ),
+            reviewer_emails=normalized_updates.get(
+                "reviewer_emails", list(activity.reviewer_emails or [])
+            ),
+            registration_open=normalized_updates.get("registration_open", activity.registration_open),
+            registration_close=normalized_updates.get(
+                "registration_close", activity.registration_close
+            ),
+            start_date=activity.start_date,
+            priority_departments=candidate_depts,
+            priority_academic_levels=candidate_levels,
+            is_priority_activity=bool(candidate_depts or candidate_levels),
+            member_invite_token=activity.member_invite_token,
+            required_platform_for_competition=normalized_updates.get(
+                "required_platform_for_competition",
+                activity.required_platform_for_competition,
+            ),
+        )
+
+        ActivityService.validate_v2_activity_invariants(
+            candidate,  # type: ignore[arg-type]
+            earliest_session_start=earliest_start,
+            validate_questionnaire=("questionnaire_schema" in updates),
+        )
+
+        for key, value in normalized_updates.items():
+            setattr(activity, key, value)
+
+        await ActivityService._sync_activity_dates(session, activity.id)
+        activity.updated_at = now_utc
+        session.add(activity)
+        await session.flush()
+
+        new_reg_close = ensure_timezone_aware(activity.registration_close)
+        reg_close_changed = new_reg_close != old_reg_close
+        priority_changed = activity.is_priority_activity != old_is_priority
+        return activity, is_live_status, reg_close_changed, priority_changed, old_is_priority
+
+    @staticmethod
+    async def update_activity(
+        session: AsyncSession,
+        *,
+        activity_id: int,
+        request: ActivityUpdateRequest,
+    ) -> tuple[Activity, bool, bool, bool, bool]:
+        """Lock, update, sync session dates, and commit an activity patch."""
+        activity = (
+            await session.exec(
+                select(Activity)
+                .where(Activity.id == activity_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).first()
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        (
+            activity,
+            is_live_status,
+            reg_close_changed,
+            priority_changed,
+            old_is_priority,
+        ) = await ActivityService.apply_activity_update_in_tx(
+            session,
+            activity=activity,
+            request=request,
+        )
+        await session.commit()
+        await session.refresh(activity)
+        return activity, is_live_status, reg_close_changed, priority_changed, old_is_priority

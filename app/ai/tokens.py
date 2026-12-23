@@ -41,6 +41,7 @@ AI_TO_CORE_TTL_MAX_SECONDS = 300
 CLOCK_SKEW_LEEWAY_SECONDS = 5
 
 ORG_AGENT_SUB_RE = re.compile(r"^org-([1-9][0-9]*)-assistant$")
+PA_AGENT_SUB_RE = re.compile(r"^pa-([A-Za-z0-9._-]{1,124})$")
 _B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -66,6 +67,26 @@ def parse_org_agent_sub(agent_sub: str) -> Optional[int]:
     if match is None:
         return None
     return int(match.group(1))
+
+
+def format_personal_agent_sub(user_id: str) -> str:
+    """Format the canonical per-organizer Personal Assistant Messaging agent subject (`pa-<user_id>`)."""
+    if not isinstance(user_id, str) or not user_id:
+        raise ValueError("user_id must be a non-empty string")
+    candidate = f"pa-{user_id}"
+    if PA_AGENT_SUB_RE.fullmatch(candidate) is None:
+        raise ValueError("user_id cannot form a valid pa-<user_id> agent_sub")
+    return candidate
+
+
+def parse_personal_agent_sub(agent_sub: str) -> Optional[str]:
+    """Parse `pa-<user_id>` into its user_id, or None if it does not match."""
+    if not isinstance(agent_sub, str):
+        return None
+    match = PA_AGENT_SUB_RE.fullmatch(agent_sub)
+    if match is None:
+        return None
+    return match.group(1)
 
 
 def _b64url_encode(data: bytes) -> str:

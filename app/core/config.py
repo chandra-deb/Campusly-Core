@@ -180,7 +180,9 @@ class Settings(BaseSettings):
     AI_TOOLS_PUBLIC_KEYS_DIR: Optional[str] = None
     AI_TOOLS_PUBLIC_KEYS_JSON: Optional[str] = None
     AI_GROUP_SYNC_SWEEP_INTERVAL_SECONDS: int = Field(default=60, ge=5)
+    AI_RECEIPT_SYNC_SWEEP_INTERVAL_SECONDS: int = Field(default=60, ge=5)
     AI_DRAFT_REPLY_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
+    AI_DEFAULT_TIMEZONE: str = "Asia/Shanghai"
     
     @property
     def allowed_origins_list(self) -> List[str]:

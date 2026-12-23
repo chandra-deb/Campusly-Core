@@ -45,11 +45,13 @@ from app.api.endpoints.ai_tools import (
     ai_tool_auth_exception_handler,
     router as ai_tools_router,
 )
+from app.api.endpoints.ai_tools_v2 import router as ai_tools_v2_router
 from apscheduler.triggers.interval import IntervalTrigger
 from app.services.ai_assistant_service import (
     AssistantProxyHTTPError,
     sweep_unsynced_assistant_groups,
 )
+from app.services.personal_assistant_service import sweep_unsynced_proposal_receipts
 import redis.asyncio as redis
 
 
@@ -102,7 +104,16 @@ async def lifespan(app: FastAPI):
             coalesce=True,
             jitter=10,
         )
-        print("✅ AI group sync sweep scheduled")
+        scheduler.add_job(
+            sweep_unsynced_proposal_receipts,
+            trigger=IntervalTrigger(seconds=settings.AI_RECEIPT_SYNC_SWEEP_INTERVAL_SECONDS),
+            id="ai_receipt_sync_sweep",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            jitter=10,
+        )
+        print("✅ AI group & proposal receipt sync sweeps scheduled")
     
     # Re-schedule pending waitlist expirations
     async with async_session_maker() as session:
@@ -169,9 +180,11 @@ async def assistant_proxy_http_exception_handler(
     _request: Request, exc: Exception
 ) -> JSONResponse:
     assert isinstance(exc, AssistantProxyHTTPError)
-    content: dict[str, str] = {"error": exc.code}
+    content: dict[str, object] = {"error": exc.code}
     if exc.message:
         content["message"] = exc.message
+    if exc.extra:
+        content.update(exc.extra)
     return JSONResponse(status_code=exc.status_code, content=content)
 
 
@@ -184,6 +197,8 @@ app.add_exception_handler(sqlalchemy.exc.DBAPIError, database_error_handler)
 def _is_no_store_messaging_path(path: str) -> bool:
     return (
         path.startswith("/api/messaging/assistant/")
+        or path.startswith("/ai-tools/v2/")
+        or (path.startswith("/ai-tools/v1/agents/") and path.endswith("/credential"))
         or path == "/api/messaging/token"
         or (path.startswith("/api/messaging/groups/") and path.endswith("/viewer-statuses"))
     )
@@ -228,8 +243,9 @@ app.add_middleware(
 
 # Include API router
 app.include_router(api_router, prefix="/api")
-# Internal AI-tools router mounted at root `/ai-tools/v1/*` per core-ai-tools.md
+# Internal AI-tools routers mounted at root `/ai-tools/v1/*` and `/ai-tools/v2/*`
 app.include_router(ai_tools_router)
+app.include_router(ai_tools_v2_router)
 
 
 @app.get("/")
