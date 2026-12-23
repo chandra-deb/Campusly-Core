@@ -1758,7 +1758,9 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
     assert r_overlay.json()["status"] == "executed"
     assert r_overlay.json()["hydrated_entities"] == hydrated_remove
 
-    # 3. Strict extra="forbid" fails closed (503) if AI Engine emits unknown keys in hydrated_entities
+    # 3. Strict extra="forbid" fails closed (503) on GET if AI Engine emits unknown keys in
+    #    hydrated_entities, while POST /decisions falls back cleanly to the committed receipt
+    #    (never returning 500 after Core has already committed!) and preserves domain errors.
     p_bad = str(uuid.uuid4())
     fake_ai.seed_proposal(
         proposal_id=p_bad,
@@ -1774,10 +1776,58 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
                 "type": "assign_session_volunteers",
                 "activity_id": act.id,
                 "session_id": sess.id,
-                "student_ids": [stu_b.id],
+                "student_ids": [stu_a.id],
             }
         ],
     )
     r_bad = await client.get(f"/api/messaging/assistant/proposals/{p_bad}", headers=headers)
     assert r_bad.status_code == 503
     assert r_bad.json()["error"] == "assistant_unavailable"
+
+    r_bad_dec = await client.post(
+        f"/api/messaging/assistant/proposals/{p_bad}/decisions",
+        json={"revision": 1, "decision": "approve", "variant": "execute"},
+        headers=headers,
+    )
+    assert r_bad_dec.status_code == 200, r_bad_dec.text
+    assert r_bad_dec.json()["status"] == "executed"
+    assert r_bad_dec.json()["hydrated_entities"] == {
+        "activities": [],
+        "sessions": [],
+        "students": [],
+    }
+
+    p_bad_fail = str(uuid.uuid4())
+    fake_ai.seed_proposal(
+        proposal_id=p_bad_fail,
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        expected_versions={str(act.id): "act-0000000000000000"},
+        hydrated_entities={"activities": [], "sessions": [], "students": [], "rogue": 1},
+        actions=[
+            {
+                "type": "update_activity",
+                "activity_id": act.id,
+                "expected_version": "act-0000000000000000",
+                "patch": {"title": "Stale Title"},
+            }
+        ],
+    )
+    r_bad_fail = await client.post(
+        f"/api/messaging/assistant/proposals/{p_bad_fail}/decisions",
+        json={"revision": 1, "decision": "approve", "variant": "execute"},
+        headers=headers,
+    )
+    assert r_bad_fail.status_code == 409, r_bad_fail.text
+    fail_body = r_bad_fail.json()
+    assert fail_body["error"] == "stale_activity"
+    assert fail_body["current_proposal"]["status"] == "failed"
+    assert fail_body["current_proposal"]["hydrated_entities"] == {
+        "activities": [],
+        "sessions": [],
+        "students": [],
+    }

@@ -19,6 +19,7 @@ import re
 from typing import Any, Callable, Optional
 import uuid
 
+from pydantic import ValidationError as PydanticValidationError
 import redis.asyncio as redis
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -237,12 +238,20 @@ def _fallback_proposal_from_receipt(
 
 def _decode_ai_proposal(result: AIEngineProxyResult) -> ProposalDetailOut:
     """Decode and strictly validate an AI Engine `ProposalDetailOut` payload."""
-    raw = json.loads(result.body.decode("utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("AI proposal payload must be a JSON object")
-    if "org_name" not in raw or raw["org_name"] is None:
-        raw = {**raw, "org_name": ""}
-    return ProposalDetailOut.model_validate(raw)
+    try:
+        raw = json.loads(result.body.decode("utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("AI proposal payload must be a JSON object")
+        if "org_name" not in raw or raw["org_name"] is None:
+            raw = {**raw, "org_name": ""}
+        return ProposalDetailOut.model_validate(raw)
+    except (ValueError, TypeError, PydanticValidationError) as exc:
+        logger.warning("Invalid AI proposal response schema: error=%s", type(exc).__name__)
+        raise AssistantProxyHTTPError(
+            503,
+            "assistant_unavailable",
+            "Assistant returned an invalid proposal payload",
+        ) from None
 
 
 class PersonalAssistantService:
@@ -530,13 +539,7 @@ class PersonalAssistantService:
             code, msg = _parse_ai_error(result, "assistant_unavailable")
             raise AssistantProxyHTTPError(503, code, msg)
 
-        try:
-            proposal = _decode_ai_proposal(result)
-        except Exception as exc:
-            logger.warning("Invalid AI proposal response schema: error=%s", type(exc).__name__)
-            raise AssistantProxyHTTPError(
-                503, "assistant_unavailable", "Assistant returned an invalid proposal payload"
-            ) from None
+        proposal = _decode_ai_proposal(result)
 
         matching_receipt = next(
             (r for r in receipts if r.revision == proposal.revision),
@@ -965,9 +968,9 @@ class PersonalAssistantService:
                         await self._mark_receipt_synced(exc.receipt.id)
                     parsed = await self._parse_ai_proposal(fin_res, receipt=exc.receipt)
                     current_prop = parsed.model_dump(mode="json")
-            except AIEngineUnavailableError:
+            except (AIEngineUnavailableError, AssistantProxyHTTPError):
                 logger.warning(
-                    "AI Engine unreachable during failure finalize-decision: proposal_id=%s code=%s",
+                    "AI Engine finalize-decision unusable during failure sync: proposal_id=%s code=%s",
                     str(proposal_uuid),
                     exc.code,
                 )
@@ -1044,6 +1047,11 @@ class PersonalAssistantService:
                 "AI Engine unavailable on finalize-decision (leaving receipt unsynced for sweep): proposal_id=%s",
                 str(proposal_uuid),
             )
+        except AssistantProxyHTTPError:
+            logger.warning(
+                "AI Engine finalize-decision returned invalid payload; falling back to receipt: proposal_id=%s",
+                str(proposal_uuid),
+            )
 
         org_name = await self._get_org_name(begin_data.org_id)
         return _fallback_proposal_from_receipt(
@@ -1079,7 +1087,7 @@ class PersonalAssistantService:
                             return await self._parse_ai_proposal(
                                 fin_res, receipt=existing_receipt
                             )
-                    except AIEngineUnavailableError:
+                    except (AIEngineUnavailableError, AssistantProxyHTTPError):
                         pass
                 try:
                     return await self.get_proposal(
