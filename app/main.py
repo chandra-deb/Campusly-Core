@@ -45,6 +45,7 @@ from app.api.endpoints.ai_tools import (
     ai_tool_auth_exception_handler,
     router as ai_tools_router,
 )
+from app.api.endpoints.ai_tools_v2 import router as ai_tools_v2_router
 from apscheduler.triggers.interval import IntervalTrigger
 from app.services.ai_assistant_service import (
     AssistantProxyHTTPError,
@@ -184,6 +185,8 @@ app.add_exception_handler(sqlalchemy.exc.DBAPIError, database_error_handler)
 def _is_no_store_messaging_path(path: str) -> bool:
     return (
         path.startswith("/api/messaging/assistant/")
+        or path.startswith("/ai-tools/v2/")
+        or (path.startswith("/ai-tools/v1/agents/") and path.endswith("/credential"))
         or path == "/api/messaging/token"
         or (path.startswith("/api/messaging/groups/") and path.endswith("/viewer-statuses"))
     )
@@ -228,8 +231,9 @@ app.add_middleware(
 
 # Include API router
 app.include_router(api_router, prefix="/api")
-# Internal AI-tools router mounted at root `/ai-tools/v1/*` per core-ai-tools.md
+# Internal AI-tools routers mounted at root `/ai-tools/v1/*` and `/ai-tools/v2/*`
 app.include_router(ai_tools_router)
+app.include_router(ai_tools_v2_router)
 
 
 @app.get("/")
