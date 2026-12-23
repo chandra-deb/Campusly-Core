@@ -386,3 +386,164 @@ class AILeaderNotification(SQLModel, table=True):
         default_factory=lambda: datetime.now(timezone.utc),
         sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
     )
+
+
+class AIPersonalDm(SQLModel, table=True):
+    """Per-organizer private 1:1 Personal Assistant DM mapping (`human:<user_id> <-> agent:pa-<user_id>`)."""
+
+    __tablename__ = "ai_personal_dms"  # type: ignore
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_apd_user_id"),
+        UniqueConstraint("conversation_id", name="uq_apd_conversation_id"),
+        UniqueConstraint("agent_sub", name="uq_apd_agent_sub"),
+        CheckConstraint("status IN ('active', 'disabled')", name="ck_apd_status"),
+        CheckConstraint(
+            "agent_sub ~ '^pa-[A-Za-z0-9._-]{1,124}$'",
+            name="ck_apd_agent_sub_format",
+        ),
+        CheckConstraint(
+            "agent_sub = ('pa-' || user_id)",
+            name="ck_apd_agent_sub_matches_user",
+        ),
+        CheckConstraint("agent_joined_seq >= 0", name="ck_apd_agent_joined_seq"),
+        Index(
+            "idx_apd_unsynced",
+            "updated_at",
+            postgresql_where=sa.text("status = 'active' AND ai_synced_at IS NULL"),
+        ),
+    )
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(PGUUID(as_uuid=True), primary_key=True, nullable=False),
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+    )
+    conversation_id: uuid.UUID = Field(
+        sa_column=Column(PGUUID(as_uuid=True), nullable=False),
+    )
+    agent_sub: str = Field(
+        sa_column=Column(String(128), nullable=False),
+    )
+    status: str = Field(
+        default="active",
+        sa_column=Column(String(16), nullable=False, server_default="active"),
+    )
+    agent_joined_seq: int = Field(
+        default=0,
+        sa_column=Column(BigInteger, nullable=False, server_default=sa.text("0")),
+    )
+    ai_synced_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+    updated_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
+
+
+class AIApprovalReceipt(SQLModel, table=True):
+    """Authoritative Core C7/C10 approval & execution receipt for V2 Personal Assistant proposals."""
+
+    __tablename__ = "ai_approval_receipts"  # type: ignore
+    __table_args__ = (
+        UniqueConstraint("proposal_id", "revision", "user_id", name="uq_aar_proposal_revision_user"),
+        UniqueConstraint("idempotency_key", name="uq_aar_idempotency_key"),
+        CheckConstraint("revision >= 1", name="ck_aar_revision_positive"),
+        CheckConstraint("decision IN ('approve', 'cancel')", name="ck_aar_decision"),
+        CheckConstraint(
+            "variant IS NULL OR variant IN ('draft', 'publish', 'execute')",
+            name="ck_aar_variant",
+        ),
+        CheckConstraint(
+            "(decision = 'approve' AND variant IS NOT NULL) "
+            "OR (decision = 'cancel' AND variant IS NULL)",
+            name="ck_aar_decision_variant_pair",
+        ),
+        CheckConstraint(
+            "content_hash ~ '^[0-9a-f]{64}$'",
+            name="ck_aar_content_hash_hex",
+        ),
+        CheckConstraint(
+            "execution_status IN ('succeeded', 'failed', 'cancelled')",
+            name="ck_aar_execution_status",
+        ),
+        Index("idx_aar_proposal_revision", "proposal_id", "revision"),
+        Index(
+            "idx_aar_unsynced",
+            "decided_at",
+            "id",
+            postgresql_where=sa.text("ai_synced_at IS NULL"),
+        ),
+    )
+
+    id: uuid.UUID = Field(
+        default_factory=uuid.uuid4,
+        sa_column=Column(PGUUID(as_uuid=True), primary_key=True, nullable=False),
+    )
+    proposal_id: uuid.UUID = Field(
+        sa_column=Column(PGUUID(as_uuid=True), nullable=False),
+    )
+    revision: int = Field(
+        sa_column=Column(Integer, nullable=False),
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String,
+            ForeignKey("users.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+    )
+    org_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("organizations.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+    )
+    decision: str = Field(
+        sa_column=Column(String(16), nullable=False),
+    )
+    variant: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(16), nullable=True),
+    )
+    content_hash: str = Field(
+        sa_column=Column(String(64), nullable=False),
+    )
+    idempotency_key: str = Field(
+        sa_column=Column(String(160), nullable=False),
+    )
+    execution_status: str = Field(
+        sa_column=Column(String(16), nullable=False),
+    )
+    execution_result: Optional[dict[str, Any]] = Field(
+        default=None,
+        sa_column=Column(JSONB, nullable=True),
+    )
+    error_code: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(64), nullable=True),
+    )
+    error_message: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(500), nullable=True),
+    )
+    ai_synced_at: Optional[datetime] = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+    decided_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        sa_column=Column(DateTime(timezone=True), nullable=False, server_default=func.now()),
+    )
