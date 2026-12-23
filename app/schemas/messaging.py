@@ -28,7 +28,7 @@ class PrincipalProfile(BaseModel):
     id: str
     display_name: str
     avatar_url: Optional[str] = None
-    kind: Literal["human"] = "human"
+    kind: Literal["human", "agent"] = "human"
     org: Optional[str] = None
 
 

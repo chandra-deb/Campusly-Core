@@ -596,3 +596,6 @@ class ActivityRegistrationSettingsRequest(BaseModel):
     questionnaire_schema: Optional[dict] = None
     priority_departments: Optional[list[str]] = None
     priority_academic_levels: Optional[list[AcademicLevel]] = None
+
+
+from app.schemas.ai_tools_v2 import ActivityUpdateRequest  # noqa: E402, F401
