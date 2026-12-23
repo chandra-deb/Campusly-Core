@@ -235,6 +235,16 @@ def _fallback_proposal_from_receipt(
     )
 
 
+def _decode_ai_proposal(result: AIEngineProxyResult) -> ProposalDetailOut:
+    """Decode and strictly validate an AI Engine `ProposalDetailOut` payload."""
+    raw = json.loads(result.body.decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("AI proposal payload must be a JSON object")
+    if "org_name" not in raw or raw["org_name"] is None:
+        raw = {**raw, "org_name": ""}
+    return ProposalDetailOut.model_validate(raw)
+
+
 class PersonalAssistantService:
     """Orchestrates V2 Personal DM provisioning, live proposal hydration, and 3-step decisions."""
 
@@ -273,12 +283,7 @@ class PersonalAssistantService:
         *,
         receipt: Optional[AIApprovalReceipt] = None,
     ) -> ProposalDetailOut:
-        raw = json.loads(result.body.decode("utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("AI proposal payload must be a JSON object")
-        if "org_name" not in raw or raw["org_name"] is None:
-            raw = {**raw, "org_name": ""}
-        proposal = ProposalDetailOut.model_validate(raw)
+        proposal = _decode_ai_proposal(result)
         org_name = proposal.org_name or await self._get_org_name(proposal.org_id)
         return _overlay_receipt_on_proposal(proposal, receipt, org_name=org_name)
 
@@ -526,12 +531,7 @@ class PersonalAssistantService:
             raise AssistantProxyHTTPError(503, code, msg)
 
         try:
-            raw = json.loads(result.body.decode("utf-8"))
-            if not isinstance(raw, dict):
-                raise ValueError("Proposal JSON must be an object")
-            if "org_name" not in raw or raw["org_name"] is None:
-                raw = {**raw, "org_name": ""}
-            proposal = ProposalDetailOut.model_validate(raw)
+            proposal = _decode_ai_proposal(result)
         except Exception as exc:
             logger.warning("Invalid AI proposal response schema: error=%s", type(exc).__name__)
             raise AssistantProxyHTTPError(

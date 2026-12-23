@@ -1013,6 +1013,7 @@ class ProposalDetailOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     actions: list[dict[str, Any]] = Field(default_factory=list)
+    hydrated_entities: HydratedEntitiesOut = Field(default_factory=HydratedEntitiesOut)
     decision: Optional[ProposalDecisionSummaryOut] = None
     execution_result: Optional[ProposalExecutionResultOut] = None
     error: Optional[ProposalErrorOut] = None
