@@ -64,6 +64,7 @@ from app.models.enums import (
     OrgRole,
     RegistrationStatus,
     SessionStatus,
+    UserType,
     WaitlistStatus,
 )
 from app.models.messaging import MessagingGroup, MessagingGroupActivity
@@ -173,13 +174,20 @@ class _UnsyncedGroupSnapshot:
 
 
 class AssistantProxyHTTPError(Exception):
-    """Structured error envelope for Leader Panel proxy endpoints (`{"error": "<code>"}`)."""
+    """Structured error envelope for Leader Panel / Personal Assistant proxy endpoints."""
 
-    def __init__(self, status_code: int, code: str, message: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: Optional[str] = None,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> None:
         super().__init__(message or code)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.extra = extra
 
 
 def _parse_uuid_or_not_found(raw: str) -> uuid.UUID:
@@ -280,6 +288,7 @@ async def resolve_and_authorize_org_activities(
             )
         return None, []
 
+    is_admin = caller.user_type == UserType.ADMIN
     pres_org_ids = set(
         (
             await session.exec(
@@ -305,12 +314,12 @@ async def resolve_and_authorize_org_activities(
         for aid in unique_aids:
             act = by_id.get(aid)
             if act is None:
-                if org_id is not None and org_id in pres_org_ids:
+                if is_admin or (org_id is not None and org_id in pres_org_ids):
                     raise NotFoundError(f"Activity {aid} not found")
                 raise AuthorizationError(
                     "Only the organization president or the activity creator can enable the assistant or link activities"
                 )
-            if act.org_id not in pres_org_ids and act.created_by != caller.id:
+            if not is_admin and act.org_id not in pres_org_ids and act.created_by != caller.id:
                 raise AuthorizationError(
                     "Only the organization president or the activity creator can enable the assistant or link activities"
                 )
@@ -330,7 +339,7 @@ async def resolve_and_authorize_org_activities(
     else:
         assert org_id is not None
         resolved_org_id = org_id
-        if resolved_org_id not in pres_org_ids:
+        if not is_admin and resolved_org_id not in pres_org_ids:
             has_linked_created_act = None
             if existing_group_id is not None:
                 has_linked_created_act = (

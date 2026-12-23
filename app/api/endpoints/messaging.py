@@ -14,10 +14,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
+import redis.asyncio as redis
 
 from app.ai.client import AIEngineClient
 from app.ai.runtime import get_optional_ai_client
 from app.api.dependencies.auth import get_current_user, security
+from app.api.dependencies.core import get_redis
 from app.core import database as core_database
 from app.core.config import settings
 from app.messaging.engine_client import MessagingEngineClient
@@ -60,8 +62,15 @@ from app.schemas.messaging import (
     SetMemberRoleRequest,
     ViewerStatusesResponse,
 )
+from app.schemas.ai_tools_v2 import (
+    PersonalDmOut,
+    PersonalDmRequest,
+    ProposalDecisionRequest,
+    ProposalDetailOut,
+)
 from app.services.ai_assistant_service import AIAssistantService
 from app.services.messaging_service import MessagingService
+from app.services.personal_assistant_service import PersonalAssistantService
 
 router = APIRouter(
     prefix="/messaging",
@@ -92,6 +101,18 @@ def get_ai_assistant_service(
     ai_client: Annotated[Optional[AIEngineClient], Depends(get_optional_ai_client)],
 ) -> AIAssistantService:
     return AIAssistantService(engine_client=engine_client, ai_client=ai_client)
+
+
+def get_personal_assistant_service(
+    engine_client: Annotated[MessagingEngineClient, Depends(get_engine_client)],
+    ai_client: Annotated[Optional[AIEngineClient], Depends(get_optional_ai_client)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> PersonalAssistantService:
+    return PersonalAssistantService(
+        engine_client=engine_client,
+        ai_client=ai_client,
+        redis_client=redis_client,
+    )
 
 
 @router.post("/token", response_model=MessagingTokenResponse)
@@ -328,6 +349,58 @@ async def draft_assistant_reply(
     """Draft a DM reply grounded in activities and knowledge from groups the caller leads."""
     response.headers["Cache-Control"] = "no-store"
     return await service.draft_reply(caller=current_user, request=body)
+
+
+# ------------------------------------------------------------------
+# V2 Personal Assistant DM & Proposal Approval Routes
+# ------------------------------------------------------------------
+
+
+@router.post("/assistant/personal-dm", response_model=PersonalDmOut)
+async def open_personal_assistant_dm(
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[PersonalAssistantService, Depends(get_personal_assistant_service)],
+    body: Optional[PersonalDmRequest] = None,
+) -> PersonalDmOut:
+    """Check C6 eligibility and lazily provision the caller's private Personal Assistant DM."""
+    _ = body
+    response.headers["Cache-Control"] = "no-store"
+    return await service.open_personal_dm(caller=current_user)
+
+
+@router.get("/assistant/proposals/{proposal_id}", response_model=ProposalDetailOut)
+async def get_personal_assistant_proposal(
+    proposal_id: str,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[PersonalAssistantService, Depends(get_personal_assistant_service)],
+    revision: Optional[int] = Query(default=None, ge=1),
+) -> ProposalDetailOut:
+    """Hydrate live state for a Personal Assistant proposal with Core receipt overlay."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.get_proposal(
+        caller=current_user,
+        proposal_id=proposal_id,
+        revision=revision,
+    )
+
+
+@router.post("/assistant/proposals/{proposal_id}/decisions", response_model=ProposalDetailOut)
+async def decide_personal_assistant_proposal(
+    proposal_id: str,
+    body: ProposalDecisionRequest,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[PersonalAssistantService, Depends(get_personal_assistant_service)],
+) -> ProposalDetailOut:
+    """Approve or cancel a Personal Assistant proposal with C6/C7/C10 atomic execution."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.decide_proposal(
+        caller=current_user,
+        proposal_id=proposal_id,
+        request=body,
+    )
 
 
 @router.get("/activities/{activity_id}/groups", response_model=ActivityGroupsResponse)
