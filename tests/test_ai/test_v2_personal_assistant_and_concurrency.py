@@ -86,10 +86,11 @@ class V2FakeAIEngine(M4FakeAIEngine):
         allowed_variants: list[str],
         preferred_variant: str = "publish",
         expected_versions: Optional[dict[str, str]] = None,
+        hydrated_entities: Optional[dict[str, Any]] = None,
         status: str = "pending_approval",
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
-        rec = {
+        rec: dict[str, Any] = {
             "proposal_id": proposal_id,
             "owner_user_id": owner_user_id,
             "conversation_id": conversation_id,
@@ -115,6 +116,8 @@ class V2FakeAIEngine(M4FakeAIEngine):
             "execution_result": None,
             "error": None,
         }
+        if hydrated_entities is not None:
+            rec["hydrated_entities"] = hydrated_entities
         self.proposals[proposal_id] = rec
         return rec
 
@@ -1569,3 +1572,262 @@ async def test_sweep_poison_starvation_resistance_and_executor_edge_cases(
     assert sweep_res["skipped_not_found"] >= 25
     assert sweep_res["synced"] == 1
     assert fake_ai.proposals[str(valid_pid)]["status"] == "executed"
+
+
+async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_strict_schema(
+    client, db_session, v2_env
+):
+    _, fake_ai, _ = v2_env
+    org = Organization(name="CESS", is_active=True)
+    db_session.add(org)
+    await db_session.flush()
+    assert org.id
+
+    pres, pres_stu = await _mk_student(db_session, name="Chandra")
+    _, stu_a = await _mk_student(
+        db_session, name="Rahim Ahmed", university_id="STU-2023-0012"
+    )
+    _, stu_b = await _mk_student(
+        db_session, name="Sara Khan", university_id="STU-2023-0041"
+    )
+    assert pres_stu.id and stu_a.id and stu_b.id
+    db_session.add(
+        OrganizationRole(
+            student_id=pres_stu.id,
+            org_id=org.id,
+            role=OrgRole.PRESIDENT,
+            is_active=True,
+        )
+    )
+
+    now = datetime.now(timezone.utc)
+    s_start = now + timedelta(days=2)
+    s_end = s_start + timedelta(hours=3)
+    act = Activity(
+        title="Code Sprint 2026",
+        type=ActivityType.COMPETITION,
+        status=ActivityStatus.PUBLISHED,
+        org_id=org.id,
+        created_by=pres.id,
+        start_date=s_start,
+        end_date=s_end,
+    )
+    db_session.add(act)
+    await db_session.flush()
+    assert act.id
+    sess = ActivitySession(
+        activity_id=act.id,
+        session_number=1,
+        session_date=s_start.date(),
+        start_time=s_start,
+        end_time=s_end,
+        location="Engineering Hall B201",
+        status=SessionStatus.SCHEDULED,
+    )
+    db_session.add(sess)
+    await db_session.flush()
+    assert sess.id
+
+    headers = {"Authorization": f"Bearer {create_access_token({'sub': pres.id})}"}
+    dm_id = (
+        await client.post("/api/messaging/assistant/personal-dm", headers=headers)
+    ).json()["conversation_id"]
+
+    hydrated_payload = {
+        "activities": [{"id": act.id, "title": "Code Sprint 2026", "status": "PUBLISHED"}],
+        "sessions": [
+            {
+                "id": sess.id,
+                "activity_id": act.id,
+                "session_number": 1,
+                "session_date": s_start.date().isoformat(),
+                "start_time": s_start.isoformat().replace("+00:00", "Z"),
+                "end_time": s_end.isoformat().replace("+00:00", "Z"),
+                "location": "Engineering Hall B201",
+            }
+        ],
+        "students": [
+            {
+                "student_id": stu_a.id,
+                "university_id": "STU-2023-0012",
+                "name": "Rahim Ahmed",
+                "department": "CST",
+                "year": 3,
+            },
+            {
+                "student_id": stu_b.id,
+                "university_id": "STU-2023-0041",
+                "name": "Sara Khan",
+                "department": "AI",
+                "year": 3,
+            },
+        ],
+    }
+
+    # 1. GET + POST decision proxy hydrated_entities verbatim on bundled window + volunteer assign
+    p_vol = str(uuid.uuid4())
+    fake_ai.seed_proposal(
+        proposal_id=p_vol,
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        hydrated_entities=hydrated_payload,
+        actions=[
+            {
+                "type": "create_attendance_window",
+                "activity_id": act.id,
+                "session_id": sess.id,
+                "attendance_mode": "VOLUNTEER",
+                "is_live": False,
+                "opens_at": s_start.isoformat(),
+                "closes_at": (s_start + timedelta(minutes=30)).isoformat(),
+            },
+            {
+                "type": "assign_session_volunteers",
+                "activity_id": act.id,
+                "session_id": sess.id,
+                "student_ids": [stu_a.id, stu_b.id],
+            },
+        ],
+    )
+
+    r_get = await client.get(f"/api/messaging/assistant/proposals/{p_vol}", headers=headers)
+    assert r_get.status_code == 200, r_get.text
+    get_body = r_get.json()
+    assert get_body["org_name"] == "CESS"
+    assert get_body["hydrated_entities"] == hydrated_payload
+
+    r_dec = await client.post(
+        f"/api/messaging/assistant/proposals/{p_vol}/decisions",
+        json={"revision": 1, "decision": "approve", "variant": "execute"},
+        headers=headers,
+    )
+    assert r_dec.status_code == 200, r_dec.text
+    dec_body = r_dec.json()
+    assert dec_body["status"] == "executed"
+    assert dec_body["hydrated_entities"] == hydrated_payload
+
+    # 2. Step-3 finalize blip returns empty default hydrated_entities on fallback, and subsequent
+    #    GET receipt overlay preserves AI Engine's hydrated_entities verbatim!
+    hydrated_remove = {
+        "activities": hydrated_payload["activities"],
+        "sessions": hydrated_payload["sessions"],
+        "students": [hydrated_payload["students"][0]],
+    }
+    p_rem = str(uuid.uuid4())
+    fake_ai.seed_proposal(
+        proposal_id=p_rem,
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        hydrated_entities=hydrated_remove,
+        actions=[
+            {
+                "type": "remove_session_volunteer",
+                "activity_id": act.id,
+                "session_id": sess.id,
+                "student_id": stu_a.id,
+            }
+        ],
+    )
+    fake_ai.fail_finalize_status = 503
+    try:
+        r_blip = await client.post(
+            f"/api/messaging/assistant/proposals/{p_rem}/decisions",
+            json={"revision": 1, "decision": "approve", "variant": "execute"},
+            headers=headers,
+        )
+        assert r_blip.status_code == 200, r_blip.text
+        assert r_blip.json()["status"] == "executed"
+        assert r_blip.json()["hydrated_entities"] == {
+            "activities": [],
+            "sessions": [],
+            "students": [],
+        }
+    finally:
+        fake_ai.fail_finalize_status = None
+
+    r_overlay = await client.get(f"/api/messaging/assistant/proposals/{p_rem}", headers=headers)
+    assert r_overlay.status_code == 200, r_overlay.text
+    assert r_overlay.json()["status"] == "executed"
+    assert r_overlay.json()["hydrated_entities"] == hydrated_remove
+
+    # 3. Strict extra="forbid" fails closed (503) on GET if AI Engine emits unknown keys in
+    #    hydrated_entities, while POST /decisions falls back cleanly to the committed receipt
+    #    (never returning 500 after Core has already committed!) and preserves domain errors.
+    p_bad = str(uuid.uuid4())
+    fake_ai.seed_proposal(
+        proposal_id=p_bad,
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        hydrated_entities={"activities": [], "sessions": [], "students": [], "rogue": 1},
+        actions=[
+            {
+                "type": "assign_session_volunteers",
+                "activity_id": act.id,
+                "session_id": sess.id,
+                "student_ids": [stu_a.id],
+            }
+        ],
+    )
+    r_bad = await client.get(f"/api/messaging/assistant/proposals/{p_bad}", headers=headers)
+    assert r_bad.status_code == 503
+    assert r_bad.json()["error"] == "assistant_unavailable"
+
+    r_bad_dec = await client.post(
+        f"/api/messaging/assistant/proposals/{p_bad}/decisions",
+        json={"revision": 1, "decision": "approve", "variant": "execute"},
+        headers=headers,
+    )
+    assert r_bad_dec.status_code == 200, r_bad_dec.text
+    assert r_bad_dec.json()["status"] == "executed"
+    assert r_bad_dec.json()["hydrated_entities"] == {
+        "activities": [],
+        "sessions": [],
+        "students": [],
+    }
+
+    p_bad_fail = str(uuid.uuid4())
+    fake_ai.seed_proposal(
+        proposal_id=p_bad_fail,
+        owner_user_id=pres.id,
+        conversation_id=dm_id,
+        org_id=org.id,
+        revision=1,
+        allowed_variants=["execute"],
+        preferred_variant="execute",
+        expected_versions={str(act.id): "act-0000000000000000"},
+        hydrated_entities={"activities": [], "sessions": [], "students": [], "rogue": 1},
+        actions=[
+            {
+                "type": "update_activity",
+                "activity_id": act.id,
+                "expected_version": "act-0000000000000000",
+                "patch": {"title": "Stale Title"},
+            }
+        ],
+    )
+    r_bad_fail = await client.post(
+        f"/api/messaging/assistant/proposals/{p_bad_fail}/decisions",
+        json={"revision": 1, "decision": "approve", "variant": "execute"},
+        headers=headers,
+    )
+    assert r_bad_fail.status_code == 409, r_bad_fail.text
+    fail_body = r_bad_fail.json()
+    assert fail_body["error"] == "stale_activity"
+    assert fail_body["current_proposal"]["status"] == "failed"
+    assert fail_body["current_proposal"]["hydrated_entities"] == {
+        "activities": [],
+        "sessions": [],
+        "students": [],
+    }
