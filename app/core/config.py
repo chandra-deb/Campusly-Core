@@ -2,10 +2,11 @@
 Application configuration management.
 Loads settings from environment variables.
 """
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 from pathlib import Path
 import os
-from pydantic import model_validator, Field, SecretStr
+from urllib.parse import urlparse
+from pydantic import field_validator, model_validator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Get the project root directory (where .env file is located)
@@ -183,6 +184,66 @@ class Settings(BaseSettings):
     AI_RECEIPT_SYNC_SWEEP_INTERVAL_SECONDS: int = Field(default=60, ge=5)
     AI_DRAFT_REPLY_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
     AI_DEFAULT_TIMEZONE: str = "Asia/Shanghai"
+
+    # Speech-to-Text (OpenAI-compatible /audio/transcriptions, e.g. Groq Whisper).
+    # Optional and independent of AI_ENGINE_ENABLED; fails closed with 503 when unset.
+    STT_BASE_URL: Optional[str] = None
+    STT_API_KEY: SecretStr = SecretStr("")
+    STT_MODEL: str = "whisper-large-v3-turbo"
+    STT_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
+    STT_MAX_AUDIO_BYTES: int = Field(default=25 * 1024 * 1024, gt=0)
+    STT_RATE_LIMIT_PER_MINUTE: int = Field(default=20, ge=1)
+
+    @field_validator("STT_BASE_URL", mode="before")
+    @classmethod
+    def normalize_stt_base_url(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip().rstrip("/")
+            if not stripped:
+                return None
+            parsed = urlparse(stripped)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError("STT_BASE_URL must be an http:// or https:// URL")
+            return stripped
+        return value
+
+    @field_validator("STT_MODEL", mode="before")
+    @classmethod
+    def normalize_stt_model(cls, value: Any) -> str:
+        if value is None:
+            return "whisper-large-v3-turbo"
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or "whisper-large-v3-turbo"
+        return value
+
+    @field_validator("STT_TIMEOUT_SECONDS", mode="before")
+    @classmethod
+    def normalize_stt_timeout(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return 30.0
+        return value
+
+    @field_validator("STT_MAX_AUDIO_BYTES", mode="before")
+    @classmethod
+    def normalize_stt_max_audio_bytes(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return 25 * 1024 * 1024
+        return value
+
+    @field_validator("STT_RATE_LIMIT_PER_MINUTE", mode="before")
+    @classmethod
+    def normalize_stt_rate_limit(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return 20
+        return value
+
+    @property
+    def stt_configured(self) -> bool:
+        """True when speech-to-text has enough configuration to build a provider."""
+        return bool(self.STT_BASE_URL and self.STT_MODEL.strip())
     
     @property
     def allowed_origins_list(self) -> List[str]:
