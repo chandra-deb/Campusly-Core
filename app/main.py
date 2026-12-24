@@ -40,6 +40,7 @@ from app.services.webpushr_service import start_push_worker, stop_push_worker
 from app.services.email_service import start_email_worker, stop_email_worker
 from app.messaging.runtime import init_messaging_runtime, close_messaging_runtime
 from app.ai.runtime import init_ai_runtime, close_ai_runtime
+from app.ai.speech import close_stt_runtime
 from app.api.endpoints.ai_tools import (
     _AIToolAuthError,
     ai_tool_auth_exception_handler,
@@ -144,6 +145,7 @@ async def lifespan(app: FastAPI):
     await stop_email_worker()
     print("✅ Notification email queue stopped")
 
+    await close_stt_runtime()
     await close_ai_runtime()
     await close_messaging_runtime()
 
@@ -200,6 +202,7 @@ def _is_no_store_messaging_path(path: str) -> bool:
         or path.startswith("/ai-tools/v2/")
         or (path.startswith("/ai-tools/v1/agents/") and path.endswith("/credential"))
         or path == "/api/messaging/token"
+        or path == "/api/messaging/transcribe"
         or (path.startswith("/api/messaging/groups/") and path.endswith("/viewer-statuses"))
     )
 
@@ -239,6 +242,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 # Include API router

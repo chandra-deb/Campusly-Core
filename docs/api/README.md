@@ -22,6 +22,7 @@
 | [QUESTIONNAIRE_API.md](./QUESTIONNAIRE_API.md) | Questionnaires integration | Frontend/Mobile developers |
 | [TRAINER_REVIEWERS_API.md](./TRAINER_REVIEWERS_API.md) | Trainer/Reviewer Allowlist and Permissions | Frontend/Backend developers |
 | [ACTING_PRESIDENT_API.md](./ACTING_PRESIDENT_API.md) | Temporary org-wide acting-president delegations (multiple per organization) | Frontend/Backend developers |
+| [messaging_speech_to_text.md](./messaging_speech_to_text.md) | Stateless speech-to-text endpoint for messaging voice input | Frontend/Backend developers |
 
 ## 🔗 Base URL
 

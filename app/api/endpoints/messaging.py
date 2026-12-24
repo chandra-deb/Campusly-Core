@@ -12,16 +12,31 @@ from __future__ import annotations
 from typing import Annotated, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 import redis.asyncio as redis
 
 from app.ai.client import AIEngineClient
 from app.ai.runtime import get_optional_ai_client
+from app.ai.speech import (
+    TranscriptionProvider,
+    TranscriptionRateLimitError,
+    TranscriptionRejectedError,
+    TranscriptionUnavailableError,
+    check_stt_rate_limit,
+    get_stt_provider,
+    normalize_language,
+    normalize_prompt,
+    read_bounded_upload,
+    sniff_audio_format,
+)
 from app.api.dependencies.auth import get_current_user, security
 from app.api.dependencies.core import get_redis
+from app.api.exception_handlers import create_exception_response
 from app.core import database as core_database
 from app.core.config import settings
+from app.exceptions import CAMSException
 from app.messaging.engine_client import MessagingEngineClient
 from app.messaging.runtime import (
     get_engine_client,
@@ -60,6 +75,7 @@ from app.schemas.messaging import (
     ResolveGroupsResponse,
     ResolvePrincipalsRequest,
     SetMemberRoleRequest,
+    TranscribeResponse,
     ViewerStatusesResponse,
 )
 from app.schemas.ai_tools_v2 import (
@@ -135,6 +151,129 @@ async def mint_messaging_token(
         http_base_url=settings.MESSAGING_PUBLIC_HTTP_URL,
         ws_url=settings.MESSAGING_PUBLIC_WS_URL,
     )
+
+
+def _transcribe_error(
+    status_code: int,
+    error_type: str,
+    message: str,
+    *,
+    retry_after: Optional[int] = None,
+) -> JSONResponse:
+    exc: Exception = (
+        CAMSException(message, details={"retry_after": retry_after})
+        if retry_after is not None
+        else Exception(message)
+    )
+    resp = create_exception_response(status_code, error_type, exc)
+    resp.headers["Cache-Control"] = "no-store"
+    if retry_after is not None:
+        resp.headers["Retry-After"] = str(retry_after)
+    return resp
+
+
+@router.post("/transcribe", response_model=TranscribeResponse)
+async def transcribe_voice_input(
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    stt_provider: Annotated[Optional[TranscriptionProvider], Depends(get_stt_provider)],
+    file: Optional[UploadFile] = File(None),
+    model: str = Form("whisper-large-v3-turbo"),  # accepted for client compatibility; ignored
+    response_format: str = Form("text"),  # accepted for client compatibility; forced to text
+    language: Optional[str] = Form(None),
+    prompt: Optional[str] = Form(None),
+) -> TranscribeResponse | JSONResponse:
+    """Stateless speech-to-text endpoint for messaging voice input.
+
+    Authenticates the active CAMS user in a short self-closing DB session,
+    validates magic bytes and size bounds, enforces a per-user rate limit, and
+    forwards audio to the server-configured STT provider without persisting bytes.
+    """
+    _ = model, response_format
+    response.headers["Cache-Control"] = "no-store"
+
+    if stt_provider is None:
+        return _transcribe_error(
+            503,
+            "Transcription Unavailable",
+            "Voice transcription is not configured.",
+        )
+
+    if file is None:
+        return _transcribe_error(
+            400,
+            "Validation Error",
+            "Audio file is missing or empty",
+        )
+
+    try:
+        normalized_language = normalize_language(language)
+    except ValueError:
+        await file.close()
+        return _transcribe_error(
+            400,
+            "Validation Error",
+            "Unsupported language code",
+        )
+
+    allowed, retry_after = check_stt_rate_limit(
+        str(current_user.id),
+        limit=settings.STT_RATE_LIMIT_PER_MINUTE,
+    )
+    if not allowed:
+        await file.close()
+        return _transcribe_error(
+            429,
+            "Rate Limited",
+            "Too many voice transcription requests; please try again shortly",
+            retry_after=retry_after,
+        )
+
+    data, exceeded = await read_bounded_upload(file, settings.STT_MAX_AUDIO_BYTES)
+    if exceeded:
+        return _transcribe_error(
+            413,
+            "Payload Too Large",
+            "Audio file too large",
+        )
+    if not data:
+        return _transcribe_error(
+            400,
+            "Validation Error",
+            "Audio file is missing or empty",
+        )
+
+    sniffed = sniff_audio_format(data)
+    if sniffed is None:
+        return _transcribe_error(
+            400,
+            "Validation Error",
+            "Unsupported audio type",
+        )
+    content_type, canonical_filename = sniffed
+    normalized_prompt = normalize_prompt(prompt)
+
+    try:
+        transcript = await stt_provider.transcribe(
+            audio=data,
+            filename=canonical_filename,
+            content_type=content_type,
+            language=normalized_language,
+            prompt=normalized_prompt,
+        )
+    except TranscriptionRateLimitError as exc:
+        return _transcribe_error(
+            429,
+            "Rate Limited",
+            str(exc),
+            retry_after=exc.retry_after,
+        )
+    except TranscriptionUnavailableError as exc:
+        return _transcribe_error(502, "Transcription Service Unavailable", str(exc))
+    except TranscriptionRejectedError as exc:
+        return _transcribe_error(400, "Transcription Failed", str(exc))
+
+    return TranscribeResponse(transcript=transcript.strip())
 
 
 @router.post("/dms", response_model=CreateDmResponse)

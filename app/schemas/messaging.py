@@ -397,3 +397,7 @@ class DraftReplyResponse(BaseModel):
     activity_id: Optional[int] = None
     can_save_to_knowledge: bool
     save_targets: list[LedGroupItem] = Field(default_factory=list)
+
+
+class TranscribeResponse(BaseModel):
+    transcript: str
