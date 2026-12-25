@@ -29,6 +29,7 @@ from app.models.organization import Organization
 # Dependent models (require User/Organization)
 from app.models.student import Student
 from app.models.organization_role import OrganizationRole
+from app.models.organization_power_grant import OrganizationPowerGrant
 
 # Activity models
 from app.models.activity import Activity
@@ -99,6 +100,7 @@ __all__ = [
     # Dependent models
     "Student",
     "OrganizationRole",
+    "OrganizationPowerGrant",
     # Activity models
     "Activity",
     "ActivitySession",

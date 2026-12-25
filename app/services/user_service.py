@@ -1,16 +1,25 @@
 """
 User Service - Business logic for user management.
 """
-from sqlalchemy.orm import selectinload
+from collections import defaultdict
+from datetime import datetime, timezone
+
+import sqlalchemy as sa
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.exceptions import NotFoundError, ValidationError
-from app.models.user import User
-from app.models.student import Student
+from app.models.enums import OrgRole, UserType
+from app.models.organization import Organization
+from app.models.organization_power_grant import OrganizationPowerGrant
 from app.models.organization_role import OrganizationRole
-from app.models.enums import UserType
+from app.models.student import Student
+from app.models.user import User
 from app.schemas.user import MeResponse, MeStudentProfile, MeOrganizationRole
+from app.services.power_catalog import (
+    ALL_FULL_ORG_POWERS,
+    compute_effective_org_powers,
+)
 
 
 async def get_user_by_id(user_id: str, session: AsyncSession) -> User:
@@ -167,31 +176,121 @@ async def get_me_data(user: User, session: AsyncSession) -> MeResponse:
                 phone=student.phone
             )
             
-            # 2. Get all active organization roles with org details
+            # 2. Get all active organization roles in ACTIVE organizations only
             assert student.id is not None, "Student ID should not be None for existing student"
-            
+
             role_stmt = (
-                select(OrganizationRole)
-                .options(selectinload(OrganizationRole.organization))
+                select(OrganizationRole, Organization.name)
+                .join(Organization, Organization.id == OrganizationRole.org_id)
                 .where(
                     OrganizationRole.student_id == student.id,
-                    OrganizationRole.is_active == True,
+                    OrganizationRole.is_active == True,  # noqa: E712
+                    Organization.is_active == True,  # noqa: E712
+                )
+                .order_by(
+                    Organization.id.asc(),
+                    OrganizationRole.is_acting.asc(),
+                    OrganizationRole.assigned_at.desc().nullslast(),
+                    OrganizationRole.id.desc(),
                 )
             )
-            role_result = await session.exec(role_stmt)
-            roles = role_result.all()
-            
-            # Build list of organization roles
-            for role in roles:
-                organization_roles.append(
-                    MeOrganizationRole(
-                        org_id=role.org_id,
-                        org_name=role.organization.name,
-                        role=role.role,
-                        is_active=role.is_active,
-                        is_acting=role.is_acting
+            role_rows = (await session.exec(role_stmt)).all()
+
+            ordered_org_ids: list[int] = []
+            seen_org_ids: set[int] = set()
+            org_names: dict[int, str] = {}
+            pres_by_org: dict[int, OrganizationRole] = {}
+            member_by_org: dict[int, OrganizationRole] = {}
+            other_by_org: dict[int, OrganizationRole] = {}
+
+            for role, org_name in role_rows:
+                oid = int(role.org_id)
+                if oid not in seen_org_ids:
+                    seen_org_ids.add(oid)
+                    ordered_org_ids.append(oid)
+                    org_names[oid] = org_name
+
+                if role.role == OrgRole.PRESIDENT:
+                    if oid not in pres_by_org:
+                        pres_by_org[oid] = role
+                elif role.role == OrgRole.MEMBER:
+                    if oid not in member_by_org:
+                        member_by_org[oid] = role
+                else:
+                    if oid not in other_by_org:
+                        other_by_org[oid] = role
+
+            member_only_org_ids = [
+                oid for oid in ordered_org_ids if oid not in pres_by_org and oid in member_by_org
+            ]
+            grants_by_org: dict[int, list[str]] = defaultdict(list)
+            if member_only_org_ids:
+                now_utc = datetime.now(timezone.utc)
+                grant_rows = (
+                    await session.exec(
+                        select(
+                            OrganizationPowerGrant.org_id,
+                            OrganizationPowerGrant.power,
+                        ).where(
+                            OrganizationPowerGrant.student_id == student.id,
+                            OrganizationPowerGrant.org_id.in_(member_only_org_ids),
+                            OrganizationPowerGrant.revoked_at.is_(None),
+                            sa.or_(
+                                OrganizationPowerGrant.expires_at.is_(None),
+                                OrganizationPowerGrant.expires_at > now_utc,
+                            ),
+                        )
                     )
-                )
+                ).all()
+                for g_org_id, g_power in grant_rows:
+                    grants_by_org[int(g_org_id)].append(g_power)
+
+            # Build deduplicated list of active organization roles
+            for oid in ordered_org_ids:
+                if oid in pres_by_org:
+                    role = pres_by_org[oid]
+                    organization_roles.append(
+                        MeOrganizationRole(
+                            org_id=oid,
+                            org_name=org_names[oid],
+                            role=OrgRole.PRESIDENT,
+                            is_active=True,
+                            is_acting=bool(role.is_acting),
+                            display_title=role.display_title,
+                            powers=list(ALL_FULL_ORG_POWERS),
+                            can_manage_members=(not role.is_acting),
+                        )
+                    )
+                elif oid in member_by_org:
+                    role = member_by_org[oid]
+                    organization_roles.append(
+                        MeOrganizationRole(
+                            org_id=oid,
+                            org_name=org_names[oid],
+                            role=OrgRole.MEMBER,
+                            is_active=True,
+                            is_acting=False,
+                            display_title=role.display_title,
+                            powers=list(
+                                compute_effective_org_powers(grants_by_org.get(oid, ()))
+                            ),
+                            can_manage_members=False,
+                        )
+                    )
+                elif oid in other_by_org:
+                    role = other_by_org[oid]
+                    organization_roles.append(
+                        MeOrganizationRole(
+                            org_id=oid,
+                            org_name=org_names[oid],
+                            role=role.role,
+                            is_active=True,
+                            is_acting=False,
+                            display_title=role.display_title,
+                            powers=[],
+                            can_manage_members=False,
+                        )
+                    )
     
     return MeResponse(
         id=user.id,

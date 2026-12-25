@@ -45,11 +45,23 @@ class MeOrganizationRole(BaseModel):
     
     org_id: int = Field(..., description="Organization ID")
     org_name: str = Field(..., description="Organization name")
-    role: OrgRole = Field(..., description="Role type (PRESIDENT, VICE_PRESIDENT, MEMBER)")
+    role: OrgRole = Field(..., description="Role type (PRESIDENT, MEMBER)")
     is_active: bool = Field(..., description="Whether role is currently active")
     is_acting: bool = Field(
         False,
         description="True when this PRESIDENT role is a temporary acting delegation",
+    )
+    display_title: str | None = Field(
+        default=None,
+        description="Optional cosmetic title within the organization",
+    )
+    powers: list[str] = Field(
+        default_factory=list,
+        description="Alphabetically sorted effective powers held in this organization",
+    )
+    can_manage_members: bool = Field(
+        default=False,
+        description="True only for the real (non-acting) president of this organization",
     )
     
     model_config = {
@@ -60,7 +72,22 @@ class MeOrganizationRole(BaseModel):
                 "org_name": "Tech Club",
                 "role": "PRESIDENT",
                 "is_active": True,
-                "is_acting": False
+                "is_acting": False,
+                "display_title": None,
+                "powers": [
+                    "activity.create",
+                    "activity.edit",
+                    "activity.publish",
+                    "activity.read_internal",
+                    "attendance.manage",
+                    "attendance.read_stats",
+                    "group_assistant.manage",
+                    "personal_assistant.use",
+                    "registration.read",
+                    "registration.review",
+                    "volunteer.manage",
+                ],
+                "can_manage_members": True,
             }
         }
     }
@@ -99,7 +126,7 @@ class MeResponse(BaseModel):
     organization_roles: list[MeOrganizationRole] = Field(
         default_factory=list,
         description=(
-            "List of active organization roles (PRESIDENT, VICE_PRESIDENT, MEMBER); "
+            "List of active organization roles (PRESIDENT, MEMBER); "
             "acting presidents appear as PRESIDENT with is_acting=true"
         )
     )

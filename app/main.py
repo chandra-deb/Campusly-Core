@@ -194,6 +194,16 @@ app.add_exception_handler(LookupError, sqlalchemy_enum_lookup_handler)
 # Handle database errors (data truncation, constraint violations, etc.)
 app.add_exception_handler(sqlalchemy.exc.DBAPIError, database_error_handler)
 
+def _is_no_store_org_team_path(path: str) -> bool:
+    trimmed = path.rstrip("/")
+    if trimmed == "/api/organizations/power-catalog":
+        return True
+    if not path.startswith("/api/organizations/"):
+        return False
+    parts = [p for p in path.split("/") if p]
+    return len(parts) >= 4 and parts[3] in ("members", "power-audit")
+
+
 def _is_no_store_messaging_path(path: str) -> bool:
     return (
         path.startswith("/api/messaging/assistant/")
@@ -201,6 +211,7 @@ def _is_no_store_messaging_path(path: str) -> bool:
         or (path.startswith("/ai-tools/v1/agents/") and path.endswith("/credential"))
         or path == "/api/messaging/token"
         or (path.startswith("/api/messaging/groups/") and path.endswith("/viewer-statuses"))
+        or _is_no_store_org_team_path(path)
     )
 
 

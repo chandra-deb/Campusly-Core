@@ -6,6 +6,7 @@ Key model for RBAC - determines who is president of which org.
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
+import sqlalchemy as sa
 from sqlalchemy import Integer, String, ForeignKey, DateTime
 from app.models.enums import OrgRole
 
@@ -29,6 +30,15 @@ class OrganizationRole(SQLModel, table=True):
         # Composite index for permission checks
         Index("idx_org_roles_student_org_active", "student_id", "org_id", "is_active"),
         Index("idx_org_roles_org_role_active", "org_id", "role", "is_active"),
+        Index(
+            "uq_org_roles_active_student_role",
+            "org_id",
+            "student_id",
+            "role",
+            "is_acting",
+            unique=True,
+            postgresql_where=sa.text("is_active = TRUE"),
+        ),
     )
     
     # Primary Key
@@ -61,11 +71,16 @@ class OrganizationRole(SQLModel, table=True):
     
     # Role Info
     role: OrgRole = Field(
-        description="Role type (PRESIDENT, VICE_PRESIDENT, MEMBER)"
+        description="Role type (PRESIDENT, MEMBER; legacy VICE_PRESIDENT enum value retained in DB)"
     )
     is_acting: bool = Field(
         default=False,
         description="Whether this PRESIDENT role is a temporary acting delegation"
+    )
+    display_title: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(64), nullable=True),
+        description="Optional purely cosmetic display title within the organization"
     )
     
     # Timestamps

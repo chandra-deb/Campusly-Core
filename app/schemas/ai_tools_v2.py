@@ -666,6 +666,15 @@ V2Action = Annotated[
 
 
 class OrganizerOrgContextOut(BaseModel):
+    """Wire DTO for `GET /ai-tools/v2/users/{user_id}/context`.
+
+    Coordinated V3-M1a <-> V3-M1b rollout invariant (`core-org-powers-v3.md` header & §6.1):
+    Deployed V2 `campusly-ai-engine` enforces `extra="forbid"` and
+    `role: Literal["PRESIDENT", "ADMIN"]` on `OrganizerOrgContext`. Keep this wire schema
+    V2-compatible in V3-M1a; widen to `Literal["PRESIDENT", "MEMBER", "ADMIN"]` and add
+    `display_title` only once V3-M1b AI Engine widens its DTO first.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     org_id: int
@@ -942,8 +951,10 @@ class PersonalDmOrgOut(BaseModel):
 
     org_id: int
     name: str
-    role: Literal["PRESIDENT", "ADMIN"]
+    role: Literal["PRESIDENT", "MEMBER", "ADMIN"]
     is_acting: bool
+    display_title: Optional[str] = None
+    powers: list[str] = Field(default_factory=list)
 
 
 class PersonalDmOut(BaseModel):

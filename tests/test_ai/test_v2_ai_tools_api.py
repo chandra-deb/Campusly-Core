@@ -327,9 +327,27 @@ async def test_ai_tools_v2_routes_context_activities_attendance_students_and_val
 
     # --- 1. GET /ai-tools/v2/users/{user_id}/context ---
     ctx_tok = _mint_ai_jwt(ai_priv, scope="users:context")
-    r_ctx = await client.get(
+
+    # Missing X-Campusly-Actor-Id -> 400 actor_required; mismatched actor -> 403 permission_denied
+    r_ctx_no_actor = await client.get(
         f"/ai-tools/v2/users/{pres.id}/context",
         headers={"Authorization": f"Bearer {ctx_tok}"},
+    )
+    assert r_ctx_no_actor.status_code == 400
+    assert r_ctx_no_actor.json()["error"] == "actor_required"
+    assert r_ctx_no_actor.headers.get("cache-control") == "no-store"
+
+    r_ctx_mismatch = await client.get(
+        f"/ai-tools/v2/users/{pres.id}/context",
+        headers={"Authorization": f"Bearer {ctx_tok}", "X-Campusly-Actor-Id": vp.id},
+    )
+    assert r_ctx_mismatch.status_code == 403
+    assert r_ctx_mismatch.json()["error"] == "permission_denied"
+    assert r_ctx_mismatch.headers.get("cache-control") == "no-store"
+
+    r_ctx = await client.get(
+        f"/ai-tools/v2/users/{pres.id}/context",
+        headers={"Authorization": f"Bearer {ctx_tok}", "X-Campusly-Actor-Id": pres.id},
     )
     assert r_ctx.status_code == 200, r_ctx.text
     assert r_ctx.headers.get("cache-control") == "no-store"
@@ -339,12 +357,13 @@ async def test_ai_tools_v2_routes_context_activities_attendance_students_and_val
     assert ctx["default_timezone"] == "Asia/Shanghai"
     assert len(ctx["organizations"]) == 1
     assert ctx["organizations"][0]["org_id"] == org_a.id
-    assert len(ctx["organizations"][0]["powers"]) == 8
+    assert len(ctx["organizations"][0]["powers"]) == 11
+    assert ctx["organizations"][0]["powers"] == sorted(ctx["organizations"][0]["powers"])
 
     # VP is ineligible
     r_vp_ctx = await client.get(
         f"/ai-tools/v2/users/{vp.id}/context",
-        headers={"Authorization": f"Bearer {ctx_tok}"},
+        headers={"Authorization": f"Bearer {ctx_tok}", "X-Campusly-Actor-Id": vp.id},
     )
     assert r_vp_ctx.status_code == 200
     assert r_vp_ctx.json()["eligible"] is False
@@ -353,7 +372,7 @@ async def test_ai_tools_v2_routes_context_activities_attendance_students_and_val
     # Unknown / inactive user returns 404
     r_ghost = await client.get(
         f"/ai-tools/v2/users/{ghost.id}/context",
-        headers={"Authorization": f"Bearer {ctx_tok}"},
+        headers={"Authorization": f"Bearer {ctx_tok}", "X-Campusly-Actor-Id": ghost.id},
     )
     assert r_ghost.status_code == 404
 

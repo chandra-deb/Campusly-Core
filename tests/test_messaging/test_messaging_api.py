@@ -1010,13 +1010,13 @@ async def test_principals_resolve_lateral_org_precedence_and_search_escaping(
     # Create orgs to verify:
     # - inactive org excluded even with PRESIDENT role
     # - inactive role excluded even in active org
-    # - active PRESIDENT > VICE_PRESIDENT > MEMBER, tie-break by o.id ASC
+    # - active PRESIDENT > MEMBER > legacy VICE_PRESIDENT, tie-break by o.id ASC
     org_inactive = Organization(name="Inactive Org", created_by=admin.id, is_active=False)
-    org_member = Organization(name="Alpha Member Org", created_by=admin.id, is_active=True)
-    org_vp_first = Organization(name="Beta VP Org 1", created_by=admin.id, is_active=True)
-    org_vp_second = Organization(name="Gamma VP Org 2", created_by=admin.id, is_active=True)
+    org_vp_legacy = Organization(name="Alpha Legacy VP Org", created_by=admin.id, is_active=True)
+    org_member_first = Organization(name="Beta Member Org 1", created_by=admin.id, is_active=True)
+    org_member_second = Organization(name="Gamma Member Org 2", created_by=admin.id, is_active=True)
     org_pres_inactive_role = Organization(name="Delta Pres Inactive Role", created_by=admin.id, is_active=True)
-    for o in (org_inactive, org_member, org_vp_first, org_vp_second, org_pres_inactive_role):
+    for o in (org_inactive, org_vp_legacy, org_member_first, org_member_second, org_pres_inactive_role):
         db_session.add(o)
     await db_session.flush()
 
@@ -1025,14 +1025,14 @@ async def test_principals_resolve_lateral_org_precedence_and_search_escaping(
         [
             OrganizationRole(student_id=st_id, org_id=org_inactive.id, role=OrgRole.PRESIDENT, is_active=True),
             OrganizationRole(student_id=st_id, org_id=org_pres_inactive_role.id, role=OrgRole.PRESIDENT, is_active=False),
-            OrganizationRole(student_id=st_id, org_id=org_member.id, role=OrgRole.MEMBER, is_active=True),
-            OrganizationRole(student_id=st_id, org_id=org_vp_second.id, role=OrgRole.VICE_PRESIDENT, is_active=True),
-            OrganizationRole(student_id=st_id, org_id=org_vp_first.id, role=OrgRole.VICE_PRESIDENT, is_active=True),
+            OrganizationRole(student_id=st_id, org_id=org_vp_legacy.id, role=OrgRole.VICE_PRESIDENT, is_active=True),
+            OrganizationRole(student_id=st_id, org_id=org_member_second.id, role=OrgRole.MEMBER, is_active=True),
+            OrganizationRole(student_id=st_id, org_id=org_member_first.id, role=OrgRole.MEMBER, is_active=True),
         ]
     )
     await db_session.flush()
 
-    # Resolve: deduplicates, preserves active only, picks org_vp_first (VICE_PRESIDENT, smallest o.id)
+    # Resolve: deduplicates, preserves active only, picks org_member_first (MEMBER, smallest o.id)
     r_res = await client.post(
         "/api/messaging/principals/resolve",
         json={"ids": [u_pres.id, u_inactive.id, u_pres.id, u_sub.id]},
@@ -1041,7 +1041,7 @@ async def test_principals_resolve_lateral_org_precedence_and_search_escaping(
     assert r_res.status_code == 200, r_res.text
     principals = r_res.json()["principals"]
     assert [p["id"] for p in principals] == [u_pres.id, u_sub.id]
-    assert principals[0]["org"] == "Beta VP Org 1"
+    assert principals[0]["org"] == "Beta Member Org 1"
     assert principals[0]["kind"] == "human"
     assert principals[0]["avatar_url"] is None
     assert principals[1]["org"] is None
