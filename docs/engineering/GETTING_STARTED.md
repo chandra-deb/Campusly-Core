@@ -1,6 +1,6 @@
 # Install the Campusly Engineering Documentation Pack
 
-This documentation was prepared **without modifying your GitHub repository**. Place the contents at the existing repository root, on a new branch created from `staging`.
+This documentation was prepared **without modifying your GitHub repository**. Place the contents at the existing repository root, on a new branch created from `development`.
 
 ## Safe branch setup
 
@@ -8,7 +8,7 @@ This documentation was prepared **without modifying your GitHub repository**. Pl
 # First check for uncommitted work:
 git status
 git fetch origin
-git switch -c feature/activity-messaging origin/staging
+git switch -c feature/activity-messaging origin/development
 ```
 
 If the feature branch already exists, use a different branch name or switch to the existing one; don't overwrite it. Confirm branch ancestry with `git log --oneline --decorate -5`.
@@ -30,7 +30,7 @@ Do not push unless you intend to publish the branch and have checked the repo's 
 
 ## Start an AI-agent work session
 
-Say: `Read AGENTS.md and every required linked document. Inspect the existing staging-derived backend. Work only on Milestone M0 and report what you found; do not implement messaging until I approve the design.`
+Say: `Read AGENTS.md and every required linked document. Inspect the existing development-derived backend. Work only on Milestone M0 and report what you found; do not implement messaging until I approve the design.`
 
 If your agent does not load Markdown automatically, explicitly attach/read `AGENTS.md` and `docs/engineering/CONSTITUTION.md`. Tool support varies; written instructions do **not** guarantee every AI tool will discover or obey them.
 

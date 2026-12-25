@@ -1,6 +1,6 @@
 # Frontend Guide: Questionnaire & Application-Based Registrations
 
-This guide explains how to implement the frontend for our new **Dual-Path Registration System** on the `staging` branch. 
+This guide explains how to implement the frontend for our new **Dual-Path Registration System** on the `development` branch.
 
 Activities can now either be normal "Instant Registrations" (using the existing Redis flow) or "Application-Based" (requiring students to fill out a questionnaire and wait for President approval).
 

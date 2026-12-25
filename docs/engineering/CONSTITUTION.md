@@ -275,7 +275,7 @@ Next smallest test:
 
 ## K. First actionable engineering session
 
-1. Inspect existing staging branch and activity/registration permissions; do **not** change the production schema yet.
+1. Inspect existing development branch and activity/registration permissions; do **not** change the production schema yet.
 2. Record exactly how activity users and organizers are authorized. Define `chat_rooms` and messages contract in one ADR.
 3. Create one synthetic activity and two authorized plus one unauthorized test account.
 4. Draft one diagram of send-message and reconnect flows and commit it.

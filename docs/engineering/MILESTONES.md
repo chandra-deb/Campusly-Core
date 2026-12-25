@@ -6,7 +6,7 @@
 
 | Stage | Target window (2026) | Engineering exit evidence | Required living document update |
 |---|---|---|---|
-| M0 — Inspect and prepare | Nov 20–22 | Inspect staging backend models/auth; local dev starts, tests baseline; two synthetic user roles; architecture diagram/ADR | Cloud: motivation, scope, first system design; blog 001 draft |
+| M0 — Inspect and prepare | Nov 20–22 | Inspect development backend models/auth; local dev starts, tests baseline; two synthetic user roles; architecture diagram/ADR | Cloud: motivation, scope, first system design; blog 001 draft |
 | M1 — Persistent chat | Nov 23–26 | Room ownership/membership, create message/history, paging and idempotency; authorized/unauthorized tests, persistence across restart | Cloud: persistence architecture, API data model, implementation; blog 002 |
 | M2 — Realtime proof of concept | Nov 27–30 | Real-time fanout baseline and **if ready** Go WebSocket gateway, scoped authorization, reconnect/history sync | Cloud: topology, sequence diagram, alternative evaluation design; blog 003 |
 | M3 — Cloud measurements | Dec 1–3 | Reproducible benchmark scripts, configs/commit, raw runs, graphs; failures and limitations documented | Cloud: methods, observed results, analysis, limitations; blog 004 |
@@ -25,7 +25,7 @@
 
 ## First session checklist (M0)
 
-- [ ] Confirm repo branch is staging and create a dedicated feature branch (human-approved)
+- [ ] Confirm repo branch is development and create a dedicated feature branch (human-approved)
 - [ ] Inspect existing activity, student, registration, role, JWT, DB migration, Redis, tests and Compose configuration
 - [ ] Verify safe dev setup and run existing tests; record exact commands and outcomes
 - [ ] Decide participant access/room lifetime and document trade-offs in ADR-0001
