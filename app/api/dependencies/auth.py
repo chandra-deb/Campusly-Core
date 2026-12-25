@@ -8,11 +8,12 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.core import get_session
-from app.exceptions import NotFoundError, AuthenticationError
+from app.exceptions import NotFoundError, AuthenticationError, AuthorizationError
 from app.models.user import User
 from app.models.student import Student
 from app.models.enums import UserType, OrgRole
 from app.models.organization_role import OrganizationRole
+from app.services.permission_service import PermissionService
 from sqlmodel import select
 
 from app.core.security import verify_token
@@ -429,3 +430,55 @@ async def require_real_president_of_org(
         )
 
     return student, role, org
+
+
+async def require_org_team_viewer(
+    org_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> tuple[User, Organization]:
+    """Require real PRESIDENT, Acting President, or org-owning ADMIN of active `org_id`.
+
+    Built on `get_current_user` (never `require_student`) so org-owning admins have
+    read access alongside student presidents.
+    """
+    org = await session.get(Organization, org_id)
+    if org is None:
+        raise NotFoundError(
+            "Organization not found",
+            details={"code": "organization_not_found"},
+        )
+
+    if not await PermissionService.can_view_org_team(session, current_user, org_id):
+        raise AuthorizationError(
+            "You do not have permission to view this organization's team",
+            details={"code": "permission_denied"},
+        )
+
+    return current_user, org
+
+
+async def require_org_team_manager(
+    org_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> tuple[User, Organization]:
+    """Require real (non-acting) PRESIDENT or org-owning ADMIN of active `org_id`.
+
+    Built on `get_current_user` (never `require_student`); rejects Acting Presidents
+    and all regular/powered MEMBERs.
+    """
+    org = await session.get(Organization, org_id)
+    if org is None:
+        raise NotFoundError(
+            "Organization not found",
+            details={"code": "organization_not_found"},
+        )
+
+    if not await PermissionService.can_manage_org_members(session, current_user, org_id):
+        raise AuthorizationError(
+            "Only the organization's president or owning admin can manage organization members",
+            details={"code": "permission_denied"},
+        )
+
+    return current_user, org
