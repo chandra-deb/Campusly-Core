@@ -126,6 +126,7 @@ class GroupDetailResponse(BaseModel):
     description: str
     created_at: datetime
     caller_role: Literal["member", "manager"]
+    can_manage_assistant: bool = False
     member_count: int
     active_invite: Optional[GroupInviteSummary] = None
     org_id: Optional[int] = None

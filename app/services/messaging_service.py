@@ -70,6 +70,11 @@ from app.services.ai_assistant_service import (
     resolve_and_authorize_org_activities,
 )
 from app.services.ai_tools_service import PUBLIC_ACTIVITY_STATUSES
+from app.services.permission_service import (
+    POWER_ACTIVITY_READ_INTERNAL,
+    POWER_GROUP_ASSISTANT_MANAGE,
+    PermissionService,
+)
 
 _PUBLIC_ACTIVITY_STATUS_VALUES = frozenset(s.value for s in PUBLIC_ACTIVITY_STATUSES)
 
@@ -991,6 +996,18 @@ class MessagingService:
             if group.org_id is not None:
                 org_row = await session.get(Organization, group.org_id)
                 group_org_name = org_row.name if org_row is not None else None
+            has_org_assistant_power = (
+                group.org_id is not None
+                and await PermissionService.can(
+                    session, caller, POWER_GROUP_ASSISTANT_MANAGE, org_id=group.org_id
+                )
+            )
+            has_org_read_internal = has_org_assistant_power or (
+                group.org_id is not None
+                and await PermissionService.can(
+                    session, caller, POWER_ACTIVITY_READ_INTERNAL, org_id=group.org_id
+                )
+            )
             linked_activities = await load_linked_activities(session, group.id)
 
         # Engine membership & role check (NO DB tx open).
@@ -1009,13 +1026,14 @@ class MessagingService:
 
         human_member_count = sum(1 for m in members if m.kind == "human")
         caller_role = "manager" if caller_member.role == "manager" else "member"
+        can_manage_assistant = (caller_role == "manager") or has_org_assistant_power
         visible_invite = (
             invite_summary if (caller_role == "manager" and group_status == "active") else None
         )
-        # Never expose DRAFT/unpublished linked activities to non-manager members.
+        # Never expose DRAFT/unpublished linked activities to non-manager members lacking internal read access.
         visible_activities = (
             linked_activities
-            if caller_role == "manager"
+            if (caller_role == "manager" or has_org_read_internal)
             else [a for a in linked_activities if a.status in _PUBLIC_ACTIVITY_STATUS_VALUES]
         )
         return GroupDetailResponse(
@@ -1024,6 +1042,7 @@ class MessagingService:
             description=group_desc,
             created_at=group_created_at,
             caller_role=caller_role,
+            can_manage_assistant=can_manage_assistant,
             member_count=human_member_count,
             active_invite=visible_invite,
             org_id=group_org_id,
