@@ -20,6 +20,10 @@
 - Keep graduation, Dec 8 Cloud Computing submission, and Fall 2027 master's preparations ahead of optional enhancements.
 - Do **not** modify Notion, deploy, publish, push, merge, create reminders, or mark tasks complete without task-specific authorization. Repo Markdown is the working source of truth for engineering agents.
 
+## Git commit rules
+- **Commit contextually, file by file.** Review each changed file and commit related files together per logical change (code, tests, docs, config that belong together). Never blanket-stage unrelated changes; split separate concerns into separate commits.
+- Before committing, inspect `git status` and `git diff --cached --stat` to confirm only the intended files are staged. Keep commit messages short, imperative, and scoped to that change.
+
 ## Expected agent response for each task
 Briefly state: (a) milestone, (b) files/behavior to inspect, (c) proposed change, (d) tests and failure cases, (e) documentary/report updates, (f) unresolved questions or limitations. Distinguish **proposed**, **implemented**, **tested**, and **verified**.
 
