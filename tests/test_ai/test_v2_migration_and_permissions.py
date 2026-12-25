@@ -17,14 +17,18 @@ from app.models.organization_role import OrganizationRole
 from app.models.student import Student
 from app.models.user import User
 from app.services.permission_service import (
-    ALL_V2_POWERS,
+    ALL_FULL_ORG_POWERS,
+    ALL_OPERATIONAL_POWERS,
     POWER_ACTIVITY_CREATE,
     POWER_ACTIVITY_EDIT,
     POWER_ACTIVITY_PUBLISH,
     POWER_ACTIVITY_READ_INTERNAL,
     POWER_ATTENDANCE_MANAGE,
     POWER_ATTENDANCE_READ_STATS,
+    POWER_GROUP_ASSISTANT_MANAGE,
     POWER_PERSONAL_ASSISTANT_USE,
+    POWER_REGISTRATION_READ,
+    POWER_REGISTRATION_REVIEW,
     POWER_VOLUNTEER_MANAGE,
     PermissionService,
 )
@@ -268,7 +272,8 @@ async def test_permission_service_v2_matrix(db_session: AsyncSession):
     db_session.add_all([act_a, act_b])
     await db_session.flush()
 
-    assert len(ALL_V2_POWERS) == 8
+    assert len(ALL_OPERATIONAL_POWERS) == 10
+    assert len(ALL_FULL_ORG_POWERS) == 11
     org_scoped_powers = (
         POWER_ACTIVITY_READ_INTERNAL,
         POWER_ACTIVITY_CREATE,
@@ -277,6 +282,9 @@ async def test_permission_service_v2_matrix(db_session: AsyncSession):
         POWER_ATTENDANCE_READ_STATS,
         POWER_ATTENDANCE_MANAGE,
         POWER_VOLUNTEER_MANAGE,
+        POWER_REGISTRATION_READ,
+        POWER_REGISTRATION_REVIEW,
+        POWER_GROUP_ASSISTANT_MANAGE,
     )
 
     # Admin holds all powers for all active orgs
@@ -313,5 +321,5 @@ async def test_permission_service_v2_matrix(db_session: AsyncSession):
     assert acting_orgs[0].org_id == org_a.id and acting_orgs[0].is_acting is True
 
     # Unknown power fails fast with ValueError
-    with pytest.raises(ValueError, match="Unknown V2 permission power"):
+    with pytest.raises(ValueError, match="Unknown permission power"):
         await PermissionService.can(db_session, admin, "activity.destroy_everything")

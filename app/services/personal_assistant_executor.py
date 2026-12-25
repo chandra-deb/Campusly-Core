@@ -1643,7 +1643,9 @@ async def execute_approved_proposal(
         if (
             org_pre is None
             or not org_pre.is_active
-            or not await PermissionService._resolve_user_org_powers(pre_session, caller, org_id)
+            or not await PermissionService.can(
+                pre_session, caller, POWER_PERSONAL_ASSISTANT_USE, org_id=org_id
+            )
         ):
             raise ProposalExecutionError(
                 status_code=403,
