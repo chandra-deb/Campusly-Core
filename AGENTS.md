@@ -11,6 +11,7 @@
 6. Read the nearest existing README, tests, models, migration configuration, and deployment manifests for the code you will touch. **Repository code outranks speculative document assumptions** about implemented APIs or exact paths.
 
 ## Non-negotiable operational rules
+- **Base integration branch:** The base integration branch is `development`. Start each task from `development` on a dedicated branch/worktree; do not develop directly on `development`. `main` and `staging` remain release deployment branches.
 - Work only on the task and **current milestone** authorized by the user. Propose trade-offs before expanding scope. Never silently start the next milestone.
 - Preserve the current Campusly staging behavior. Review models, authorization rules, tests, and migrations before changing them.
 - Messaging domain: FastAPI and PostgreSQL own durable records and business permissions. A Go WebSocket gateway is an **optional later deployment boundary**, not a prerequisite for message storage. Redis live fanout is **not** durable history. AI processing must not block message creation.

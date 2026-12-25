@@ -392,6 +392,8 @@ curl -X POST http://localhost:8000/api/activities \
 
 ## Git Workflow
 
+Start task branches from the `development` integration branch, and merge them back after verification. `main` and `staging` remain release deployment branches.
+
 ### Branch Naming
 
 ```
