@@ -103,9 +103,8 @@ _PRINCIPAL_RESOLVE_SQL = sa.text(
         ORDER BY
             CASE r.role::text
                 WHEN 'PRESIDENT' THEN 1
-                WHEN 'VICE_PRESIDENT' THEN 2
-                WHEN 'MEMBER' THEN 3
-                ELSE 4
+                WHEN 'MEMBER' THEN 2
+                ELSE 3
             END ASC,
             o.id ASC
         LIMIT 1
@@ -133,9 +132,8 @@ _PRINCIPAL_SEARCH_SQL = sa.text(
         ORDER BY
             CASE r.role::text
                 WHEN 'PRESIDENT' THEN 1
-                WHEN 'VICE_PRESIDENT' THEN 2
-                WHEN 'MEMBER' THEN 3
-                ELSE 4
+                WHEN 'MEMBER' THEN 2
+                ELSE 3
             END ASC,
             o.id ASC
         LIMIT 1
