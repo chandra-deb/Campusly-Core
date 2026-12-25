@@ -117,11 +117,7 @@ class AIToolsV2Service:
                 return None
 
             orgs = await PermissionService.list_authorized_organizations(session, user)
-            # Coordinated V3-M1a <-> V3-M1b rollout rule: deployed V2 AI Engine enforces
-            # extra="forbid" and role: Literal["PRESIDENT", "ADMIN"]. Keep wire responses
-            # compatible until V3-M1b widens campusly-ai-engine's OrganizerOrgContext DTO.
-            wire_orgs = [o for o in orgs if o.role in ("PRESIDENT", "ADMIN")]
-            eligible = (user.user_type == UserType.ADMIN) or bool(wire_orgs)
+            eligible = (user.user_type == UserType.ADMIN) or bool(orgs)
             return OrganizerContextOut(
                 user_id=user.id,
                 name=user.name,
@@ -132,11 +128,12 @@ class AIToolsV2Service:
                     OrganizerOrgContextOut(
                         org_id=o.org_id,
                         name=o.name,
-                        role=o.role,  # type: ignore[arg-type]
+                        role=o.role,
                         is_acting=o.is_acting,
+                        display_title=o.display_title,
                         powers=list(o.powers),
                     )
-                    for o in wire_orgs
+                    for o in orgs
                 ],
             )
 

@@ -1466,15 +1466,28 @@ async def test_powered_member_personal_dm_credential_revocation_and_ai_tools_v2(
     )
     assert r_cred_ok.status_code == 200, r_cred_ok.text
 
-    # 4. GET /ai-tools/v2/users/{id}/context stays V2-wire-compatible in V3-M1a (no display_title, no role=MEMBER)
+    # 4. GET /ai-tools/v2/users/{id}/context emits MEMBER orgs + display_title (V3-M1b widened DTO)
     ctx_tok = _mint_ai_jwt(ai_priv, scope="users:context")
     r_ctx_mem = await client.get(
         f"/ai-tools/v2/users/{drafter.id}/context",
         headers={"Authorization": f"Bearer {ctx_tok}", "X-Campusly-Actor-Id": drafter.id},
     )
     assert r_ctx_mem.status_code == 200, r_ctx_mem.text
-    assert r_ctx_mem.json()["eligible"] is False
-    assert r_ctx_mem.json()["organizations"] == []
+    assert r_ctx_mem.json()["eligible"] is True
+    assert r_ctx_mem.json()["organizations"] == [
+        {
+            "org_id": org.id,
+            "name": "CESS Scoped",
+            "role": "MEMBER",
+            "is_acting": False,
+            "display_title": "Activity Drafter",
+            "powers": [
+                POWER_ACTIVITY_CREATE,
+                POWER_ACTIVITY_READ_INTERNAL,
+                POWER_PERSONAL_ASSISTANT_USE,
+            ],
+        }
+    ]
 
     r_ctx_pres = await client.get(
         f"/ai-tools/v2/users/{pres.id}/context",
@@ -1482,7 +1495,7 @@ async def test_powered_member_personal_dm_credential_revocation_and_ai_tools_v2(
     )
     assert r_ctx_pres.status_code == 200, r_ctx_pres.text
     pres_org_ctx = r_ctx_pres.json()["organizations"][0]
-    assert "display_title" not in pres_org_ctx
+    assert pres_org_ctx["display_title"] is None
     assert pres_org_ctx["role"] == "PRESIDENT"
     assert pres_org_ctx["powers"] == list(ALL_FULL_ORG_POWERS)
 
