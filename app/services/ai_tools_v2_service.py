@@ -62,6 +62,8 @@ from app.services.permission_service import (
     POWER_ACTIVITY_READ_INTERNAL,
     POWER_ATTENDANCE_READ_STATS,
     POWER_PERSONAL_ASSISTANT_USE,
+    POWER_REGISTRATION_REVIEW,
+    POWER_VOLUNTEER_MANAGE,
     PermissionService,
 )
 from app.services.personal_assistant_executor import validate_proposal_in_readonly_tx
@@ -104,9 +106,9 @@ class AIToolsV2Service:
         self,
         *,
         user_id: str,
-        actor_id: Optional[str] = None,
+        actor_id: str,
     ) -> Optional[OrganizerContextOut]:
-        if actor_id is not None and actor_id != user_id:
+        if not actor_id or actor_id != user_id:
             raise AuthorizationError("Actor mismatch on user context lookup")
 
         async with self._open_session() as session:
@@ -114,14 +116,12 @@ class AIToolsV2Service:
             if user is None or not user.is_active:
                 return None
 
-            eligible = await PermissionService.can(
-                session, user, POWER_PERSONAL_ASSISTANT_USE
-            )
-            orgs = (
-                await PermissionService.list_authorized_organizations(session, user)
-                if eligible
-                else []
-            )
+            orgs = await PermissionService.list_authorized_organizations(session, user)
+            # Coordinated V3-M1a <-> V3-M1b rollout rule: deployed V2 AI Engine enforces
+            # extra="forbid" and role: Literal["PRESIDENT", "ADMIN"]. Keep wire responses
+            # compatible until V3-M1b widens campusly-ai-engine's OrganizerOrgContext DTO.
+            wire_orgs = [o for o in orgs if o.role in ("PRESIDENT", "ADMIN")]
+            eligible = (user.user_type == UserType.ADMIN) or bool(wire_orgs)
             return OrganizerContextOut(
                 user_id=user.id,
                 name=user.name,
@@ -132,11 +132,11 @@ class AIToolsV2Service:
                     OrganizerOrgContextOut(
                         org_id=o.org_id,
                         name=o.name,
-                        role=o.role,
+                        role=o.role,  # type: ignore[arg-type]
                         is_acting=o.is_acting,
                         powers=list(o.powers),
                     )
-                    for o in orgs
+                    for o in wire_orgs
                 ],
             )
 
@@ -902,6 +902,21 @@ class AIToolsV2Service:
             await PermissionService.require(
                 session, actor, POWER_PERSONAL_ASSISTANT_USE
             )
+            if actor.user_type != UserType.ADMIN:
+                orgs = await PermissionService.list_authorized_organizations(
+                    session, actor
+                )
+                has_search_power = any(
+                    (
+                        POWER_VOLUNTEER_MANAGE in o.powers
+                        or POWER_REGISTRATION_REVIEW in o.powers
+                    )
+                    for o in orgs
+                )
+                if not has_search_power:
+                    raise AuthorizationError(
+                        "Student search requires volunteer.manage or registration.review permission"
+                    )
 
             rows = list(
                 (

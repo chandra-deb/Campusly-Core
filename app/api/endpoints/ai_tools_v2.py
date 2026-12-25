@@ -67,12 +67,11 @@ async def get_user_context(
     user_id: str,
     response: Response,
     _claims: Annotated[AIToolClaims, Depends(require_ai_scope("users:context"))],
+    actor_id: Annotated[str, Depends(require_actor_id)],
     service: Annotated[AIToolsV2Service, Depends(get_ai_tools_v2_service)],
-    x_campusly_actor_id: Annotated[Optional[str], Header(alias="X-Campusly-Actor-Id")] = None,
 ) -> OrganizerContextOut | JSONResponse:
-    actor_header = x_campusly_actor_id.strip() if isinstance(x_campusly_actor_id, str) and x_campusly_actor_id.strip() else None
     try:
-        ctx = await service.get_user_context(user_id=user_id, actor_id=actor_header)
+        ctx = await service.get_user_context(user_id=user_id, actor_id=actor_id)
     except AuthorizationError as exc:
         return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
     if ctx is None:

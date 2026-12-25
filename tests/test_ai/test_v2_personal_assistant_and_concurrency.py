@@ -50,6 +50,7 @@ from app.models.session_volunteer import SessionVolunteer
 from app.models.student import Student
 from app.models.user import User
 from app.schemas.ai_tools_v2 import compute_activity_version, compute_proposal_content_hash
+from app.services.permission_service import ALL_FULL_ORG_POWERS
 from app.services.personal_assistant_executor import (
     ProposalExecutionError,
     execute_approved_proposal,
@@ -445,7 +446,14 @@ async def test_personal_dm_eligibility_lazy_provisioning_and_principal_resolve(
     assert body1["agent_sub"] == f"pa-{pres.id}"
     assert body1["assistant_name"] == "Campusly Assistant"
     assert body1["organizations"] == [
-        {"org_id": org.id, "name": "CESS", "role": "PRESIDENT", "is_acting": False}
+        {
+            "org_id": org.id,
+            "name": "CESS",
+            "role": "PRESIDENT",
+            "is_acting": False,
+            "display_title": None,
+            "powers": list(ALL_FULL_ORG_POWERS),
+        }
     ]
     conv_id = body1["conversation_id"]
     assert conv_id in fake_msg.conversations

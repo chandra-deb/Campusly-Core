@@ -355,6 +355,8 @@ class PersonalAssistantService:
                 name=o.name,
                 role=o.role,
                 is_acting=o.is_acting,
+                display_title=o.display_title,
+                powers=list(o.powers),
             )
             for o in orgs
         ]
