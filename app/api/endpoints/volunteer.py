@@ -12,11 +12,22 @@ from fastapi import APIRouter, Depends, Header, Query, status, Request
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.dependencies.auth import get_current_user, get_student_profile
-from app.api.dependencies.attendance import get_session_for_president
+from app.api.dependencies.attendance import (
+    get_session_for_volunteer_manage,
+    get_session_for_volunteer_read,
+)
 from app.api.dependencies.activities import ActivityPermissionVerifier, get_activity_verifier
 from app.api.dependencies.volunteer import get_volunteer_assignment
 from app.api.dependencies.core import get_session
+from app.exceptions import AuthorizationError
 from app.models import User, Student, ActivitySession, SessionVolunteer, Activity
+from app.models.enums import UserType
+from app.services.permission_service import (
+    POWER_ATTENDANCE_READ_STATS,
+    POWER_REGISTRATION_REVIEW,
+    POWER_VOLUNTEER_MANAGE,
+    PermissionService,
+)
 from app.schemas.volunteer import (
     AssignVolunteersRequest,
     AssignVolunteersResponse,
@@ -63,9 +74,24 @@ async def search_students(
     """
     Search students by name or university student ID.
     
-    **Presidents use this** to find students when assigning volunteers.
-    Requires at least 2 characters to search.
+    Requires `volunteer.manage`, `registration.review`, or `can_manage_org_members`
+    in at least one active organization (or platform `ADMIN`).
     """
+    if current_user.user_type != UserType.ADMIN:
+        authorized_orgs = await PermissionService.list_authorized_organizations(
+            db, current_user
+        )
+        allowed = any(
+            o.can_manage_members
+            or POWER_VOLUNTEER_MANAGE in o.powers
+            or POWER_REGISTRATION_REVIEW in o.powers
+            for o in authorized_orgs
+        )
+        if not allowed:
+            raise AuthorizationError(
+                "Student search requires volunteer.manage, registration.review, or org member management permission."
+            )
+
     return await VolunteerService.search_students(
         session=db,
         query=q,
@@ -82,7 +108,7 @@ async def search_students(
     summary="Assign volunteers to session",
 )
 async def assign_volunteers(
-    activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
+    activity_session: Annotated[ActivitySession, Depends(get_session_for_volunteer_manage)],
     request: AssignVolunteersRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_session)],
@@ -108,7 +134,7 @@ async def assign_volunteers(
     summary="List session volunteers",
 )
 async def list_volunteers(
-    activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
+    activity_session: Annotated[ActivitySession, Depends(get_session_for_volunteer_read)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ):
     """
@@ -130,7 +156,7 @@ async def list_volunteers(
 )
 async def remove_volunteer(
     student_id: int,
-    activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
+    activity_session: Annotated[ActivitySession, Depends(get_session_for_volunteer_manage)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ):
     """
@@ -154,7 +180,7 @@ async def remove_volunteer(
     summary="Get volunteer statistics for session",
 )
 async def get_session_volunteer_stats(
-    activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
+    activity_session: Annotated[ActivitySession, Depends(get_session_for_volunteer_read)],
     db: Annotated[AsyncSession, Depends(get_session)],
 ):
     """
@@ -198,8 +224,10 @@ async def get_activity_volunteer_summary(
     
     Use this for activity-wide analytics.
     """
-    # Verify president permission and get activity
-    await verifier.verify_modification_permission(activity_id)
+    await verifier.verify_any_power(
+        activity_id,
+        (POWER_VOLUNTEER_MANAGE, POWER_ATTENDANCE_READ_STATS),
+    )
     
     return await VolunteerService.get_activity_volunteer_summary(
         session=db,

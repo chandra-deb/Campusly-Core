@@ -281,7 +281,7 @@ async def test_supported_close_edit_reschedules_and_profile_exposes_inferred_lev
     activity = await create_activity(db_session, priority_academic_levels=["MASTER"])
     student = await create_student(db_session, student_id="202412000001")
     assert (await get_me_data(student.user, db_session)).student_profile.academic_level == "MASTER"
-    verifier = SimpleNamespace(verify_modification_permission=AsyncMock(return_value=activity))
+    verifier = SimpleNamespace(verify_power=AsyncMock(return_value=activity))
     new_close = activity.registration_close + timedelta(days=1)
     with patch.object(activities, "schedule_priority_finalization") as schedule:
         await activities.update_registration_close(activity.id,

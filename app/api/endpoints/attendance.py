@@ -10,8 +10,10 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.api.dependencies.core import get_session
 from app.api.dependencies.auth import get_student_profile
 from app.api.dependencies.attendance import (
-    get_session_for_president,
-    get_window_for_president,
+    get_session_for_attendance_manage,
+    get_session_for_attendance_read,
+    get_window_for_attendance_manage,
+    get_window_for_attendance_read,
     get_activity_for_registered_student,
     get_window_with_activity_verification,
     get_session_with_activity_verification
@@ -53,7 +55,7 @@ router = APIRouter()
     }
 )
 async def create_attendance_window(
-    activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
+    activity_session: Annotated[ActivitySession, Depends(get_session_for_attendance_manage)],
     request: AttendanceWindowCreateRequest,
     db: Annotated[AsyncSession, Depends(get_session)],
 ):
@@ -100,7 +102,7 @@ async def create_attendance_window(
     summary="List session windows"
 )
 async def list_session_windows(
-    activity_session: Annotated[ActivitySession, Depends(get_session_for_president)],
+    activity_session: Annotated[ActivitySession, Depends(get_session_for_attendance_read)],
     db: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
@@ -125,7 +127,7 @@ async def list_session_windows(
     summary="Get window details"
 )
 async def get_window(
-    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    window: Annotated[AttendanceWindow, Depends(get_window_for_attendance_read)],
 ):
     """
     Get details of a specific attendance window.
@@ -143,7 +145,7 @@ async def get_window(
     summary="Deactivate attendance window"
 )
 async def deactivate_window(
-    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    window: Annotated[AttendanceWindow, Depends(get_window_for_attendance_manage)],
     db: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
@@ -169,7 +171,7 @@ async def deactivate_window(
     summary="Activate attendance window"
 )
 async def activate_window(
-    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    window: Annotated[AttendanceWindow, Depends(get_window_for_attendance_manage)],
     db: Annotated[AsyncSession, Depends(get_session)]
 ):
     """
@@ -195,7 +197,7 @@ async def activate_window(
     summary="Extend window closing time"
 )
 async def extend_window(
-    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    window: Annotated[AttendanceWindow, Depends(get_window_for_attendance_manage)],
     request: "ExtendWindowRequest",
     db: Annotated[AsyncSession, Depends(get_session)]
 ):
@@ -226,7 +228,7 @@ async def extend_window(
     summary="Delete attendance window"
 )
 async def delete_window(
-    window: Annotated[AttendanceWindow, Depends(get_window_for_president)],
+    window: Annotated[AttendanceWindow, Depends(get_window_for_attendance_manage)],
     db: Annotated[AsyncSession, Depends(get_session)]
 ):
     """

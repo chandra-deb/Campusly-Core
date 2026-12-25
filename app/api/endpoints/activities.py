@@ -20,14 +20,35 @@ from app.core.config import settings
 from app.services.ai_assistant_service import notify_activity_updated
 from app.services.registration_policy import require_advance_registration, withdrawal_deadline
 from app.api.dependencies.auth import get_current_user, get_student_profile, get_current_student_id_from_token
-from app.api.dependencies.activities import get_activity_verifier, ActivityPermissionVerifier
+from app.api.dependencies.activities import (
+    ActivityPermissionVerifier,
+    get_activity_verifier,
+    is_activity_reviewer,
+)
 from app.models.user import User
 from app.models.student import Student
 from app.models.activity import Activity
-from app.models.enums import ActivityEntryMode, ActivityStatus, RegistrationStatus, UserRegistrationState, ActivityRegistrationState, RegistrationMode
+from app.models.enums import (
+    ActivityEntryMode,
+    ActivityStatus,
+    RegistrationMode,
+    RegistrationStatus,
+    UserRegistrationState,
+    ActivityRegistrationState,
+    UserType,
+)
 from app.schemas import registration
 from app.services.activity_service import ActivityService
-from app.services.permission_service import POWER_ACTIVITY_EDIT, PermissionService
+from app.services.ai_tools_service import PUBLIC_ACTIVITY_STATUSES
+from app.services.permission_service import (
+    POWER_ACTIVITY_EDIT,
+    POWER_ACTIVITY_PUBLISH,
+    POWER_ACTIVITY_READ_INTERNAL,
+    POWER_ATTENDANCE_READ_STATS,
+    POWER_REGISTRATION_READ,
+    POWER_REGISTRATION_REVIEW,
+    PermissionService,
+)
 from app.services.scheduler_service import (
     cancel_priority_finalization,
     schedule_block_consumption,
@@ -83,7 +104,7 @@ from app.schemas.member_invite import (
     MemberInviteInfoResponse,
     MemberInviteRevokeResponse,
 )
-from app.exceptions import ConflictError, ValidationError, NotFoundError
+from app.exceptions import AuthorizationError, ConflictError, ValidationError, NotFoundError
 
 
 router = APIRouter()
@@ -116,10 +137,36 @@ async def list_activities(
     """
     List activities with pagination and filtering.
     
-    **Permission**: Any authenticated user
-    
-    Defaults to showing PUBLISHED activities.
+    **Permission**:
+    - Public statuses (`PUBLISHED`, `ACTIVE`, `COMPLETED`): any authenticated user
+      (with `reviewer_emails` redacted unless caller holds `activity.read_internal`,
+      `registration.read`, or is listed in `reviewer_emails`).
+    - Non-public statuses (`DRAFT`, `CANCELLED`, `ARCHIVED`): requires `org_id`
+      (unless `ADMIN`) and `activity.read_internal` on `org_id`.
     """
+    is_public = status in PUBLIC_ACTIVITY_STATUSES
+    if not is_public:
+        if current_user.user_type != UserType.ADMIN:
+            if org_id is None:
+                raise AuthorizationError(
+                    "org_id is required to view non-public activities."
+                )
+            await PermissionService.require(
+                session,
+                current_user,
+                POWER_ACTIVITY_READ_INTERNAL,
+                org_id=org_id,
+                message="You do not have permission to view non-public activities for this organization.",
+            )
+        elif org_id is not None:
+            await PermissionService.require(
+                session,
+                current_user,
+                POWER_ACTIVITY_READ_INTERNAL,
+                org_id=org_id,
+                message="You do not have permission to view non-public activities for this organization.",
+            )
+
     activities = await ActivityService.list_activities(
         session=session,
         skip=skip,
@@ -127,7 +174,27 @@ async def list_activities(
         status=status,
         org_id=org_id
     )
-    return activities
+    if not is_public or not activities:
+        return activities
+
+    authorized_orgs = await PermissionService.list_authorized_organizations(
+        session, current_user
+    )
+    reviewer_visible_orgs = {
+        o.org_id
+        for o in authorized_orgs
+        if POWER_ACTIVITY_READ_INTERNAL in o.powers or POWER_REGISTRATION_READ in o.powers
+    }
+    responses: list[ActivityResponse] = []
+    for act in activities:
+        resp = ActivityResponse.model_validate(act)
+        if (
+            act.org_id not in reviewer_visible_orgs
+            and not is_activity_reviewer(current_user, act)
+        ):
+            resp = resp.model_copy(update={"reviewer_emails": []})
+        responses.append(resp)
+    return responses
 
 
 @router.post("", response_model=ActivityResponse, status_code=status.HTTP_201_CREATED)
@@ -254,7 +321,7 @@ async def add_session(
     - Session date must be within activity's start/end range
     - Cannot add duplicate sessions on the same date
     """
-    activity = await verifier.verify_modification_permission(activity_id)
+    activity = await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
 
     activity_session = await ActivityService.add_session(
         session=session,
@@ -299,7 +366,7 @@ async def update_session(
     - Session date must be within activity's start/end range
     - Cannot create duplicate sessions on the same date
     """
-    await verifier.verify_modification_permission(activity_id)
+    await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
 
     activity_session = await ActivityService.update_session(
         session=session,
@@ -341,7 +408,7 @@ async def delete_session(
     **Validation**:
     - Session must be in the future (cannot delete live or past sessions)
     """
-    await verifier.verify_modification_permission(activity_id)
+    await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
 
     result = await ActivityService.delete_session(
         session=session,
@@ -418,7 +485,7 @@ async def update_activity_reviewers(
     
     **Permission**: President or Admin (owner of activity)
     """
-    activity = await verifier.verify_modification_permission(activity_id)
+    activity = await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
 
     require_advance_registration(activity.entry_mode)
     activity.reviewer_emails = request.reviewer_emails
@@ -434,7 +501,9 @@ async def update_activity_reviewers(
             activity_id=activity.id
         )
 
-    return await ActivityService.get_activity(session=session, activity_id=activity_id)
+    return await ActivityService.get_activity_with_details(
+        session=session, activity_id=activity_id
+    )
 
 
 @router.patch("/{activity_id}/publish", response_model=ActivityResponse)
@@ -457,7 +526,7 @@ async def publish_activity(
     
     Once published, the activity becomes visible for student registration.
     """
-    activity = await verifier.verify_modification_permission(activity_id)
+    activity = await verifier.verify_power(activity_id, POWER_ACTIVITY_PUBLISH)
 
     activity = await ActivityService.publish_activity(
         session=session,
@@ -485,9 +554,12 @@ async def get_activity(
     """
     Get activity details with sessions and stamp rules.
     
-    **Permission**: Any authenticated user
-    
-    Returns complete activity information including all sessions and configured stamp rules.
+    **Permission**:
+    - Public statuses (`PUBLISHED`, `ACTIVE`, `COMPLETED`): any authenticated user
+      (with `reviewer_emails` redacted unless caller holds `activity.read_internal`,
+      `registration.read`, or is listed in `reviewer_emails`).
+    - Non-public statuses (`DRAFT`, `CANCELLED`, `ARCHIVED`): requires
+      `activity.read_internal` on the activity.
     """
     activity = await ActivityService.get_activity_with_details(
         session=session,
@@ -496,8 +568,30 @@ async def get_activity(
     
     if not activity:
         raise NotFoundError(f"Activity with id {activity_id} not found")
-    
-    return activity
+
+    can_read_internal = await PermissionService.can(
+        session,
+        current_user,
+        POWER_ACTIVITY_READ_INTERNAL,
+        resource=activity,
+    )
+    if activity.status not in PUBLIC_ACTIVITY_STATUSES and not can_read_internal:
+        raise AuthorizationError("You do not have permission to view this activity.")
+
+    response = ActivityDetailResponse.model_validate(activity)
+    can_see_reviewers = (
+        can_read_internal
+        or await PermissionService.can(
+            session,
+            current_user,
+            POWER_REGISTRATION_READ,
+            resource=activity,
+        )
+        or is_activity_reviewer(current_user, activity)
+    )
+    if not can_see_reviewers:
+        response = response.model_copy(update={"reviewer_emails": []})
+    return response
 
 
 @router.get(
@@ -983,8 +1077,13 @@ async def list_activity_registrations(
     Returns registration details including student information,
     counts, and available spots.
     """
-    # Verify the user has permission to review this activity's registrations
-    await verifier.verify_review_permission(activity_id)
+    # Verify caller holds `registration.read` OR is listed in `reviewer_emails`
+    await verifier.verify_power(
+        activity_id,
+        POWER_REGISTRATION_READ,
+        allow_reviewer=True,
+        message="You do not have permission to view registrations for this activity.",
+    )
     
     registrations =  await RegistrationService.get_activity_registrations(
         session=session,
@@ -1012,7 +1111,12 @@ async def review_application(
     
     **Permission**: President or Admin (activity creator) or an assigned Reviewer
     """
-    await verifier.verify_review_permission(activity_id)
+    await verifier.verify_power(
+        activity_id,
+        POWER_REGISTRATION_REVIEW,
+        allow_reviewer=True,
+        message="You do not have permission to review applications for this activity.",
+    )
 
     return await RegistrationService.review_application(
         session=session,
@@ -1194,7 +1298,7 @@ async def get_student_progress_by_id(
     arbitrary registered student. Use the `/registrations` list to find a
     student by name or university ID, then call this with their student ID.
     """
-    await verifier.verify_modification_permission(activity_id)
+    await verifier.verify_power(activity_id, POWER_ATTENDANCE_READ_STATS)
     
     progress = await AttendanceService.get_student_attendance_progress(
         session=session,
@@ -1350,7 +1454,7 @@ async def update_registration_close(
     ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """Update close time and reschedule unfinished priority allocation (president/admin)."""
-    activity = await verifier.verify_modification_permission(activity_id)
+    activity = await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
 
     if activity.registration_mode == "TEAM":
         from app.services.team_registration_service import ensure_team_registration_current
@@ -1420,9 +1524,10 @@ async def check_eligibility_from_file(
     
     Returns a structured list of students and whether they meet the criteria.
     """
-    entry_mode = (await session.exec(select(Activity.entry_mode).where(Activity.id == activity_id))).first()
-    if entry_mode == ActivityEntryMode.WALK_IN:
-        await verifier.verify_modification_permission(activity_id)
+    await verifier.verify_any_power(
+        activity_id,
+        (POWER_ATTENDANCE_READ_STATS, POWER_ACTIVITY_EDIT),
+    )
     
     return await EligibilityService.check_eligibility(
         session=session,
@@ -1450,7 +1555,7 @@ async def update_registration_settings(
     combine with them), including a member invite token that this endpoint
     cannot otherwise clear.
     """
-    await verifier.verify_modification_permission(activity_id)
+    await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
     activity = (await session.exec(select(Activity).where(Activity.id == activity_id).with_for_update()
         .execution_options(populate_existing=True))).one()
     if activity.status != ActivityStatus.DRAFT:

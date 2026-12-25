@@ -1,275 +1,281 @@
 """
-Attendance dependencies for permission checking.
-Ensures only presidents can manage attendance windows for their activities.
+Attendance & volunteer dependencies for V3 PermissionService checking.
+Supports additive-union `reviewer_emails` where specified by `core-org-powers-v3.md` §7.
 """
-from typing import Annotated
+from typing import Annotated, Sequence
 from fastapi import Depends
+from sqlalchemy.orm import selectinload
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.api.dependencies.activities import is_activity_reviewer
 from app.api.dependencies.core import get_session
 from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.models.user import User
 from app.models.student import Student
-from app.models.organization_role import OrganizationRole
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.activity_registration import ActivityRegistration
-from app.models.enums import OrgRole, UserType, RegistrationStatus
+from app.models.enums import RegistrationStatus
 from app.exceptions import AuthorizationError, NotFoundError
+from app.services.permission_service import (
+    POWER_ATTENDANCE_MANAGE,
+    POWER_ATTENDANCE_READ_STATS,
+    POWER_VOLUNTEER_MANAGE,
+    PermissionService,
+)
+
+
+async def _authorize_activity_for_powers(
+    db: AsyncSession,
+    current_user: User,
+    activity: Activity,
+    powers: Sequence[str],
+    *,
+    allow_reviewer: bool,
+    message: str,
+) -> None:
+    for power in powers:
+        if await PermissionService.can(db, current_user, power, resource=activity):
+            return
+    if allow_reviewer and is_activity_reviewer(current_user, activity):
+        return
+    raise AuthorizationError(message)
+
+
+async def _get_session_with_powers(
+    session_id: int,
+    current_user: User,
+    db: AsyncSession,
+    powers: Sequence[str],
+    *,
+    allow_reviewer: bool,
+    message: str,
+) -> ActivitySession:
+    activity_session = await db.get(ActivitySession, session_id)
+    if not activity_session:
+        raise NotFoundError(f"Session with id {session_id} not found")
+
+    activity = await db.get(Activity, activity_session.activity_id)
+    if not activity:
+        raise NotFoundError(f"Activity not found for session {session_id}")
+
+    await _authorize_activity_for_powers(
+        db,
+        current_user,
+        activity,
+        powers,
+        allow_reviewer=allow_reviewer,
+        message=message,
+    )
+    return activity_session
+
+
+async def _get_window_with_powers(
+    window_id: int,
+    current_user: User,
+    db: AsyncSession,
+    powers: Sequence[str],
+    *,
+    allow_reviewer: bool,
+    message: str,
+) -> AttendanceWindow:
+    window = await db.get(AttendanceWindow, window_id)
+    if not window:
+        raise NotFoundError(f"Window with id {window_id} not found")
+
+    activity_session = await db.get(ActivitySession, window.session_id)
+    if not activity_session:
+        raise NotFoundError(f"Session not found for window {window_id}")
+
+    activity = await db.get(Activity, activity_session.activity_id)
+    if not activity:
+        raise NotFoundError(f"Activity not found for window {window_id}")
+
+    await _authorize_activity_for_powers(
+        db,
+        current_user,
+        activity,
+        powers,
+        allow_reviewer=allow_reviewer,
+        message=message,
+    )
+    return window
+
+
+async def get_session_for_attendance_manage(
+    session_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> ActivitySession:
+    """Require `attendance.manage` on session's activity OR `reviewer_emails`."""
+    return await _get_session_with_powers(
+        session_id,
+        current_user,
+        db,
+        (POWER_ATTENDANCE_MANAGE,),
+        allow_reviewer=True,
+        message="You do not have permission to manage attendance windows for this session.",
+    )
+
+
+async def get_session_for_attendance_read(
+    session_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> ActivitySession:
+    """Require `attendance.manage` or `attendance.read_stats` on session's activity OR `reviewer_emails`."""
+    return await _get_session_with_powers(
+        session_id,
+        current_user,
+        db,
+        (POWER_ATTENDANCE_MANAGE, POWER_ATTENDANCE_READ_STATS),
+        allow_reviewer=True,
+        message="You do not have permission to view attendance windows for this session.",
+    )
+
+
+async def get_window_for_attendance_manage(
+    window_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> AttendanceWindow:
+    """Require `attendance.manage` on window's activity OR `reviewer_emails`."""
+    return await _get_window_with_powers(
+        window_id,
+        current_user,
+        db,
+        (POWER_ATTENDANCE_MANAGE,),
+        allow_reviewer=True,
+        message="You do not have permission to manage this attendance window.",
+    )
+
+
+async def get_window_for_attendance_read(
+    window_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> AttendanceWindow:
+    """Require `attendance.manage` or `attendance.read_stats` on window's activity OR `reviewer_emails`."""
+    return await _get_window_with_powers(
+        window_id,
+        current_user,
+        db,
+        (POWER_ATTENDANCE_MANAGE, POWER_ATTENDANCE_READ_STATS),
+        allow_reviewer=True,
+        message="You do not have permission to view this attendance window.",
+    )
+
+
+async def get_session_for_volunteer_manage(
+    session_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> ActivitySession:
+    """Require `volunteer.manage` on session's activity OR `reviewer_emails`."""
+    return await _get_session_with_powers(
+        session_id,
+        current_user,
+        db,
+        (POWER_VOLUNTEER_MANAGE,),
+        allow_reviewer=True,
+        message="You do not have permission to manage volunteers for this session.",
+    )
+
+
+async def get_session_for_volunteer_read(
+    session_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> ActivitySession:
+    """Require `volunteer.manage` or `attendance.read_stats` on session's activity OR `reviewer_emails`."""
+    return await _get_session_with_powers(
+        session_id,
+        current_user,
+        db,
+        (POWER_VOLUNTEER_MANAGE, POWER_ATTENDANCE_READ_STATS),
+        allow_reviewer=True,
+        message="You do not have permission to view volunteers for this session.",
+    )
 
 
 async def get_session_for_president(
     session_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_session)]
+    db: Annotated[AsyncSession, Depends(get_session)],
 ) -> ActivitySession:
-    """
-    Fetch an ActivitySession and verify the current user is president of 
-    the organization that owns the activity.
-    
-    Args:
-        session_id: ActivitySession ID from path
-        current_user: Current authenticated user
-        db: Database session
-        
-    Returns:
-        ActivitySession if user has permission
-        
-    Raises:
-        NotFoundError: If session doesn't exist
-        AuthorizationError: If user is not president of the org
-    """
-    # 1. Fetch the session
-    activity_session = await db.get(ActivitySession, session_id)
-    if not activity_session:
-        raise NotFoundError(f"Session with id {session_id} not found")
-    
-    # 2. Fetch the activity to get org_id
-    activity = await db.get(Activity, activity_session.activity_id)
-    if not activity:
-        raise NotFoundError(f"Activity not found for session {session_id}")
-    
-    # 3. Admin override
-    if current_user.user_type == UserType.ADMIN:
-        return activity_session
-        
-    # 3a. Fast path: Reviewer email override
-    if current_user.email in activity.reviewer_emails:
-        return activity_session
-    
-    # 4. Must be a student
-    stmt = select(Student).where(Student.user_id == current_user.id)
-    result = await db.exec(stmt)
-    student = result.first()
-    
-    if not student:
-        raise AuthorizationError("User is not a student")
-    
-    # 5. Check Organization Role - must be president
-    stmt = select(OrganizationRole).where(
-        OrganizationRole.student_id == student.id,
-        OrganizationRole.org_id == activity.org_id,
-        OrganizationRole.role == OrgRole.PRESIDENT,
-        OrganizationRole.is_active == True  # noqa: E712
-    )
-    result = await db.exec(stmt)
-    role = result.first()
-    
-    if not role:
-        raise AuthorizationError(
-            "You must be the President of the organization to manage attendance windows."
-        )
-    
-    return activity_session
+    """Backward-compatible alias delegating to `get_session_for_attendance_manage`."""
+    return await get_session_for_attendance_manage(session_id, current_user, db)
 
 
 async def get_window_for_president(
     window_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_session)]
+    db: Annotated[AsyncSession, Depends(get_session)],
 ) -> AttendanceWindow:
-    """
-    Fetch an AttendanceWindow and verify the current user is president of 
-    the organization that owns the activity.
-    
-    Args:
-        window_id: AttendanceWindow ID from path
-        current_user: Current authenticated user
-        db: Database session
-        
-    Returns:
-        AttendanceWindow if user has permission
-        
-    Raises:
-        NotFoundError: If window doesn't exist
-        AuthorizationError: If user is not president of the org
-    """
-    # 1. Fetch the window
-    window = await db.get(AttendanceWindow, window_id)
-    if not window:
-        raise NotFoundError(f"Window with id {window_id} not found")
-    
-    # 2. Fetch the session to get activity
-    activity_session = await db.get(ActivitySession, window.session_id)
-    if not activity_session:
-        raise NotFoundError(f"Session not found for window {window_id}")
-    
-    # 3. Fetch the activity to get org_id
-    activity = await db.get(Activity, activity_session.activity_id)
-    if not activity:
-        raise NotFoundError(f"Activity not found for window {window_id}")
-    
-    # 4. Admin override
-    if current_user.user_type == UserType.ADMIN:
-        return window
-        
-    # 4a. Fast path: Reviewer email override
-    if current_user.email in activity.reviewer_emails:
-        return window
-    
-    # 5. Must be a student
-    stmt = select(Student).where(Student.user_id == current_user.id)
-    result = await db.exec(stmt)
-    student = result.first()
-    
-    if not student:
-        raise AuthorizationError("User is not a student")
-    
-    # 6. Check Organization Role - must be president
-    stmt = select(OrganizationRole).where(
-        OrganizationRole.student_id == student.id,
-        OrganizationRole.org_id == activity.org_id,
-        OrganizationRole.role == OrgRole.PRESIDENT,
-        OrganizationRole.is_active == True  # noqa: E712
-    )
-    result = await db.exec(stmt)
-    role = result.first()
-    
-    if not role:
-        raise AuthorizationError(
-            "You must be the President of the organization to manage this attendance window."
-        )
-    
-    return window
+    """Backward-compatible alias delegating to `get_window_for_attendance_manage`."""
+    return await get_window_for_attendance_manage(window_id, current_user, db)
 
 
 async def get_session_with_activity_verification(
     activity_id: int,
     session_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_session)]
+    db: Annotated[AsyncSession, Depends(get_session)],
 ) -> ActivitySession:
     """
-    Fetch an ActivitySession and verify it belongs to the specified activity.
-    Also verifies the current user is president of the organization that owns the activity.
-    
-    This prevents presidents from accessing sessions of other activities
-    by verifying the session → activity chain.
-    
-    Args:
-        activity_id: Activity ID from path (must match session's activity)
-        session_id: ActivitySession ID from path
-        current_user: Current authenticated user
-        db: Database session
-        
-    Returns:
-        ActivitySession if ownership is verified
-        
-    Raises:
-        NotFoundError: If session doesn't exist or doesn't belong to this activity
-        AuthorizationError: If user is not president of the org
+    Fetch an ActivitySession, verify it belongs to `activity_id`, and require
+    `attendance.read_stats` via PermissionService (no `reviewer_emails` bypass).
     """
-    # 1. Fetch session
     activity_session = await db.get(ActivitySession, session_id)
     if not activity_session:
         raise NotFoundError(f"Session with id {session_id} not found")
-    
-    # 2. Verify session belongs to the specified activity
+
     if activity_session.activity_id != activity_id:
         raise NotFoundError(
             f"Session {session_id} does not belong to activity {activity_id}"
         )
-    
-    # 3. Fetch the activity to get org_id
+
     activity = await db.get(Activity, activity_id)
     if not activity:
         raise NotFoundError(f"Activity with id {activity_id} not found")
-    
-    # 4. Admin override
-    if current_user.user_type == UserType.ADMIN:
-        return activity_session
-    
-    # 5. Must be a student
-    stmt = select(Student).where(Student.user_id == current_user.id)
-    result = await db.exec(stmt)
-    student = result.first()
-    
-    if not student:
-        raise AuthorizationError("User is not a student")
-    
-    # 6. Check Organization Role - must be president
-    stmt = select(OrganizationRole).where(
-        OrganizationRole.student_id == student.id,
-        OrganizationRole.org_id == activity.org_id,
-        OrganizationRole.role == OrgRole.PRESIDENT,
-        OrganizationRole.is_active == True  # noqa: E712
+
+    await PermissionService.require(
+        db,
+        current_user,
+        POWER_ATTENDANCE_READ_STATS,
+        resource=activity,
+        message="You do not have permission to access this session's statistics.",
     )
-    result = await db.exec(stmt)
-    role = result.first()
-    
-    if not role:
-        raise AuthorizationError(
-            "You must be the President of the organization to access this session's statistics."
-        )
-    
     return activity_session
 
 
 async def get_activity_for_registered_student(
     activity_id: int,
     student: Annotated[Student, Depends(get_student_profile)],
-    db: Annotated[AsyncSession, Depends(get_session)]
+    db: Annotated[AsyncSession, Depends(get_session)],
 ) -> Activity:
     """
     Fetch an Activity and verify the current student is registered for it.
-    
-    Use this for endpoints where students view their attendance progress.
-    
-    Args:
-        activity_id: Activity ID from path
-        student: Current student profile
-        db: Database session
-        
-    Returns:
-        Activity if student is registered
-        
-    Raises:
-        NotFoundError: If activity doesn't exist
-        AuthorizationError: If student is not registered
     """
     from app.services.team_registration_service import ensure_team_registration_current
     await ensure_team_registration_current(db, activity_id)
-    # 1. Fetch the activity
     activity = await db.get(Activity, activity_id)
     if not activity:
         raise NotFoundError(f"Activity with id {activity_id} not found")
-    
-    # 2. Check registration
+
     stmt = select(ActivityRegistration).where(
         ActivityRegistration.student_id == student.id,
         ActivityRegistration.activity_id == activity_id,
-        ActivityRegistration.status == RegistrationStatus.REGISTERED
+        ActivityRegistration.status == RegistrationStatus.REGISTERED,
     )
     result = await db.exec(stmt)
     registration = result.first()
-    
+
     if not registration:
-        raise AuthorizationError(
-            "You are not registered for this activity."
-        )
-    
+        raise AuthorizationError("You are not registered for this activity.")
+
     return activity
 
 
@@ -277,31 +283,12 @@ async def get_window_with_activity_verification(
     activity_id: int,
     window_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_session)]
+    db: Annotated[AsyncSession, Depends(get_session)],
 ) -> AttendanceWindow:
     """
-    Fetch an AttendanceWindow and verify it belongs to the specified activity.
-    Also verifies the current user is president of the organization that owns the activity.
-    
-    This prevents presidents from accessing attendance windows of other activities
-    by verifying the window → session → activity chain.
-    
-    Args:
-        activity_id: Activity ID from path (must match window's activity)
-        window_id: AttendanceWindow ID from path
-        current_user: Current authenticated user
-        db: Database session
-        
-    Returns:
-        AttendanceWindow if ownership is verified
-        
-    Raises:
-        NotFoundError: If window doesn't exist or doesn't belong to this activity
-        AuthorizationError: If user is not president of the org
+    Fetch an AttendanceWindow, verify it belongs to `activity_id`, and require
+    `attendance.read_stats` via PermissionService (no `reviewer_emails` bypass).
     """
-    # Fetch window with joins to verify chain
-    from sqlalchemy.orm import selectinload
-    
     stmt = (
         select(AttendanceWindow)
         .options(
@@ -312,43 +299,21 @@ async def get_window_with_activity_verification(
     )
     result = await db.exec(stmt)
     window = result.first()
-    
+
     if not window:
         raise NotFoundError(f"Window with id {window_id} not found")
-    
-    # Verify window belongs to the specified activity
+
     if window.session.activity_id != activity_id:
         raise NotFoundError(
             f"Window {window_id} does not belong to activity {activity_id}"
         )
-    
+
     activity = window.session.activity
-    
-    # Admin override
-    if current_user.user_type == UserType.ADMIN:
-        return window
-    
-    # Must be a student
-    stmt = select(Student).where(Student.user_id == current_user.id)
-    result = await db.exec(stmt)
-    student = result.first()
-    
-    if not student:
-        raise AuthorizationError("User is not a student")
-    
-    # Check Organization Role - must be president
-    stmt = select(OrganizationRole).where(
-        OrganizationRole.student_id == student.id,
-        OrganizationRole.org_id == activity.org_id,
-        OrganizationRole.role == OrgRole.PRESIDENT,
-        OrganizationRole.is_active == True  # noqa: E712
+    await PermissionService.require(
+        db,
+        current_user,
+        POWER_ATTENDANCE_READ_STATS,
+        resource=activity,
+        message="You do not have permission to access this window's statistics.",
     )
-    result = await db.exec(stmt)
-    role = result.first()
-    
-    if not role:
-        raise AuthorizationError(
-            "You must be the President of the organization to access this window."
-        )
-    
     return window

@@ -12,10 +12,14 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 import redis.asyncio as redis
 
 from app.api.dependencies.core import get_session, get_redis
-from app.api.dependencies.auth import get_student_profile, require_president_of_org
+from app.api.dependencies.auth import get_current_user, get_student_profile
 from app.models.student import Student
-from app.models.organization_role import OrganizationRole
 from app.models.organization import Organization
+from app.models.user import User
+from app.services.permission_service import (
+    POWER_ATTENDANCE_READ_STATS,
+    PermissionService,
+)
 from app.services.registration_service import RegistrationService
 from app.services.student_service import StudentService
 from app.services.volunteer_service import VolunteerService
@@ -49,13 +53,22 @@ organization_router = APIRouter(prefix="/organizations", tags=["Organizations"])
 async def get_organization_student_activities(
     org_id: int,
     student_id: int,
-    _president_data: Annotated[
-        tuple[Student, OrganizationRole, Organization],
-        Depends(require_president_of_org),
-    ],
+    current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ):
-    """Return registered activity summaries for the selected student."""
+    """Return registered activity summaries for the selected student (`attendance.read_stats` on `org_id`)."""
+    org = await session.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    await PermissionService.require(
+        session,
+        current_user,
+        POWER_ATTENDANCE_READ_STATS,
+        org_id=org_id,
+        message="You do not have permission to view student activity participation for this organization.",
+    )
+
     student_result = await session.exec(
         select(Student)
         .options(selectinload(Student.user))
