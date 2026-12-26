@@ -14,7 +14,7 @@ PowerRiskLevel = Literal["low", "medium", "high"]
 # Derived meta-power (NEVER stored in organization_power_grants)
 POWER_PERSONAL_ASSISTANT_USE = "personal_assistant.use"
 
-# 10 Live V3-M1 Operational Powers
+# 11 Live Operational Powers (10 in V3-M1 + group_notice.send in V3-M2)
 POWER_ACTIVITY_READ_INTERNAL = "activity.read_internal"
 POWER_ACTIVITY_CREATE = "activity.create"
 POWER_ACTIVITY_EDIT = "activity.edit"
@@ -25,6 +25,7 @@ POWER_VOLUNTEER_MANAGE = "volunteer.manage"
 POWER_REGISTRATION_READ = "registration.read"
 POWER_REGISTRATION_REVIEW = "registration.review"
 POWER_GROUP_ASSISTANT_MANAGE = "group_assistant.manage"
+POWER_GROUP_NOTICE_SEND = "group_notice.send"
 
 
 @dataclass(frozen=True)
@@ -141,10 +142,21 @@ _POWER_DEFINITIONS: tuple[PowerDefinition, ...] = (
         label="Manage group assistant",
         description=(
             "Create/enable/link/unlink org group assistants, draft DM replies, and manage "
-            "Leader Panel settings, knowledge, and escalations (when a group member)"
+            "group assistant settings, knowledge, escalations, and conflicts (in Leader Panel "
+            "and Personal DM) for org groups you belong to"
         ),
         implies=(POWER_ACTIVITY_READ_INTERNAL,),
         risk_level="medium",
+    ),
+    PowerDefinition(
+        id=POWER_GROUP_NOTICE_SEND,
+        category="group_assistant",
+        label="Publish group notices",
+        description=(
+            "Draft and publish official organization notices into org groups you lead"
+        ),
+        implies=(POWER_ACTIVITY_READ_INTERNAL,),
+        risk_level="high",
     ),
 )
 
@@ -255,6 +267,7 @@ _POWER_PRESET_LIST: tuple[PowerPreset, ...] = (
             POWER_VOLUNTEER_MANAGE,
             POWER_REGISTRATION_REVIEW,
             POWER_GROUP_ASSISTANT_MANAGE,
+            POWER_GROUP_NOTICE_SEND,
         ),
     ),
 )

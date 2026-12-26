@@ -97,7 +97,7 @@ class OrganizationPowerGrant(SQLModel, table=True):
     revoke_reason: Optional[str] = Field(
         default=None,
         sa_column=Column(String(128), nullable=True),
-        description="Reason for revocation (replaced, expiry_updated, member_removed, expired)",
+        description="Reason for revocation (replaced, expiry_updated, member_removed, revoked, expired)",
     )
 
     # Relationships (explicit selectinload in queries; never eager-join by default)
