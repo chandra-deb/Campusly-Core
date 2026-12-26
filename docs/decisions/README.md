@@ -42,6 +42,7 @@ What are the trade-offs?
 | [0025](./0025-attendance-reminder-notification.md) | Three-Hours-Before Attendance Reminder | Accepted | 2026-11-27 |
 | [0028](./0028-resend-smtp-quota-fallback.md) | Resend Daily-Quota Fallback to University SMTP | Accepted | 2026-12-18 |
 | [0029](./0029-campusly-branded-transactional-emails.md) | Campusly Branded Transactional Emails | Accepted | 2026-12-18 |
+| [0030](./0030-related-activities-roles.md) | Related Activities & Multi-Role Participation | Accepted | 2026-12-26 |
 
 ## Adding a New ADR
 
