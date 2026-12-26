@@ -22,13 +22,15 @@ def activity_readable_predicate():
 
 
 def _evidence_query(student_id: int, *, include_activity: bool = False):
-    query = (select(AttendanceCheck.id, ActivitySession.activity_id) if include_activity
-             else select(AttendanceCheck.id))
-    return (query
-            .join(AttendanceWindow, AttendanceWindow.id == AttendanceCheck.window_id)
-            .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
-            .where(AttendanceCheck.student_id == student_id,
-                   AttendanceCheck.is_valid.is_(True)))
+    query = (
+        select(AttendanceCheck.id, AttendanceCheck.matched_activity_id)
+        if include_activity
+        else select(AttendanceCheck.id)
+    )
+    return query.where(
+        AttendanceCheck.student_id == student_id,
+        AttendanceCheck.is_valid.is_(True),
+    )
 
 
 async def require_readable_activity(session: AsyncSession, activity_id: int) -> None:
@@ -43,7 +45,11 @@ async def list_eligible_activities(
 ) -> Page[EligibleActivity]:
     query = select(Activity.id, Activity.title).where(
         activity_readable_predicate(),
-        exists(_evidence_query(student_id).where(ActivitySession.activity_id == Activity.id)),
+        exists(
+            _evidence_query(student_id).where(
+                AttendanceCheck.matched_activity_id == Activity.id
+            )
+        ),
     )
     if cursor is not None:
         key = decode_cursor(cursor, kind="activities")
@@ -73,9 +79,11 @@ async def validate_eligible_activities(
         activities_query = activities_query.with_for_update(read=True, of=Activity)
     activities = (await session.exec(activities_query.execution_options(populate_existing=True))).all()
     readable = {row.id for row in activities if row.status in READABLE_STATUSES}
-    evidence_query = (_evidence_query(student_id, include_activity=True)
-                      .where(ActivitySession.activity_id.in_(activity_ids))
-                      .order_by(AttendanceCheck.id))
+    evidence_query = (
+        _evidence_query(student_id, include_activity=True)
+        .where(AttendanceCheck.matched_activity_id.in_(activity_ids))
+        .order_by(AttendanceCheck.id)
+    )
     if for_publication:
         evidence_query = evidence_query.with_for_update(read=True, of=AttendanceCheck)
     evidence = (await session.exec(evidence_query)).all()

@@ -10,6 +10,7 @@ ATOMIC_REGISTRATION_SCRIPT = """
 -- KEYS[2] = participants_key (e.g., activity:{id}:participants)
 -- KEYS[3] = stream_key (from settings.REDIS_REGISTRATION_STREAM)
 -- KEYS[4] = ticket_seq_key (e.g., activity:{id}:ticket_seq)
+-- KEYS[5..#KEYS] = optional sibling participants_key(s) for multi-role clusters
 
 -- ARGV[1] = max_participants (limit for REGISTERED status)
 -- ARGV[2] = waitlist_limit (max_participants + waitlist_max, or -1 if unlimited)
@@ -24,6 +25,27 @@ ATOMIC_REGISTRATION_SCRIPT = """
 local existing = redis.call("HGET", KEYS[2], ARGV[3])
 if existing then
     return existing
+end
+
+-- 1b. Cross-Role Exclusivity Check across sibling participants hashes (KEYS[5..#KEYS])
+for i = 5, #KEYS do
+    local sib_raw = redis.call("HGET", KEYS[i], ARGV[3])
+    if sib_raw then
+        local sib = cjson.decode(sib_raw)
+        if sib.status == "REGISTERED" or sib.status == "WAITLIST" or sib.status == "PENDING_PRIORITY" then
+            return cjson.encode({
+                error = "ALREADY_IN_OTHER_ROLE",
+                message = "You already hold an active role in this event.",
+                active_activity_id = sib.activity_id
+            })
+        end
+        if sib.status == "CANCELLED" and sib.cancelled_by ~= nil and sib.cancelled_by ~= cjson.null and sib.cancelled_by ~= "" then
+            return cjson.encode({
+                error = "CANCELLED_FROM_EVENT",
+                message = "Your registration for this event was cancelled by an organizer."
+            })
+        end
+    end
 end
 
 local time_arr = redis.call("TIME")

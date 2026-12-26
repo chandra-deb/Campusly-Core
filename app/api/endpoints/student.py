@@ -94,6 +94,8 @@ async def get_organization_student_activities(
         activities=[
             OrganizationStudentActivity(
                 activity_id=activity.activity_id,
+                parent_activity_id=activity.parent_activity_id,
+                role_label=activity.role_label,
                 title=activity.activity_title,
                 start_date=activity.start_date,
                 total_sessions=activity.total_sessions,

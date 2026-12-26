@@ -16,9 +16,11 @@ Design Decisions:
 import re
 import logging
 import json
+from enum import Enum
 import redis.asyncio as redis
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select, func, col, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -60,10 +62,32 @@ from app.schemas.registration import (
     PublicWaitlistEntry,
 )
 from app.exceptions import (
+    AuthorizationError,
     NotFoundError,
     ValidationError,
     ConflictError
 )
+from app.services.activity_cluster_service import (
+    assert_student_can_join_role,
+    ensure_cluster_teams_current,
+    find_other_active_role,
+    has_manual_organizer_cancellation_in_siblings,
+    lock_cluster_activity,
+)
+
+
+class AtomicSaveOutcome(str, Enum):
+    """Tri-state persistence result for atomic registration worker events.
+
+    Truthiness remains backward-compatible (`SAVED` is truthy; conflict/reject are falsy).
+    """
+
+    SAVED = "SAVED"
+    OTHER_ROLE_CONFLICT = "OTHER_ROLE_CONFLICT"
+    PERMANENT_REJECT = "PERMANENT_REJECT"
+
+    def __bool__(self) -> bool:
+        return self == AtomicSaveOutcome.SAVED
 
 
 def is_student_priority(student_department: str, priority_departments: list[str]) -> bool:
@@ -198,14 +222,10 @@ class RegistrationService:
         Submits a registration application for review.
         Uses standard DB locking since traffic is expected to be lower.
         """
-        # Lock activity to prevent mid-registration changes
-        activity = await session.scalar(
-            select(Activity)
-            .where(Activity.id == activity_id)
-            .with_for_update()
-        )
-        if not activity:
-            raise NotFoundError("Activity not found")
+        # Reconcile TEAM siblings before taking cluster root lock
+        await ensure_cluster_teams_current(session, activity_id)
+        # Lock cluster root first, then target activity
+        _host, activity, _ = await lock_cluster_activity(session, activity_id)
         require_individual(activity)
         
         if activity.is_priority_activity:
@@ -238,6 +258,9 @@ class RegistrationService:
                 raise ValidationError("Your registration was cancelled")
             elif existing.status == RegistrationStatus.REJECTED:
                 raise ValidationError("Your application was rejected")
+
+        # Enforce strict single active role per cluster & manual-cancel block
+        await assert_student_can_join_role(session, activity_id, student_id)
 
         # Organization block (DB check: applications are low-traffic, so no Redis needed)
         await BlockService.assert_not_blocked_db(session, activity.org_id, student_id)
@@ -344,15 +367,10 @@ class RegistrationService:
         President explicitly approves or rejects an application.
         Approval means checking capacity and officially registering them.
         """
-        # Implementation required here, locking the activity and updating registration
-        # We need pessimistic locking to ensure approving them doesn't exceed max_participants
-        activity = await session.scalar(
-            select(Activity)
-            .where(Activity.id == activity_id)
-            .with_for_update()
-        )
-        if not activity:
-            raise NotFoundError("Activity not found")
+        # Reconcile TEAM siblings before taking cluster root lock
+        await ensure_cluster_teams_current(session, activity_id)
+        # Lock cluster root first, then target activity
+        _host, activity, _ = await lock_cluster_activity(session, activity_id)
         require_individual(activity)
         if activity.is_priority_activity:
             raise ValidationError("Priority allocation cannot be combined with manual approval.")
@@ -372,6 +390,8 @@ class RegistrationService:
         now = datetime.now(timezone.utc)
         
         if request.is_approved:
+            # Re-verify single-role exclusivity under the Host root lock before approving
+            await assert_student_can_join_role(session, activity_id, registration.student_id)
             if activity.max_participants is not None:
                 # Count current registered
                 current_registered = await session.scalar(
@@ -602,9 +622,44 @@ class RegistrationService:
                 async with async_session_maker() as db:
                     major_match, level_match = await read_snapshot(db)
 
+        # =================================================================
+        # CLUSTER SINGLE-ROLE EXCLUSIVITY PREFLIGHT (Redis + DB siblings)
+        # Standalone activities have cluster_host_id == "" and pay zero cost.
+        # =================================================================
+        participants_key = f"activity:{activity_id}:participants"
+        cluster_host_id = (config.get("cluster_host_id") or "").strip()
+        has_db_siblings = (config.get("has_db_siblings") or "0") == "1"
+        sibling_keys: list[str] = []
+        already_has_receipt = bool(await redis_client.hexists(participants_key, str(student_id)))
+
+        if cluster_host_id and not already_has_receipt:
+            member_ids_raw = await redis_client.smembers(f"cluster:{cluster_host_id}:members")
+            sibling_ids_sorted = sorted(
+                int(mid) for mid in member_ids_raw if str(mid).isdigit() and int(mid) != activity_id
+            )
+            sibling_keys = [f"activity:{sid}:participants" for sid in sibling_ids_sorted]
+            any_cold_sibling = False
+            if not has_db_siblings:
+                for sid in sibling_ids_sorted:
+                    if not await redis_client.exists(f"activity:{sid}:warmed"):
+                        any_cold_sibling = True
+                        break
+            if has_db_siblings or any_cold_sibling:
+                from app.core.database import async_session_maker
+                if caller_session is not None:
+                    await ensure_cluster_teams_current(caller_session, activity_id)
+                    await assert_student_can_join_role(
+                        caller_session, activity_id, student_id, redis_client=redis_client
+                    )
+                else:
+                    async with async_session_maker() as db:
+                        await ensure_cluster_teams_current(db, activity_id)
+                        await assert_student_can_join_role(
+                            db, activity_id, student_id, redis_client=redis_client
+                        )
+
         # 2. Prepare keys and arguments
         count_key = f"activity:{activity_id}:count"
-        participants_key = f"activity:{activity_id}:participants"
         stream_key = settings.REDIS_REGISTRATION_STREAM
         ticket_seq_key = f"activity:{activity_id}:ticket_seq"
 
@@ -627,7 +682,7 @@ class RegistrationService:
         expiry_ttl = 60 * 60 * 24
         
         result_json = await script(
-            keys=[count_key, participants_key, stream_key, ticket_seq_key],
+            keys=[count_key, participants_key, stream_key, ticket_seq_key, *sibling_keys],
             args=[
                 script_max_p,
                 script_wl_limit,
@@ -643,8 +698,31 @@ class RegistrationService:
 
         result_data = json.loads(result_json)
 
-        # 4. Handle Errors (e.g., FULL)
+        # 4. Handle Errors (e.g., FULL, ALREADY_IN_OTHER_ROLE, CANCELLED_FROM_EVENT)
         if "error" in result_data:
+            err_code = result_data["error"]
+            if err_code == "ALREADY_IN_OTHER_ROLE":
+                active_aid = result_data.get("active_activity_id")
+                active_label = None
+                if active_aid is not None:
+                    active_label = await redis_client.hget(f"activity:{active_aid}:config", "role_label")
+                raise ConflictError(
+                    result_data["message"],
+                    details={
+                        "error_code": "ALREADY_IN_OTHER_ROLE",
+                        "code": "ALREADY_IN_OTHER_ROLE",
+                        "active_activity_id": active_aid,
+                        "active_role_label": active_label or "Participant",
+                    },
+                )
+            if err_code == "CANCELLED_FROM_EVENT":
+                raise AuthorizationError(
+                    result_data["message"],
+                    details={
+                        "error_code": "CANCELLED_FROM_EVENT",
+                        "code": "CANCELLED_FROM_EVENT",
+                    },
+                )
             raise ValidationError(result_data["message"])
 
         # Lua returns the original receipt on a duplicate, including immutable flags.
@@ -698,21 +776,37 @@ class RegistrationService:
 
     @staticmethod
     async def save_atomic_registration(session: AsyncSession, payload: dict) -> bool:
-        """Persist one accepted event. False is permanent rejection; errors are retryable.
+        """Backward-compatible bool wrapper around `save_atomic_registration_outcome`."""
+        outcome = await RegistrationService.save_atomic_registration_outcome(
+            session, payload
+        )
+        return outcome == AtomicSaveOutcome.SAVED
 
-        Activity locking serializes persistence, withdrawals and allocation. A
-        durable terminal record always wins over a delayed event or retry.
+    @staticmethod
+    async def save_atomic_registration_outcome(
+        session: AsyncSession, payload: dict
+    ) -> AtomicSaveOutcome:
+        """Persist one accepted event.
+
+        Returns tri-state AtomicSaveOutcome:
+        - SAVED: persisted or idempotently present
+        - OTHER_ROLE_CONFLICT: raced with another active role in the cluster
+          (worker must HDEL + DECR with no permanent CANCELLED tombstone)
+        - PERMANENT_REJECT: permanently invalid (block, full, wrong mode, manual cancel)
         """
         status = payload["status"]
         activity_id, student_id = payload["activity_id"], payload["student_id"]
         dt = datetime.fromtimestamp(payload["registered_at_sec"], tz=timezone.utc).replace(
             microsecond=payload.get("registered_at_micro", 0))
         try:
-            activity = (await session.exec(select(Activity).where(
-                Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-            if not activity or activity.registration_mode == "TEAM" or activity.entry_mode == ActivityEntryMode.WALK_IN:
+            try:
+                _host, activity, _ = await lock_cluster_activity(session, activity_id)
+            except NotFoundError:
                 await session.rollback()
-                return False
+                return AtomicSaveOutcome.PERMANENT_REJECT
+            if activity.registration_mode == "TEAM" or activity.entry_mode == ActivityEntryMode.WALK_IN:
+                await session.rollback()
+                return AtomicSaveOutcome.PERMANENT_REJECT
             existing = (await session.exec(select(ActivityRegistration).where(
                 ActivityRegistration.activity_id == activity_id,
                 ActivityRegistration.student_id == student_id))).first()
@@ -721,17 +815,26 @@ class RegistrationService:
                 RegistrationWaitlist.student_id == student_id))).first()
             if existing or waitlist:
                 await session.commit()
-                return True
+                return AtomicSaveOutcome.SAVED
             if not await session.get(Student, student_id):
                 await session.rollback()
-                return False
+                return AtomicSaveOutcome.PERMANENT_REJECT
             active_event = status in ("REGISTERED", "WAITLIST", "PENDING_PRIORITY")
             if active_event:
+                other_role = await find_other_active_role(session, activity_id, student_id)
+                if other_role is not None:
+                    await session.rollback()
+                    return AtomicSaveOutcome.OTHER_ROLE_CONFLICT
+                if await has_manual_organizer_cancellation_in_siblings(
+                    session, activity_id, student_id
+                ):
+                    await session.rollback()
+                    return AtomicSaveOutcome.PERMANENT_REJECT
                 reason = await BlockService.get_block_reason_from_db(
                     session, activity.org_id, student_id, at=dt)
                 if reason:
                     await session.rollback()
-                    return False
+                    return AtomicSaveOutcome.PERMANENT_REJECT
             snapshots = dict(
                 is_priority=payload.get("is_priority", False),
                 is_level_priority=payload.get("is_level_priority", False),
@@ -754,7 +857,7 @@ class RegistrationService:
                     ActivityRegistration.status == RegistrationStatus.REGISTERED))).one()
                 if activity.max_participants is not None and count >= activity.max_participants:
                     await session.rollback()
-                    return False
+                    return AtomicSaveOutcome.PERMANENT_REJECT
                 session.add(ActivityRegistration(activity_id=activity_id, student_id=student_id,
                     status=RegistrationStatus.REGISTERED, registered_at=dt, **snapshots))
             elif status == "WAITLIST":
@@ -763,7 +866,7 @@ class RegistrationService:
                     RegistrationWaitlist.status == WaitlistStatus.WAITING))).one()
                 if not activity.has_waitlist or (activity.waitlist_max is not None and count >= activity.waitlist_max):
                     await session.rollback()
-                    return False
+                    return AtomicSaveOutcome.PERMANENT_REJECT
                 session.add(RegistrationWaitlist(activity_id=activity_id, student_id=student_id,
                     joined_at=dt, **snapshots))
             elif status in ("WITHDRAWN", "CANCELLED"):
@@ -779,7 +882,22 @@ class RegistrationService:
                 # Unknown/new payload versions must remain recoverable, never discarded.
                 raise ValueError(f"Unsupported registration event status: {status}")
             await session.commit()
-            return True
+            return AtomicSaveOutcome.SAVED
+        except IntegrityError as exc:
+            await session.rollback()
+            orig = getattr(exc, "orig", None)
+            constraint_name = (
+                getattr(orig, "constraint_name", None)
+                or getattr(getattr(orig, "__cause__", None), "constraint_name", None)
+                or getattr(getattr(orig, "diag", None), "constraint_name", None)
+                or ""
+            )
+            if (
+                str(constraint_name) == "ck_cluster_single_active_role"
+                or "ck_cluster_single_active_role" in str(orig)
+            ):
+                return AtomicSaveOutcome.OTHER_ROLE_CONFLICT
+            raise
         except Exception:
             await session.rollback()
             raise
@@ -895,12 +1013,10 @@ class RegistrationService:
         # Only reached if all quick checks pass
         # =====================================================================
         
-        # 6. Lock activity row - serializes concurrent registrations
-        stmt = select(Activity).where(Activity.id == activity_id).with_for_update()
-        result = await session.exec(stmt)
-        locked_activity = result.first()
-        
-        assert locked_activity is not None, "Activity should exist after Phase 1 check"
+        # 6. Reconcile TEAM siblings before lock, then lock cluster root first
+        await ensure_cluster_teams_current(session, activity_id)
+        _host, locked_activity, _ = await lock_cluster_activity(session, activity_id)
+        await assert_student_can_join_role(session, activity_id, student_id)
         
         # 7. Count current registrations (accurate because we hold the lock)
         current_count = await RegistrationService._count_active_registrations(
@@ -998,12 +1114,8 @@ class RegistrationService:
     @staticmethod
     async def withdraw_registration(session: AsyncSession, redis_client: redis.Redis,
                                     activity_id: int, student_id: int) -> WithdrawResponse:
-        # The same activity lock as persistence/allocation makes withdrawal durable
-        # before a delayed worker can insert or allocation can select this student.
-        activity = (await session.exec(select(Activity).where(
-            Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-        if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
+        # Lock cluster root first so withdrawal serializes cleanly with Host cascades & persistence
+        _host, activity, _ = await lock_cluster_activity(session, activity_id)
         require_individual(activity)
         if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
             raise ValidationError(f"Cannot withdraw from activity with status '{activity.status.value}'.")
@@ -1068,10 +1180,7 @@ class RegistrationService:
         **Fast Path (Redis)**: If the waitlist entry is still pending in Redis,
         we cancel it there to provide instant feedback.
         """
-        activity = (await session.exec(select(Activity).where(
-            Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-        if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
+        _host, activity, _ = await lock_cluster_activity(session, activity_id)
         require_individual(activity)
 
         # 1. FAST PATH: Check Redis first
@@ -1106,12 +1215,7 @@ class RegistrationService:
                         waitlist_entry_id=0
                     )
 
-        # 2. STANDARD PATH: Authority DB Logic
-        # Fetch activity and validate status
-        activity = await session.get(Activity, activity_id)
-        if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
-            
+        # 2. STANDARD PATH: Authority DB Logic (activity already locked above)
         if activity.status != ActivityStatus.PUBLISHED:
             raise ValidationError(
                 f"Cannot leave waitlist for activity with status '{activity.status.value}'."
@@ -1201,10 +1305,7 @@ class RegistrationService:
         Raises:
             NotFoundError: No active registration found
         """
-        activity = (await session.exec(select(Activity).where(Activity.id == activity_id).with_for_update()
-            .execution_options(populate_existing=True))).first()
-        if not activity:
-            raise NotFoundError("Activity not found")
+        _host, activity, _ = await lock_cluster_activity(session, activity_id)
         require_individual(activity)
         # Find active registration
         stmt = select(ActivityRegistration).where(
@@ -1247,6 +1348,7 @@ class RegistrationService:
         participants_key = f"activity:{activity_id}:participants"
         receipt_data = {
             "status": "CANCELLED",
+            "cancelled_by": cancelled_by_user_id,
             "ticket_number": 0,
             "registered_at_sec": int(datetime.now(timezone.utc).timestamp()),
             "registered_at_micro": 0,
@@ -1296,17 +1398,12 @@ class RegistrationService:
         ACQUIRES LOCK: Locks the Activity row to serialize promotions
         and prevent race conditions with concurrent registrations/withdrawals.
         """
-        guarded_activity = await session.get(Activity, activity_id)
-        if guarded_activity:
-            require_individual(guarded_activity)
-
-        # Lock activity to serialize promotions
-        stmt = select(Activity).where(Activity.id == activity_id).with_for_update()
-        result = await session.exec(stmt)
-        activity = result.first()
-
-        if not activity:
+        # Lock cluster root first, then target activity
+        try:
+            _host, activity, _ = await lock_cluster_activity(session, activity_id)
+        except NotFoundError:
             return None
+        require_individual(activity)
         
         
         # Get next waiting entry.
@@ -1326,16 +1423,34 @@ class RegistrationService:
             .order_by(col(RegistrationWaitlist.joined_at).asc())
         )
         result = await session.exec(waitlist_stmt)
-        waiting_rows = result.all()
+        waiting_rows = list(result.all())
 
         if not waiting_rows:
             return None  # Waitlist is empty
 
         if activity.is_priority_activity:
-            next_in_queue, next_department = min(waiting_rows,
-                key=lambda row: waitlist_sort_key(row[0], row[1], activity))
+            ordered_candidates = sorted(
+                waiting_rows,
+                key=lambda row: waitlist_sort_key(row[0], row[1], activity),
+            )
         else:
-            next_in_queue, next_department = waiting_rows[0]
+            ordered_candidates = waiting_rows
+
+        next_in_queue = None
+        next_department = None
+        for candidate, cand_dept in ordered_candidates:
+            # Skip any student who holds an active sibling role or was manually cancelled in sibling
+            if await find_other_active_role(session, activity_id, candidate.student_id) is not None:
+                continue
+            if await has_manual_organizer_cancellation_in_siblings(
+                session, activity_id, candidate.student_id
+            ):
+                continue
+            next_in_queue, next_department = candidate, cand_dept
+            break
+
+        if next_in_queue is None:
+            return None
 
         effective_registered_at = (
             ensure_timezone_aware(next_in_queue.joined_at)

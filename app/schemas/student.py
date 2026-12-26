@@ -40,6 +40,8 @@ class ParticipationSummary(BaseModel):
     Note: This summary includes REGISTERED activities only.
     """
     activity_id: int
+    parent_activity_id: Optional[int] = None
+    role_label: Optional[str] = None
     activity_title: str
     activity_status: ActivityStatus
     registration_status: RegistrationStatus = Field(
@@ -75,6 +77,8 @@ class OrganizationStudentActivity(BaseModel):
     """Registered activity summary shown to an organization's president."""
 
     activity_id: int
+    parent_activity_id: Optional[int] = None
+    role_label: Optional[str] = None
     title: str
     start_date: datetime
     total_sessions: int = Field(description="Total sessions configured for the activity")

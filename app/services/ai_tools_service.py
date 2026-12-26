@@ -65,7 +65,13 @@ from app.schemas.ai_tools import (
     GroupContextOut,
     LeaderOut,
     PublicActivityOut,
+    PublicRelatedRoleOut,
     UserNamesOut,
+)
+from app.services.activity_cluster_service import (
+    build_related_roles_map,
+    get_eligible_sessions,
+    resolve_host_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,7 +115,6 @@ async def build_public_activity(
         await session.exec(
             select(Activity)
             .options(
-                selectinload(Activity.sessions),
                 selectinload(Activity.stamp_rules),
             )
             .where(
@@ -121,9 +126,8 @@ async def build_public_activity(
     if activity is None or activity.id is None:
         return None
 
-    visible_sessions = sorted(
-        (s for s in activity.sessions if s.status != SessionStatus.CANCELLED),
-        key=lambda s: (s.session_number, s.start_time),
+    visible_sessions = await get_eligible_sessions(
+        session, activity.id, include_cancelled=False
     )
     sessions_out = [
         ActivitySessionOut(
@@ -132,6 +136,39 @@ async def build_public_activity(
             venue=s.location,
         )
         for s in visible_sessions
+    ]
+
+    host_id = resolve_host_id(activity)
+    roles_map = await build_related_roles_map(
+        session, [host_id], include_internal=False
+    )
+    public_roles = roles_map.get(host_id, [])
+    if activity.parent_activity_id is None and len(public_roles) <= 1:
+        public_roles = []
+    related_roles_out = [
+        PublicRelatedRoleOut(
+            id=r.id,
+            role_label=r.role_label,
+            status=r.status.value if hasattr(r.status, "value") else str(r.status),
+            entry_mode=r.entry_mode.value if hasattr(r.entry_mode, "value") else str(r.entry_mode),
+            registration_mode=(
+                r.registration_mode.value
+                if hasattr(r.registration_mode, "value")
+                else str(r.registration_mode)
+            ),
+            max_participants=r.max_participants,
+            max_teams=r.max_teams,
+            current_participants=r.current_participants,
+            confirmed_team_count=r.confirmed_team_count,
+            has_waitlist=r.has_waitlist,
+            requires_approval=r.requires_approval,
+            registration_open=r.registration_open,
+            registration_close=r.registration_close,
+            start_date=r.start_date,
+            end_date=r.end_date,
+            eligible_session_ids=list(r.eligible_session_ids),
+        )
+        for r in public_roles
     ]
 
     ordered_rules = sorted(
@@ -224,6 +261,9 @@ async def build_public_activity(
         description=activity.description,
         category=activity.category,
         status=activity.status.value,
+        parent_activity_id=activity.parent_activity_id,
+        role_label=activity.role_label,
+        related_roles=related_roles_out,
         sessions=sessions_out,
         registration_open=activity.registration_open,
         registration_close=activity.registration_close,
