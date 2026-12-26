@@ -174,6 +174,12 @@ class VolunteerScanResponse(BaseModel):
     university_student_id: str = Field(..., description="University ID of scanned student")
     scanned_at: datetime = Field(..., description="When the scan occurred")
     window_number: int = Field(..., description="Which window was used")
+    matched_activity_id: Optional[int] = Field(
+        default=None, description="Cluster activity ID matched during check-in"
+    )
+    role_label: Optional[str] = Field(
+        default=None, description="Role label of matched activity"
+    )
 
 
 class VolunteerScansListResponse(BaseModel):
@@ -278,6 +284,12 @@ class StudentSearchResult(BaseModel):
     name: str = Field(..., description="Student's full name")
     department: str = Field(..., description="Department name")
     year: int = Field(..., description="Current year")
+    activity_id: Optional[int] = Field(default=None, description="Matched role activity ID")
+    role_label: Optional[str] = Field(default=None, description="Matched role label")
+    is_walk_in_candidate: bool = Field(
+        default=False,
+        description="True when student is an unregistered walk-in candidate for an eligible walk-in role",
+    )
     
     model_config = {"from_attributes": True}
 

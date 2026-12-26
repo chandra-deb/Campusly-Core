@@ -35,6 +35,19 @@ from app.schemas.attendance import (
     ActivityStampEligibilityResponse
 )
 from app.exceptions import ValidationError, NotFoundError, AuthorizationError, ConflictError
+from app.services.activity_cluster_service import (
+    ACTIVE_REGISTRATION_STATUSES,
+    LIVE_CLUSTER_STATUSES,
+    assert_student_can_join_role,
+    ensure_cluster_teams_current,
+    find_other_active_role,
+    get_cluster_members,
+    get_eligible_sessions,
+    get_session_eligible_activity_ids,
+    has_manual_organizer_cancellation_in_siblings,
+    is_clustered_activity,
+    lock_cluster_activity,
+)
 from app.core.constants import ATTENDANCE_EARLY_OPENING_MINUTES
 from app.utils.datetime_utils import ensure_timezone_aware
 from app.core.attendance_token import (
@@ -126,9 +139,19 @@ class AttendanceService:
         session: AsyncSession, activity: Activity, window: AttendanceWindow, student_id: int,
     ) -> None:
         """Join the same transaction as the verified attendance mark and scan log."""
-        # Shared locks allow concurrent check-ins but serialize with cancellation,
-        # session edits, and closing or deleting the attendance window.
-        await session.refresh(activity, with_for_update={"read": True})
+        assert activity.id is not None
+        clustered = await is_clustered_activity(session, activity)
+        if clustered:
+            # Clustered walk-in serializes strictly under the Host root lock first,
+            # then target walk-in role W, preventing any deadlock against concurrent
+            # registrations/withdrawals/Host cancellations.
+            _host, activity, _ = await lock_cluster_activity(session, activity.id)
+        else:
+            # Standalone walk-in uses shared locks so concurrent check-ins on the same
+            # activity do not serialize against each other while still serializing with
+            # cancellation, session edits, and closing/deleting the window.
+            await session.refresh(activity, with_for_update={"read": True})
+
         window = (await session.exec(
             select(AttendanceWindow).where(AttendanceWindow.id == window.id)
             .with_for_update(read=True).execution_options(populate_existing=True)
@@ -137,6 +160,18 @@ class AttendanceService:
             raise NotFoundError("Attendance window not found.")
         activity_session = await session.get(ActivitySession, window.session_id, populate_existing=True)
         AttendanceService._validate_walk_in_window(activity, activity_session, window)
+
+        if clustered and activity_session is not None:
+            eligible_ids = await get_session_eligible_activity_ids(session, activity_session)
+            if activity.id not in eligible_ids:
+                raise AuthorizationError(
+                    "Walk-in registration is not eligible for this session.",
+                    details={
+                        "error_code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                        "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                    },
+                )
+            await assert_student_can_join_role(session, activity.id, student_id)
 
         status = await AttendanceService._walk_in_registration_status(session, activity, student_id)
         if status is None:
@@ -149,6 +184,184 @@ class AttendanceService:
             )
             if inserted.first() is None:
                 await AttendanceService._walk_in_registration_status(session, activity, student_id)
+
+    @staticmethod
+    async def _resolve_cluster_check_in(
+        session: AsyncSession,
+        activity_session: ActivitySession,
+        window: AttendanceWindow,
+        student_id: int,
+    ) -> tuple[Activity, bool]:
+        """Resolve which cluster activity authorizes `student_id` on `activity_session`.
+
+        Shared by Volunteer Rotating QR (`mark_attendance_volunteer`) and Volunteer
+        Manual Mark (`mark_attendance_manual`).
+
+        Returns `(matched_activity, needs_walk_in_enroll)`.
+        """
+        from app.models.enums import WaitlistStatus
+        from app.models.registration_waitlist import RegistrationWaitlist
+        from app.models.team_registration import (
+            ACTIVE_TEAM_STATUSES,
+            ActivityTeam,
+            ActivityTeamMembership,
+        )
+
+        host_id = activity_session.activity_id
+        await ensure_cluster_teams_current(session, host_id)
+
+        eligible_activity_ids = await get_session_eligible_activity_ids(
+            session, activity_session
+        )
+        _, cluster_members = await get_cluster_members(session, host_id)
+        member_by_id = {int(m.id): m for m in cluster_members if m.id is not None}
+        eligible_set = set(eligible_activity_ids)
+
+        # 1. Student already holds an active REGISTERED record in an eligible role
+        if eligible_activity_ids:
+            reg = (
+                await session.exec(
+                    select(ActivityRegistration)
+                    .where(
+                        ActivityRegistration.student_id == student_id,
+                        ActivityRegistration.activity_id.in_(eligible_activity_ids),
+                        ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                    )
+                    .order_by(ActivityRegistration.activity_id.asc())
+                    .limit(1)
+                )
+            ).first()
+            if reg is not None and reg.activity_id in member_by_id:
+                return member_by_id[reg.activity_id], False
+
+        # 2. Check if student holds an active role in a NON-eligible sibling role
+        non_eligible_ids = [aid for aid in member_by_id.keys() if aid not in eligible_set]
+        if non_eligible_ids:
+            non_elig_reg = (
+                await session.exec(
+                    select(ActivityRegistration.activity_id)
+                    .where(
+                        ActivityRegistration.student_id == student_id,
+                        ActivityRegistration.activity_id.in_(non_eligible_ids),
+                        ActivityRegistration.status.in_(ACTIVE_REGISTRATION_STATUSES),
+                    )
+                    .limit(1)
+                )
+            ).first()
+            non_elig_wl = (
+                None
+                if non_elig_reg is not None
+                else (
+                    await session.exec(
+                        select(RegistrationWaitlist.activity_id)
+                        .where(
+                            RegistrationWaitlist.student_id == student_id,
+                            RegistrationWaitlist.activity_id.in_(non_eligible_ids),
+                            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                        )
+                        .limit(1)
+                    )
+                ).first()
+            )
+            non_elig_team = (
+                None
+                if (non_elig_reg is not None or non_elig_wl is not None)
+                else (
+                    await session.exec(
+                        select(ActivityTeamMembership.activity_id)
+                        .join(ActivityTeam, ActivityTeam.id == ActivityTeamMembership.team_id)
+                        .where(
+                            ActivityTeamMembership.student_id == student_id,
+                            ActivityTeamMembership.activity_id.in_(non_eligible_ids),
+                            ActivityTeamMembership.left_at.is_(None),
+                            ActivityTeam.status.in_(ACTIVE_TEAM_STATUSES),
+                        )
+                        .limit(1)
+                    )
+                ).first()
+            )
+            if non_elig_reg is not None or non_elig_wl is not None or non_elig_team is not None:
+                raise AuthorizationError(
+                    "Your role is not eligible to check in for this session.",
+                    details={
+                        "error_code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                        "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                    },
+                )
+
+        # 3. Check if student was manually cancelled by an organizer in ANY cluster role
+        all_cluster_ids = list(member_by_id.keys())
+        if len(all_cluster_ids) > 1:
+            manual_cancel = (
+                await session.exec(
+                    select(ActivityRegistration.id)
+                    .where(
+                        ActivityRegistration.student_id == student_id,
+                        ActivityRegistration.activity_id.in_(all_cluster_ids),
+                        ActivityRegistration.status == RegistrationStatus.CANCELLED,
+                        ActivityRegistration.cancelled_by.is_not(None),
+                        (ActivityRegistration.cancellation_reason.is_(None))
+                        | (ActivityRegistration.cancellation_reason != "LEADER_REMOVAL"),
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if manual_cancel is not None:
+                raise AuthorizationError(
+                    "Your registration for this event was cancelled by an organizer.",
+                    details={
+                        "error_code": "CANCELLED_FROM_EVENT",
+                        "code": "CANCELLED_FROM_EVENT",
+                    },
+                )
+
+        # 4. Walk-in fallback: find a PUBLISHED/ACTIVE WALK_IN role eligible for this session
+        walk_in_role = next(
+            (
+                member_by_id[aid]
+                for aid in eligible_activity_ids
+                if aid in member_by_id
+                and member_by_id[aid].entry_mode == ActivityEntryMode.WALK_IN
+                and member_by_id[aid].status in LIVE_CLUSTER_STATUSES
+            ),
+            None,
+        )
+        if walk_in_role is None:
+            # Also check if standalone WALK_IN activity is non-live (preserve walk-in error)
+            standalone_walk_in = next(
+                (
+                    member_by_id[aid]
+                    for aid in eligible_activity_ids
+                    if aid in member_by_id
+                    and member_by_id[aid].entry_mode == ActivityEntryMode.WALK_IN
+                ),
+                None,
+            )
+            if standalone_walk_in is not None and len(all_cluster_ids) == 1:
+                return standalone_walk_in, True
+            raise AuthorizationError(
+                "You are not registered for this activity.",
+                details={
+                    "error_code": "NOT_REGISTERED",
+                    "code": "NOT_REGISTERED",
+                    "hint": "You need to register for this activity before marking attendance.",
+                },
+            )
+
+        assert walk_in_role.id is not None
+        # Ensure student does not hold an active pending/waitlisted role in a sibling
+        other_active = await find_other_active_role(session, walk_in_role.id, student_id)
+        if other_active is not None:
+            raise ConflictError(
+                f"You already hold an active role ('{other_active.role_label}') in this event.",
+                details={
+                    "error_code": "ALREADY_IN_OTHER_ROLE",
+                    "code": "ALREADY_IN_OTHER_ROLE",
+                    "active_activity_id": other_active.activity_id,
+                    "active_role_label": other_active.role_label,
+                },
+            )
+        return walk_in_role, True
 
     @staticmethod
     async def _walk_in_registration_status(
@@ -185,9 +398,19 @@ class AttendanceService:
             raise ValidationError("This attendance window has closed.")
 
     @staticmethod
-    def _require_static_check_in(activity: Activity | None) -> None:
-        if activity and activity.entry_mode == ActivityEntryMode.WALK_IN:
+    async def _require_static_check_in(session: AsyncSession, activity: Activity | None) -> None:
+        if activity is None:
+            return
+        if activity.entry_mode == ActivityEntryMode.WALK_IN:
             raise ValidationError("Walk-in activities require volunteer verification.")
+        if await is_clustered_activity(session, activity):
+            raise ValidationError(
+                "Multi-role activities require volunteer verification.",
+                details={
+                    "error_code": "VOLUNTEER_VERIFICATION_REQUIRED",
+                    "code": "VOLUNTEER_VERIFICATION_REQUIRED",
+                },
+            )
 
     # ==================== Session Completion Logic ====================
     # 
@@ -472,7 +695,9 @@ class AttendanceService:
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
             raise NotFoundError("Session not found for this QR code.")
-        AttendanceService._require_static_check_in(await session.get(Activity, activity_session.activity_id))
+        await AttendanceService._require_static_check_in(
+            session, await session.get(Activity, activity_session.activity_id)
+        )
         
         # 2. Check if student is registered for this activity (403 Forbidden)
         is_registered = await AttendanceService.check_student_registration(
@@ -523,6 +748,7 @@ class AttendanceService:
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
+            matched_activity_id=activity_session.activity_id,
             device_info=device_info,
             is_valid=True
         )
@@ -610,6 +836,14 @@ class AttendanceService:
             activity_id = activity_session.activity_id
         
         activity = await session.get(Activity, activity_id)
+        if activity and await is_clustered_activity(session, activity):
+            raise ValidationError(
+                "Multi-role activities require volunteer verification.",
+                details={
+                    "error_code": "VOLUNTEER_VERIFICATION_REQUIRED",
+                    "code": "VOLUNTEER_VERIFICATION_REQUIRED",
+                },
+            )
         if activity and activity.entry_mode == ActivityEntryMode.WALK_IN:
             return AttendanceEligibilityResponse(
                 status="invalid_token", message="Scan the volunteer's rotating QR code to check in."
@@ -727,7 +961,9 @@ class AttendanceService:
                 raise ValidationError("Invalid QR code.")
             activity_id = activity_session.activity_id
         
-        AttendanceService._require_static_check_in(await session.get(Activity, activity_id))
+        await AttendanceService._require_static_check_in(
+            session, await session.get(Activity, activity_id)
+        )
 
         # 3. Verify attendance mode (STATIC_QR only)
         if window.attendance_mode != AttendanceMode.STATIC_QR:
@@ -782,6 +1018,7 @@ class AttendanceService:
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
+            matched_activity_id=activity_id,
             device_info=device_info,
             is_valid=True
         )
@@ -873,7 +1110,7 @@ class AttendanceService:
             provided_token=token,
         )
         
-        # 4. Get activity_id from window's session
+        # 4. Get Host session for this window
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
             raise ValidationError(
@@ -883,9 +1120,6 @@ class AttendanceService:
                     "hint": "The session for this QR code no longer exists."
                 }
             )
-        activity_id = activity_session.activity_id
-        activity = await session.get(Activity, activity_id)
-        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
         
         # 5. Verify attendance mode (VOLUNTEER only)
         if window.attendance_mode != AttendanceMode.VOLUNTEER:
@@ -899,20 +1133,14 @@ class AttendanceService:
                 }
             )
 
-        # 6. Check if student is registered
-        is_registered = walk_in or await AttendanceService.check_student_registration(
+        # 6. Resolve cluster role authorization (registered or walk-in fallback)
+        matched_activity, needs_walk_in = await AttendanceService._resolve_cluster_check_in(
             session=session,
+            activity_session=activity_session,
+            window=window,
             student_id=student_id,
-            activity_id=activity_id
         )
-        if not is_registered:
-            raise AuthorizationError(
-                "You are not registered for this activity.",
-                details={
-                    "error_code": "NOT_REGISTERED",
-                    "hint": "You need to register for this activity before marking attendance."
-                }
-            )
+        assert matched_activity.id is not None
         
         # 7. Check if window is active
         if not window.is_active:
@@ -955,6 +1183,7 @@ class AttendanceService:
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
+            matched_activity_id=matched_activity.id,
             device_info=device_info,
             is_valid=True,
             verified_by_student_id=volunteer_id,
@@ -962,8 +1191,10 @@ class AttendanceService:
         )
         
         try:
-            if walk_in:
-                await AttendanceService._ensure_walk_in_registration(session, activity, window, student_id)
+            if needs_walk_in:
+                await AttendanceService._ensure_walk_in_registration(
+                    session, matched_activity, window, student_id
+                )
             session.add(attendance_check)
             await session.flush()
             
@@ -980,9 +1211,17 @@ class AttendanceService:
             
             await session.commit()
             await session.refresh(attendance_check)
-        except IntegrityError:
-            # Extremely rare race condition: both requests passed step 2 simultaneously
+        except IntegrityError as exc:
             await session.rollback()
+            orig = getattr(exc, "orig", None)
+            if "ck_cluster_single_active_role" in str(orig):
+                raise ConflictError(
+                    "You already hold an active role in this event.",
+                    details={
+                        "error_code": "ALREADY_IN_OTHER_ROLE",
+                        "code": "ALREADY_IN_OTHER_ROLE",
+                    },
+                )
             raise ConflictError("You have already marked attendance for this window.")
         
         # Get volunteer's name for response
@@ -993,12 +1232,16 @@ class AttendanceService:
         )
         vol = volunteer_with_student.first()
         volunteer_name = vol.student.user.name if vol else "Volunteer"
+        role_label = matched_activity.role_label
+        msg = f"Checked in as {role_label}!" if role_label else "Attendance marked successfully!"
         
         return AttendanceMarkResponse(
             success=True,
             marked_at=attendance_check.scanned_at,
-            message="Attendance marked successfully!",
-            verified_by=volunteer_name
+            message=msg,
+            verified_by=volunteer_name,
+            matched_activity_id=matched_activity.id,
+            role_label=role_label,
         )
 
     @staticmethod
@@ -1095,32 +1338,22 @@ class AttendanceService:
                 }
             )
 
-        # 5. Get activity_id from window's session
+        # 5. Get Host session for this window
         activity_session = await session.get(ActivitySession, window.session_id)
         if not activity_session:
             raise NotFoundError(
                 "Session not found for this window.",
                 details={"error_code": "SESSION_NOT_FOUND"}
             )
-        activity_id = activity_session.activity_id
 
-        activity = await session.get(Activity, activity_id)
-        walk_in = activity.entry_mode == ActivityEntryMode.WALK_IN
-
-        # 6. Advance-registration activities still require an existing registration.
-        is_registered = walk_in or await AttendanceService.check_student_registration(
+        # 6. Resolve cluster role authorization (registered or walk-in fallback)
+        matched_activity, needs_walk_in = await AttendanceService._resolve_cluster_check_in(
             session=session,
+            activity_session=activity_session,
+            window=window,
             student_id=student_id,
-            activity_id=activity_id
         )
-        if not is_registered:
-            raise AuthorizationError(
-                "This student is not registered for this activity.",
-                details={
-                    "error_code": "NOT_REGISTERED",
-                    "hint": "Only students registered for the activity can be marked."
-                }
-            )
+        assert matched_activity.id is not None
 
         # 7. Window must be active
         if not window.is_active:
@@ -1180,6 +1413,7 @@ class AttendanceService:
         attendance_check = AttendanceCheck(
             student_id=student_id,
             window_id=window.id,  # type: ignore[arg-type]
+            matched_activity_id=matched_activity.id,
             device_info=device_info,
             is_valid=True,
             verified_by_student_id=volunteer_id,
@@ -1187,8 +1421,10 @@ class AttendanceService:
         )
 
         try:
-            if walk_in:
-                await AttendanceService._ensure_walk_in_registration(session, activity, window, student_id)
+            if needs_walk_in:
+                await AttendanceService._ensure_walk_in_registration(
+                    session, matched_activity, window, student_id
+                )
             session.add(attendance_check)
             await session.flush()
 
@@ -1205,18 +1441,30 @@ class AttendanceService:
 
             await session.commit()
             await session.refresh(attendance_check)
-        except IntegrityError:
-            # Race condition: someone marked this student between the check and insert
+        except IntegrityError as exc:
             await session.rollback()
+            orig = getattr(exc, "orig", None)
+            if "ck_cluster_single_active_role" in str(orig):
+                raise ConflictError(
+                    "This student already holds an active role in this event.",
+                    details={
+                        "error_code": "ALREADY_IN_OTHER_ROLE",
+                        "code": "ALREADY_IN_OTHER_ROLE",
+                    },
+                )
             raise ConflictError("This student has already been marked for this window.")
 
         volunteer_name = volunteer.student.user.name if volunteer.student else "Volunteer"
+        role_label = matched_activity.role_label
+        msg = f"Checked in as {role_label}!" if role_label else "Attendance marked successfully!"
 
         return AttendanceMarkResponse(
             success=True,
             marked_at=attendance_check.scanned_at,
-            message="Attendance marked successfully!",
-            verified_by=volunteer_name
+            message=msg,
+            verified_by=volunteer_name,
+            matched_activity_id=matched_activity.id,
+            role_label=role_label,
         )
 
     @staticmethod
@@ -1436,60 +1684,33 @@ class AttendanceService:
         Raises:
             NotFoundError: If activity doesn't exist
         """
-        from app.services.team_registration_service import ensure_team_registration_current
-        await ensure_team_registration_current(session, activity_id)
+        await ensure_cluster_teams_current(session, activity_id)
 
-        from app.models.activity import Activity
-        from sqlalchemy.orm import selectinload
-        
-        # Get activity with sessions
-        stmt = (
-            select(Activity)
-            .options(selectinload(Activity.sessions))  # type: ignore[arg-type]
-            .where(Activity.id == activity_id)
-        )
-        result = await session.exec(stmt)
-        activity = result.first()
-        
+        activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        eligible_sessions = await get_eligible_sessions(
+            session, activity_id, include_cancelled=False, with_windows=True
+        )
         
-        # Get all attendance checks for this student in this activity
-        # Join through windows to get all checks
-        stmt = (
-            select(AttendanceCheck)
-            .join(AttendanceWindow)
-            .join(ActivitySession)
-            .where(
-                ActivitySession.activity_id == activity_id,
-                AttendanceCheck.student_id == student_id,
-                AttendanceCheck.is_valid == True  # noqa: E712
-            )
+        # Get all valid attendance checks matched to this role activity
+        stmt = select(AttendanceCheck).where(
+            AttendanceCheck.matched_activity_id == activity_id,
+            AttendanceCheck.student_id == student_id,
+            AttendanceCheck.is_valid == True,  # noqa: E712
         )
         result = await session.exec(stmt)
         student_checks = list(result.all())
         
-        # Create a set of window_ids the student has scanned
         scanned_window_ids = {check.window_id for check in student_checks}
-        
-        # Batch load all windows for all sessions in one query (optimization: avoid N+1)
-        session_ids = [s.id for s in activity.sessions if s.id is not None]
         windows_by_session: dict[int, list[AttendanceWindow]] = {}
-        
-        if session_ids:
-            stmt = (
-                select(AttendanceWindow)
-                .where(AttendanceWindow.session_id.in_(session_ids))  # type: ignore[attr-defined]
-                .order_by(AttendanceWindow.session_id, AttendanceWindow.window_number)  # type: ignore[arg-type]
-            )
-            result = await session.exec(stmt)
-            all_windows = list(result.all())
-            
-            # Group windows by session_id
-            for window in all_windows:
-                if window.session_id not in windows_by_session:
-                    windows_by_session[window.session_id] = []
-                windows_by_session[window.session_id].append(window)
+        for act_sess in eligible_sessions:
+            if act_sess.id is not None:
+                windows_by_session[act_sess.id] = sorted(
+                    list(act_sess.attendance_windows),
+                    key=lambda w: w.window_number,
+                )
         
         # Build response structure
         sessions_data = []
@@ -1497,8 +1718,7 @@ class AttendanceService:
         total_attended = 0
         completed_sessions = 0
         
-        for activity_session in sorted(activity.sessions, key=lambda s: s.session_number):
-            # Get windows for this session from pre-loaded dict
+        for activity_session in eligible_sessions:
             windows = windows_by_session.get(activity_session.id, []) if activity_session.id else []
             
             windows_data = []
@@ -1510,7 +1730,6 @@ class AttendanceService:
                     session_attended += 1
                     total_attended += 1
                 
-                # Find the check for this window if exists
                 check_time = None
                 for check in student_checks:
                     if check.window_id == window.id:
@@ -1527,8 +1746,6 @@ class AttendanceService:
             session_total = len(windows)
             total_windows += session_total
             
-            # Use helper method for consistent session completion logic across the codebase
-            # This ensures stamp eligibility and student progress use the same definition
             is_complete = AttendanceService._is_session_complete(
                 session_id=activity_session.id,  # type: ignore
                 scanned_window_ids=scanned_window_ids,
@@ -1550,19 +1767,22 @@ class AttendanceService:
                 "windows": windows_data
             })
         
-        # Calculate which sessions the student completed (all windows attended)
         completed_session_numbers = [
             s["session_number"] for s in sessions_data if s["is_complete"]
         ]
-        total_session_count = len(activity.sessions)
+        total_session_count = len(eligible_sessions)
         
-        # Evaluate stamp status
-        stamp_status = await AttendanceService._get_student_stamp_status(
-            session=session,
-            activity_id=activity_id,
-            student_id=student_id,
-            completed_session_numbers=completed_session_numbers,
-            total_sessions=total_session_count
+        # Clustered child roles have no stamp rules (return no-op None)
+        stamp_status = (
+            None
+            if activity.parent_activity_id is not None
+            else await AttendanceService._get_student_stamp_status(
+                session=session,
+                activity_id=activity_id,
+                student_id=student_id,
+                completed_session_numbers=completed_session_numbers,
+                total_sessions=total_session_count
+            )
         )
         
         return {
@@ -1572,7 +1792,7 @@ class AttendanceService:
             "required_platform": activity.required_platform_for_competition,
             "sessions": sessions_data,
             "summary": {
-                "total_sessions": len(activity.sessions),
+                "total_sessions": total_session_count,
                 "completed_sessions": completed_sessions,
                 "total_windows": total_windows,
                 "attended_windows": total_attended
@@ -1810,16 +2030,17 @@ class AttendanceService:
         Raises:
             NotFoundError: If window or activity doesn't exist
         """
-        from app.services.team_registration_service import ensure_team_registration_current
-        await ensure_team_registration_current(session, activity_id)
-
         from app.models.student import Student
         from app.models.user import User
         from app.models.activity import Activity
         from sqlalchemy.orm import selectinload
-        from app.schemas.attendance import WindowAttendanceStatsResponse, StudentScanStatus
+        from app.schemas.attendance import (
+            RoleAttendanceBreakdown,
+            StudentScanStatus,
+            WindowAttendanceStatsResponse,
+        )
         
-        # Fetch window with session and activity info
+        # Fetch window with session info
         stmt = (
             select(AttendanceWindow)
             .options(
@@ -1835,44 +2056,53 @@ class AttendanceService:
         
         assert window.id is not None, "Window must have an ID"
         assert window.session is not None, "Window must have a session"
+
+        await ensure_cluster_teams_current(session, window.session.activity_id)
         
-        # Fetch the activity
+        # Fetch the Host activity (and resolve all eligible cluster roles for this session)
         activity = await session.get(Activity, window.session.activity_id)
         if not activity:
             raise NotFoundError(f"Activity not found for window {window_id}")
         
         assert activity.id is not None, "Activity must have an ID"
         assert activity.title is not None, "Activity must have a title"
+
+        eligible_activity_ids = await get_session_eligible_activity_ids(
+            session, window.session
+        )
+        _, cluster_members = await get_cluster_members(session, activity.id)
+        role_label_by_id = {
+            int(m.id): m.role_label for m in cluster_members if m.id is not None
+        }
         
         # Calculate window status
         now = datetime.now(timezone.utc)
         is_active = window.opens_at <= now <= window.closes_at
         is_expired = now > window.closes_at
         
-        # Get all registered students with their scan status using LEFT JOIN
-        # This single query gets all registered students and their attendance check if it exists
         from sqlalchemy import and_
         
-        # Use explicit select_from with ActivityRegistration as the base
-        # This avoids SQLAlchemy's "multiple FROMS" ambiguity error
         stmt = (
             select(
                 Student.id,
                 Student.student_id,  # type: ignore
                 User.name,
-                AttendanceCheck.scanned_at
+                ActivityRegistration.activity_id,
+                AttendanceCheck.scanned_at,
             )
             .select_from(ActivityRegistration)
             .join(Student, Student.id == ActivityRegistration.student_id)  # type: ignore
             .join(User, User.id == Student.user_id)  # type: ignore
-            .outerjoin(  # LEFT JOIN to get all students
+            .outerjoin(
                 AttendanceCheck,
                 and_(
                     AttendanceCheck.student_id == Student.id,  # type: ignore
-                    AttendanceCheck.window_id == window_id  # type: ignore
-                )
+                    AttendanceCheck.window_id == window_id,  # type: ignore
+                    AttendanceCheck.matched_activity_id == ActivityRegistration.activity_id,
+                    AttendanceCheck.is_valid == True,  # noqa: E712
+                ),
             )
-            .where(ActivityRegistration.activity_id == activity_id)
+            .where(ActivityRegistration.activity_id.in_(eligible_activity_ids))
             .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
             .order_by(Student.student_id)  # type: ignore
         )
@@ -1880,23 +2110,42 @@ class AttendanceService:
         result = await session.exec(stmt)
         rows = result.all()
         
-        # Transform to StudentScanStatus objects
-        students = [
-            StudentScanStatus(
-                student_id=row[0] or 0,  # Should never be None, but satisfy type checker
-                student_number=row[1],
-                name=row[2],
-                scanned=row[3] is not None,
-                scanned_at=row[3]
+        reg_by_role: dict[int, int] = {aid: 0 for aid in eligible_activity_ids}
+        attended_by_role: dict[int, int] = {aid: 0 for aid in eligible_activity_ids}
+
+        students: list[StudentScanStatus] = []
+        for row in rows:
+            reg_aid = int(row[3])
+            scanned = row[4] is not None
+            reg_by_role[reg_aid] = reg_by_role.get(reg_aid, 0) + 1
+            if scanned:
+                attended_by_role[reg_aid] = attended_by_role.get(reg_aid, 0) + 1
+            students.append(
+                StudentScanStatus(
+                    student_id=row[0] or 0,
+                    student_number=row[1],
+                    name=row[2],
+                    activity_id=reg_aid,
+                    role_label=role_label_by_id.get(reg_aid),
+                    scanned=scanned,
+                    scanned_at=row[4],
+                )
             )
-            for row in rows
-        ]
         
         total_registered = len(students)
         total_scanned = sum(1 for s in students if s.scanned)
+        role_breakdown = [
+            RoleAttendanceBreakdown(
+                activity_id=aid,
+                role_label=role_label_by_id.get(aid),
+                total_registered=reg_by_role.get(aid, 0),
+                total_attended=attended_by_role.get(aid, 0),
+            )
+            for aid in eligible_activity_ids
+        ]
         
         return WindowAttendanceStatsResponse(
-            window_id=window.id or 0,  # Already asserted above
+            window_id=window.id or 0,
             window_number=window.window_number,
             opens_at=window.opens_at,
             closes_at=window.closes_at,
@@ -1907,7 +2156,8 @@ class AttendanceService:
             session_number=window.session.session_number,
             total_registered=total_registered,
             total_scanned=total_scanned,
-            students=students
+            role_breakdown=role_breakdown,
+            students=students,
         )
 
     @staticmethod
@@ -1917,33 +2167,17 @@ class AttendanceService:
         session_id: int
     ):
         """
-        Get aggregate attendance statistics for a session.
-        
-        Returns session-level stats WITHOUT student names (aggregate only).
-        Shows per-window breakdown and completion statistics.
-        
-        Args:
-            session: Database session
-            activity_id: Activity ID (already verified by dependency)
-            session_id: Session ID (already verified by dependency)
-            
-        Returns:
-            SessionAttendanceStatsResponse with aggregate stats
-            
-        Raises:
-            NotFoundError: If session or activity doesn't exist
+        Get aggregate attendance statistics for a session across all eligible roles.
+        Preserves `_is_session_complete` (ALL windows of the session scanned).
         """
-        from app.services.team_registration_service import ensure_team_registration_current
-        await ensure_team_registration_current(session, activity_id)
-
-        from app.models.student import Student
+        from collections import defaultdict
         from app.models.activity import Activity
-        from sqlalchemy import func, case, and_
         from sqlalchemy.orm import selectinload
         from app.schemas.attendance import (
+            RoleAttendanceBreakdown,
             SessionAttendanceStatsResponse,
             SessionCompletionStats,
-            WindowSummary
+            WindowSummary,
         )
         
         # Fetch session with windows
@@ -1959,34 +2193,62 @@ class AttendanceService:
             raise NotFoundError(f"Session with id {session_id} not found")
         
         assert activity_session.id is not None, "Session must have an ID"
+        await ensure_cluster_teams_current(session, activity_session.activity_id)
         
-        # Fetch the activity
-        activity = await session.get(Activity, activity_id)
+        # Fetch the Host activity
+        activity = await session.get(Activity, activity_session.activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
         
         assert activity.id is not None, "Activity must have an ID"
         assert activity.title is not None, "Activity must have a title"
+
+        eligible_activity_ids = await get_session_eligible_activity_ids(
+            session, activity_session
+        )
+        _, cluster_members = await get_cluster_members(session, activity.id)
+        role_label_by_id = {
+            int(m.id): m.role_label for m in cluster_members if m.id is not None
+        }
         
         # Get all windows for this session
         windows = sorted(activity_session.attendance_windows, key=lambda w: w.window_number)
-        window_ids = [w.id for w in windows]
+        window_ids = [w.id for w in windows if w.id is not None]
         total_windows = len(windows)
         
-        # Get total registered students count
-        registered_count_stmt = (
-            select(func.count(ActivityRegistration.id))  # type: ignore
-            .where(ActivityRegistration.activity_id == activity_id)
-            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+        # Fetch all registered students across eligible roles
+        reg_rows = list(
+            (
+                await session.exec(
+                    select(
+                        ActivityRegistration.activity_id,
+                        ActivityRegistration.student_id,
+                    ).where(
+                        ActivityRegistration.activity_id.in_(eligible_activity_ids),
+                        ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                    )
+                )
+            ).all()
         )
-        result = await session.exec(registered_count_stmt)
-        total_registered = result.one()
+        reg_by_role: dict[int, int] = {aid: 0 for aid in eligible_activity_ids}
+        for reg_aid, _sid in reg_rows:
+            reg_by_role[int(reg_aid)] = reg_by_role.get(int(reg_aid), 0) + 1
+        total_registered = len(reg_rows)
         
         # Calculate window status
         now = datetime.now(timezone.utc)
 
         # If no windows, return early with zeros
         if total_windows == 0:
+            role_breakdown = [
+                RoleAttendanceBreakdown(
+                    activity_id=aid,
+                    role_label=role_label_by_id.get(aid),
+                    total_registered=reg_by_role.get(aid, 0),
+                    total_attended=0,
+                )
+                for aid in eligible_activity_ids
+            ]
             return SessionAttendanceStatsResponse(
                 session_id=activity_session.id,
                 session_number=activity_session.session_number,
@@ -2003,20 +2265,33 @@ class AttendanceService:
                     completed_partial=0,
                     completed_none=total_registered
                 ),
-                windows=[]
+                windows=[],
+                role_breakdown=role_breakdown,
             )
         
-        # Get scan counts per window
-        window_scan_counts_stmt = (
-            select(
-                AttendanceCheck.window_id,
-                func.count(AttendanceCheck.id).label("scan_count")  # type: ignore
-            )
-            .where(AttendanceCheck.window_id.in_(window_ids))  # type: ignore
-            .group_by(AttendanceCheck.window_id)  # type: ignore
+        # Get valid checks for this session's windows across eligible roles
+        check_rows = list(
+            (
+                await session.exec(
+                    select(
+                        AttendanceCheck.window_id,
+                        AttendanceCheck.matched_activity_id,
+                        AttendanceCheck.student_id,
+                    ).where(
+                        AttendanceCheck.window_id.in_(window_ids),  # type: ignore
+                        AttendanceCheck.matched_activity_id.in_(eligible_activity_ids),
+                        AttendanceCheck.is_valid == True,  # noqa: E712
+                    )
+                )
+            ).all()
         )
-        result = await session.exec(window_scan_counts_stmt)
-        window_scan_map = {row[0]: row[1] for row in result.all()}
+        window_scan_map: dict[int, int] = defaultdict(int)
+        scanned_by_role_student: dict[tuple[int, int], set[int]] = defaultdict(set)
+        for wid, matched_aid, sid in check_rows:
+            if wid is not None:
+                window_scan_map[int(wid)] += 1
+                if matched_aid is not None and sid is not None:
+                    scanned_by_role_student[(int(matched_aid), int(sid))].add(int(wid))
         
         # Build WindowSummary list
         window_summaries = []
@@ -2036,44 +2311,36 @@ class AttendanceService:
                 scan_percentage=round(scan_percentage, 1)
             ))
         
-        # Calculate completion stats:
-        # - Count how many windows each student attended
-        # - Categorize as completed_all, completed_partial, completed_none
-        
-        # Get attendance counts per student for this session's windows
-        student_window_counts_stmt = (
-            select(
-                ActivityRegistration.student_id,
-                func.count(AttendanceCheck.id).label("windows_attended")  # type: ignore
-            )
-            .select_from(ActivityRegistration)
-            .outerjoin(
-                AttendanceCheck,
-                and_(
-                    AttendanceCheck.student_id == ActivityRegistration.student_id,  # type: ignore
-                    AttendanceCheck.window_id.in_(window_ids)  # type: ignore
-                )
-            )
-            .where(ActivityRegistration.activity_id == activity_id)
-            .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
-            .group_by(ActivityRegistration.student_id)  # type: ignore
-        )
-        result = await session.exec(student_window_counts_stmt)
-        attendance_rows = result.all()
-        
-        # Categorize students
+        # Preserve _is_session_complete (ALL windows in session scanned)
+        windows_by_session = {activity_session.id: windows}
         completed_all = 0
         completed_partial = 0
         completed_none = 0
-        
-        for row in attendance_rows:
-            windows_attended = row[1] or 0
-            if windows_attended == total_windows:
+        attended_by_role: dict[int, int] = {aid: 0 for aid in eligible_activity_ids}
+
+        for reg_aid, sid in reg_rows:
+            scanned_wids = scanned_by_role_student.get((int(reg_aid), int(sid)), set())
+            if AttendanceService._is_session_complete(
+                session_id=activity_session.id,
+                scanned_window_ids=scanned_wids,
+                windows_by_session=windows_by_session,
+            ):
                 completed_all += 1
-            elif windows_attended > 0:
+                attended_by_role[int(reg_aid)] = attended_by_role.get(int(reg_aid), 0) + 1
+            elif len(scanned_wids) > 0:
                 completed_partial += 1
             else:
                 completed_none += 1
+
+        role_breakdown = [
+            RoleAttendanceBreakdown(
+                activity_id=aid,
+                role_label=role_label_by_id.get(aid),
+                total_registered=reg_by_role.get(aid, 0),
+                total_attended=attended_by_role.get(aid, 0),
+            )
+            for aid in eligible_activity_ids
+        ]
         
         return SessionAttendanceStatsResponse(
             session_id=activity_session.id,
@@ -2091,7 +2358,8 @@ class AttendanceService:
                 completed_partial=completed_partial,
                 completed_none=completed_none
             ),
-            windows=window_summaries
+            windows=window_summaries,
+            role_breakdown=role_breakdown,
         )
     
     @staticmethod
@@ -2171,9 +2439,7 @@ class AttendanceService:
         # Get all attendance checks for this activity (batch load to avoid N+1)
         stmt = (
             select(AttendanceCheck)
-            .join(AttendanceWindow)
-            .join(ActivitySession)
-            .where(ActivitySession.activity_id == activity_id)
+            .where(AttendanceCheck.matched_activity_id == activity_id)
             .where(AttendanceCheck.is_valid == True)  # noqa: E712
         )
         result = await session.exec(stmt)

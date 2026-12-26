@@ -19,6 +19,10 @@ from app.models.attendance_window import AttendanceWindow
 from app.models.activity_registration import ActivityRegistration
 from app.models.enums import RegistrationStatus
 from app.exceptions import AuthorizationError, NotFoundError
+from app.services.activity_cluster_service import (
+    get_session_eligible_activity_ids,
+    resolve_host_id,
+)
 from app.services.permission_service import (
     POWER_ATTENDANCE_MANAGE,
     POWER_ATTENDANCE_READ_STATS,
@@ -232,14 +236,20 @@ async def get_session_with_activity_verification(
     if not activity_session:
         raise NotFoundError(f"Session with id {session_id} not found")
 
-    if activity_session.activity_id != activity_id:
-        raise NotFoundError(
-            f"Session {session_id} does not belong to activity {activity_id}"
-        )
-
     activity = await db.get(Activity, activity_id)
     if not activity:
         raise NotFoundError(f"Activity with id {activity_id} not found")
+
+    if activity_session.activity_id != resolve_host_id(activity):
+        raise NotFoundError(
+            f"Session {session_id} does not belong to activity {activity_id}"
+        )
+    if activity.parent_activity_id is not None:
+        eligible_ids = await get_session_eligible_activity_ids(db, activity_session)
+        if activity.id not in eligible_ids:
+            raise NotFoundError(
+                f"Session {session_id} is not eligible for role activity {activity_id}"
+            )
 
     await PermissionService.require(
         db,
@@ -303,12 +313,21 @@ async def get_window_with_activity_verification(
     if not window:
         raise NotFoundError(f"Window with id {window_id} not found")
 
-    if window.session.activity_id != activity_id:
+    activity = await db.get(Activity, activity_id)
+    if not activity:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+
+    if window.session.activity_id != resolve_host_id(activity):
         raise NotFoundError(
             f"Window {window_id} does not belong to activity {activity_id}"
         )
+    if activity.parent_activity_id is not None:
+        eligible_ids = await get_session_eligible_activity_ids(db, window.session)
+        if activity.id not in eligible_ids:
+            raise NotFoundError(
+                f"Window {window_id} is not eligible for role activity {activity_id}"
+            )
 
-    activity = window.session.activity
     await PermissionService.require(
         db,
         current_user,
