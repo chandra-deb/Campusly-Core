@@ -307,6 +307,7 @@ async def test_ai_tools_v2_routes_context_activities_attendance_students_and_val
     chk1 = AttendanceCheck(
         student_id=r1_stu.id,
         window_id=win1.id,
+        matched_activity_id=pub_act.id,
         is_valid=True,
         verification_mode=VerificationMode.VOLUNTEER_VERIFIED,
     )
