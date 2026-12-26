@@ -43,7 +43,28 @@ from app.schemas.activity import (
 )
 from app.schemas.ai_tools_v2 import validate_questionnaire_schema
 from app.core.constants import REGISTRATION_LOCKDOWN_DAYS, WITHDRAWAL_LOCKDOWN_HOURS
-from app.exceptions import ValidationError, NotFoundError
+from app.exceptions import ConflictError, ValidationError, NotFoundError
+from app.services.activity_cluster_service import (
+    LIVE_CLUSTER_STATUSES,
+    PUBLIC_CLUSTER_STATUSES,
+    cancel_activity_jobs,
+    cascade_host_status_in_tx,
+    compute_member_redis_cluster_fields,
+    ensure_cluster_teams_current,
+    find_other_active_role,
+    get_cluster_members,
+    get_eligible_sessions,
+    get_session_eligible_activity_ids_batch,
+    has_manual_organizer_cancellation_in_siblings,
+    lock_cluster_activity,
+    reschedule_activity_jobs,
+    reschedule_cluster_member_jobs,
+    resolve_host_id,
+    sync_activity_dates_from_eligible_sessions,
+    sync_cluster_dates_in_tx,
+    sync_cluster_redis_caches,
+    validate_host_session_change_for_cluster,
+)
 from app.services.scheduler_service import (
     schedule_waitlist_expiration,
     schedule_attendance_reminder,
@@ -154,7 +175,24 @@ class ActivityService:
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
         
-        activity = await ActivityService._prepare_team_schedule_edit(session, activity)
+        if activity.parent_activity_id is not None:
+            raise ValidationError(
+                "Manage sessions on the Host activity.",
+                details={
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            )
+
+        activity, _children = await ActivityService._prepare_cluster_schedule_edit(session, activity)
+        if activity.parent_activity_id is not None:
+            raise ValidationError(
+                "Manage sessions on the Host activity.",
+                details={
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            )
 
         # Check for duplicate session on same date
         stmt = select(ActivitySession).where(
@@ -228,16 +266,10 @@ class ActivityService:
             activity_session=activity_session,
         )
 
-        await ActivityService._sync_activity_dates(session, activity_id)
+        await sync_cluster_dates_in_tx(session, activity_id)
         await session.commit()
         await session.refresh(activity_session)
-        if activity.registration_mode == "TEAM":
-            from app.services.team_scheduler import schedule_team_activity
-            try:
-                await schedule_team_activity(activity_id)
-            except Exception:
-                import logging
-                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
+        await reschedule_cluster_member_jobs(session, activity_id)
         
         return activity_session
 
@@ -324,8 +356,24 @@ class ActivityService:
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+        if activity.parent_activity_id is not None:
+            raise ValidationError(
+                "Manage sessions on the Host activity.",
+                details={
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            )
         
-        activity = await ActivityService._prepare_team_schedule_edit(session, activity)
+        activity, _children = await ActivityService._prepare_cluster_schedule_edit(session, activity)
+        if activity.parent_activity_id is not None:
+            raise ValidationError(
+                "Manage sessions on the Host activity.",
+                details={
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            )
 
         # Fetch session
         activity_session = await session.get(ActivitySession, session_id)
@@ -393,16 +441,10 @@ class ActivityService:
         
         session.add(activity_session)
         await session.flush()  # Flush so the updated session is included in the aggregation
-        await ActivityService._sync_activity_dates(session, activity_id)
+        await sync_cluster_dates_in_tx(session, activity_id)
         await session.commit()
         await session.refresh(activity_session)
-        if activity.registration_mode == "TEAM":
-            from app.services.team_scheduler import schedule_team_activity
-            try:
-                await schedule_team_activity(activity_id)
-            except Exception:
-                import logging
-                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
+        await reschedule_cluster_member_jobs(session, activity_id)
         
         return activity_session
     
@@ -432,8 +474,24 @@ class ActivityService:
         activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError(f"Activity with id {activity_id} not found")
+        if activity.parent_activity_id is not None:
+            raise ValidationError(
+                "Manage sessions on the Host activity.",
+                details={
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            )
         
-        activity = await ActivityService._prepare_team_schedule_edit(session, activity)
+        activity, children = await ActivityService._prepare_cluster_schedule_edit(session, activity)
+        if activity.parent_activity_id is not None:
+            raise ValidationError(
+                "Manage sessions on the Host activity.",
+                details={
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            )
 
         # Fetch session
         activity_session = await session.get(ActivitySession, session_id)
@@ -450,20 +508,18 @@ class ActivityService:
             raise ValidationError(
                 "Cannot delete a session that is live or has already occurred"
             )
+
+        await validate_host_session_change_for_cluster(
+            session, activity, children, deleting_session_id=session_id
+        )
         
         # Delete session
         await session.delete(activity_session)
         await session.flush()  # Flush so the deleted session is removed from the aggregation
-        await ActivityService._sync_activity_dates(session, activity_id)
+        await sync_cluster_dates_in_tx(session, activity_id)
         await session.commit()
         
-        if activity.registration_mode == "TEAM":
-            from app.services.team_scheduler import schedule_team_activity
-            try:
-                await schedule_team_activity(activity_id)
-            except Exception:
-                import logging
-                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
+        await reschedule_cluster_member_jobs(session, activity_id)
 
         return {
             "session_id": session_id,
@@ -749,38 +805,15 @@ class ActivityService:
     async def _sync_activity_dates(session: AsyncSession, activity_id: int) -> None:
         """
         Dynamically calculate and update the activity start_date and end_date
-        based on its sessions. Assumes recent session changes have been flushed.
+        from its eligible Host sessions. When called on a Host, also syncs all children.
         """
         activity = await session.get(Activity, activity_id)
         if not activity:
             return
-
-        stmt = select(
-            func.min(ActivitySession.start_time),
-            func.max(ActivitySession.end_time)
-        ).where(ActivitySession.activity_id == activity_id)
-        
-        result = await session.exec(stmt)
-        min_start, max_end = result.first()
-        
-        if activity.registration_mode == "TEAM" and activity.status != ActivityStatus.DRAFT:
-            from app.models.team_registration import ActivityTeam
-            old = ensure_timezone_aware(activity.start_date)
-            new = ensure_timezone_aware(min_start)
-            decision = (await session.exec(select(func.clock_timestamp()))).one()
-            if new is None:
-                raise ValidationError("A published team activity must retain its first session.")
-            if new != old and (activity.team_boundary_resolved_at or decision >= withdrawal_deadline(old)):
-                raise ValidationError("The team cutoff is effective; use an audited schedule correction.", details={"code": "MEMBERSHIP_LOCKED"})
-            if new != old and withdrawal_deadline(new) <= decision:
-                raise ValidationError("A schedule change cannot move the membership deadline into the past.")
-            ActivityService.validate_team_settings(activity, first_session_start=new, publishing=True)
-            for team in (await session.exec(select(ActivityTeam).where(ActivityTeam.activity_id == activity_id, ActivityTeam.status == "GRACE"))).all():
-                team.grace_expires_at = min(team.grace_expires_at, withdrawal_deadline(new))
-                session.add(team)
-        activity.start_date = min_start
-        activity.end_date = max_end
-        session.add(activity)
+        if activity.parent_activity_id is None:
+            await sync_cluster_dates_in_tx(session, activity_id)
+        else:
+            await sync_activity_dates_from_eligible_sessions(session, activity)
 
     @staticmethod
     def validate_priority_settings(activity: Activity, first_session_start=None) -> None:
@@ -803,132 +836,282 @@ class ActivityService:
         session: AsyncSession,
         redis_client: redis.Redis,
         activity_id: int,
-        activity: Activity | None = None
+        activity: Activity | None = None,
+        *,
+        publish_children: bool = False,
+        notify_students: Optional[bool] = None,
     ) -> Activity:
         """
         Publish an activity, making it visible to students.
-        Validates that activity has at least one session before publishing.
-        
-        Args:
-            session: Database session
-            redis_client: Redis client for cache warming
-            activity_id: Activity ID
-            activity: Optional pre-fetched activity object
-            
-        Returns:
-            Updated Activity object
-            
-        Raises:
-            NotFoundError: If activity doesn't exist
-            ValidationError: If activity can't be published (no sessions, etc.)
+        Validates that activity has at least one eligible session before publishing.
+        For child roles, requires Host to be PUBLISHED or ACTIVE.
         """
-        # Publication shares the team activity serialization point.
-        activity = (await session.exec(select(Activity).where(Activity.id == activity_id)
-            .options(selectinload(Activity.organization))
-            .with_for_update().execution_options(populate_existing=True))).first()
-        if not activity:
-            raise NotFoundError("Activity not found")
-        # Validate current status
-        if activity.status != ActivityStatus.DRAFT:
-            raise ValidationError(
-                f"Only DRAFT activities can be published. Current status: {activity.status}"
-            )
-        
-        # Validate has at least one session
-        stmt = select(ActivitySession).where(
-            ActivitySession.activity_id == activity_id
+        await ensure_cluster_teams_current(session, activity_id)
+        host, target, children = await lock_cluster_activity(
+            session, activity_id, lock_all_children=True
         )
-        result = await session.exec(stmt)
-        sessions = result.all()
-        
-        if not sessions:
+        # Validate current status
+        if target.status != ActivityStatus.DRAFT:
+            raise ValidationError(
+                f"Only DRAFT activities can be published. Current status: {target.status}"
+            )
+
+        is_child = target.parent_activity_id is not None
+        if is_child and host.status not in LIVE_CLUSTER_STATUSES:
+            raise ValidationError(
+                "Host activity must be published before publishing a linked role."
+            )
+
+        eligible_sessions = await get_eligible_sessions(
+            session, target.id, include_cancelled=False
+        )
+        if not eligible_sessions:
             raise ValidationError(
                 "Cannot publish activity without any sessions. Add at least one session first."
             )
-        
-        ActivityService.validate_walk_in_settings(activity)
-        ActivityService.validate_team_settings(activity, first_session_start=min(s.start_time for s in sessions), publishing=True, enabling=True)
-        ActivityService.validate_priority_settings(activity, min(s.start_time for s in sessions))
 
-        if activity.entry_mode == ActivityEntryMode.WALK_IN:
+        first_start = min(s.start_time for s in eligible_sessions)
+        target.start_date = first_start
+        target.end_date = max(s.end_time for s in eligible_sessions)
+
+        ActivityService.validate_walk_in_settings(target)
+        ActivityService.validate_team_settings(
+            target, first_session_start=first_start, publishing=True, enabling=True
+        )
+        ActivityService.validate_priority_settings(target, first_start)
+
+        if target.entry_mode == ActivityEntryMode.WALK_IN:
             await ActivityService.warm_activity_cache(session, redis_client, activity_id)
-        elif activity.registration_mode == "TEAM":
-            # Publish a mode-aware guard before exposing the activity. Failure
-            # leaves the draft unexposed; no individual Lua admission is possible.
-            await redis_client.hset(f"activity:{activity_id}:config", mapping={"registration_mode": "TEAM"})
+        elif target.registration_mode == "TEAM":
+            await redis_client.hset(
+                f"activity:{activity_id}:config", mapping={"registration_mode": "TEAM"}
+            )
 
-        # Update status
-        activity.status = ActivityStatus.PUBLISHED
-        activity.published_at = datetime.now(timezone.utc)
-        activity.updated_at = datetime.now(timezone.utc)
-        
-        session.add(activity)
+        now_utc = datetime.now(timezone.utc)
+        target.status = ActivityStatus.PUBLISHED
+        target.published_at = now_utc
+        target.updated_at = now_utc
+        session.add(target)
+
+        published_list: list[Activity] = [target]
+        if publish_children and not is_child:
+            for child in children:
+                if child.id is None or child.status != ActivityStatus.DRAFT:
+                    continue
+                child_sessions = await get_eligible_sessions(
+                    session, child.id, include_cancelled=False
+                )
+                if not child_sessions:
+                    raise ValidationError(
+                        f"Cannot publish child role '{child.role_label}' without any eligible sessions."
+                    )
+                child_first = min(s.start_time for s in child_sessions)
+                child.start_date = child_first
+                child.end_date = max(s.end_time for s in child_sessions)
+                ActivityService.validate_walk_in_settings(child)
+                ActivityService.validate_team_settings(
+                    child, first_session_start=child_first, publishing=True, enabling=True
+                )
+                ActivityService.validate_priority_settings(child, child_first)
+                if child.registration_mode == "TEAM":
+                    await redis_client.hset(
+                        f"activity:{child.id}:config", mapping={"registration_mode": "TEAM"}
+                    )
+                child.status = ActivityStatus.PUBLISHED
+                child.published_at = now_utc
+                child.updated_at = now_utc
+                session.add(child)
+                published_list.append(child)
+
         await session.commit()
-        await session.refresh(activity)
+        for act in published_list:
+            await session.refresh(act)
 
-        assert activity.id is not None, "Activity must have an ID after commit"
-        if activity.entry_mode == ActivityEntryMode.WALK_IN:
-            notify_activity_published_background(activity.id, activity.title)
-            return activity
+        # Ensure organization is loaded on target for ActivityResponse.org_name
+        target_loaded = (
+            await session.exec(
+                select(Activity)
+                .options(selectinload(Activity.organization))  # type: ignore[arg-type]
+                .where(Activity.id == target.id)
+            )
+        ).one()
 
-        schedule_attendance_reminder(activity.id, activity.start_date)
-
-        if activity.registration_mode == "TEAM":
-            from app.services.team_scheduler import schedule_team_activity
+        for act in published_list:
+            assert act.id is not None
+            await reschedule_activity_jobs(act)
             try:
-                if activity.registration_close:
-                    schedule_block_consumption(activity_id, activity.registration_close)
-                await schedule_team_activity(activity_id)
+                await ActivityService.warm_activity_cache(
+                    session=session,
+                    redis_client=redis_client,
+                    activity_id=act.id,
+                )
             except Exception:
                 import logging
-                logging.getLogger(__name__).exception("Team scheduling will recover through the sweep")
-            # Team state and occupancy are read directly from PostgreSQL.
-            try:
-                await ActivityService.warm_activity_cache(session, redis_client, activity_id)
-            except Exception:
-                import logging
-                logging.getLogger(__name__).exception("Optional team metadata cache warm failed")
-            return activity
+                logging.getLogger(__name__).exception(
+                    "Post-publish cache warm failed for activity=%s", act.id
+                )
 
-        # Schedule waitlist expiration job
-        # This job runs 1 hour before start to expire all WAITING entries
-        assert activity.id is not None, "Activity must have an ID after commit"
-        schedule_waitlist_expiration(
-            activity_id=activity.id,
-            activity_start=activity.start_date
+        assert host.id is not None
+        await sync_cluster_redis_caches(session, redis_client, host.id)
+
+        # Global push policy: Host/standalone broadcasts by default; child roles default False.
+        should_notify = (not is_child) if notify_students is None else bool(notify_students)
+        if should_notify and target_loaded.id is not None:
+            notify_activity_published_background(target_loaded.id, target_loaded.title)
+
+        return target_loaded
+
+    @staticmethod
+    async def cancel_activity(
+        session: AsyncSession,
+        redis_client: Optional[redis.Redis],
+        activity_id: int,
+        *,
+        reason: Optional[str] = None,
+        actor=None,
+    ) -> Activity:
+        """Cancel a standalone, Host (cascading to all children), or single child activity."""
+        await ensure_cluster_teams_current(session, activity_id)
+        host, target, children = await lock_cluster_activity(
+            session, activity_id, lock_all_children=True
         )
-        
-        # Shared priority allocation runs at registration_close + 60 seconds.
-        if activity.is_priority_activity and activity.registration_close:
-            schedule_priority_finalization(
-                activity_id=activity.id,
-                registration_close=activity.registration_close
+        if target.status in (ActivityStatus.CANCELLED, ActivityStatus.COMPLETED, ActivityStatus.ARCHIVED):
+            raise ValidationError(
+                f"Cannot cancel activity with status '{target.status.value}'."
             )
-        
-        # Count this activity toward the org's count-limited student blocks
-        # once its registration closes (idempotent; the block sweeper catches up on misses)
-        if activity.registration_close:
-            schedule_block_consumption(
-                activity_id=activity.id,
-                registration_close=activity.registration_close
+        now_utc = datetime.now(timezone.utc)
+        cancelled_ids: list[int] = [int(target.id)]  # type: ignore[arg-type]
+
+        if target.registration_mode == "TEAM":
+            from app.models.team_registration import ActivityTeam, ACTIVE_TEAM_STATUSES
+            from app.services.team_registration_service import TeamRegistrationService
+
+            teams = list(
+                (
+                    await session.exec(
+                        select(ActivityTeam)
+                        .where(ActivityTeam.activity_id == target.id)
+                        .order_by(ActivityTeam.id.asc())
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
             )
+            svc = TeamRegistrationService(session, actor)
+            svc.activity = target
+            svc.now = now_utc
+            svc.teams = teams
+            for team in teams:
+                if team.status in ACTIVE_TEAM_STATUSES:
+                    before = await svc._snapshot(team)
+                    await svc._end(team, "CANCELLED", "ACTIVITY_CANCELLED", now_utc)
+                    await svc._event(
+                        team,
+                        "ADMIN_ACTIVITY_CANCELLED" if actor and reason else "ACTIVITY_CANCELLED",
+                        before,
+                        reason=reason if (actor and reason) else None,
+                        administrative=bool(actor and reason),
+                        system=not (actor and reason),
+                    )
+        else:
+            active_regs = list(
+                (
+                    await session.exec(
+                        select(ActivityRegistration).where(
+                            ActivityRegistration.activity_id == target.id,
+                            ActivityRegistration.status.in_(
+                                (
+                                    RegistrationStatus.REGISTERED,
+                                    RegistrationStatus.PENDING_APPROVAL,
+                                    RegistrationStatus.PENDING_PRIORITY,
+                                )
+                            ),
+                        )
+                    )
+                ).all()
+            )
+            for reg in active_regs:
+                reg.status = RegistrationStatus.CANCELLED
+                reg.cancelled_at = now_utc
+                reg.cancelled_by = None
+                reg.cancellation_reason = reason or "Activity cancelled"
+                session.add(reg)
+            active_wls = list(
+                (
+                    await session.exec(
+                        select(RegistrationWaitlist).where(
+                            RegistrationWaitlist.activity_id == target.id,
+                            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                        )
+                    )
+                ).all()
+            )
+            for wl in active_wls:
+                wl.status = WaitlistStatus.CANCELLED
+                session.add(wl)
 
-        # Broadcast a browser push to all active students. Fire-and-forget so
-        # publishing isn't slowed down by the recipient query; pushes are
-        # enqueued and delivered one per second by the Webpushr worker.
-        notify_activity_published_background(activity.id, activity.title)
+        target.status = ActivityStatus.CANCELLED
+        target.updated_at = now_utc
+        session.add(target)
 
-        # =========================================================
-        # REDIS SYNC: Warm up the cache for high-concurrency (Phase 2)
-        # Also warms the org's block hash (see warm_activity_cache)
-        # =========================================================
-        await ActivityService.warm_activity_cache(
-            session=session,
-            redis_client=redis_client,
-            activity_id=activity.id
+        if target.parent_activity_id is None and children:
+            child_ids = await cascade_host_status_in_tx(
+                session,
+                host,
+                children,
+                ActivityStatus.CANCELLED,
+                now=now_utc,
+                actor=actor,
+                reason=reason,
+            )
+            cancelled_ids.extend(child_ids)
+
+        await session.commit()
+        await session.refresh(target)
+
+        for cid in cancelled_ids:
+            cancel_activity_jobs(cid)
+        assert host.id is not None
+        await sync_cluster_redis_caches(session, redis_client, host.id)
+        return target
+
+    @staticmethod
+    async def transition_activity_status(
+        session: AsyncSession,
+        redis_client: Optional[redis.Redis],
+        activity_id: int,
+        new_status: ActivityStatus,
+        *,
+        reason: Optional[str] = None,
+        actor=None,
+    ) -> Activity:
+        """Transition an activity's status, cascading Host transitions to non-terminal children."""
+        if new_status == ActivityStatus.CANCELLED:
+            return await ActivityService.cancel_activity(
+                session, redis_client, activity_id, reason=reason, actor=actor
+            )
+        await ensure_cluster_teams_current(session, activity_id)
+        host, target, children = await lock_cluster_activity(
+            session, activity_id, lock_all_children=True
         )
-        
-        return activity
+        now_utc = datetime.now(timezone.utc)
+        target.status = new_status
+        target.updated_at = now_utc
+        session.add(target)
+        affected_ids = [int(target.id)]  # type: ignore[arg-type]
+        if target.parent_activity_id is None and children:
+            cascaded = await cascade_host_status_in_tx(
+                session, host, children, new_status, now=now_utc, actor=actor, reason=reason
+            )
+            affected_ids.extend(cascaded)
+        await session.commit()
+        await session.refresh(target)
+        if new_status in (ActivityStatus.COMPLETED, ActivityStatus.ARCHIVED):
+            for aid in affected_ids:
+                cancel_activity_jobs(aid)
+        assert host.id is not None
+        await sync_cluster_redis_caches(session, redis_client, host.id)
+        return target
     
     @staticmethod
     async def warm_activity_cache(
@@ -956,13 +1139,28 @@ class ActivityService:
         if not activity:
             return
 
+        cluster_host_id, live_member_ids, cluster_fields = await compute_member_redis_cluster_fields(
+            session, activity
+        )
+        if cluster_host_id is not None:
+            cluster_key = f"cluster:{cluster_host_id}:members"
+            await redis_client.delete(cluster_key)
+            if len(live_member_ids) >= 2:
+                await redis_client.sadd(cluster_key, *[str(mid) for mid in live_member_ids])
+
         if activity.entry_mode == ActivityEntryMode.WALK_IN:
-            await redis_client.hset(f"activity:{activity_id}:config", mapping={"entry_mode": activity.entry_mode})
+            await redis_client.hset(
+                f"activity:{activity_id}:config",
+                mapping={"entry_mode": activity.entry_mode, **cluster_fields},
+            )
             await redis_client.delete(f"activity:{activity_id}:details", f"activity:{activity_id}:warmed")
             return
 
         if activity.registration_mode == "TEAM":
-            await redis_client.hset(f"activity:{activity_id}:config", mapping={"registration_mode": "TEAM"})
+            await redis_client.hset(
+                f"activity:{activity_id}:config",
+                mapping={"registration_mode": "TEAM", **cluster_fields},
+            )
             await redis_client.delete(f"activity:{activity_id}:details", f"activity:{activity_id}:warmed")
             return
 
@@ -992,6 +1190,7 @@ class ActivityService:
 
         await redis_client.hset(config_key, mapping={
             "org_id": activity.org_id,
+            "entry_mode": activity.entry_mode.value if hasattr(activity.entry_mode, "value") else str(activity.entry_mode),
             "registration_mode": activity.registration_mode,
             "max_participants": max_p,
             "waitlist_max": wl_max,
@@ -1000,7 +1199,8 @@ class ActivityService:
             "registration_open": reg_open,
             "priority_departments": json.dumps(activity.priority_departments),
             "priority_academic_levels": json.dumps(activity.priority_academic_levels),
-            "required_platform_for_competition": req_platform
+            "required_platform_for_competition": req_platform,
+            **cluster_fields,
         })
 
         # Keep competition registration zero-DB by preparing student platform hashes
@@ -1020,9 +1220,15 @@ class ActivityService:
         # 3. Populate Activity Details (JSON for get_activity_for_student)
         details_key = f"activity:{activity_id}:details"
         
+        eligible_sessions = await get_eligible_sessions(
+            session, activity_id, include_cancelled=True, with_windows=False
+        )
+        elig_map = await get_session_eligible_activity_ids_batch(
+            session, eligible_sessions, statuses=PUBLIC_CLUSTER_STATUSES
+        )
         # Serialize sessions
         sessions_data = []
-        for s in activity.sessions:
+        for s in eligible_sessions:
             sessions_data.append({
                 "id": s.id,
                 "activity_id": s.activity_id,
@@ -1031,6 +1237,8 @@ class ActivityService:
                 "start_time": s.start_time.isoformat(),
                 "end_time": s.end_time.isoformat(),
                 "status": s.status.value,
+                "applies_to_all_roles": s.applies_to_all_roles,
+                "eligible_activity_ids": elig_map.get(int(s.id), []) if s.id is not None else [],
                 "location": s.location,
                 "created_at": s.created_at.isoformat()
             })
@@ -1054,6 +1262,10 @@ class ActivityService:
 
         details = {
             "id": activity.id,
+            "parent_activity_id": activity.parent_activity_id,
+            "role_label": activity.role_label,
+            "parent_summary": None,
+            "related_roles": [],
             "org_id": activity.org_id,
             "org_name": activity.org_name,
             "created_by": activity.created_by,
@@ -1111,6 +1323,14 @@ class ActivityService:
                     "activity_id": activity_id, "student_id": record.student_id,
                     "is_priority": record.is_priority, "is_level_priority": record.is_level_priority,
                     "used_member_invite": record.used_member_invite,
+                    "cancelled_by": (
+                        record.cancelled_by
+                        if isinstance(record, ActivityRegistration)
+                        and record.status == RegistrationStatus.CANCELLED
+                        and record.cancelled_by is not None
+                        and record.cancellation_reason != "LEADER_REMOVAL"
+                        else None
+                    ),
                 })
             # A warmer cannot clear in-flight receipts or rewind the sequence.
             await redis_client.eval("""
@@ -1134,17 +1354,43 @@ class ActivityService:
         else:
             # Preserve any in-flight Redis-only receipts and monotonic ticket_seq
             # (mirroring the priority branch above) while ensuring all DB rows are present.
+            from sqlalchemy import or_
+
+            manual_cancelled_rows = (
+                await session.exec(
+                    select(ActivityRegistration.student_id, ActivityRegistration.cancelled_by).where(
+                        ActivityRegistration.activity_id == activity_id,
+                        ActivityRegistration.status == RegistrationStatus.CANCELLED,
+                        ActivityRegistration.cancelled_by.is_not(None),
+                        or_(
+                            ActivityRegistration.cancellation_reason.is_(None),
+                            ActivityRegistration.cancellation_reason != "LEADER_REMOVAL",
+                        ),
+                    )
+                )
+            ).all()
+
             p_mapping: dict[str, str] = {}
             now_ts = int(datetime.now(timezone.utc).timestamp())
             for sid in registered_ids:
                 p_mapping[str(sid)] = json.dumps({
                     "status": "REGISTERED",
+                    "activity_id": activity_id,
                     "ticket_number": 0,
                     "ts": now_ts,
                 })
             for sid in waiting_ids:
                 p_mapping[str(sid)] = json.dumps({
                     "status": "WAITLIST",
+                    "activity_id": activity_id,
+                    "ticket_number": 0,
+                    "ts": now_ts,
+                })
+            for sid, cancelled_by in manual_cancelled_rows:
+                p_mapping[str(sid)] = json.dumps({
+                    "status": "CANCELLED",
+                    "activity_id": activity_id,
+                    "cancelled_by": cancelled_by,
                     "ticket_number": 0,
                     "ts": now_ts,
                 })
@@ -1209,8 +1455,7 @@ class ActivityService:
         Returns:
             Activity object with relationships loaded, or None
         """
-        from app.services.team_registration_service import ensure_team_registration_current
-        await ensure_team_registration_current(session, activity_id)
+        await ensure_cluster_teams_current(session, activity_id)
         # Use selectinload to eagerly load relationships in an async-friendly way
         stmt = (
             select(Activity)
@@ -1227,8 +1472,6 @@ class ActivityService:
         if not activity:
             return None
             
-        # Sort sessions and rules in memory since they are already loaded
-        # (SQLAlchemy doesn't easily support ordering within selectinload without extra config)
         activity.sessions.sort(key=lambda s: s.session_number)
         activity.stamp_rules.sort(key=lambda r: r.display_order)
         await ActivityService._team_counts(session, activity)
@@ -1241,20 +1484,11 @@ class ActivityService:
         skip: int = 0,
         limit: int = 20,
         status: Optional[ActivityStatus] = None,
-        org_id: Optional[int] = None
+        org_id: Optional[int] = None,
+        include_children: bool = True,
     ) -> list[Activity]:
         """
         List activities with pagination and filtering.
-        
-        Args:
-            session: Database session
-            skip: Number of records to skip
-            limit: Max number of records to return
-            status: Filter by activity status
-            org_id: Filter by organization ID
-            
-        Returns:
-            List of Activity objects
         """
         stmt = select(Activity).options(selectinload(Activity.organization))
         
@@ -1263,6 +1497,9 @@ class ActivityService:
             
         if org_id:
             stmt = stmt.where(Activity.org_id == org_id)
+
+        if not include_children:
+            stmt = stmt.where(Activity.parent_activity_id.is_(None))
             
         # Order by start date descending (newest first)
         stmt = stmt.order_by(col(Activity.start_date).desc())
@@ -1286,42 +1523,29 @@ class ActivityService:
         session: AsyncSession,
         activity_id: int,
         student_id: int,
-        activity: Activity | None = None
+        activity: Activity | None = None,
+        redis_client: Optional[redis.Redis] = None,
     ) -> StudentRegistrationStatusResponse:
         """
         Calculate a student's registration status for an activity.
-        
-        📚 KEY FIX - New Decision Tree:
-        The old implementation checked activity dates BEFORE user state,
-        causing registered users to see "REGISTRATION_CLOSED" instead of
-        their actual registration status.
-        
-        NEW PRIORITY ORDER:
-        1. Check if activity is available (PUBLISHED/ACTIVE)
-        2. Fetch user's registration/waitlist records (do this ONCE)
-        3. Determine user_state (user-specific) ← CHECK FIRST!
-        4. Determine activity_state (activity-level)
-        5. Calculate actions (can_withdraw, can_leave_waitlist, etc.)
-        6. Build response
-        
-        Args:
-            session: Database session
-            activity_id: Activity ID
-            student_id: Student ID
-            activity: Optional pre-fetched activity object (optimization)
-            
-        Returns:
-            StudentRegistrationStatusResponse with user_state, activity_state,
-            actions, and deadlines
-            
-        Raises:
-            NotFoundError: If activity doesn't exist
         """
         # Fetch activity if not provided
         if not activity:
             activity = await session.get(Activity, activity_id)
             if not activity:
                 raise NotFoundError(f"Activity with id {activity_id} not found")
+
+        other_active_role = await find_other_active_role(
+            session, activity_id, student_id, redis_client=redis_client
+        )
+        manually_cancelled_sibling = (
+            False
+            if other_active_role is not None
+            else await has_manual_organizer_cancellation_in_siblings(
+                session, activity_id, student_id
+            )
+        )
+        blocked_by_sibling = other_active_role is not None or manually_cancelled_sibling
         
         if activity.entry_mode == ActivityEntryMode.WALK_IN:
             registration = await ActivityService._get_student_registration(session, activity_id, student_id)
@@ -1342,6 +1566,7 @@ class ActivityService:
                     can_register=False, can_join_waitlist=False, can_withdraw=False, can_leave_waitlist=False,
                 ),
                 deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
+                other_active_role=other_active_role,
             )
 
         if activity.registration_mode == "TEAM":
@@ -1360,11 +1585,15 @@ class ActivityService:
                 ActivityRegistrationState.REGISTRATION_NOT_STARTED if activity.registration_open and now < ensure_timezone_aware(activity.registration_open) else
                 ActivityRegistrationState.REGISTRATION_CLOSED if team_status.membership_locked or (activity.registration_close and now >= ensure_timezone_aware(activity.registration_close)) else
                 ActivityRegistrationState.REGISTRATION_OPEN)
+            team_dump = team_status.model_dump(mode="json")
+            if blocked_by_sibling:
+                team_dump["can_create_team"] = False
             return StudentRegistrationStatusResponse(user_state=user_state, activity_state=state,
                 actions=RegistrationStatusActions(can_register=False, can_join_waitlist=False, can_withdraw=False, can_leave_waitlist=False),
                 deadlines=RegistrationStatusDeadlines(withdrawal_deadline=team_status.withdrawal_deadline),
                 waitlist_position=team.queue_position if team else None,
-                team_registration=team_status.model_dump(mode="json"))
+                team_registration=team_dump,
+                other_active_role=other_active_role)
 
         now = datetime.now(timezone.utc)
 
@@ -1372,12 +1601,14 @@ class ActivityService:
         # Step 1: Check if activity is available (PUBLISHED or ACTIVE)
         # =====================================================================
         if activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
-            return ActivityService._build_status_response(
+            resp_unavail = ActivityService._build_status_response(
                 user_state=UserRegistrationState.NOT_REGISTERED,
                 activity_state=ActivityRegistrationState.NOT_AVAILABLE,
                 activity=activity,
                 now=now
             )
+            resp_unavail.other_active_role = other_active_role
+            return resp_unavail
         
         # =====================================================================
         # Step 2: Fetch user's records (single queries)
@@ -1524,6 +1755,11 @@ class ActivityService:
         elif activity.priority_academic_levels:
             student = await session.get(Student, student_id)
             response.is_student_level_priority = bool(student and student.academic_level in activity.priority_academic_levels)
+        response.other_active_role = other_active_role
+        if blocked_by_sibling:
+            response.actions.can_register = False
+            response.actions.can_apply = False
+            response.actions.can_join_waitlist = False
         return response
 
     # =========================================================================
@@ -1782,18 +2018,37 @@ class ActivityService:
                 raise ValidationError("Team publication requires registration_open < registration_close <= withdrawal deadline and a first session.")
 
     @staticmethod
+    async def _prepare_cluster_schedule_edit(session: AsyncSession, activity: Activity) -> tuple[Activity, list[Activity]]:
+        from app.services.team_registration_service import TeamRegistrationService
+
+        await ensure_cluster_teams_current(session, activity.id)
+        host, target, children = await lock_cluster_activity(
+            session, activity.id, lock_all_children=True
+        )
+        for member in (host, *children):
+            if member.registration_mode == "TEAM":
+                service = TeamRegistrationService(session)
+                service.activity = member
+                service.now = ensure_timezone_aware(await service._time())
+                from app.models.team_registration import ActivityTeam
+                service.teams = list(
+                    (
+                        await session.exec(
+                            select(ActivityTeam)
+                            .where(ActivityTeam.activity_id == member.id)
+                            .order_by(ActivityTeam.id)
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                await service.reconcile()
+        return target, children
+
+    @staticmethod
     async def _prepare_team_schedule_edit(session, activity):
-        from app.services.team_registration_service import TeamRegistrationService, ensure_team_registration_current
-        # The standalone owner finishes due work before this command locks rows.
-        await ensure_team_registration_current(session, activity.id)
-        activity = (await session.exec(select(Activity).where(Activity.id == activity.id)
-            .with_for_update().execution_options(populate_existing=True))).one()
-        if activity.registration_mode != "TEAM":
-            return activity
-        service = TeamRegistrationService(session)
-        await service._lock(activity.id)
-        await service.reconcile()
-        return service.activity
+        target, _ = await ActivityService._prepare_cluster_schedule_edit(session, activity)
+        return target
 
     @staticmethod
     async def _team_counts(session, activity):
@@ -1822,6 +2077,7 @@ class ActivityService:
             f"activity:{activity_id}:details",
             f"activity:{activity_id}:warmed",
         )
+        await sync_cluster_redis_caches(session, redis_client, resolve_host_id(activity))
         config_key = f"activity:{activity_id}:config"
         if not await redis_client.exists(config_key):
             return
@@ -2118,14 +2374,45 @@ class ActivityService:
                             details={"code": "registration_close_in_past", "field": "registration_close"},
                         )
 
-        earliest_start = (
-            await session.exec(
-                select(func.min(ActivitySession.start_time)).where(
-                    ActivitySession.activity_id == activity.id,
-                    ActivitySession.status != SessionStatus.CANCELLED,
+        eligible_sessions = await get_eligible_sessions(
+            session, activity.id, include_cancelled=False
+        )
+        earliest_start = min((s.start_time for s in eligible_sessions), default=None)
+
+        # Cluster-level validations for role_label and entry_mode changes
+        host_id, cluster_members = await get_cluster_members(session, activity.id)
+        is_in_cluster = len(cluster_members) > 1 or activity.parent_activity_id is not None
+        if "role_label" in updates:
+            new_role_label = updates["role_label"]
+            if new_role_label is None and is_in_cluster:
+                raise ValidationError(
+                    "role_label cannot be cleared while this activity belongs to a multi-role cluster."
                 )
-            )
-        ).one()
+            if new_role_label is not None and is_in_cluster:
+                new_norm = new_role_label.strip().lower()
+                for sibling in cluster_members:
+                    if sibling.id != activity.id and sibling.role_label:
+                        if sibling.role_label.strip().lower() == new_norm:
+                            raise ConflictError(
+                                f"Role label '{new_role_label}' is already used in this event.",
+                                details={
+                                    "error_code": "DUPLICATE_ROLE_LABEL",
+                                    "code": "DUPLICATE_ROLE_LABEL",
+                                },
+                            )
+        if "entry_mode" in updates and is_in_cluster:
+            new_entry = updates["entry_mode"]
+            new_entry_val = new_entry.value if hasattr(new_entry, "value") else str(new_entry)
+            if new_entry_val == ActivityEntryMode.WALK_IN.value:
+                for sibling in cluster_members:
+                    if sibling.id != activity.id and sibling.entry_mode == ActivityEntryMode.WALK_IN:
+                        raise ConflictError(
+                            "This event already has a walk-in role.",
+                            details={
+                                "error_code": "WALK_IN_ROLE_ALREADY_EXISTS",
+                                "code": "WALK_IN_ROLE_ALREADY_EXISTS",
+                            },
+                        )
 
         # Build normalized candidate values and validate ALL invariants BEFORE mutating
         # the live SQLAlchemy ORM instance so a failed PATCH never leaves dirty state.
@@ -2213,17 +2500,10 @@ class ActivityService:
         activity_id: int,
         request: ActivityUpdateRequest,
     ) -> tuple[Activity, bool, bool, bool, bool]:
-        """Lock, update, sync session dates, and commit an activity patch."""
-        activity = (
-            await session.exec(
-                select(Activity)
-                .where(Activity.id == activity_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).first()
-        if not activity:
-            raise NotFoundError(f"Activity with id {activity_id} not found")
+        """Lock cluster root first, update, sync session dates, and commit an activity patch."""
+        _host, activity, _children = await lock_cluster_activity(
+            session, activity_id, lock_all_children=True
+        )
 
         (
             activity,

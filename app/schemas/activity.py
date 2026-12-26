@@ -281,9 +281,193 @@ class ActivitySessionResponse(BaseModel):
     start_time: datetime = Field(..., description="When session starts (UTC)")
     end_time: datetime = Field(..., description="When session ends (UTC)")
     status: str = Field(..., description="Session status")
+    applies_to_all_roles: bool = Field(
+        default=True,
+        description="Whether all roles in the cluster may attend this session",
+    )
+    eligible_activity_ids: list[int] = Field(
+        default_factory=list,
+        description="Cluster activity IDs eligible to attend this session",
+    )
     created_at: datetime = Field(..., description="Creation timestamp")
     
     model_config = {"from_attributes": True}
+
+
+class ParentActivitySummary(BaseModel):
+    """Lightweight Host activity summary embedded on child role responses."""
+
+    id: int
+    title: str
+    description: Optional[str] = None
+    category: Optional[str] = None
+    org_id: int
+    org_name: Optional[str] = None
+    status: ActivityStatus
+
+
+class RelatedRoleSummary(BaseModel):
+    """Summary of one role activity within an event cluster."""
+
+    id: int
+    role_label: str
+    status: ActivityStatus
+    entry_mode: ActivityEntryMode
+    registration_mode: RegistrationMode
+    max_participants: Optional[int] = None
+    max_teams: Optional[int] = None
+    current_participants: int = 0
+    confirmed_team_count: int = 0
+    has_waitlist: bool = False
+    requires_approval: bool = False
+    registration_open: Optional[datetime] = None
+    registration_close: Optional[datetime] = None
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    eligible_session_ids: list[int] = Field(default_factory=list)
+
+
+class OtherActiveRoleInfo(BaseModel):
+    """Info about a sibling role the student is currently active in."""
+
+    activity_id: int
+    role_label: str
+    user_state: UserRegistrationState
+
+
+class ActivityRoleCreateRequest(BaseModel):
+    """Create a new linked child role activity under a Host activity."""
+
+    role_label: str = Field(..., min_length=1, max_length=60)
+    host_role_label: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    title: Optional[str] = Field(default=None, min_length=3, max_length=255)
+    description: Optional[str] = Field(default=None)
+
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
+    registration_mode: RegistrationMode = RegistrationMode.INDIVIDUAL
+    team_size_min: Optional[int] = Field(default=None, gt=0)
+    team_size_max: Optional[int] = Field(default=None, gt=0)
+    max_teams: Optional[int] = Field(default=None, gt=0)
+    max_waitlisted_teams: Optional[int] = Field(default=None, gt=0)
+
+    max_participants: Optional[int] = Field(default=None, gt=0)
+    has_waitlist: bool = Field(default=False)
+    waitlist_max: Optional[int] = Field(default=None, gt=0)
+
+    requires_approval: bool = Field(default=False)
+    questionnaire_schema: dict = Field(default_factory=dict)
+    reviewer_emails: list[str] = Field(default_factory=list)
+
+    registration_open: Optional[datetime] = Field(default=None)
+    registration_close: Optional[datetime] = Field(default=None)
+
+    priority_departments: list[str] = Field(default_factory=list)
+    priority_academic_levels: list[AcademicLevel] = Field(default_factory=list)
+    required_platform_for_competition: Optional[PlatformType] = Field(default=None)
+
+    eligible_session_ids: Optional[list[int]] = Field(default=None)
+
+    @field_validator("role_label")
+    @classmethod
+    def validate_role_label(cls, v: str) -> str:
+        trimmed = v.strip()
+        if not trimmed or len(trimmed) > 60:
+            raise ValueError("role_label must be between 1 and 60 non-blank characters")
+        return trimmed
+
+    @field_validator("host_role_label")
+    @classmethod
+    def validate_host_role_label(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        trimmed = v.strip()
+        if not trimmed or len(trimmed) > 60:
+            raise ValueError("host_role_label must be between 1 and 60 non-blank characters")
+        return trimmed
+
+    @field_validator("reviewer_emails", mode="before")
+    @classmethod
+    def normalize_reviewers(cls, v):
+        return [] if v is None else v
+
+    @field_validator("priority_academic_levels")
+    @classmethod
+    def deduplicate_role_levels(cls, values):
+        return list(dict.fromkeys(values))
+
+    @field_validator("priority_departments")
+    @classmethod
+    def validate_role_priority_departments(cls, v: list[str]) -> list[str]:
+        if not v:
+            return v
+        valid_departments = {dept.value for dept in Department}
+        invalid = [dept for dept in v if dept not in valid_departments]
+        if invalid:
+            raise ValueError(
+                f"Invalid department(s): {invalid}. Valid options: {sorted(valid_departments)}"
+            )
+        return list(dict.fromkeys(v))
+
+    @model_validator(mode="after")
+    def validate_role_priority_configuration(self):
+        if self.priority_departments or self.priority_academic_levels:
+            if self.requires_approval:
+                raise ValueError("Priority allocation cannot be combined with manual approval")
+            if not self.registration_open or not self.registration_close:
+                raise ValueError("Priority activities require registration opening and closing times")
+            from app.utils.datetime_utils import ensure_timezone_aware
+            if ensure_timezone_aware(self.registration_open) >= ensure_timezone_aware(self.registration_close):
+                raise ValueError("Registration opening must be before closing")
+        return self
+
+
+class ActivityRoleLinkRequest(BaseModel):
+    """Retroactively link an existing standalone activity as a child role of Host."""
+
+    child_activity_id: int = Field(..., gt=0)
+    role_label: str = Field(..., min_length=1, max_length=60)
+    host_role_label: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    eligible_session_ids: Optional[list[int]] = Field(default=None)
+
+    @field_validator("role_label")
+    @classmethod
+    def validate_link_role_label(cls, v: str) -> str:
+        trimmed = v.strip()
+        if not trimmed or len(trimmed) > 60:
+            raise ValueError("role_label must be between 1 and 60 non-blank characters")
+        return trimmed
+
+    @field_validator("host_role_label")
+    @classmethod
+    def validate_link_host_role_label(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        trimmed = v.strip()
+        if not trimmed or len(trimmed) > 60:
+            raise ValueError("host_role_label must be between 1 and 60 non-blank characters")
+        return trimmed
+
+
+class ActivityRoleUnlinkResponse(BaseModel):
+    """Response after unlinking a DRAFT child role from its Host."""
+
+    unlinked: bool = True
+    host_activity_id: int
+    child_activity_id: int
+
+
+class ActivityRolesListResponse(BaseModel):
+    """Cluster roles response for GET /activities/{activity_id}/roles."""
+
+    host_activity_id: int
+    roles: list[RelatedRoleSummary] = Field(default_factory=list)
+
+
+class SessionRolesUpdateRequest(BaseModel):
+    """Update per-session role eligibility on a Host session."""
+
+    applies_to_all_roles: bool
+    activity_ids: list[int] = Field(default_factory=list)
 
 
 class StampRuleResponse(BaseModel):
@@ -307,7 +491,20 @@ class StampRuleResponse(BaseModel):
 class ActivityResponse(BaseModel):
     """Response for an activity."""
     
+    # Primary identity
     id: int = Field(..., description="Activity ID")
+    parent_activity_id: Optional[int] = Field(
+        default=None, description="Host activity ID if this is a linked child role"
+    )
+    role_label: Optional[str] = Field(
+        default=None, description="Role label in a multi-role cluster (e.g., Participant, Audience)"
+    )
+    parent_summary: Optional[ParentActivitySummary] = Field(
+        default=None, description="Host event summary for child role activities"
+    )
+    related_roles: list[RelatedRoleSummary] = Field(
+        default_factory=list, description="Visible roles in this event cluster"
+    )
     org_id: int = Field(..., description="Organization ID")
     org_name: Optional[str] = Field(None, description="Organization name")
     created_by: str = Field(..., description="Creator user ID")
@@ -490,6 +687,10 @@ class StudentRegistrationStatusResponse(BaseModel):
             "Set when the student is blocked by this activity's organization. "
             "Registration actions are forced to false while blocked."
         )
+    )
+    other_active_role: Optional[OtherActiveRoleInfo] = Field(
+        default=None,
+        description="Sibling role in the same event cluster where the student is currently active",
     )
     
     model_config = {

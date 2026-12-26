@@ -343,6 +343,7 @@ class ActivityUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: Optional[str] = Field(default=None, max_length=255)
+    role_label: Optional[str] = Field(default=None, max_length=60)
     description: Optional[str] = None
     category: Optional[str] = Field(default=None, max_length=100)
     type: Optional[ActivityType] = None
@@ -406,6 +407,12 @@ class ActivityUpdateRequest(BaseModel):
             if self.title is None or len(self.title.strip()) < 3:
                 raise ValueError("'title' must be between 3 and 255 characters")
             self.title = self.title.strip()
+
+        if "role_label" in self.model_fields_set and self.role_label is not None:
+            trimmed_role = self.role_label.strip()
+            if not trimmed_role or len(trimmed_role) > 60:
+                raise ValueError("'role_label' must be between 1 and 60 non-blank characters")
+            self.role_label = trimmed_role
 
         for non_nullable in ("type", "entry_mode", "has_waitlist", "requires_approval"):
             if non_nullable in self.model_fields_set and getattr(self, non_nullable) is None:

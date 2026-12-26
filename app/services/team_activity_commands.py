@@ -1,9 +1,20 @@
 """Audited activity cancellation and explicit schedule corrections for team mode."""
 from sqlmodel import select
-from app.models import ActivitySession
-from app.models.enums import ActivityStatus, SessionStatus
-from app.models.team_registration import ACTIVE_TEAM_STATUSES
+from app.exceptions import ValidationError
+from app.models import Activity, ActivitySession
+from app.models.enums import ActivityStatus, RegistrationMode, SessionStatus
+from app.models.team_registration import ACTIVE_TEAM_STATUSES, ActivityTeam
 from app.schemas.activity import ActivityResponse
+from app.services.activity_cluster_service import (
+    LIVE_CLUSTER_STATUSES,
+    cancel_activity_jobs,
+    cascade_host_status_in_tx,
+    reschedule_cluster_member_jobs,
+    resolve_host_id,
+    sync_cluster_dates_in_tx,
+    sync_cluster_redis_caches,
+    validate_host_session_change_for_cluster,
+)
 from app.services.activity_service import ActivityService
 from app.services.team_registration_service import TeamRegistrationService, fail
 from app.utils.datetime_utils import ensure_timezone_aware
@@ -19,6 +30,31 @@ class TeamActivityCommandService(TeamRegistrationService):
     async def _execute(self, action, body, team_id, target_id):
         if self.activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
             fail('TEAM_ACTIVITY_UNAVAILABLE', 'Correction requires a published or active activity.')
+        if action == 'schedule_correction' and self.activity.parent_activity_id is not None:
+            raise ValidationError(
+                'Manage sessions on the Host activity.',
+                details={
+                    'error_code': 'CHILD_SESSIONS_MANAGED_ON_HOST',
+                    'code': 'CHILD_SESSIONS_MANAGED_ON_HOST',
+                },
+            )
+
+        # Lock children in ascending ID order when acting on a Host so cascades
+        # and schedule propagation are strictly ordered under the Host root lock.
+        children: list[Activity] = []
+        if self.activity.parent_activity_id is None:
+            children = list(
+                (
+                    await self.session.exec(
+                        select(Activity)
+                        .where(Activity.parent_activity_id == self.activity.id)
+                        .order_by(Activity.id.asc())
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).all()
+            )
+
         before = {'status': self.activity.status, 'start_date': self.activity.start_date.isoformat(),
             'end_date': self.activity.end_date.isoformat() if self.activity.end_date else None,
             'boundary_effective_at': self.activity.team_boundary_effective_at.isoformat() if self.activity.team_boundary_effective_at else None}
@@ -29,6 +65,16 @@ class TeamActivityCommandService(TeamRegistrationService):
                     await self._end(team, 'CANCELLED', 'ACTIVITY_CANCELLED', self.now)
                     await self._event(team, 'ADMIN_ACTIVITY_CANCELLED', snapshots[team.id], reason=body.reason, administrative=True)
             self.activity.status = ActivityStatus.CANCELLED
+            if self.activity.parent_activity_id is None and children:
+                await cascade_host_status_in_tx(
+                    self.session,
+                    self.activity,
+                    children,
+                    ActivityStatus.CANCELLED,
+                    now=self.now,
+                    actor=self.actor,
+                    reason=body.reason,
+                )
         elif action == 'schedule_correction':
             sessions = list((await self.session.exec(select(ActivitySession).where(ActivitySession.activity_id == self.activity.id))).all())
             target = next((s for s in sessions if s.id == body.session_id), None)
@@ -37,6 +83,9 @@ class TeamActivityCommandService(TeamRegistrationService):
             if body.operation == 'delete':
                 if len(sessions) == 1:
                     fail('TEAM_SCHEDULE_REQUIRED', 'A published team activity must retain a session.')
+                await validate_host_session_change_for_cluster(
+                    self.session, self.activity, children, deleting_session_id=body.session_id
+                )
                 await self.session.delete(target)
                 sessions.remove(target)
             else:
@@ -61,39 +110,84 @@ class TeamActivityCommandService(TeamRegistrationService):
                 self.activity.registration_open = ensure_timezone_aware(body.registration_open)
             if body.registration_close is not None:
                 self.activity.registration_close = ensure_timezone_aware(body.registration_close)
+            await self.session.flush()
             self.activity.start_date = min(s.start_time for s in sessions)
             self.activity.end_date = max(s.end_time for s in sessions)
             ActivityService.validate_team_settings(self.activity, publishing=True)
             for team in self.teams:
                 if team.status == 'GRACE':
-                    # A retrospective cutoff can precede the grace episode.
-                    # Reconciliation below cancels it immediately; do not flush
-                    # an impossible negative-duration intermediate episode.
                     if self.deadline > team.grace_started_at:
                         team.grace_expires_at = min(team.grace_expires_at, self.deadline)
                     self.session.add(team)
                 if team.id in snapshots:
                     await self._event(team, 'ADMIN_SCHEDULE_CORRECTED', snapshots[team.id], reason=body.reason, administrative=True)
             await self.session.flush()
-            # An earlier new boundary resolves in the same transaction. Existing
-            # markers are retained; moving later never resurrects old outcomes.
             await self.reconcile()
+
+            # Propagate derived dates, GRACE cutoffs, and team reconciliation to all children
+            if children:
+                await sync_cluster_dates_in_tx(
+                    self.session,
+                    self.activity.id,
+                    allow_team_boundary_shift=True,
+                    now_override=self.now,
+                )
+                for child in children:
+                    if (
+                        child.id is not None
+                        and child.registration_mode == RegistrationMode.TEAM
+                        and child.status in LIVE_CLUSTER_STATUSES
+                    ):
+                        child_teams = list(
+                            (
+                                await self.session.exec(
+                                    select(ActivityTeam)
+                                    .where(ActivityTeam.activity_id == child.id)
+                                    .order_by(ActivityTeam.id.asc())
+                                    .with_for_update()
+                                    .execution_options(populate_existing=True)
+                                )
+                            ).all()
+                        )
+                        child_svc = TeamRegistrationService(self.session, self.actor, clock=self.clock)
+                        child_svc.activity = child
+                        child_svc.now = self.now
+                        child_svc.teams = child_teams
+                        child_svc.request_id = self.request_id
+                        for c_team in child_teams:
+                            if c_team.status == 'GRACE' and child_svc.deadline > c_team.grace_started_at:
+                                c_team.grace_expires_at = min(c_team.grace_expires_at, child_svc.deadline)
+                                self.session.add(c_team)
+                        await self.session.flush()
+                        await child_svc.reconcile()
+                        self.promotions.extend(child_svc.promotions)
+
         self.session.add(self.activity)
         await self.session.flush()
-
-        # Keep the informational reminder in step with cancellations and
-        # schedule corrections. Local import avoids a module-level cycle.
-        from app.services.scheduler_service import (
-            cancel_attendance_reminder,
-            schedule_attendance_reminder,
-        )
-        if self.activity.status == ActivityStatus.CANCELLED:
-            cancel_attendance_reminder(self.activity.id)
-        else:
-            schedule_attendance_reminder(self.activity.id, self.activity.start_date)
 
         after = {'status': self.activity.status, 'start_date': self.activity.start_date.isoformat(),
             'end_date': self.activity.end_date.isoformat() if self.activity.end_date else None,
             'boundary_effective_at': self.activity.team_boundary_effective_at.isoformat() if self.activity.team_boundary_effective_at else None}
         await self.activity_event('ADMIN_'+action.upper(), before, after, reason=body.reason)
         return self.activity
+
+    async def after_commit(self, activity_id, redis_client=None):
+        await super().after_commit(activity_id, redis_client=redis_client)
+        host_id = resolve_host_id(self.activity) if self.activity else activity_id
+        if self.activity and self.activity.status == ActivityStatus.CANCELLED:
+            if self.activity.parent_activity_id is None:
+                child_ids = list(
+                    (
+                        await self.session.exec(
+                            select(Activity.id).where(Activity.parent_activity_id == self.activity.id)
+                        )
+                    ).all()
+                )
+                for cid in (activity_id, *child_ids):
+                    if cid is not None:
+                        cancel_activity_jobs(int(cid))
+            else:
+                cancel_activity_jobs(activity_id)
+        else:
+            await reschedule_cluster_member_jobs(self.session, host_id)
+        await sync_cluster_redis_caches(self.session, redis_client, host_id)

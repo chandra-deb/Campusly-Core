@@ -39,8 +39,23 @@ from app.models.enums import (
 )
 from app.schemas import registration
 from app.services.activity_service import ActivityService
+from app.services.activity_cluster_service import (
+    build_activity_detail_response,
+    create_role as cluster_create_role,
+    enrich_activity_list_metadata,
+    get_session_eligible_activity_ids,
+    is_clustered_activity_id,
+    link_role as cluster_link_role,
+    list_cluster_roles,
+    lock_cluster_activity,
+    resolve_host_id,
+    set_session_roles as cluster_set_session_roles,
+    sync_cluster_redis_caches,
+    unlink_role as cluster_unlink_role,
+)
 from app.services.ai_tools_service import PUBLIC_ACTIVITY_STATUSES
 from app.services.permission_service import (
+    POWER_ACTIVITY_CREATE,
     POWER_ACTIVITY_EDIT,
     POWER_ACTIVITY_PUBLISH,
     POWER_ACTIVITY_READ_INTERNAL,
@@ -64,11 +79,16 @@ from app.utils.datetime_utils import ensure_timezone_aware
 from app.schemas.activity import (
     ActivityCreateRequest,
     ActivityRegistrationSettingsRequest,
+    ActivityRoleCreateRequest,
+    ActivityRoleLinkRequest,
+    ActivityRolesListResponse,
+    ActivityRoleUnlinkResponse,
     ActivitySessionCreateRequest,
     ActivitySessionUpdateRequest,
     ActivityUpdateRequest,
     RegistrationStatusActions,
     RegistrationStatusDeadlines,
+    SessionRolesUpdateRequest,
     StampRuleCreateRequest,
     ActivityResponse,
     ActivitySessionResponse,
@@ -132,7 +152,11 @@ async def list_activities(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(20, ge=1, le=100, description="Max number of records to return"),
     status: ActivityStatus = Query(ActivityStatus.PUBLISHED, description="Filter by activity status"),
-    org_id: Optional[int] = Query(None, description="Filter by organization ID")
+    org_id: Optional[int] = Query(None, description="Filter by organization ID"),
+    include_children: Optional[bool] = Query(
+        None,
+        description="Include child role activities. Defaults to false for public statuses and true for internal statuses.",
+    ),
 ):
     """
     List activities with pagination and filtering.
@@ -167,28 +191,63 @@ async def list_activities(
                 message="You do not have permission to view non-public activities for this organization.",
             )
 
+    effective_include_children = (not is_public) if include_children is None else include_children
+
     activities = await ActivityService.list_activities(
         session=session,
         skip=skip,
         limit=limit,
         status=status,
-        org_id=org_id
+        org_id=org_id,
+        include_children=effective_include_children,
     )
-    if not is_public or not activities:
-        return activities
+    if not activities:
+        return []
 
     authorized_orgs = await PermissionService.list_authorized_organizations(
         session, current_user
     )
+    internal_visible_orgs = {
+        o.org_id
+        for o in authorized_orgs
+        if POWER_ACTIVITY_READ_INTERNAL in o.powers
+    }
     reviewer_visible_orgs = {
         o.org_id
         for o in authorized_orgs
         if POWER_ACTIVITY_READ_INTERNAL in o.powers or POWER_REGISTRATION_READ in o.powers
     }
+    # Strictly filter related_roles to PUBLIC_ACTIVITY_STATUSES on public list queries
+    # unless caller has activity.read_internal on that org (and even for public student browse,
+    # non-organizers have empty internal_visible_orgs).
+    metadata_by_id = await enrich_activity_list_metadata(
+        session,
+        activities,
+        internal_org_ids=internal_visible_orgs,
+        all_internal=(current_user.user_type == UserType.ADMIN),
+    )
+
     responses: list[ActivityResponse] = []
     for act in activities:
-        resp = ActivityResponse.model_validate(act)
-        if (
+        assert act.id is not None
+        parent_summary, related_roles = metadata_by_id.get(act.id, (None, []))
+        if is_public:
+            # Public listing never leaks DRAFT/CANCELLED roles to viewers without activity.read_internal
+            can_internal = (
+                current_user.user_type == UserType.ADMIN
+                or act.org_id in internal_visible_orgs
+            )
+            if not can_internal:
+                related_roles = [r for r in related_roles if r.status in PUBLIC_ACTIVITY_STATUSES]
+                if act.parent_activity_id is None and len(related_roles) <= 1:
+                    related_roles = []
+        resp = ActivityResponse.model_validate(act).model_copy(
+            update={
+                "parent_summary": parent_summary,
+                "related_roles": related_roles,
+            }
+        )
+        if is_public and (
             act.org_id not in reviewer_visible_orgs
             and not is_activity_reviewer(current_user, act)
         ):
@@ -265,7 +324,9 @@ async def update_activity(
     )
     if not detailed:
         raise NotFoundError(f"Activity with id {activity_id} not found")
-    response = ActivityDetailResponse.model_validate(detailed)
+    response = await build_activity_detail_response(
+        session, detailed, include_internal=True
+    )
 
     if is_live_status:
         if (
@@ -297,6 +358,10 @@ async def update_activity(
             activity_id=activity_id,
             reason="activity_updated",
             ai_client=_resolve_ai_client(ai_client),
+        )
+    else:
+        await sync_cluster_redis_caches(
+            session, redis_client, resolve_host_id(updated)
         )
 
     return response
@@ -330,11 +395,13 @@ async def add_session(
         activity=activity
     )
     
-    # Invalidate Redis cache so students see updated sessions
-    await redis_client.delete(f"activity:{activity_id}:details")
-    await redis_client.delete(f"activity:{activity_id}:warmed")
+    # Invalidate Redis cache across entire cluster so students see updated sessions
+    await sync_cluster_redis_caches(session, redis_client, activity_id)
 
-    response = ActivitySessionResponse.model_validate(activity_session)
+    elig_ids = await get_session_eligible_activity_ids(session, activity_session)
+    response = ActivitySessionResponse.model_validate(activity_session).model_copy(
+        update={"eligible_activity_ids": elig_ids}
+    )
     await _close_read_transaction(session)
     await notify_activity_updated(
         activity_id=activity_id,
@@ -375,11 +442,13 @@ async def update_session(
         request=request
     )
     
-    # Invalidate Redis cache so students see updated sessions
-    await redis_client.delete(f"activity:{activity_id}:details")
-    await redis_client.delete(f"activity:{activity_id}:warmed")
+    # Invalidate Redis cache across entire cluster so students see updated sessions
+    await sync_cluster_redis_caches(session, redis_client, activity_id)
 
-    response = ActivitySessionResponse.model_validate(activity_session)
+    elig_ids = await get_session_eligible_activity_ids(session, activity_session)
+    response = ActivitySessionResponse.model_validate(activity_session).model_copy(
+        update={"eligible_activity_ids": elig_ids}
+    )
     await _close_read_transaction(session)
     await notify_activity_updated(
         activity_id=activity_id,
@@ -416,9 +485,8 @@ async def delete_session(
         session_id=session_id
     )
     
-    # Invalidate Redis cache so students see updated sessions
-    await redis_client.delete(f"activity:{activity_id}:details")
-    await redis_client.delete(f"activity:{activity_id}:warmed")
+    # Invalidate Redis cache across entire cluster so students see updated sessions
+    await sync_cluster_redis_caches(session, redis_client, activity_id)
 
     await _close_read_transaction(session)
     await notify_activity_updated(
@@ -428,6 +496,140 @@ async def delete_session(
     )
     
     return result
+
+
+# =============================================================================
+# RELATED ACTIVITIES / MULTI-ROLE MANAGEMENT ENDPOINTS (§10.2)
+# =============================================================================
+
+
+@router.post(
+    "/{host_id}/roles",
+    response_model=ActivityDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new linked child role under a Host activity",
+)
+async def create_activity_role(
+    host_id: int,
+    request: ActivityRoleCreateRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """Create a linked child role activity in DRAFT under `host_id` (`activity.create` + `activity.edit`)."""
+    host = await verifier.verify_power(host_id, POWER_ACTIVITY_EDIT)
+    await verifier.verify_create_permission(host.org_id)
+
+    return await cluster_create_role(
+        session=session,
+        redis_client=redis_client,
+        host_id=host_id,
+        request=request,
+        created_by_user_id=current_user.id,
+    )
+
+
+@router.post(
+    "/{host_id}/roles/link",
+    response_model=ActivityDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Retroactively link an existing standalone activity as a role under a Host",
+)
+async def link_activity_role(
+    host_id: int,
+    request: ActivityRoleLinkRequest,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """Retroactively link an existing standalone DRAFT/PUBLISHED activity under `host_id` (`activity.edit`)."""
+    await verifier.verify_power(host_id, POWER_ACTIVITY_EDIT)
+
+    return await cluster_link_role(
+        session=session,
+        redis_client=redis_client,
+        host_id=host_id,
+        request=request,
+    )
+
+
+@router.delete(
+    "/{host_id}/roles/{child_id}/link",
+    response_model=ActivityRoleUnlinkResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Unlink a DRAFT child role from its Host activity",
+)
+async def unlink_activity_role(
+    host_id: int,
+    child_id: int,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """Unlink a DRAFT child role with zero checks and zero registrations (`activity.edit`)."""
+    await verifier.verify_power(host_id, POWER_ACTIVITY_EDIT)
+
+    return await cluster_unlink_role(
+        session=session,
+        redis_client=redis_client,
+        host_id=host_id,
+        child_id=child_id,
+    )
+
+
+@router.get(
+    "/{activity_id}/roles",
+    response_model=ActivityRolesListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List all visible roles in an event cluster",
+)
+async def get_activity_roles(
+    activity_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+):
+    """List cluster roles (Host first, then children ASC). Filters to public statuses unless caller holds `activity.read_internal`."""
+    activity = await session.get(Activity, activity_id)
+    if not activity:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+    can_read_internal = await PermissionService.can(
+        session,
+        current_user,
+        POWER_ACTIVITY_READ_INTERNAL,
+        resource=activity,
+    )
+    return await list_cluster_roles(
+        session=session,
+        activity_id=activity_id,
+        include_internal=can_read_internal,
+    )
+
+
+@router.put(
+    "/{host_id}/sessions/{session_id}/roles",
+    response_model=ActivitySessionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update per-session role eligibility on a Host session",
+)
+async def update_session_roles(
+    host_id: int,
+    session_id: int,
+    request: SessionRolesUpdateRequest,
+    verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+):
+    """Set `applies_to_all_roles` and explicit `activity_ids` on a Host session (`activity.edit`)."""
+    await verifier.verify_power(host_id, POWER_ACTIVITY_EDIT)
+
+    return await cluster_set_session_roles(
+        session=session,
+        redis_client=redis_client,
+        host_id=host_id,
+        session_id=session_id,
+        request=request,
+    )
 
 
 @router.post("/{activity_id}/stamp-rules", response_model=StampRuleResponse, status_code=status.HTTP_201_CREATED)
@@ -453,6 +655,8 @@ async def add_stamp_rule(
     - `MANUAL`: President manually issues stamps
     """
     activity = await verifier.verify_modification_permission(activity_id)
+    if activity.parent_activity_id is not None:
+        raise ValidationError("Stamp rules are not supported on linked child role activities.")
 
     stamp_rule = await ActivityService.add_stamp_rule(
         session=session,
@@ -501,30 +705,35 @@ async def update_activity_reviewers(
             activity_id=activity.id
         )
 
-    return await ActivityService.get_activity_with_details(
+    detailed = await ActivityService.get_activity_with_details(
         session=session, activity_id=activity_id
     )
+    if not detailed:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+    return await build_activity_detail_response(session, detailed, include_internal=True)
 
 
 @router.patch("/{activity_id}/publish", response_model=ActivityResponse)
+@router.post("/{activity_id}/publish", response_model=ActivityResponse)
 async def publish_activity(
     activity_id: int,
     current_user: Annotated[User, Depends(get_current_user)],
     verifier: Annotated[ActivityPermissionVerifier, Depends(get_activity_verifier)],
     session: Annotated[AsyncSession, Depends(get_session)],
     redis_client: Annotated[redis.Redis, Depends(get_redis)],
+    publish_children: bool = Query(
+        False,
+        description="When publishing a Host activity, also publish all valid DRAFT child roles.",
+    ),
+    notify_students: Optional[bool] = Query(
+        None,
+        description="Whether to broadcast a global publish push (defaults true for Host/standalone, false for child roles).",
+    ),
     ai_client: Optional[AIEngineClient] = Depends(get_optional_ai_client),
 ):
     """
     Publish an activity, making it visible to students.
-    
-    **Permission**: President or Admin (creator of activity)
-    
-    **Validation**:
-    - Activity must be in DRAFT status
-    - Activity must have at least one session
-    
-    Once published, the activity becomes visible for student registration.
+    Supports both PATCH (legacy) and POST (§10.3) with optional `publish_children` and `notify_students`.
     """
     activity = await verifier.verify_power(activity_id, POWER_ACTIVITY_PUBLISH)
 
@@ -532,10 +741,25 @@ async def publish_activity(
         session=session,
         redis_client=redis_client,
         activity_id=activity_id,
-        activity=activity
+        activity=activity,
+        publish_children=publish_children,
+        notify_students=notify_students,
     )
 
-    response = ActivityResponse.model_validate(activity)
+    metadata_by_id = await enrich_activity_list_metadata(
+        session,
+        [activity],
+        all_internal=True,
+    )
+    parent_summary, related_roles = (
+        metadata_by_id.get(activity.id, (None, [])) if activity.id is not None else (None, [])
+    )
+    response = ActivityResponse.model_validate(activity).model_copy(
+        update={
+            "parent_summary": parent_summary,
+            "related_roles": related_roles,
+        }
+    )
     await _close_read_transaction(session)
     await notify_activity_updated(
         activity_id=activity_id,
@@ -578,7 +802,9 @@ async def get_activity(
     if activity.status not in PUBLIC_ACTIVITY_STATUSES and not can_read_internal:
         raise AuthorizationError("You do not have permission to view this activity.")
 
-    response = ActivityDetailResponse.model_validate(activity)
+    response = await build_activity_detail_response(
+        session, activity, include_internal=can_read_internal
+    )
     can_see_reviewers = (
         can_read_internal
         or await PermissionService.can(
@@ -609,22 +835,46 @@ async def get_activity_for_student(
     Get activity details along with the current student's registration status.
     """
     modes = (await session.exec(
-        select(Activity.registration_mode, Activity.entry_mode).where(Activity.id == activity_id)
+        select(
+            Activity.registration_mode,
+            Activity.entry_mode,
+            Activity.parent_activity_id,
+        ).where(Activity.id == activity_id)
     )).first()
-    if modes and (modes.registration_mode == "TEAM" or modes.entry_mode == ActivityEntryMode.WALK_IN):
+    if modes is None:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+
+    is_clustered = (
+        modes.parent_activity_id is not None
+        or await is_clustered_activity_id(session, activity_id)
+        or (await redis_client.scard(f"cluster:{activity_id}:members")) > 1
+    )
+    if modes.registration_mode == "TEAM" or modes.entry_mode == ActivityEntryMode.WALK_IN:
         activity = await ActivityService.get_activity_with_details(session, activity_id)
-        response = ActivityDetailResponse.model_validate(activity).model_dump()
-        response["registration_status"] = await ActivityService.get_student_registration_status(session, activity_id, student_id, activity)
+        if not activity:
+            raise NotFoundError(f"Activity with id {activity_id} not found")
+        detail = await build_activity_detail_response(session, activity, include_internal=False)
+        response = detail.model_dump()
+        reg_status = await ActivityService.get_student_registration_status(
+            session, activity_id, student_id, activity, redis_client=redis_client
+        )
+        block_reason = await BlockService.get_block_reason(
+            session, redis_client, activity.org_id, student_id
+        )
+        BlockService.apply_block_to_status(reg_status, block_reason)
+        response["registration_status"] = reg_status
         return response
 
     now = datetime.now(timezone.utc)
 
     # ---------------------------------------------------------
-    # PHASE 1: Try Optimized Redis-First Path
+    # PHASE 1: Try Optimized Redis-First Path (Standalone INDIVIDUAL only)
+    # Clustered activities always use authoritative DB Phase 2 for fresh
+    # related_roles[], eligible Host sessions, and other_active_role status.
     # ---------------------------------------------------------
-    warmed = await redis_client.get(f"activity:{activity_id}:warmed")
+    warmed = None if is_clustered else await redis_client.get(f"activity:{activity_id}:warmed")
     
-    if not warmed:
+    if not is_clustered and not warmed:
         # Cache Miss: Auto-warm the cache (Read-Through)
         # This ensures high performance even if keys expired or were flushed
         activity = await ActivityService.get_activity_with_details(session, activity_id)
@@ -632,7 +882,7 @@ async def get_activity_for_student(
             await ActivityService.warm_activity_cache(session, redis_client, activity_id)
             warmed = "1" # Flag as warmed for this request
     
-    if warmed == "1":
+    if not is_clustered and warmed == "1":
         details_json = await redis_client.get(f"activity:{activity_id}:details")
         
         if details_json:
@@ -753,7 +1003,8 @@ async def get_activity_for_student(
         session=session,
         activity_id=activity_id,
         student_id=student_id,
-        activity=activity
+        activity=activity,
+        redis_client=redis_client,
     )
     
     # Decide whether to honor Redis receipts.
@@ -827,8 +1078,11 @@ async def get_activity_for_student(
     )
     BlockService.apply_block_to_status(registration_status_response, block_reason)
     
-    # Build response
-    activity_dict = ActivityDetailResponse.model_validate(activity).model_dump()
+    # Build response (using canonical cluster enrichment for Host/Child deep links)
+    detail_resp = await build_activity_detail_response(
+        session, activity, include_internal=False
+    )
+    activity_dict = detail_resp.model_dump()
     activity_dict["registration_status"] = registration_status_response
     
     return activity_dict
@@ -1460,9 +1714,8 @@ async def update_registration_close(
         from app.services.team_registration_service import ensure_team_registration_current
         await ensure_team_registration_current(session, activity_id)
 
-    # Serialize deadline changes with allocation. Preferences remain immutable.
-    activity = (await session.exec(select(Activity).where(Activity.id == activity_id)
-        .with_for_update().execution_options(populate_existing=True))).one()
+    # Serialize deadline changes with allocation using root-first cluster locking.
+    _host, activity, _ = await lock_cluster_activity(session, activity_id)
     require_advance_registration(activity.entry_mode)
     if activity.is_priority_activity and activity.priority_finalized_at:
         raise ValidationError("Cannot change registration close after priority allocation has finalized.")
@@ -1484,6 +1737,7 @@ async def update_registration_close(
         redis_client=redis_client,
         activity_id=activity_id
     )
+    await sync_cluster_redis_caches(session, redis_client, resolve_host_id(activity))
 
     response = {
         "activity_id": activity_id,
@@ -1556,8 +1810,7 @@ async def update_registration_settings(
     cannot otherwise clear.
     """
     await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
-    activity = (await session.exec(select(Activity).where(Activity.id == activity_id).with_for_update()
-        .execution_options(populate_existing=True))).one()
+    _host, activity, _ = await lock_cluster_activity(session, activity_id)
     if activity.status != ActivityStatus.DRAFT:
         raise ValidationError("Published registration settings are frozen.")
     previous_mode = activity.registration_mode
