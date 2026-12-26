@@ -305,7 +305,14 @@ class AttendanceMarkResponse(BaseModel):
         default=None, 
         description="Volunteer's name if verified by volunteer, None for self-scan"
     )
-    message: str = Field(default="Attendance marked successfully!", description="Success message")
+    matched_activity_id: Optional[int] = Field(
+        default=None,
+        description="Cluster activity ID that authorized this check-in",
+    )
+    role_label: Optional[str] = Field(
+        default=None,
+        description="Role label of the matched activity (if clustered)",
+    )
     
     model_config = {
         "json_schema_extra": {
@@ -457,12 +464,23 @@ class AttendanceProgressResponse(BaseModel):
 
 # ==================== Window Statistics Response Schemas ====================
 
+class RoleAttendanceBreakdown(BaseModel):
+    """Per-role attendance summary for clustered window & session stats."""
+
+    activity_id: int = Field(..., description="Role activity ID")
+    role_label: Optional[str] = Field(None, description="Role label")
+    total_registered: int = Field(0, description="Total registered students in this role")
+    total_attended: int = Field(0, description="Total attended students in this role")
+
+
 class StudentScanStatus(BaseModel):
     """Student scan status for a specific attendance window."""
     
     student_id: int = Field(..., description="Student ID")
     student_number: str = Field(..., description="Student number")
     name: str = Field(..., description="Student name")
+    activity_id: int = Field(..., description="Role activity ID the student is registered in")
+    role_label: Optional[str] = Field(None, description="Role label for clustered activities")
     scanned: bool = Field(..., description="Whether student scanned this window")
     scanned_at: Optional[datetime] = Field(None, description="When student scanned (None if not scanned)")
 
@@ -489,6 +507,10 @@ class WindowAttendanceStatsResponse(BaseModel):
     # Statistics
     total_registered: int = Field(..., description="Total students registered for activity")
     total_scanned: int = Field(..., description="Total students who scanned this window")
+    role_breakdown: list[RoleAttendanceBreakdown] = Field(
+        default_factory=list,
+        description="Per-role attendance totals across eligible cluster roles",
+    )
     
     # Detailed student list
     students: list[StudentScanStatus] = Field(..., description="All registered students with scan status")
@@ -542,6 +564,10 @@ class SessionAttendanceStatsResponse(BaseModel):
     
     # Per-window breakdown (helps identify problem windows)
     windows: list[WindowSummary] = Field(..., description="Per-window attendance summary")
+    role_breakdown: list[RoleAttendanceBreakdown] = Field(
+        default_factory=list,
+        description="Per-role session completion totals across eligible cluster roles",
+    )
 
 
 # ==================== Stamp Eligibility Response Schemas ====================
