@@ -1049,7 +1049,12 @@ async def test_private_viewer_statuses_all_states_and_isolation(
         ActivityRegistration(activity_id=act_checked.id, student_id=s1.id, status=RegistrationStatus.REGISTERED)
     )
     db_session.add(
-        AttendanceCheck(window_id=win_c.id, student_id=s1.id, is_valid=True)
+        AttendanceCheck(
+            window_id=win_c.id,
+            student_id=s1.id,
+            matched_activity_id=act_checked.id,
+            is_valid=True,
+        )
     )
     db_session.add(
         ActivityRegistration(activity_id=act_open.id, student_id=s1.id, status=RegistrationStatus.REGISTERED)
@@ -1395,7 +1400,14 @@ async def test_viewer_statuses_multi_window_and_priority_waitlist_rank(
     db_session.add(
         ActivityRegistration(activity_id=act_multi.id, student_id=stu_a.id, status=RegistrationStatus.REGISTERED)
     )
-    db_session.add(AttendanceCheck(window_id=win1.id, student_id=stu_a.id, is_valid=True))
+    db_session.add(
+        AttendanceCheck(
+            window_id=win1.id,
+            student_id=stu_a.id,
+            matched_activity_id=act_multi.id,
+            is_valid=True,
+        )
+    )
 
     db_session.add(
         RegistrationWaitlist(
@@ -1454,7 +1466,14 @@ async def test_viewer_statuses_multi_window_and_priority_waitlist_rank(
     assert by_b[act_prio.id]["label"] == "Waitlist #1"
 
     # Once Student A scans Window 2 too, status becomes 'checked-in'
-    db_session.add(AttendanceCheck(window_id=win2.id, student_id=stu_a.id, is_valid=True))
+    db_session.add(
+        AttendanceCheck(
+            window_id=win2.id,
+            student_id=stu_a.id,
+            matched_activity_id=act_multi.id,
+            is_valid=True,
+        )
+    )
     await db_session.flush()
     r_a2 = await client.get(
         f"/api/messaging/groups/{cid}/viewer-statuses",
