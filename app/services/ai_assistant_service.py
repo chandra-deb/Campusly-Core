@@ -96,6 +96,11 @@ from app.services.ai_tools_service import (
     PUBLIC_ACTIVITY_STATUSES,
     build_public_activity,
 )
+from app.services.permission_service import (
+    POWER_ACTIVITY_READ_INTERNAL,
+    POWER_GROUP_ASSISTANT_MANAGE,
+    PermissionService,
+)
 from app.services.registration_service import RegistrationService
 
 logger = logging.getLogger(__name__)
@@ -237,15 +242,17 @@ def _to_linked_summary(activity: Activity) -> LinkedActivitySummary:
 async def is_active_org_president(
     session: AsyncSession, *, user_id: str, org_id: int
 ) -> bool:
-    """Return True if `user_id` holds an active PRESIDENT role (real or acting) for `org_id`."""
+    """Return True if `user_id` holds an active PRESIDENT role (real or acting) for active `org_id`."""
     stmt = (
         select(OrganizationRole.id)
         .join(Student, Student.id == OrganizationRole.student_id)
+        .join(Organization, Organization.id == OrganizationRole.org_id)
         .where(
             Student.user_id == user_id,
             OrganizationRole.org_id == org_id,
             OrganizationRole.role == OrgRole.PRESIDENT,
             OrganizationRole.is_active == True,  # noqa: E712
+            Organization.is_active == True,  # noqa: E712
         )
         .limit(1)
     )
@@ -260,13 +267,15 @@ async def resolve_and_authorize_org_activities(
     activity_ids: Sequence[int],
     require_org: bool,
     existing_group_id: Optional[uuid.UUID] = None,
+    allow_creator_fallback: bool = True,
 ) -> tuple[Optional[int], list[int]]:
-    """Validate optional org_id / activity_ids and enforce president-or-activity-creator rule.
+    """Validate optional org_id / activity_ids and enforce `group_assistant.manage` OR creator rule.
 
     Authorization runs BEFORE revealing activity existence/status/org-mismatch to
     unauthorized callers so activity IDs cannot be probed.
-    Non-president activity creators may link or enable assistants only for groups covering
-    activities they created (never org-wide `activity_ids=[]` without linked activities).
+    Non-authorized activity creators (when `allow_creator_fallback=True`) may link or enable
+    assistants only for groups covering activities they created (never org-wide `activity_ids=[]`
+    without linked activities).
     Returns `(resolved_org_id, ordered_unique_activity_ids)`.
     """
     unique_aids: list[int] = []
@@ -288,20 +297,13 @@ async def resolve_and_authorize_org_activities(
             )
         return None, []
 
-    is_admin = caller.user_type == UserType.ADMIN
-    pres_org_ids = set(
-        (
-            await session.exec(
-                select(OrganizationRole.org_id)
-                .join(Student, Student.id == OrganizationRole.student_id)
-                .where(
-                    Student.user_id == caller.id,
-                    OrganizationRole.role == OrgRole.PRESIDENT,
-                    OrganizationRole.is_active == True,  # noqa: E712
-                )
-            )
-        ).all()
-    )
+    is_admin = caller.is_active and caller.user_type == UserType.ADMIN
+    authorized_orgs = await PermissionService.list_authorized_organizations(session, caller)
+    assistant_org_ids = {
+        o.org_id
+        for o in authorized_orgs
+        if POWER_GROUP_ASSISTANT_MANAGE in o.powers
+    }
 
     activities: list[Activity] = []
     if unique_aids:
@@ -314,14 +316,16 @@ async def resolve_and_authorize_org_activities(
         for aid in unique_aids:
             act = by_id.get(aid)
             if act is None:
-                if is_admin or (org_id is not None and org_id in pres_org_ids):
+                if is_admin or (org_id is not None and org_id in assistant_org_ids):
                     raise NotFoundError(f"Activity {aid} not found")
                 raise AuthorizationError(
-                    "Only the organization president or the activity creator can enable the assistant or link activities"
+                    "Only an authorized organization assistant manager or the activity creator can enable the assistant or link activities"
                 )
-            if not is_admin and act.org_id not in pres_org_ids and act.created_by != caller.id:
+            has_org_power = act.org_id in assistant_org_ids
+            is_allowed_creator = allow_creator_fallback and act.created_by == caller.id
+            if not is_admin and not has_org_power and not is_allowed_creator:
                 raise AuthorizationError(
-                    "Only the organization president or the activity creator can enable the assistant or link activities"
+                    "Only an authorized organization assistant manager or the activity creator can enable the assistant or link activities"
                 )
             activities.append(act)
 
@@ -339,9 +343,9 @@ async def resolve_and_authorize_org_activities(
     else:
         assert org_id is not None
         resolved_org_id = org_id
-        if not is_admin and resolved_org_id not in pres_org_ids:
+        if not is_admin and resolved_org_id not in assistant_org_ids:
             has_linked_created_act = None
-            if existing_group_id is not None:
+            if allow_creator_fallback and existing_group_id is not None:
                 has_linked_created_act = (
                     await session.exec(
                         select(Activity.id)
@@ -360,7 +364,7 @@ async def resolve_and_authorize_org_activities(
                 ).first()
             if has_linked_created_act is None:
                 raise AuthorizationError(
-                    "Only the organization president can enable an org-wide assistant without linked activities"
+                    "Only an authorized organization assistant manager can enable an org-wide assistant without linked activities"
                 )
 
     org = (
@@ -418,10 +422,13 @@ class AIAssistantService:
         result = await session.execute(sa.select(sa.func.statement_timestamp()))
         return result.scalar_one()
 
-    async def _require_active_group_manager(
+    async def _require_active_group_member(
         self, *, caller: User, conversation_id: str
-    ) -> tuple[uuid.UUID, uuid.UUID, Optional[int], bool, Optional[str]]:
-        """Verify active group + live Messaging manager role (zero DB tx across HTTP)."""
+    ) -> tuple[uuid.UUID, uuid.UUID, Optional[int], bool, Optional[str], bool]:
+        """Verify active group + live Messaging human membership (zero DB tx across HTTP).
+
+        Returns `(group_id, conv_uuid, org_id, assistant_enabled, agent_sub, is_messaging_manager)`.
+        """
         conv_uuid = _parse_uuid_or_not_found(conversation_id)
         async with self._open_session() as session:
             group = (
@@ -451,33 +458,29 @@ class AIAssistantService:
         caller_member = _find_human_member(members, caller.id)
         if caller_member is None:
             raise NotFoundError("Group not found")
-        if caller_member.role != "manager":
-            raise AuthorizationError("Only group managers can perform this action")
-        return group_id, conv_uuid, org_id, assistant_enabled, agent_sub
+        is_messaging_manager = caller_member.role == "manager"
+        return group_id, conv_uuid, org_id, assistant_enabled, agent_sub, is_messaging_manager
 
     # ------------------------------------------------------------------
     # Eligible Activities & Activity -> Groups Discovery
     # ------------------------------------------------------------------
 
     async def list_eligible_activities(self, *, caller: User) -> EligibleActivitiesResponse:
-        """List non-cancelled/non-archived activities caller can link or enable assistant for."""
+        """List non-cancelled/non-archived activities in active orgs where caller holds
+        `group_assistant.manage` OR `Activity.created_by == caller.id`.
+        """
         async with self._open_session() as session:
-            pres_org_ids = list(
-                (
-                    await session.exec(
-                        select(OrganizationRole.org_id)
-                        .join(Student, Student.id == OrganizationRole.student_id)
-                        .where(
-                            Student.user_id == caller.id,
-                            OrganizationRole.role == OrgRole.PRESIDENT,
-                            OrganizationRole.is_active == True,  # noqa: E712
-                        )
-                    )
-                ).all()
+            authorized_orgs = await PermissionService.list_authorized_organizations(
+                session, caller
             )
+            assistant_org_ids = [
+                o.org_id
+                for o in authorized_orgs
+                if POWER_GROUP_ASSISTANT_MANAGE in o.powers
+            ]
             cond = Activity.created_by == caller.id
-            if pres_org_ids:
-                cond = sa.or_(cond, Activity.org_id.in_(pres_org_ids))
+            if assistant_org_ids:
+                cond = sa.or_(cond, Activity.org_id.in_(assistant_org_ids))
 
             rows = (
                 await session.exec(
@@ -519,26 +522,22 @@ class AIAssistantService:
         """List active groups linked to `activity_id` where the caller is a current member.
 
         Non-public activities (DRAFT, CANCELLED, ARCHIVED) return 404 unless the caller
-        is the activity creator or an active president of the activity's organization.
+        is the activity creator or holds `activity.read_internal` on the activity.
         """
         async with self._open_session() as session:
-            act = (
-                await session.exec(
-                    select(
-                        Activity.id,
-                        Activity.title,
-                        Activity.status,
-                        Activity.org_id,
-                        Activity.created_by,
-                    ).where(Activity.id == activity_id)
-                )
-            ).first()
+            act = await session.get(Activity, activity_id)
             if act is None:
                 raise NotFoundError("Activity not found")
-            _, activity_title, act_status, act_org_id, act_created_by = act
-            if act_status not in PUBLIC_ACTIVITY_STATUSES:
-                can_view = act_created_by == caller.id or await is_active_org_president(
-                    session, user_id=caller.id, org_id=act_org_id
+            activity_title = act.title
+            if act.status not in PUBLIC_ACTIVITY_STATUSES:
+                can_view = (
+                    act.created_by == caller.id
+                    or await PermissionService.can(
+                        session,
+                        caller,
+                        POWER_ACTIVITY_READ_INTERNAL,
+                        resource=act,
+                    )
                 )
                 if not can_view:
                     raise NotFoundError("Activity not found")
@@ -658,7 +657,14 @@ class AIAssistantService:
         if self._ai is None:
             raise ServiceUnavailableError("AI Engine integration is disabled")
 
-        group_id, conv_uuid, existing_org_id, _, _ = await self._require_active_group_manager(
+        (
+            group_id,
+            conv_uuid,
+            existing_org_id,
+            _,
+            _,
+            is_messaging_manager,
+        ) = await self._require_active_group_member(
             caller=caller, conversation_id=conversation_id
         )
 
@@ -676,6 +682,17 @@ class AIAssistantService:
             if row is None or row.status != "active":
                 raise NotFoundError("Group not found")
 
+            if not is_messaging_manager:
+                if row.org_id is None or not await PermissionService.can(
+                    session,
+                    caller,
+                    POWER_GROUP_ASSISTANT_MANAGE,
+                    org_id=row.org_id,
+                ):
+                    raise AuthorizationError(
+                        "Only group managers or authorized organization assistant managers can enable the assistant"
+                    )
+
             target_org_arg = org_id if org_id is not None else row.org_id
             resolved_org_id, unique_aids = await resolve_and_authorize_org_activities(
                 session,
@@ -684,6 +701,7 @@ class AIAssistantService:
                 activity_ids=activity_ids,
                 require_org=True,
                 existing_group_id=group_id,
+                allow_creator_fallback=is_messaging_manager,
             )
             assert resolved_org_id is not None
             if row.org_id is not None and row.org_id != resolved_org_id:
@@ -885,8 +903,15 @@ class AIAssistantService:
     async def link_activity(
         self, *, caller: User, conversation_id: str, activity_id: int
     ) -> LinkedActivitiesResponse:
-        """Link an org activity to an active group (manager + president or activity creator)."""
-        group_id, conv_uuid, existing_org_id, _, _ = await self._require_active_group_manager(
+        """Link an org activity to an active group (`group_assistant.manage` OR manager + creator)."""
+        (
+            group_id,
+            conv_uuid,
+            _,
+            _,
+            _,
+            is_messaging_manager,
+        ) = await self._require_active_group_member(
             caller=caller, conversation_id=conversation_id
         )
 
@@ -901,15 +926,27 @@ class AIAssistantService:
             if row is None or row.status != "active":
                 raise NotFoundError("Group not found")
 
+            if not is_messaging_manager:
+                if row.org_id is None or not await PermissionService.can(
+                    session,
+                    caller,
+                    POWER_GROUP_ASSISTANT_MANAGE,
+                    org_id=row.org_id,
+                ):
+                    raise AuthorizationError(
+                        "Only group managers or authorized organization assistant managers can link activities"
+                    )
+
             resolved_org_id, unique_aids = await resolve_and_authorize_org_activities(
                 session,
                 caller=caller,
                 org_id=row.org_id,
                 activity_ids=[activity_id],
                 require_org=True,
+                allow_creator_fallback=is_messaging_manager,
             )
             assert resolved_org_id is not None and len(unique_aids) == 1
-            if existing_org_id is not None and existing_org_id != resolved_org_id:
+            if row.org_id is not None and row.org_id != resolved_org_id:
                 raise ConflictError("Cannot link an activity from a different organization")
 
             now_ts = await self._db_now(session)
@@ -943,7 +980,14 @@ class AIAssistantService:
         self, *, caller: User, conversation_id: str, activity_id: int
     ) -> None:
         """Idempotently unlink an activity from an active group."""
-        group_id, _, existing_org_id, _, _ = await self._require_active_group_manager(
+        (
+            group_id,
+            _,
+            existing_org_id,
+            _,
+            _,
+            is_messaging_manager,
+        ) = await self._require_active_group_member(
             caller=caller, conversation_id=conversation_id
         )
 
@@ -961,15 +1005,22 @@ class AIAssistantService:
             target_org_id = row.org_id if row.org_id is not None else existing_org_id
             activity = await session.get(Activity, activity_id)
             allowed = False
-            if target_org_id is not None and await is_active_org_president(
-                session, user_id=caller.id, org_id=target_org_id
+            if target_org_id is not None and await PermissionService.can(
+                session,
+                caller,
+                POWER_GROUP_ASSISTANT_MANAGE,
+                org_id=target_org_id,
             ):
                 allowed = True
-            elif activity is not None and activity.created_by == caller.id:
+            elif (
+                is_messaging_manager
+                and activity is not None
+                and activity.created_by == caller.id
+            ):
                 allowed = True
             if not allowed:
                 raise AuthorizationError(
-                    "Only the organization president or the activity creator can unlink activities"
+                    "Only an authorized organization assistant manager or a group manager who created the activity can unlink activities"
                 )
 
             await session.execute(
@@ -1501,17 +1552,28 @@ class AIAssistantService:
             effective_mode = group.assistant_last_mode or group.assistant_initial_mode
             joined_seq = group.assistant_joined_seq
             needs_sync = group.assistant_synced_at is None
+            has_org_assistant_power = (
+                require_manager
+                and await PermissionService.can(
+                    session,
+                    caller,
+                    POWER_GROUP_ASSISTANT_MANAGE,
+                    org_id=org_id,
+                )
+            )
 
-        # Verify caller membership / manager role via Messaging Engine (ZERO DB tx open!).
+        # Verify caller membership & manager/assistant-manage authorization via Messaging Engine (ZERO DB tx open!).
         try:
             if require_manager:
                 members = await self._engine.list_all_members_as_service(str(conv_uuid))
                 caller_member = _find_human_member(members, caller.id)
                 if caller_member is None:
                     raise AssistantProxyHTTPError(404, "group_not_found")
-                if caller_member.role != "manager":
+                if caller_member.role != "manager" and not has_org_assistant_power:
                     raise AssistantProxyHTTPError(
-                        403, "forbidden", "Only group leaders can manage assistant settings"
+                        403,
+                        "forbidden",
+                        "Only group leaders or authorized assistant managers can manage assistant settings",
                     )
             else:
                 is_member = await self._engine.check_human_membership(str(conv_uuid), caller.id)
@@ -1673,32 +1735,60 @@ class AIAssistantService:
     # ------------------------------------------------------------------
 
     async def _load_led_groups(self, *, caller: User) -> list[_LedGroupRecord]:
-        """Resolve active assistant-enabled groups where caller currently holds `manager` role."""
+        """Resolve active assistant-enabled groups where caller is a Messaging member AND
+        (`role == 'manager'` OR holds Core `group_assistant.manage` on `group.org_id`).
+        """
         try:
             convs = await self._engine.list_user_group_conversations(caller.id)
         except EngineError:
             raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
 
-        managed_conv_uuids: list[uuid.UUID] = []
-        seen_conv_ids: set[uuid.UUID] = set()
+        managed_conv_uuids: set[uuid.UUID] = set()
+        member_conv_uuids: set[uuid.UUID] = set()
         for cid, role in convs:
-            if role != "manager":
-                continue
             conv_uuid = uuid.UUID(cid)
-            if conv_uuid not in seen_conv_ids:
-                seen_conv_ids.add(conv_uuid)
-                managed_conv_uuids.append(conv_uuid)
+            if role == "manager":
+                managed_conv_uuids.add(conv_uuid)
+                member_conv_uuids.discard(conv_uuid)
+            elif conv_uuid not in managed_conv_uuids:
+                member_conv_uuids.add(conv_uuid)
 
-        if not managed_conv_uuids:
+        if not managed_conv_uuids and not member_conv_uuids:
             return []
 
         async with self._open_session() as session:
+            assistant_org_ids: set[int] = set()
+            if member_conv_uuids:
+                authorized_orgs = await PermissionService.list_authorized_organizations(
+                    session, caller
+                )
+                assistant_org_ids = {
+                    o.org_id
+                    for o in authorized_orgs
+                    if POWER_GROUP_ASSISTANT_MANAGE in o.powers
+                }
+
+            conv_clauses = []
+            if managed_conv_uuids:
+                conv_clauses.append(
+                    MessagingGroup.conversation_id.in_(list(managed_conv_uuids))
+                )
+            if member_conv_uuids and assistant_org_ids:
+                conv_clauses.append(
+                    sa.and_(
+                        MessagingGroup.conversation_id.in_(list(member_conv_uuids)),
+                        MessagingGroup.org_id.in_(list(assistant_org_ids)),
+                    )
+                )
+            if not conv_clauses:
+                return []
+
             rows = (
                 await session.exec(
                     select(MessagingGroup, Organization.name)
                     .join(Organization, Organization.id == MessagingGroup.org_id)
                     .where(
-                        MessagingGroup.conversation_id.in_(managed_conv_uuids),
+                        sa.or_(*conv_clauses),
                         MessagingGroup.status == "active",
                         MessagingGroup.assistant_enabled == True,  # noqa: E712
                         MessagingGroup.org_id.is_not(None),

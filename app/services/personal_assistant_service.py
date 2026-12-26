@@ -19,7 +19,7 @@ import re
 from typing import Any, Callable, Optional
 import uuid
 
-from pydantic import ValidationError as PydanticValidationError
+from pydantic import TypeAdapter, ValidationError as PydanticValidationError
 import redis.asyncio as redis
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -44,6 +44,7 @@ from app.models.organization import Organization
 from app.models.user import User
 from app.schemas.ai_tools_v2 import (
     AIBeginDecisionOut,
+    CreateActivityBundleAction,
     PersonalDmOrgOut,
     PersonalDmOut,
     ProposalDecisionRequest,
@@ -52,6 +53,7 @@ from app.schemas.ai_tools_v2 import (
     ProposalErrorOut,
     ProposalExecutionResultOut,
     ProposalStatus,
+    V2Action,
     build_receipt_idempotency_key,
     compute_proposal_content_hash,
 )
@@ -63,6 +65,8 @@ from app.services.ai_assistant_service import (
 from app.services.messaging_service import MessagingService
 from app.services.notification_service import notify_activity_published_background
 from app.services.permission_service import (
+    POWER_ACTIVITY_CREATE,
+    POWER_ACTIVITY_PUBLISH,
     POWER_PERSONAL_ASSISTANT_USE,
     PermissionService,
 )
@@ -70,6 +74,7 @@ from app.services.personal_assistant_executor import (
     ProposalExecutionError,
     ProposalExecutionOutcome,
     execute_approved_proposal,
+    required_power_for_action,
 )
 from app.services.scheduler_service import (
     cancel_priority_finalization,
@@ -84,6 +89,8 @@ logger = logging.getLogger(__name__)
 _ASSISTANT_DISPLAY_NAME = "Campusly Assistant"
 _SAFE_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_V2_ACTIONS_ADAPTER: TypeAdapter[list[V2Action]] = TypeAdapter(list[V2Action])
+_MISSING_PUBLISH_BLOCKER = "Missing activity.publish permission."
 
 
 def _parse_ai_error(result: AIEngineProxyResult, default_code: str) -> tuple[str, str]:
@@ -286,15 +293,92 @@ class PersonalAssistantService:
             ).first()
             return name or ""
 
+    async def _overlay_revocation_on_proposal(
+        self,
+        *,
+        caller: User,
+        proposal: ProposalDetailOut,
+    ) -> ProposalDetailOut:
+        """Overlay live mid-flight power revocations onto `pending_approval` proposals."""
+        if proposal.status != "pending_approval" or not proposal.actions:
+            return proposal
+
+        try:
+            parsed_actions = _V2_ACTIONS_ADAPTER.validate_python(proposal.actions)
+        except PydanticValidationError as exc:
+            logger.warning(
+                "Could not parse proposal actions for revocation overlay: proposal_id=%s error=%s",
+                proposal.proposal_id,
+                type(exc).__name__,
+            )
+            return proposal
+
+        if not parsed_actions:
+            return proposal
+
+        async with self._open_session() as session:
+            if any(isinstance(a, CreateActivityBundleAction) for a in parsed_actions):
+                can_create = await PermissionService.can(
+                    session,
+                    caller,
+                    POWER_ACTIVITY_CREATE,
+                    org_id=proposal.org_id,
+                )
+                if not can_create:
+                    return proposal.model_copy(
+                        update={"missing_powers": [POWER_ACTIVITY_CREATE]}
+                    )
+                if "publish" in proposal.allowed_variants:
+                    can_publish = await PermissionService.can(
+                        session,
+                        caller,
+                        POWER_ACTIVITY_PUBLISH,
+                        org_id=proposal.org_id,
+                    )
+                    if not can_publish:
+                        new_allowed = [
+                            v for v in proposal.allowed_variants if v != "publish"
+                        ] or ["draft"]
+                        new_blockers = list(proposal.publish_blockers)
+                        if _MISSING_PUBLISH_BLOCKER not in new_blockers:
+                            new_blockers.append(_MISSING_PUBLISH_BLOCKER)
+                        return proposal.model_copy(
+                            update={
+                                "allowed_variants": new_allowed,
+                                "preferred_variant": "draft",
+                                "publish_blockers": new_blockers,
+                                "missing_powers": [],
+                            }
+                        )
+                return proposal.model_copy(update={"missing_powers": []})
+
+            needed_powers = sorted({required_power_for_action(a) for a in parsed_actions})
+            missing: list[str] = []
+            for power in needed_powers:
+                if not await PermissionService.can(
+                    session,
+                    caller,
+                    power,
+                    org_id=proposal.org_id,
+                ):
+                    missing.append(power)
+            return proposal.model_copy(update={"missing_powers": missing})
+
     async def _parse_ai_proposal(
         self,
         result: AIEngineProxyResult,
         *,
         receipt: Optional[AIApprovalReceipt] = None,
+        caller: Optional[User] = None,
     ) -> ProposalDetailOut:
         proposal = _decode_ai_proposal(result)
         org_name = proposal.org_name or await self._get_org_name(proposal.org_id)
-        return _overlay_receipt_on_proposal(proposal, receipt, org_name=org_name)
+        overlaid = _overlay_receipt_on_proposal(proposal, receipt, org_name=org_name)
+        if caller is not None and overlaid.status == "pending_approval":
+            return await self._overlay_revocation_on_proposal(
+                caller=caller, proposal=overlaid
+            )
+        return overlaid
 
     async def _mark_receipt_synced(self, receipt_id: uuid.UUID) -> None:
         async with self._open_session() as session:
@@ -548,7 +632,14 @@ class PersonalAssistantService:
             None,
         )
         org_name = proposal.org_name or await self._get_org_name(proposal.org_id)
-        return _overlay_receipt_on_proposal(proposal, matching_receipt, org_name=org_name)
+        overlaid = _overlay_receipt_on_proposal(
+            proposal, matching_receipt, org_name=org_name
+        )
+        if overlaid.status == "pending_approval":
+            return await self._overlay_revocation_on_proposal(
+                caller=caller, proposal=overlaid
+            )
+        return overlaid
 
     async def _best_effort_get_proposal_dict(
         self, *, caller: User, proposal_id: str
@@ -947,6 +1038,9 @@ class PersonalAssistantService:
             if exc.receipt is not None:
                 finalize_payload = _receipt_to_finalize_payload(exc.receipt)
             else:
+                should_revert = (
+                    exc.status_code == 403 and exc.code == "permission_denied"
+                )
                 finalize_payload = {
                     "revision": request.revision,
                     "decision": "approve",
@@ -956,7 +1050,7 @@ class PersonalAssistantService:
                     "execution_status": "failed",
                     "execution_result": None,
                     "error": {"code": exc.code, "message": exc.message},
-                    "revert_to_pending": False,
+                    "revert_to_pending": should_revert,
                 }
             current_prop: Optional[dict[str, Any]] = None
             try:
@@ -968,7 +1062,9 @@ class PersonalAssistantService:
                 if fin_res.status_code == 200:
                     if exc.receipt is not None:
                         await self._mark_receipt_synced(exc.receipt.id)
-                    parsed = await self._parse_ai_proposal(fin_res, receipt=exc.receipt)
+                    parsed = await self._parse_ai_proposal(
+                        fin_res, receipt=exc.receipt, caller=caller
+                    )
                     current_prop = parsed.model_dump(mode="json")
             except (AIEngineUnavailableError, AssistantProxyHTTPError):
                 logger.warning(
