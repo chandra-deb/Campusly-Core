@@ -39,13 +39,17 @@ from app.core import database as core_database
 from app.core.config import settings
 from app.messaging.engine_client import EngineError, MessagingEngineClient
 from app.models.activity import Activity
+from app.models.enums import OrgRole
 from app.models.messaging import AIApprovalReceipt, AIPersonalDm
 from app.models.organization import Organization
+from app.models.organization_role import OrganizationRole
+from app.models.student import Student
 from app.models.user import User, UserType
 from app.schemas.ai_tools_v2 import (
     EXTERNAL_EXECUTION_ACTION_TYPES,
     AIBeginDecisionOut,
     CreateActivityBundleAction,
+    GrantPowerRequestPayload,
     PersonalDmOrgOut,
     PersonalDmOut,
     ProposalDecisionRequest,
@@ -72,6 +76,7 @@ from app.services.permission_service import (
     POWER_PERSONAL_ASSISTANT_USE,
     PermissionService,
 )
+from app.services.power_catalog import POWER_PRESETS
 from app.services.personal_assistant_executor import (
     ProposalExecutionError,
     ProposalExecutionOutcome,
@@ -373,14 +378,57 @@ class PersonalAssistantService:
                 if missing_auth is not None:
                     missing_set.add(missing_auth)
                 if isinstance(act_item, SubmitPresidentRequestAction):
+                    inner_req = act_item.requested_action
                     if await PermissionService.is_real_president(
                         session, caller, proposal.org_id
                     ):
                         missing_set.add("already_org_president")
                     elif caller.user_type == UserType.ADMIN:
                         org_row = await session.get(Organization, proposal.org_id)
-                        if org_row is not None and org_row.created_by == caller.id:
+                        if (
+                            (org_row is not None and org_row.created_by == caller.id)
+                            or inner_req.type != "add_org_group_leader"
+                        ):
                             missing_set.add("already_authorized")
+                    else:
+                        acting_row = (
+                            await session.exec(
+                                select(OrganizationRole.id)
+                                .join(Student, Student.id == OrganizationRole.student_id)
+                                .where(
+                                    Student.user_id == caller.id,
+                                    OrganizationRole.org_id == proposal.org_id,
+                                    OrganizationRole.role == OrgRole.PRESIDENT,
+                                    OrganizationRole.is_acting == True,  # noqa: E712
+                                    OrganizationRole.is_active == True,  # noqa: E712
+                                )
+                            )
+                        ).first()
+                        if acting_row is not None:
+                            if inner_req.type != "add_org_group_leader":
+                                missing_set.add("already_authorized")
+                        elif inner_req.type == "publish_activity":
+                            if await PermissionService.can(
+                                session, caller, POWER_ACTIVITY_PUBLISH, org_id=proposal.org_id
+                            ):
+                                missing_set.add("already_authorized")
+                        elif isinstance(inner_req, GrantPowerRequestPayload):
+                            target_powers = (
+                                set(POWER_PRESETS[inner_req.preset_id].direct_powers)
+                                if inner_req.preset_id is not None
+                                and inner_req.preset_id in POWER_PRESETS
+                                else set(inner_req.powers or [])
+                            )
+                            if target_powers:
+                                already_has_all = True
+                                for target_power in sorted(target_powers):
+                                    if not await PermissionService.can(
+                                        session, caller, target_power, org_id=proposal.org_id
+                                    ):
+                                        already_has_all = False
+                                        break
+                                if already_has_all:
+                                    missing_set.add("already_authorized")
             return proposal.model_copy(update={"missing_powers": sorted(missing_set)})
 
     async def _parse_ai_proposal(

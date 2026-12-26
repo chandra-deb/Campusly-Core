@@ -901,7 +901,36 @@ async def test_ai_tools_v2_read_routes_groups_degradation_and_two_phase_validate
     vb = r_pres_bundle.json()
     assert vb["valid"] is True
     assert vb["allowed_variants"] == ["execute"]
-    assert any(m["student_id"] == acting_stu.id and m["is_acting_president"] for m in vb["hydrated_entities"]["org_members"])
+    hydrated_acting = next(
+        m for m in vb["hydrated_entities"]["org_members"] if m["student_id"] == acting_stu.id
+    )
+    assert hydrated_acting["is_acting_president"] is True
+    assert "personal_assistant.use" not in hydrated_acting["effective_powers"]
+
+    # Verify delegated member hydration expands operational implied powers without derived personal_assistant.use
+    r_mem_diff = await client.post(
+        "/ai-tools/v2/proposals/validate",
+        headers={"Authorization": f"Bearer {val_tok}", "X-Campusly-Actor-Id": pres.id},
+        json={
+            "org_id": org.id,
+            "actions": [
+                {
+                    "type": "update_org_member_powers",
+                    "student_id": mem_stu.id,
+                    "mode": "replace",
+                    "powers": ["group_notice.send"],
+                }
+            ],
+        },
+    )
+    assert r_mem_diff.status_code == 200, r_mem_diff.text
+    vmd = r_mem_diff.json()
+    assert vmd["valid"] is True
+    hydrated_mem = next(
+        m for m in vmd["hydrated_entities"]["org_members"] if m["student_id"] == mem_stu.id
+    )
+    assert "activity.read_internal" in hydrated_mem["effective_powers"]
+    assert "personal_assistant.use" not in hydrated_mem["effective_powers"]
 
     # 7. submit_president_request dry-run eligibility & anti-spam cap
     fake_ai.member_request_open_counts[(org.id, mem.id)] = 5
@@ -1539,6 +1568,74 @@ async def test_pillar3_atomic_bundle_rollback_overlay_suggestions_and_pillar4_ha
     r_ov_pres = await client.get(f"/api/messaging/assistant/proposals/{p_ov_pres}", headers=pres_h)
     assert r_ov_pres.status_code == 200
     assert "already_org_president" in r_ov_pres.json()["missing_powers"]
+
+    # --- 8b. Mid-flight promotion to Acting President overlays already_authorized on
+    #         non-group-leader submit_president_request while keeping add_org_group_leader eligible ---
+    temp_acting = OrganizationRole(
+        student_id=drafter_stu_id,
+        org_id=org_id,
+        role=OrgRole.PRESIDENT,
+        is_acting=True,
+        is_active=True,
+    )
+    db_session.add(temp_acting)
+    await db_session.commit()
+    try:
+        p_ov_act_grant = str(uuid.uuid4())
+        fake_ai.seed_proposal(
+            proposal_id=p_ov_act_grant,
+            owner_user_id=drafter_uid,
+            conversation_id=drafter_dm,
+            org_id=org_id,
+            revision=1,
+            allowed_variants=["execute"],
+            preferred_variant="execute",
+            actions=[
+                {
+                    "type": "submit_president_request",
+                    "reason": "Need publish access",
+                    "requested_action": {
+                        "type": "grant_org_member_powers",
+                        "powers": ["activity.publish"],
+                    },
+                }
+            ],
+        )
+        r_ov_ag = await client.get(
+            f"/api/messaging/assistant/proposals/{p_ov_act_grant}", headers=drafter_h
+        )
+        assert r_ov_ag.status_code == 200
+        assert r_ov_ag.json()["missing_powers"] == ["already_authorized"]
+
+        p_ov_act_gl = str(uuid.uuid4())
+        fake_ai.seed_proposal(
+            proposal_id=p_ov_act_gl,
+            owner_user_id=drafter_uid,
+            conversation_id=drafter_dm,
+            org_id=org_id,
+            revision=1,
+            allowed_variants=["execute"],
+            preferred_variant="execute",
+            actions=[
+                {
+                    "type": "submit_president_request",
+                    "reason": "Need leader role in group",
+                    "requested_action": {
+                        "type": "add_org_group_leader",
+                        "conversation_ids": [grp_cid],
+                    },
+                }
+            ],
+        )
+        r_ov_agl = await client.get(
+            f"/api/messaging/assistant/proposals/{p_ov_act_gl}", headers=drafter_h
+        )
+        assert r_ov_agl.status_code == 200
+        assert r_ov_agl.json()["missing_powers"] == []
+    finally:
+        temp_acting.is_active = False
+        db_session.add(temp_acting)
+        await db_session.commit()
 
     # --- 9. add_org_group_leader partial mutation (add_member ok, set_member_role 503):
     #        MUST record failed receipt and NEVER silently revert to pending_approval! ---

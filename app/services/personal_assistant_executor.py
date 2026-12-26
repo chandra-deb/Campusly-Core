@@ -143,7 +143,6 @@ from app.services.permission_service import (
 )
 from app.services.power_catalog import (
     POWER_PRESETS,
-    compute_effective_org_powers,
     expand_implied_powers,
 )
 from app.utils.datetime_utils import ensure_timezone_aware
@@ -994,7 +993,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
             ).all()
         )
         direct_powers = sorted(set(grant_rows))
-        effective_powers = list(compute_effective_org_powers(direct_powers))
+        effective_powers = sorted(expand_implied_powers(direct_powers))
         if member_row is not None or is_acting_pres or is_real_pres:
             hydrated_org_members[student_id] = HydratedOrgMemberOut(
                 student_id=student_id,
