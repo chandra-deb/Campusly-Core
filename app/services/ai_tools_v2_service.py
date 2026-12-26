@@ -8,7 +8,9 @@ Security invariants:
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Callable, Optional, Sequence
 import uuid
 
@@ -17,9 +19,16 @@ from sqlalchemy.orm import selectinload
 from sqlmodel import func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.ai.client import AIEngineClient
 from app.core import database as core_database
 from app.core.config import settings
-from app.exceptions import AuthorizationError, NotFoundError, ValidationError
+from app.exceptions import (
+    AuthorizationError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationError,
+)
+from app.messaging.engine_client import MessagingEngineClient
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.activity_session import ActivitySession
@@ -47,6 +56,8 @@ from app.schemas.ai_tools_v2 import (
     OrgActivitiesListOut,
     OrgActivityListItemOut,
     OrgAttendanceReportOut,
+    OrgGroupsListOut,
+    OrgGroupSummaryOut,
     OrganizerActivityDetailOut,
     OrganizerContextOut,
     OrganizerOrgContextOut,
@@ -58,15 +69,27 @@ from app.schemas.ai_tools_v2 import (
     ValidateProposalOut,
     compute_activity_version,
 )
+from app.schemas.organization import (
+    OrgMemberListResponse,
+    OrgPowerAuditResponse,
+    PowerCatalogResponse,
+)
+from app.services import org_member_service
 from app.services.permission_service import (
     POWER_ACTIVITY_READ_INTERNAL,
     POWER_ATTENDANCE_READ_STATS,
+    POWER_GROUP_ASSISTANT_MANAGE,
+    POWER_GROUP_NOTICE_SEND,
     POWER_PERSONAL_ASSISTANT_USE,
     POWER_REGISTRATION_REVIEW,
     POWER_VOLUNTEER_MANAGE,
     PermissionService,
 )
-from app.services.personal_assistant_executor import validate_proposal_in_readonly_tx
+from app.services.personal_assistant_executor import (
+    _fetch_conversation_members_bounded,
+    run_validate_proposal_phase_b,
+    validate_proposal_phase_a_in_readonly_tx,
+)
 from app.utils.datetime_utils import ensure_timezone_aware
 
 
@@ -85,8 +108,12 @@ class AIToolsV2Service:
         self,
         *,
         session_maker: Optional[Callable[[], AsyncSession]] = None,
+        engine_client: Optional[MessagingEngineClient] = None,
+        ai_client: Optional[AIEngineClient] = None,
     ) -> None:
         self._session_maker_override = session_maker
+        self._engine = engine_client
+        self._ai = ai_client
 
     def _open_session(self) -> AsyncSession:
         maker = self._session_maker_override or core_database.async_session_maker
@@ -132,6 +159,8 @@ class AIToolsV2Service:
                         is_acting=o.is_acting,
                         display_title=o.display_title,
                         powers=list(o.powers),
+                        can_manage_members=o.can_manage_members,
+                        can_manage_acting_presidents=o.can_manage_acting_presidents,
                     )
                     for o in orgs
                 ],
@@ -907,6 +936,7 @@ class AIToolsV2Service:
                     (
                         POWER_VOLUNTEER_MANAGE in o.powers
                         or POWER_REGISTRATION_REVIEW in o.powers
+                        or o.can_manage_members
                     )
                     for o in orgs
                 )
@@ -948,7 +978,214 @@ class AIToolsV2Service:
             return StudentSearchOut(query=trimmed, results=items, total=len(items))
 
     # ------------------------------------------------------------------
-    # 4.7 POST /ai-tools/v2/proposals/validate
+    # V3-M2 3.1 GET /ai-tools/v2/orgs/{org_id}/groups
+    # ------------------------------------------------------------------
+
+    async def list_org_groups(
+        self,
+        *,
+        actor_id: str,
+        org_id: int,
+        limit: int = 25,
+    ) -> OrgGroupsListOut:
+        """List active org groups enriched outside DB TX with live Messaging role/membership."""
+        clamped_limit = max(1, min(50, limit))
+
+        # Phase 1: short read DB TX closed BEFORE any Messaging HTTP calls!
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            await PermissionService.require(
+                session,
+                actor,
+                POWER_ACTIVITY_READ_INTERNAL,
+                org_id=org_id,
+            )
+            has_notice_power = await PermissionService.can(
+                session, actor, POWER_GROUP_NOTICE_SEND, org_id=org_id
+            )
+            has_assistant_power = await PermissionService.can(
+                session, actor, POWER_GROUP_ASSISTANT_MANAGE, org_id=org_id
+            )
+
+            group_rows = list(
+                (
+                    await session.exec(
+                        select(MessagingGroup)
+                        .where(
+                            MessagingGroup.org_id == org_id,
+                            MessagingGroup.status == "active",
+                            MessagingGroup.conversation_id.is_not(None),
+                        )
+                        .order_by(MessagingGroup.created_at.desc(), MessagingGroup.id.desc())
+                        .limit(clamped_limit)
+                    )
+                ).all()
+            )
+            if not group_rows:
+                return OrgGroupsListOut(org_id=org_id, groups=[])
+
+            gids = [g.id for g in group_rows]
+            link_rows = (
+                await session.exec(
+                    select(
+                        MessagingGroupActivity.group_id,
+                        MessagingGroupActivity.activity_id,
+                    )
+                    .where(MessagingGroupActivity.group_id.in_(gids))
+                    .order_by(
+                        MessagingGroupActivity.created_at.asc(),
+                        MessagingGroupActivity.activity_id.asc(),
+                    )
+                )
+            ).all()
+            linked_map: dict[uuid.UUID, list[int]] = defaultdict(list)
+            for gid, aid in link_rows:
+                linked_map[gid].append(int(aid))
+
+            group_snaps = [
+                SimpleNamespace(
+                    group_id=str(g.id),
+                    conversation_id=str(g.conversation_id),
+                    name=g.name,
+                    assistant_enabled=bool(g.assistant_enabled),
+                    linked_activity_ids=list(linked_map.get(g.id, [])),
+                )
+                for g in group_rows
+                if g.conversation_id is not None
+            ]
+
+        if self._engine is None:
+            raise ServiceUnavailableError("Messaging service temporarily unavailable")
+
+        # Phase 2: bounded Messaging fan-out OUTSIDE DB TX (Semaphore(5), 3s/group, 10s total)
+        member_map = await _fetch_conversation_members_bounded(
+            self._engine,
+            [g.conversation_id for g in group_snaps],
+        )
+
+        summaries: list[OrgGroupSummaryOut] = []
+        failed_count = 0
+        for g in group_snaps:
+            members, err_kind = member_map.get(g.conversation_id, (None, "unavailable"))
+            if err_kind == "not_found":
+                # Upstream conversation deleted/archived -> omit row
+                continue
+            primary_aid = g.linked_activity_ids[0] if g.linked_activity_ids else None
+            if err_kind is not None or members is None:
+                failed_count += 1
+                summaries.append(
+                    OrgGroupSummaryOut(
+                        group_id=g.group_id,
+                        conversation_id=g.conversation_id,
+                        name=g.name,
+                        activity_id=primary_aid,
+                        assistant_enabled=g.assistant_enabled,
+                        linked_activity_ids=g.linked_activity_ids,
+                        member_count=None,
+                        caller_is_member=False,
+                        caller_role=None,
+                        can_post_notice=False,
+                        can_manage_assistant=False,
+                        membership_lookup_failed=True,
+                    )
+                )
+                continue
+
+            caller_member = next(
+                (m for m in members if m.kind == "human" and m.sub == actor_id),
+                None,
+            )
+            caller_is_member = caller_member is not None
+            caller_role = (
+                ("manager" if caller_member.role == "manager" else "member")
+                if caller_member is not None
+                else None
+            )
+            human_count = sum(1 for m in members if m.kind == "human")
+            # Privacy rule: null headcount for non-member organizers
+            visible_member_count = human_count if caller_is_member else None
+            can_post_notice = (caller_role == "manager") and has_notice_power
+            can_manage_assistant = (
+                g.assistant_enabled
+                and caller_is_member
+                and ((caller_role == "manager") or has_assistant_power)
+            )
+            summaries.append(
+                OrgGroupSummaryOut(
+                    group_id=g.group_id,
+                    conversation_id=g.conversation_id,
+                    name=g.name,
+                    activity_id=primary_aid,
+                    assistant_enabled=g.assistant_enabled,
+                    linked_activity_ids=g.linked_activity_ids,
+                    member_count=visible_member_count,
+                    caller_is_member=caller_is_member,
+                    caller_role=caller_role,
+                    can_post_notice=can_post_notice,
+                    can_manage_assistant=can_manage_assistant,
+                    membership_lookup_failed=False,
+                )
+            )
+
+        if group_snaps and failed_count == len(group_snaps):
+            raise ServiceUnavailableError("Messaging service temporarily unavailable")
+
+        return OrgGroupsListOut(org_id=org_id, groups=summaries)
+
+    # ------------------------------------------------------------------
+    # V3-M2 3.2 - 3.4 Org Members, Power Audit & Power Catalog
+    # ------------------------------------------------------------------
+
+    async def list_org_members(
+        self,
+        *,
+        actor_id: str,
+        org_id: int,
+    ) -> OrgMemberListResponse:
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            if not await PermissionService.can_view_org_team(session, actor, org_id):
+                raise AuthorizationError(
+                    "Only the organization President, Acting President, or org-owning Admin can view org members"
+                )
+            return await org_member_service.list_org_members(session, org_id, actor)
+
+    async def get_org_power_audit(
+        self,
+        *,
+        actor_id: str,
+        org_id: int,
+        student_id: Optional[int] = None,
+        limit: int = 20,
+    ) -> OrgPowerAuditResponse:
+        clamped_limit = max(1, min(50, limit))
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            if not await PermissionService.can_view_org_team(session, actor, org_id):
+                raise AuthorizationError(
+                    "Only the organization President, Acting President, or org-owning Admin can view power audit"
+                )
+            return await org_member_service.list_org_power_audit(
+                session,
+                org_id,
+                student_id=student_id,
+                limit=clamped_limit,
+            )
+
+    async def get_power_catalog(
+        self,
+        *,
+        actor_id: str,
+    ) -> PowerCatalogResponse:
+        async with self._open_session() as session:
+            actor = await self._load_active_actor(session, actor_id)
+            await PermissionService.require(
+                session, actor, POWER_PERSONAL_ASSISTANT_USE
+            )
+            return org_member_service.get_power_catalog()
+
+    # ------------------------------------------------------------------
+    # 4.7 POST /ai-tools/v2/proposals/validate (Two-Phase Dry-Run)
     # ------------------------------------------------------------------
 
     async def validate_proposal(
@@ -957,17 +1194,24 @@ class AIToolsV2Service:
         actor_id: str,
         request: ValidateProposalInput,
     ) -> ValidateProposalOut:
+        # Phase A: strictly PostgreSQL READ ONLY transaction (closed BEFORE any HTTP!)
         async with self._open_session() as session:
             try:
                 await session.execute(sa.text("SET TRANSACTION READ ONLY"))
                 actor = await self._load_active_actor(session, actor_id)
-                out = await validate_proposal_in_readonly_tx(
+                phase_a = await validate_proposal_phase_a_in_readonly_tx(
                     session,
                     actor=actor,
                     request=request,
                 )
                 if session.new or session.dirty or session.deleted:
                     raise RuntimeError("Read-only proposal validation dirtied the session")
-                return out
             finally:
                 await session.rollback()
+
+        # Phase B: external Messaging & AI Engine HTTP outside any DB transaction!
+        return await run_validate_proposal_phase_b(
+            phase_a=phase_a,
+            engine_client=self._engine,
+            ai_client=self._ai,
+        )

@@ -357,7 +357,9 @@ async def test_ai_tools_v2_routes_context_activities_attendance_students_and_val
     assert ctx["default_timezone"] == "Asia/Shanghai"
     assert len(ctx["organizations"]) == 1
     assert ctx["organizations"][0]["org_id"] == org_a.id
-    assert len(ctx["organizations"][0]["powers"]) == 11
+    assert len(ctx["organizations"][0]["powers"]) == 12
+    assert ctx["organizations"][0]["can_manage_members"] is True
+    assert ctx["organizations"][0]["can_manage_acting_presidents"] is True
     assert ctx["organizations"][0]["powers"] == sorted(ctx["organizations"][0]["powers"])
 
     # VP is ineligible

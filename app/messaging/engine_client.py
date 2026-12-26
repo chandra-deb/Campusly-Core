@@ -9,7 +9,9 @@ Design invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
+import re
 from typing import Any, Optional
 import uuid
 
@@ -22,6 +24,9 @@ logger = logging.getLogger(__name__)
 _MAX_MEMBER_PAGES = 500
 _MAX_CONVERSATION_PAGES = 10
 _DEFAULT_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0)
+_CLIENT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_MAX_MESSAGE_TEXT_BYTES = 8192
+_MAX_METADATA_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -359,6 +364,80 @@ class MessagingEngineClient:
         )
         if response.status_code != 204:
             raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+
+    async def send_message_as_human(
+        self,
+        conversation_id: str,
+        user_id: str,
+        *,
+        client_key: str,
+        text: str,
+        reply_to_seq: Optional[int] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """POST /v1/conversations/{id}/messages as an authenticated human (`scopes='send'`).
+
+        Enforces Messaging Schema v6 `client_key` regex (`^[A-Za-z0-9._-]{1,128}$`, zero colons),
+        UTF-8 byte cap (`<= 8192` B), and optional metadata byte cap (`<= 4096` B).
+        """
+        if not isinstance(client_key, str) or not _CLIENT_KEY_RE.fullmatch(client_key):
+            raise ValueError("client_key must match ^[A-Za-z0-9._-]{1,128}$")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("message text must be non-blank")
+        if "\x00" in text:
+            raise ValueError("message text must not contain NUL bytes")
+        if len(text.encode("utf-8")) > _MAX_MESSAGE_TEXT_BYTES:
+            raise ValueError(f"message text exceeds {_MAX_MESSAGE_TEXT_BYTES} UTF-8 bytes")
+        if reply_to_seq is not None and (isinstance(reply_to_seq, bool) or reply_to_seq < 1):
+            raise ValueError("reply_to_seq must be a positive integer")
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata must be a dict")
+            meta_bytes = json.dumps(
+                metadata,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            ).encode("utf-8")
+            if len(meta_bytes) > _MAX_METADATA_BYTES:
+                raise ValueError(f"metadata exceeds {_MAX_METADATA_BYTES} UTF-8 bytes")
+
+        minted = self._minter.mint_human_token(
+            user_id=user_id,
+            scopes="send",
+            ttl_seconds=60,
+        )
+        body: dict[str, Any] = {
+            "client_key": client_key,
+            "text": text,
+        }
+        if reply_to_seq is not None:
+            body["reply_to_seq"] = reply_to_seq
+        if metadata is not None:
+            body["metadata"] = metadata
+
+        response = await self._request(
+            "POST",
+            f"/v1/conversations/{conversation_id}/messages",
+            bearer_token=minted.token,
+            json_body=body,
+        )
+        if response.status_code not in (200, 201):
+            raise EngineHTTPStatusError(response.status_code, _parse_error_code(response))
+        try:
+            payload = response.json()
+            if not isinstance(payload, dict) or "id" not in payload or "seq" not in payload:
+                raise ValueError("missing id/seq in send response")
+            return payload
+        except EngineHTTPStatusError:
+            raise
+        except Exception as exc:
+            raise EngineHTTPStatusError(
+                502,
+                "invalid_engine_response",
+                "Invalid message payload from Messaging Engine",
+            ) from exc
 
     async def delete_group(self, conversation_id: str) -> int:
         """POST /v1/conversations/{id}/delete with zero-byte body and service `conversations:delete` token.

@@ -269,52 +269,20 @@ async def assign_acting_president(
     and races with `DELETE /members` stay consistent.
     """
     president_student, _role, _org = president_data
+    caller_user = await session.get(User, president_student.user_id)
+    assert caller_user is not None
 
-    target = await session.get(Student, request.student_id)
-    if target is None:
-        raise NotFoundError("Student not found")
-    if target.id == president_student.id:
-        raise ValidationError(
-            "The organization's president cannot be assigned as acting president"
-        )
-    assert target.id is not None
-
-    await org_member_service.acquire_org_member_lock(session, org_id, target.id)
-
-    existing = await session.exec(
-        select(OrganizationRole)
-        .options(noload(OrganizationRole.assigned_by_user))  # pyright: ignore[reportArgumentType]
-        .where(
-            OrganizationRole.org_id == org_id,
-            OrganizationRole.student_id == target.id,
-            OrganizationRole.role == OrgRole.PRESIDENT,
-            OrganizationRole.is_acting == True,  # noqa: E712
-            OrganizationRole.is_active == True,  # noqa: E712
-        )
-        .with_for_update(of=OrganizationRole)
-    )
-    if existing.first() is not None:
-        return await _acting_president_response(session, org_id)
-
-    now = datetime.now(timezone.utc)
-    acting_role = OrganizationRole(
-        student_id=target.id,
-        org_id=org_id,
-        role=OrgRole.PRESIDENT,
-        is_acting=True,
-        is_active=True,
-        assigned_by=president_student.user_id,
-        assigned_at=now,
-    )
-    session.add(acting_role)
     try:
+        await org_member_service._assign_acting_president_tx(
+            session, org_id, caller_user, request.student_id
+        )
         await session.commit()
     except IntegrityError:
         await session.rollback()
         existing_after = await session.exec(
             select(OrganizationRole).where(
                 OrganizationRole.org_id == org_id,
-                OrganizationRole.student_id == target.id,
+                OrganizationRole.student_id == request.student_id,
                 OrganizationRole.role == OrgRole.PRESIDENT,
                 OrganizationRole.is_acting == True,  # noqa: E712
                 OrganizationRole.is_active == True,  # noqa: E712
@@ -344,26 +312,7 @@ async def revoke_acting_president_for_student(
     """
     _student, _role, _org = president_data
 
-    await org_member_service.acquire_org_member_lock(session, org_id, student_id)
-
-    now = datetime.now(timezone.utc)
-    current = await session.exec(
-        select(OrganizationRole)
-        .options(noload(OrganizationRole.assigned_by_user))  # pyright: ignore[reportArgumentType]
-        .where(
-            OrganizationRole.org_id == org_id,
-            OrganizationRole.student_id == student_id,
-            OrganizationRole.role == OrgRole.PRESIDENT,
-            OrganizationRole.is_acting == True,  # noqa: E712
-            OrganizationRole.is_active == True,  # noqa: E712
-        )
-        .with_for_update(of=OrganizationRole)
-    )
-    for role in current.all():
-        role.is_active = False
-        role.deactivated_at = now
-        session.add(role)
-
+    await org_member_service._revoke_acting_president_tx(session, org_id, student_id)
     await session.commit()
 
     return await _acting_president_response(session, org_id)

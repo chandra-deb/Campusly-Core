@@ -505,3 +505,192 @@ class AIEngineClient:
             resp.status_code,
         )
         raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    # ------------------------------------------------------------------
+    # V3-M2 Command Center: Group Escalations/Knowledge & Member Requests
+    # ------------------------------------------------------------------
+
+    async def get_group_escalation(
+        self,
+        *,
+        group_id: str,
+        escalation_id: int,
+        actor_id: Optional[str] = None,
+    ) -> AIEngineProxyResult:
+        """GET /v1/groups/{group_id}/escalations/{escalation_id} (scope `escalations:read`)."""
+        return await self.proxy(
+            "GET",
+            f"/v1/groups/{group_id}/escalations/{escalation_id}",
+            scope="escalations:read",
+            actor_id=actor_id,
+        )
+
+    async def list_group_knowledge(
+        self,
+        *,
+        group_id: str,
+        actor_id: Optional[str] = None,
+        limit: int = 200,
+        cursor: Optional[int] = None,
+    ) -> AIEngineProxyResult:
+        """GET /v1/groups/{group_id}/knowledge (scope `knowledge:read`)."""
+        params: dict[str, Any] = {"limit": max(1, min(limit, 200))}
+        if cursor is not None:
+            params["cursor"] = cursor
+        return await self.proxy(
+            "GET",
+            f"/v1/groups/{group_id}/knowledge",
+            scope="knowledge:read",
+            actor_id=actor_id,
+            params=params,
+        )
+
+    async def answer_group_escalation(
+        self,
+        *,
+        group_id: str,
+        escalation_id: int,
+        actor_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """POST /v1/groups/{group_id}/escalations/{escalation_id}/answer (`escalations:write`)."""
+        return await self.proxy(
+            "POST",
+            f"/v1/groups/{group_id}/escalations/{escalation_id}/answer",
+            scope="escalations:write",
+            actor_id=actor_id,
+            json_body=payload,
+        )
+
+    async def resolve_group_conflict(
+        self,
+        *,
+        group_id: str,
+        conflict_id: int,
+        actor_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """POST /v1/groups/{group_id}/conflicts/{conflict_id}/resolve (`escalations:write`)."""
+        return await self.proxy(
+            "POST",
+            f"/v1/groups/{group_id}/conflicts/{conflict_id}/resolve",
+            scope="escalations:write",
+            actor_id=actor_id,
+            json_body=payload,
+        )
+
+    async def dismiss_group_escalation(
+        self,
+        *,
+        group_id: str,
+        escalation_id: int,
+        actor_id: str,
+    ) -> AIEngineProxyResult:
+        """POST /v1/groups/{group_id}/escalations/{escalation_id}/dismiss (`escalations:write`)."""
+        return await self.proxy(
+            "POST",
+            f"/v1/groups/{group_id}/escalations/{escalation_id}/dismiss",
+            scope="escalations:write",
+            actor_id=actor_id,
+            empty_body=True,
+        )
+
+    async def create_group_knowledge(
+        self,
+        *,
+        group_id: str,
+        actor_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """POST /v1/groups/{group_id}/knowledge (scope `knowledge:write`)."""
+        return await self.proxy(
+            "POST",
+            f"/v1/groups/{group_id}/knowledge",
+            scope="knowledge:write",
+            actor_id=actor_id,
+            json_body=payload,
+        )
+
+    async def update_group_knowledge(
+        self,
+        *,
+        group_id: str,
+        item_id: int,
+        actor_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """PATCH /v1/groups/{group_id}/knowledge/{item_id} (scope `knowledge:write`)."""
+        return await self.proxy(
+            "PATCH",
+            f"/v1/groups/{group_id}/knowledge/{item_id}",
+            scope="knowledge:write",
+            actor_id=actor_id,
+            json_body=payload,
+        )
+
+    async def delete_group_knowledge(
+        self,
+        *,
+        group_id: str,
+        item_id: int,
+        actor_id: str,
+    ) -> AIEngineProxyResult:
+        """DELETE /v1/groups/{group_id}/knowledge/{item_id} (scope `knowledge:write`)."""
+        return await self.proxy(
+            "DELETE",
+            f"/v1/groups/{group_id}/knowledge/{item_id}",
+            scope="knowledge:write",
+            actor_id=actor_id,
+            empty_body=True,
+        )
+
+    async def get_open_member_request_count(
+        self,
+        *,
+        org_id: int,
+        requested_by_user_id: str,
+        actor_id: Optional[str] = None,
+    ) -> AIEngineProxyResult:
+        """GET /v1/proposals/member-requests/open-count (scope `proposals:read`)."""
+        return await self.proxy(
+            "GET",
+            "/v1/proposals/member-requests/open-count",
+            scope="proposals:read",
+            actor_id=actor_id,
+            params={
+                "org_id": org_id,
+                "requested_by_user_id": requested_by_user_id,
+            },
+        )
+
+    async def create_member_request_proposal(
+        self,
+        *,
+        actor_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """POST /v1/proposals/member-request (scope `proposals:write`, actor_id=requester)."""
+        resp = await self._request(
+            "POST",
+            "/v1/proposals/member-request",
+            scope="proposals:write",
+            actor_id=actor_id,
+            json_body=payload,
+        )
+        if resp.status_code in (401, 403):
+            logger.error(
+                "AI Engine rejected Core service token on create_member_request_proposal: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code in (200, 201, 404, 409, 422):
+            return AIEngineProxyResult(
+                status_code=resp.status_code,
+                body=bytes(resp.content),
+                content_type=resp.headers.get("content-type", "application/json"),
+            )
+        logger.warning(
+            "AI Engine create_member_request_proposal unavailable: status=%s",
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional, Sequence
 
 import sqlalchemy as sa
 from sqlalchemy.orm import noload, selectinload
@@ -30,6 +30,7 @@ from app.models.user import User
 from app.schemas.organization import (
     ActingPresidentDetails,
     MemberPowerGrantItem,
+    MemberPowerGrantSpec,
     OrgMemberAddRequest,
     OrgMemberDetailResponse,
     OrgMemberListResponse,
@@ -351,20 +352,26 @@ async def list_org_members(
     )
 
 
-async def add_org_member(
+async def _add_org_member_tx(
     session: AsyncSession,
     org_id: int,
     caller: User,
-    request: OrgMemberAddRequest,
-) -> OrgMemberDetailResponse:
-    """Add (or reactivate) an org MEMBER with optional cosmetic display_title and initial grants."""
-    await acquire_org_member_lock(session, org_id, request.student_id)
+    *,
+    student_id: int,
+    display_title: Optional[str] = None,
+    preset_id: Optional[str] = None,
+    powers: Optional[Sequence[str]] = None,
+    expires_at: Optional[datetime] = None,
+    now_utc: Optional[datetime] = None,
+) -> tuple[OrganizationRole, Student, bool]:
+    """Flush-only transactional helper to add an org MEMBER + initial grants (never commits)."""
+    await acquire_org_member_lock(session, org_id, student_id)
 
     student = (
         await session.exec(
             select(Student)
             .options(selectinload(Student.user))  # pyright: ignore[reportArgumentType]
-            .where(Student.id == request.student_id)
+            .where(Student.id == student_id)
         )
     ).first()
     if student is None:
@@ -378,7 +385,7 @@ async def add_org_member(
             details={"code": "student_inactive"},
         )
 
-    existing_roles = await _lock_student_org_roles(session, org_id, request.student_id)
+    existing_roles = await _lock_student_org_roles(session, org_id, student_id)
     active_roles = [r for r in existing_roles if r.is_active]
     if any(r.role == OrgRole.PRESIDENT and not r.is_acting for r in active_roles):
         raise ValidationError(
@@ -396,37 +403,44 @@ async def add_org_member(
         for r in existing_roles
     )
 
-    now_utc = datetime.now(timezone.utc)
-    # Always insert a fresh active MEMBER row (preserving historical deactivated rows for audit).
+    now = now_utc or datetime.now(timezone.utc)
     member_role = OrganizationRole(
-        student_id=request.student_id,
+        student_id=student_id,
         org_id=org_id,
         role=OrgRole.MEMBER,
         is_acting=False,
-        display_title=request.display_title,
+        display_title=display_title,
         assigned_by=caller.id,
-        assigned_at=now_utc,
+        assigned_at=now,
         is_active=True,
     )
     session.add(member_role)
 
-    # Clear expired grants and any unexpected stray active grants before inserting initial grants.
-    existing_grants = await _load_unrevoked_grants_for_update(
-        session, org_id, request.student_id
-    )
-    stray_active = await _mark_expired_grants_revoked(session, existing_grants, now_utc)
+    existing_grants = await _load_unrevoked_grants_for_update(session, org_id, student_id)
+    stray_active = await _mark_expired_grants_revoked(session, existing_grants, now)
     if stray_active:
         for g in stray_active:
-            g.revoked_at = now_utc
+            g.revoked_at = now
             g.revoked_by = caller.id
             g.revoke_reason = "replaced"
             session.add(g)
         await session.flush()
 
-    if request.preset_id is not None:
-        initial_powers = sorted(POWER_PRESETS[request.preset_id].direct_powers)
-    elif request.powers is not None:
-        initial_powers = sorted(request.powers)
+    if preset_id is not None:
+        if preset_id not in POWER_PRESETS:
+            raise ValidationError(
+                f"Unknown preset_id: {preset_id!r}",
+                details={"code": "unknown_preset"},
+            )
+        initial_powers = sorted(POWER_PRESETS[preset_id].direct_powers)
+    elif powers is not None:
+        for p in powers:
+            if p not in POWER_CATALOG:
+                raise ValidationError(
+                    f"Unknown or non-grantable power: {p!r}",
+                    details={"code": "unknown_power"},
+                )
+        initial_powers = sorted(set(powers))
     else:
         initial_powers = []
 
@@ -434,14 +448,37 @@ async def add_org_member(
         session.add(
             OrganizationPowerGrant(
                 org_id=org_id,
-                student_id=request.student_id,
+                student_id=student_id,
                 power=power,
                 granted_by=caller.id,
-                granted_at=now_utc,
-                expires_at=request.expires_at,
+                granted_at=now,
+                expires_at=expires_at,
             )
         )
 
+    await session.flush()
+    return member_role, student, is_also_acting
+
+
+async def add_org_member(
+    session: AsyncSession,
+    org_id: int,
+    caller: User,
+    request: OrgMemberAddRequest,
+) -> OrgMemberDetailResponse:
+    """Add (or reactivate) an org MEMBER with optional cosmetic display_title and initial grants."""
+    now_utc = datetime.now(timezone.utc)
+    member_role, student, is_also_acting = await _add_org_member_tx(
+        session,
+        org_id,
+        caller,
+        student_id=request.student_id,
+        display_title=request.display_title,
+        preset_id=request.preset_id,
+        powers=request.powers,
+        expires_at=request.expires_at,
+        now_utc=now_utc,
+    )
     await session.commit()
     await session.refresh(member_role)
 
@@ -455,13 +492,13 @@ async def add_org_member(
     )
 
 
-async def update_org_member(
+async def _update_org_member_title_tx(
     session: AsyncSession,
     org_id: int,
     student_id: int,
-    request: OrgMemberUpdateRequest,
-) -> OrgMemberDetailResponse:
-    """Update an active org member's cosmetic `display_title` without modifying power grants."""
+    display_title: Optional[str],
+) -> tuple[OrganizationRole, bool]:
+    """Flush-only transactional helper to update a member's cosmetic title (never commits)."""
     await acquire_org_member_lock(session, org_id, student_id)
 
     existing_roles = await _lock_student_org_roles(session, org_id, student_id)
@@ -480,8 +517,22 @@ async def update_org_member(
         for r in existing_roles
     )
 
-    member_role.display_title = request.display_title
+    member_role.display_title = display_title
     session.add(member_role)
+    await session.flush()
+    return member_role, is_also_acting
+
+
+async def update_org_member(
+    session: AsyncSession,
+    org_id: int,
+    student_id: int,
+    request: OrgMemberUpdateRequest,
+) -> OrgMemberDetailResponse:
+    """Update an active org member's cosmetic `display_title` without modifying power grants."""
+    member_role, is_also_acting = await _update_org_member_title_tx(
+        session, org_id, student_id, request.display_title
+    )
     await session.commit()
     await session.refresh(member_role)
 
@@ -502,14 +553,20 @@ async def update_org_member(
     )
 
 
-async def replace_org_member_powers(
+async def _update_org_member_powers_tx(
     session: AsyncSession,
     org_id: int,
     student_id: int,
     caller: User,
-    request: OrgMemberPowersReplaceRequest,
-) -> OrgMemberDetailResponse:
-    """Atomically replace an active member's complete `direct_powers` set in one transaction."""
+    *,
+    mode: Literal["replace", "add", "revoke"] = "replace",
+    preset_id: Optional[str] = None,
+    power_specs: Optional[Sequence[MemberPowerGrantSpec]] = None,
+    powers: Optional[Sequence[str]] = None,
+    expires_at: Optional[datetime] = None,
+    now_utc: Optional[datetime] = None,
+) -> tuple[OrganizationRole, bool]:
+    """Flush-only transactional helper for `replace`, `add`, and `revoke` power updates."""
     await acquire_org_member_lock(session, org_id, student_id)
 
     existing_roles = await _lock_student_org_roles(session, org_id, student_id)
@@ -528,46 +585,93 @@ async def replace_org_member_powers(
         for r in existing_roles
     )
 
-    now_utc = datetime.now(timezone.utc)
+    now = now_utc or datetime.now(timezone.utc)
     existing_grants = await _load_unrevoked_grants_for_update(session, org_id, student_id)
-    still_active = await _mark_expired_grants_revoked(session, existing_grants, now_utc)
-
-    if request.preset_id is not None:
-        target: dict[str, Optional[datetime]] = {
-            power: request.preset_expires_at
-            for power in POWER_PRESETS[request.preset_id].direct_powers
-        }
-    else:
-        target = {item.power: item.expires_at for item in (request.powers or [])}
-
+    still_active = await _mark_expired_grants_revoked(session, existing_grants, now)
     active_by_power = {row.power: row for row in still_active}
+
+    if mode == "revoke":
+        target_revoke = list(powers or [])
+        for p in target_revoke:
+            if p not in POWER_CATALOG:
+                raise ValidationError(
+                    f"Unknown or non-grantable power: {p!r}",
+                    details={"code": "unknown_power"},
+                )
+        revoked_any = False
+        for power in sorted(set(target_revoke)):
+            row = active_by_power.get(power)
+            if row is not None:
+                row.revoked_at = now
+                row.revoked_by = caller.id
+                row.revoke_reason = "revoked"
+                session.add(row)
+                revoked_any = True
+        if revoked_any:
+            await session.flush()
+        return member_role, is_also_acting
+
+    if preset_id is not None:
+        if preset_id not in POWER_PRESETS:
+            raise ValidationError(
+                f"Unknown preset_id: {preset_id!r}",
+                details={"code": "unknown_preset"},
+            )
+        target: dict[str, Optional[datetime]] = {
+            power: expires_at for power in POWER_PRESETS[preset_id].direct_powers
+        }
+    elif power_specs is not None:
+        target = {item.power: item.expires_at for item in power_specs}
+    else:
+        for p in powers or []:
+            if p not in POWER_CATALOG:
+                raise ValidationError(
+                    f"Unknown or non-grantable power: {p!r}",
+                    details={"code": "unknown_power"},
+                )
+        target = {power: expires_at for power in (powers or [])}
+
     to_insert: list[tuple[str, Optional[datetime]]] = []
     revoked_any = False
 
-    for power, row in active_by_power.items():
-        if power not in target:
-            row.revoked_at = now_utc
-            row.revoked_by = caller.id
-            row.revoke_reason = "replaced"
-            session.add(row)
-            revoked_any = True
-        else:
-            current_exp = _normalize_utc(row.expires_at)
-            target_exp = _normalize_utc(target[power])
-            if current_exp != target_exp:
-                row.revoked_at = now_utc
+    if mode == "replace":
+        for power, row in active_by_power.items():
+            if power not in target:
+                row.revoked_at = now
                 row.revoked_by = caller.id
-                row.revoke_reason = "expiry_updated"
+                row.revoke_reason = "replaced"
                 session.add(row)
                 revoked_any = True
-                to_insert.append((power, target[power]))
+            else:
+                current_exp = _normalize_utc(row.expires_at)
+                target_exp = _normalize_utc(target[power])
+                if current_exp != target_exp:
+                    row.revoked_at = now
+                    row.revoked_by = caller.id
+                    row.revoke_reason = "expiry_updated"
+                    session.add(row)
+                    revoked_any = True
+                    to_insert.append((power, target[power]))
+    else:
+        # mode == "add": preserve all active grants outside `target` untouched.
+        for power, target_exp_raw in sorted(target.items()):
+            existing_row = active_by_power.get(power)
+            if existing_row is not None:
+                current_exp = _normalize_utc(existing_row.expires_at)
+                target_exp = _normalize_utc(target_exp_raw)
+                if current_exp != target_exp:
+                    existing_row.revoked_at = now
+                    existing_row.revoked_by = caller.id
+                    existing_row.revoke_reason = "expiry_updated"
+                    session.add(existing_row)
+                    revoked_any = True
+                    to_insert.append((power, target_exp_raw))
 
     for power in sorted(target.keys()):
         if power not in active_by_power:
             to_insert.append((power, target[power]))
 
-    # Flush revocations before inserts so uq_org_power_grants_active (WHERE revoked_at IS NULL)
-    # releases any replaced/expiry_updated power keys cleanly.
+    # Flush revocations before inserts so uq_org_power_grants_active releases replaced keys cleanly.
     if revoked_any:
         await session.flush()
 
@@ -578,11 +682,35 @@ async def replace_org_member_powers(
                 student_id=student_id,
                 power=power,
                 granted_by=caller.id,
-                granted_at=now_utc,
+                granted_at=now,
                 expires_at=exp,
             )
         )
 
+    await session.flush()
+    return member_role, is_also_acting
+
+
+async def replace_org_member_powers(
+    session: AsyncSession,
+    org_id: int,
+    student_id: int,
+    caller: User,
+    request: OrgMemberPowersReplaceRequest,
+) -> OrgMemberDetailResponse:
+    """Atomically replace an active member's complete `direct_powers` set in one transaction."""
+    now_utc = datetime.now(timezone.utc)
+    member_role, is_also_acting = await _update_org_member_powers_tx(
+        session,
+        org_id,
+        student_id,
+        caller,
+        mode="replace",
+        preset_id=request.preset_id,
+        power_specs=request.powers,
+        expires_at=request.preset_expires_at,
+        now_utc=now_utc,
+    )
     await session.commit()
     await session.refresh(member_role)
 
@@ -604,13 +732,15 @@ async def replace_org_member_powers(
     )
 
 
-async def remove_org_member(
+async def _remove_org_member_tx(
     session: AsyncSession,
     org_id: int,
     student_id: int,
     caller: User,
+    *,
+    now_utc: Optional[datetime] = None,
 ) -> None:
-    """Idempotently deactivate an org MEMBER and atomically revoke all active power grants."""
+    """Flush-only transactional helper to deactivate a MEMBER and revoke active grants."""
     await acquire_org_member_lock(session, org_id, student_id)
 
     existing_roles = await _lock_student_org_roles(session, org_id, student_id)
@@ -626,22 +756,119 @@ async def remove_org_member(
             details={"code": "acting_president_active"},
         )
 
-    now_utc = datetime.now(timezone.utc)
+    now = now_utc or datetime.now(timezone.utc)
     for role in existing_roles:
         if role.is_active and role.role == OrgRole.MEMBER:
             role.is_active = False
-            role.deactivated_at = now_utc
+            role.deactivated_at = now
             session.add(role)
 
     existing_grants = await _load_unrevoked_grants_for_update(session, org_id, student_id)
-    still_active = await _mark_expired_grants_revoked(session, existing_grants, now_utc)
+    still_active = await _mark_expired_grants_revoked(session, existing_grants, now)
     for row in still_active:
-        row.revoked_at = now_utc
+        row.revoked_at = now
         row.revoked_by = caller.id
         row.revoke_reason = "member_removed"
         session.add(row)
 
+    await session.flush()
+
+
+async def remove_org_member(
+    session: AsyncSession,
+    org_id: int,
+    student_id: int,
+    caller: User,
+) -> None:
+    """Idempotently deactivate an org MEMBER and atomically revoke all active power grants."""
+    await _remove_org_member_tx(session, org_id, student_id, caller)
     await session.commit()
+
+
+async def _assign_acting_president_tx(
+    session: AsyncSession,
+    org_id: int,
+    caller: User,
+    student_id: int,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> OrganizationRole:
+    """Flush-only transactional helper to appoint a student as Acting President."""
+    target = (
+        await session.exec(
+            select(Student)
+            .options(selectinload(Student.user))  # pyright: ignore[reportArgumentType]
+            .where(Student.id == student_id)
+        )
+    ).first()
+    if target is None:
+        raise NotFoundError(
+            "Student not found",
+            details={"code": "student_not_found"},
+        )
+    if target.user is None or not target.user.is_active:
+        raise ValidationError(
+            "Student account is inactive",
+            details={"code": "student_inactive"},
+        )
+    if target.user_id == caller.id:
+        raise ValidationError(
+            "The organization's president cannot be assigned as acting president",
+            details={"code": "cannot_assign_self_acting"},
+        )
+    assert target.id is not None
+
+    await acquire_org_member_lock(session, org_id, target.id)
+
+    existing_roles = await _lock_student_org_roles(session, org_id, target.id)
+    if any(r.is_active and r.role == OrgRole.PRESIDENT and not r.is_acting for r in existing_roles):
+        raise ValidationError(
+            "The organization's president cannot be assigned as acting president",
+            details={"code": "cannot_assign_president_acting"},
+        )
+    existing_acting = next(
+        (r for r in existing_roles if r.is_active and r.role == OrgRole.PRESIDENT and r.is_acting),
+        None,
+    )
+    if existing_acting is not None:
+        return existing_acting
+
+    now = now_utc or datetime.now(timezone.utc)
+    acting_role = OrganizationRole(
+        student_id=target.id,
+        org_id=org_id,
+        role=OrgRole.PRESIDENT,
+        is_acting=True,
+        is_active=True,
+        assigned_by=caller.id,
+        assigned_at=now,
+    )
+    session.add(acting_role)
+    await session.flush()
+    return acting_role
+
+
+async def _revoke_acting_president_tx(
+    session: AsyncSession,
+    org_id: int,
+    student_id: int,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> None:
+    """Flush-only transactional helper to revoke Acting President status (preserves MEMBER/grants)."""
+    await acquire_org_member_lock(session, org_id, student_id)
+
+    now = now_utc or datetime.now(timezone.utc)
+    existing_roles = await _lock_student_org_roles(session, org_id, student_id)
+    changed = False
+    for role in existing_roles:
+        if role.is_active and role.role == OrgRole.PRESIDENT and role.is_acting:
+            role.is_active = False
+            role.deactivated_at = now
+            session.add(role)
+            changed = True
+    if changed:
+        await session.flush()
 
 
 async def list_org_power_audit(

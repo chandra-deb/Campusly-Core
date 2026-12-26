@@ -420,8 +420,8 @@ def test_v3_migration_upgrade_legacy_vp_dedupe_constraints_and_downgrade_guard(p
 
 
 def test_power_catalog_implications_presets_and_strict_schemas():
-    assert len(POWER_CATALOG) == 10
-    assert len(ALL_OPERATIONAL_POWERS) == 10
+    assert len(POWER_CATALOG) == 11
+    assert len(ALL_OPERATIONAL_POWERS) == 11
     assert ALL_OPERATIONAL_POWERS == tuple(sorted(POWER_CATALOG.keys()))
     assert POWER_PERSONAL_ASSISTANT_USE not in POWER_CATALOG
     assert not is_valid_operational_power(POWER_PERSONAL_ASSISTANT_USE)
@@ -811,7 +811,7 @@ async def test_org_members_power_grants_audit_governance_and_no_store_api(
     assert r_cat.status_code == 200, r_cat.text
     assert r_cat.headers.get("cache-control") == "no-store"
     cat = r_cat.json()
-    assert len(cat["powers"]) == 10
+    assert len(cat["powers"]) == 11
     assert len(cat["presets"]) == 4
     assert all(p["id"] != POWER_PERSONAL_ASSISTANT_USE for p in cat["powers"])
     event_ops = next(p for p in cat["presets"] if p["id"] == "event_ops")
@@ -1454,6 +1454,8 @@ async def test_powered_member_personal_dm_credential_revocation_and_ai_tools_v2(
                 POWER_ACTIVITY_READ_INTERNAL,
                 POWER_PERSONAL_ASSISTANT_USE,
             ],
+            "can_manage_members": False,
+            "can_manage_acting_presidents": False,
         }
     ]
 
@@ -1486,6 +1488,8 @@ async def test_powered_member_personal_dm_credential_revocation_and_ai_tools_v2(
                 POWER_ACTIVITY_READ_INTERNAL,
                 POWER_PERSONAL_ASSISTANT_USE,
             ],
+            "can_manage_members": False,
+            "can_manage_acting_presidents": False,
         }
     ]
 

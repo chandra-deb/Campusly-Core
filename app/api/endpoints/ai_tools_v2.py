@@ -10,23 +10,37 @@ from __future__ import annotations
 from datetime import date
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Header, Query, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
-from app.ai.runtime import require_ai_enabled
+from app.ai.client import AIEngineClient
+from app.ai.runtime import get_optional_ai_client, require_ai_enabled
 from app.ai.tokens import AIToolClaims
 from app.api.endpoints.ai_tools import _AIToolAuthError, require_ai_scope
-from app.exceptions import AuthorizationError, NotFoundError, ValidationError
+from app.exceptions import (
+    AuthorizationError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationError,
+)
+from app.messaging.engine_client import MessagingEngineClient
+from app.messaging.runtime import get_engine_client
 from app.models.enums import ActivityStatus
 from app.schemas.ai_tools_v2 import (
     ActivityAttendanceReportOut,
     OrgActivitiesListOut,
     OrgAttendanceReportOut,
+    OrgGroupsListOut,
     OrganizerActivityDetailOut,
     OrganizerContextOut,
     StudentSearchOut,
     ValidateProposalInput,
     ValidateProposalOut,
+)
+from app.schemas.organization import (
+    OrgMemberListResponse,
+    OrgPowerAuditResponse,
+    PowerCatalogResponse,
 )
 from app.services.ai_tools_v2_service import AIToolsV2Service
 
@@ -37,8 +51,25 @@ router = APIRouter(
 )
 
 
-def get_ai_tools_v2_service() -> AIToolsV2Service:
-    return AIToolsV2Service()
+def _get_optional_engine_client(request: Request) -> Optional[MessagingEngineClient]:
+    override = request.app.dependency_overrides.get(get_engine_client)
+    if override is not None:
+        return override()
+    try:
+        return get_engine_client()
+    except ServiceUnavailableError:
+        return None
+
+
+def get_ai_tools_v2_service(
+    engine_client: Annotated[
+        Optional[MessagingEngineClient], Depends(_get_optional_engine_client)
+    ] = None,
+    ai_client: Annotated[
+        Optional[AIEngineClient], Depends(get_optional_ai_client)
+    ] = None,
+) -> AIToolsV2Service:
+    return AIToolsV2Service(engine_client=engine_client, ai_client=ai_client)
 
 
 def require_actor_id(
@@ -269,6 +300,91 @@ async def search_students(
     return out
 
 
+@router.get("/orgs/{org_id}/groups", response_model=OrgGroupsListOut)
+async def list_org_groups(
+    org_id: int,
+    response: Response,
+    _claims: Annotated[AIToolClaims, Depends(require_ai_scope("groups:manage_read"))],
+    actor_id: Annotated[str, Depends(require_actor_id)],
+    service: Annotated[AIToolsV2Service, Depends(get_ai_tools_v2_service)],
+    limit: Annotated[int, Query(ge=1, le=50)] = 25,
+) -> OrgGroupsListOut | JSONResponse:
+    try:
+        out = await service.list_org_groups(
+            actor_id=actor_id,
+            org_id=org_id,
+            limit=limit,
+        )
+    except AuthorizationError as exc:
+        return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
+    except ServiceUnavailableError as exc:
+        return _error_json(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "messaging_unavailable",
+            exc.message,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.get("/orgs/{org_id}/members", response_model=OrgMemberListResponse)
+async def list_org_members(
+    org_id: int,
+    response: Response,
+    _claims: Annotated[AIToolClaims, Depends(require_ai_scope("org_members:read"))],
+    actor_id: Annotated[str, Depends(require_actor_id)],
+    service: Annotated[AIToolsV2Service, Depends(get_ai_tools_v2_service)],
+) -> OrgMemberListResponse | JSONResponse:
+    try:
+        out = await service.list_org_members(actor_id=actor_id, org_id=org_id)
+    except AuthorizationError as exc:
+        return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
+    except NotFoundError as exc:
+        return _error_json(status.HTTP_404_NOT_FOUND, "organization_not_found", exc.message)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.get("/orgs/{org_id}/power-audit", response_model=OrgPowerAuditResponse)
+async def get_org_power_audit(
+    org_id: int,
+    response: Response,
+    _claims: Annotated[AIToolClaims, Depends(require_ai_scope("org_members:read"))],
+    actor_id: Annotated[str, Depends(require_actor_id)],
+    service: Annotated[AIToolsV2Service, Depends(get_ai_tools_v2_service)],
+    student_id: Annotated[Optional[int], Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> OrgPowerAuditResponse | JSONResponse:
+    try:
+        out = await service.get_org_power_audit(
+            actor_id=actor_id,
+            org_id=org_id,
+            student_id=student_id,
+            limit=limit,
+        )
+    except AuthorizationError as exc:
+        return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
+    except NotFoundError as exc:
+        return _error_json(status.HTTP_404_NOT_FOUND, "organization_not_found", exc.message)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.get("/power-catalog", response_model=PowerCatalogResponse)
+async def get_power_catalog(
+    response: Response,
+    _claims: Annotated[AIToolClaims, Depends(require_ai_scope("org_members:read"))],
+    actor_id: Annotated[str, Depends(require_actor_id)],
+    service: Annotated[AIToolsV2Service, Depends(get_ai_tools_v2_service)],
+) -> PowerCatalogResponse | JSONResponse:
+    try:
+        out = await service.get_power_catalog(actor_id=actor_id)
+    except AuthorizationError as exc:
+        return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
 @router.post("/proposals/validate", response_model=ValidateProposalOut)
 async def validate_proposal(
     body: ValidateProposalInput,
@@ -284,5 +400,8 @@ async def validate_proposal(
         )
     except AuthorizationError as exc:
         return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
+    except ServiceUnavailableError as exc:
+        code = (exc.details or {}).get("code", "assistant_unavailable")
+        return _error_json(status.HTTP_503_SERVICE_UNAVAILABLE, str(code), exc.message)
     response.headers["Cache-Control"] = "no-store"
     return out

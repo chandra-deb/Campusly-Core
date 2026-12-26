@@ -46,6 +46,7 @@ from app.services.power_catalog import (
     POWER_ATTENDANCE_MANAGE,
     POWER_ATTENDANCE_READ_STATS,
     POWER_GROUP_ASSISTANT_MANAGE,
+    POWER_GROUP_NOTICE_SEND,
     POWER_PERSONAL_ASSISTANT_USE,
     POWER_REGISTRATION_READ,
     POWER_REGISTRATION_REVIEW,
@@ -67,6 +68,7 @@ __all__ = [
     "POWER_ATTENDANCE_MANAGE",
     "POWER_ATTENDANCE_READ_STATS",
     "POWER_GROUP_ASSISTANT_MANAGE",
+    "POWER_GROUP_NOTICE_SEND",
     "POWER_PERSONAL_ASSISTANT_USE",
     "POWER_REGISTRATION_READ",
     "POWER_REGISTRATION_REVIEW",
@@ -86,6 +88,7 @@ class AuthorizedOrgContext:
     display_title: Optional[str]
     powers: tuple[str, ...]  # Alphabetically sorted effective powers (incl. personal_assistant.use)
     can_manage_members: bool  # True ONLY for real PRESIDENT (or org-owning ADMIN)
+    can_manage_acting_presidents: bool = False  # True ONLY for real student PRESIDENT
 
 
 class PermissionService:
@@ -240,6 +243,7 @@ class PermissionService:
                     display_title=None,
                     powers=ALL_FULL_ORG_POWERS,
                     can_manage_members=(org.created_by == user.id),
+                    can_manage_acting_presidents=False,
                 )
                 for org in orgs
                 if org.id is not None
@@ -337,6 +341,7 @@ class PermissionService:
                         display_title=display_title,
                         powers=ALL_FULL_ORG_POWERS,
                         can_manage_members=(not is_acting),
+                        can_manage_acting_presidents=(not is_acting),
                     )
                 )
             elif oid in member_by_org:
@@ -352,6 +357,7 @@ class PermissionService:
                         display_title=member_by_org[oid],
                         powers=effective,
                         can_manage_members=False,
+                        can_manage_acting_presidents=False,
                     )
                 )
         return results
@@ -382,6 +388,40 @@ class PermissionService:
                     OrganizationRole.org_id == org_id,
                     OrganizationRole.role == OrgRole.PRESIDENT,
                     OrganizationRole.is_active == True,  # noqa: E712
+                )
+                .limit(1)
+            )
+        ).first()
+        return row is not None
+
+    @staticmethod
+    async def is_real_president(
+        session: AsyncSession,
+        user: Optional[User],
+        org_id: int,
+    ) -> bool:
+        """True ONLY for an active real student PRESIDENT (`is_acting=False`) of active `org_id`.
+
+        Matches `require_real_president_of_org` (`auth.py:395-432`) verbatim — returns False
+        for Acting Presidents, Members, and non-student ADMINs.
+        """
+        if user is None or not user.is_active or user.user_type != UserType.STUDENT:
+            return False
+
+        org = await session.get(Organization, org_id)
+        if org is None or not org.is_active:
+            return False
+
+        row = (
+            await session.exec(
+                select(OrganizationRole.id)
+                .join(Student, Student.id == OrganizationRole.student_id)
+                .where(
+                    Student.user_id == user.id,
+                    OrganizationRole.org_id == org_id,
+                    OrganizationRole.role == OrgRole.PRESIDENT,
+                    OrganizationRole.is_active == True,  # noqa: E712
+                    OrganizationRole.is_acting == False,  # noqa: E712
                 )
                 .limit(1)
             )
@@ -420,3 +460,4 @@ class PermissionService:
             )
         ).first()
         return row is not None
+
