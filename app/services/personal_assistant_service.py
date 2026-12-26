@@ -41,8 +41,9 @@ from app.messaging.engine_client import EngineError, MessagingEngineClient
 from app.models.activity import Activity
 from app.models.messaging import AIApprovalReceipt, AIPersonalDm
 from app.models.organization import Organization
-from app.models.user import User
+from app.models.user import User, UserType
 from app.schemas.ai_tools_v2 import (
+    EXTERNAL_EXECUTION_ACTION_TYPES,
     AIBeginDecisionOut,
     CreateActivityBundleAction,
     PersonalDmOrgOut,
@@ -53,6 +54,7 @@ from app.schemas.ai_tools_v2 import (
     ProposalErrorOut,
     ProposalExecutionResultOut,
     ProposalStatus,
+    SubmitPresidentRequestAction,
     V2Action,
     build_receipt_idempotency_key,
     compute_proposal_content_hash,
@@ -73,8 +75,9 @@ from app.services.permission_service import (
 from app.services.personal_assistant_executor import (
     ProposalExecutionError,
     ProposalExecutionOutcome,
+    check_action_authorization,
     execute_approved_proposal,
-    required_power_for_action,
+    execute_external_proposal,
 )
 from app.services.scheduler_service import (
     cancel_priority_finalization,
@@ -213,6 +216,16 @@ def _fallback_proposal_from_receipt(
         org_name=org_name,
         revision=receipt.revision,
         status=mapped_status,
+        origin=begin_data.origin if begin_data is not None else "self",
+        requested_by_user_id=(
+            begin_data.requested_by_user_id if begin_data is not None else None
+        ),
+        requested_by_name=(
+            begin_data.requested_by_name if begin_data is not None else None
+        ),
+        request_reason=(
+            begin_data.request_reason if begin_data is not None else None
+        ),
         kind=kind,
         title=title,
         summary=summary,
@@ -352,17 +365,23 @@ class PersonalAssistantService:
                         )
                 return proposal.model_copy(update={"missing_powers": []})
 
-            needed_powers = sorted({required_power_for_action(a) for a in parsed_actions})
-            missing: list[str] = []
-            for power in needed_powers:
-                if not await PermissionService.can(
-                    session,
-                    caller,
-                    power,
-                    org_id=proposal.org_id,
-                ):
-                    missing.append(power)
-            return proposal.model_copy(update={"missing_powers": missing})
+            missing_set: set[str] = set()
+            for act_item in parsed_actions:
+                missing_auth = await check_action_authorization(
+                    session, caller, proposal.org_id, act_item
+                )
+                if missing_auth is not None:
+                    missing_set.add(missing_auth)
+                if isinstance(act_item, SubmitPresidentRequestAction):
+                    if await PermissionService.is_real_president(
+                        session, caller, proposal.org_id
+                    ):
+                        missing_set.add("already_org_president")
+                    elif caller.user_type == UserType.ADMIN:
+                        org_row = await session.get(Organization, proposal.org_id)
+                        if org_row is not None and org_row.created_by == caller.id:
+                            missing_set.add("already_authorized")
+            return proposal.model_copy(update={"missing_powers": sorted(missing_set)})
 
     async def _parse_ai_proposal(
         self,
@@ -396,30 +415,15 @@ class PersonalAssistantService:
                 session.add(row)
                 await session.commit()
 
-    # ------------------------------------------------------------------
-    # 6.1 POST /api/messaging/assistant/personal-dm
-    # ------------------------------------------------------------------
-
-    async def open_personal_dm(self, *, caller: User) -> PersonalDmOut:
-        """Check C6 eligibility, lazily provision canonical direct DM, and sync to AI Engine."""
+    async def _ensure_personal_dm_for_user(
+        self, *, target_user: User
+    ) -> tuple[str, str]:
+        """Lazily provision canonical Messaging direct DM & register with AI Engine for any user."""
         async with self._open_session() as session:
-            eligible = await PermissionService.can(
-                session, caller, POWER_PERSONAL_ASSISTANT_USE
-            )
-            if not eligible:
-                return PersonalDmOut(
-                    eligible=False,
-                    conversation_id=None,
-                    agent_sub=None,
-                    assistant_name=None,
-                    default_timezone=settings.AI_DEFAULT_TIMEZONE,
-                    organizations=[],
-                )
-            orgs = await PermissionService.list_authorized_organizations(session, caller)
             existing_dm = (
                 await session.exec(
                     select(AIPersonalDm).where(
-                        AIPersonalDm.user_id == caller.id,
+                        AIPersonalDm.user_id == target_user.id,
                     )
                 )
             ).first()
@@ -433,18 +437,6 @@ class PersonalAssistantService:
                 else False
             )
 
-        org_outs = [
-            PersonalDmOrgOut(
-                org_id=o.org_id,
-                name=o.name,
-                role=o.role,
-                is_acting=o.is_acting,
-                display_title=o.display_title,
-                powers=list(o.powers),
-            )
-            for o in orgs
-        ]
-
         # Fail closed BEFORE creating Messaging or DB state when AI Engine is disabled.
         if (dm_conv_id is None or not dm_synced or dm_status != "active") and self._ai is None:
             raise AssistantProxyHTTPError(
@@ -455,13 +447,13 @@ class PersonalAssistantService:
 
         # Lazy canonical Messaging `direct` conversation provisioning (ZERO DB tx open!)
         if dm_conv_id is None:
-            agent_sub = format_personal_agent_sub(caller.id)
+            agent_sub = format_personal_agent_sub(target_user.id)
             provision_body = {
                 "kind": "direct",
                 "visibility": "private",
                 "admission": "managed",
                 "members": [
-                    {"kind": "human", "sub": caller.id},
+                    {"kind": "human", "sub": target_user.id},
                     {"kind": "agent", "sub": agent_sub},
                 ],
             }
@@ -483,7 +475,7 @@ class PersonalAssistantService:
                     pg_insert(AIPersonalDm)
                     .values(
                         id=uuid.uuid4(),
-                        user_id=caller.id,
+                        user_id=target_user.id,
                         conversation_id=conv_uuid,
                         agent_sub=agent_sub,
                         status="active",
@@ -500,7 +492,7 @@ class PersonalAssistantService:
 
                 dm_row = (
                     await session.exec(
-                        select(AIPersonalDm).where(AIPersonalDm.user_id == caller.id)
+                        select(AIPersonalDm).where(AIPersonalDm.user_id == target_user.id)
                     )
                 ).first()
                 assert dm_row is not None
@@ -517,11 +509,11 @@ class PersonalAssistantService:
             assert self._ai is not None
             try:
                 await self._ai.register_personal_dm(
-                    user_id=caller.id,
+                    user_id=target_user.id,
                     conversation_id=dm_conv_id,
                     agent_sub=dm_agent_sub,
                     agent_joined_seq=dm_joined_seq,
-                    actor_id=caller.id,
+                    actor_id=target_user.id,
                 )
             except AIEngineConflictError:
                 raise AssistantProxyHTTPError(
@@ -540,7 +532,7 @@ class PersonalAssistantService:
                 dm_row = (
                     await session.exec(
                         select(AIPersonalDm)
-                        .where(AIPersonalDm.user_id == caller.id)
+                        .where(AIPersonalDm.user_id == target_user.id)
                         .with_for_update()
                     )
                 ).first()
@@ -553,6 +545,47 @@ class PersonalAssistantService:
                     dm_row.updated_at = db_now
                     session.add(dm_row)
                     await session.commit()
+
+        return dm_conv_id, dm_agent_sub
+
+    # ------------------------------------------------------------------
+    # 6.1 POST /api/messaging/assistant/personal-dm
+    # ------------------------------------------------------------------
+
+    async def open_personal_dm(self, *, caller: User) -> PersonalDmOut:
+        """Check C6 eligibility, lazily provision canonical direct DM, and sync to AI Engine."""
+        async with self._open_session() as session:
+            eligible = await PermissionService.can(
+                session, caller, POWER_PERSONAL_ASSISTANT_USE
+            )
+            if not eligible:
+                return PersonalDmOut(
+                    eligible=False,
+                    conversation_id=None,
+                    agent_sub=None,
+                    assistant_name=None,
+                    default_timezone=settings.AI_DEFAULT_TIMEZONE,
+                    organizations=[],
+                )
+            orgs = await PermissionService.list_authorized_organizations(session, caller)
+
+        org_outs = [
+            PersonalDmOrgOut(
+                org_id=o.org_id,
+                name=o.name,
+                role=o.role,
+                is_acting=o.is_acting,
+                display_title=o.display_title,
+                powers=list(o.powers),
+                can_manage_members=o.can_manage_members,
+                can_manage_acting_presidents=o.can_manage_acting_presidents,
+            )
+            for o in orgs
+        ]
+
+        dm_conv_id, dm_agent_sub = await self._ensure_personal_dm_for_user(
+            target_user=caller
+        )
 
         return PersonalDmOut(
             eligible=True,
@@ -962,6 +995,7 @@ class PersonalAssistantService:
                 revision=request.revision,
                 variant=None,
             )
+            needs_cancel_sync = begin_data.origin == "member_request"
             async with self._open_session() as session:
                 db_now = (
                     await session.execute(sa.select(sa.func.statement_timestamp()))
@@ -982,7 +1016,9 @@ class PersonalAssistantService:
                         execution_result=None,
                         error_code=None,
                         error_message=None,
-                        ai_synced_at=db_now,
+                        # For `member_request`, leave unsynced until Step 3 finalize-decision
+                        # succeeds so the unsynced sweep guarantees requester decline notice!
+                        ai_synced_at=None if needs_cancel_sync else db_now,
                         decided_at=db_now,
                     )
                     .on_conflict_do_nothing()
@@ -1005,7 +1041,30 @@ class PersonalAssistantService:
                     proposal_uuid=proposal_uuid,
                     request=request,
                     existing_receipt=cancel_receipt,
+                    begin_data=begin_data,
                 )
+            if needs_cancel_sync:
+                try:
+                    fin_res = await self._ai.finalize_proposal_decision(
+                        proposal_id=str(proposal_uuid),
+                        actor_id=caller.id,
+                        payload=_receipt_to_finalize_payload(cancel_receipt),
+                    )
+                    if fin_res.status_code == 200:
+                        await self._mark_receipt_synced(cancel_receipt.id)
+                        return await self._parse_ai_proposal(
+                            fin_res, receipt=cancel_receipt
+                        )
+                    logger.warning(
+                        "AI Engine cancel finalize-decision returned non-200 for member_request (leaving unsynced for sweep): proposal_id=%s status=%s",
+                        str(proposal_uuid),
+                        fin_res.status_code,
+                    )
+                except (AIEngineUnavailableError, AssistantProxyHTTPError):
+                    logger.warning(
+                        "AI Engine unavailable on cancel finalize-decision for member_request (leaving unsynced for sweep): proposal_id=%s",
+                        str(proposal_uuid),
+                    )
             try:
                 return await self.get_proposal(
                     caller=caller, proposal_id=str(proposal_uuid), revision=request.revision
@@ -1018,28 +1077,52 @@ class PersonalAssistantService:
                     org_name=org_name,
                 )
 
-        # Branch B: Approve — Step 2 single PostgreSQL transaction in Core
+        # Branch B: Approve — Step 2 (single Core DB TX OR two-phase external execution)
         assert request.variant is not None and begin_data.content_hash is not None
+        is_external = any(
+            isinstance(a, dict) and a.get("type") in EXTERNAL_EXECUTION_ACTION_TYPES
+            for a in begin_data.actions
+        )
         try:
-            outcome = await execute_approved_proposal(
-                session_maker=self._session_maker(),
-                caller=caller,
-                proposal_id=proposal_uuid,
-                revision=request.revision,
-                org_id=begin_data.org_id,
-                variant=request.variant,
-                expected_content_hash=begin_data.content_hash,
-                raw_actions=begin_data.actions,
-                expected_versions_map=begin_data.expected_versions,
-            )
+            if is_external:
+                outcome = await execute_external_proposal(
+                    session_maker=self._session_maker(),
+                    engine_client=self._engine,
+                    ai_client=self._ai,
+                    ensure_personal_dm_for_user=lambda target_u: self._ensure_personal_dm_for_user(
+                        target_user=target_u
+                    ),
+                    caller=caller,
+                    proposal_id=proposal_uuid,
+                    revision=request.revision,
+                    org_id=begin_data.org_id,
+                    variant=request.variant,
+                    expected_content_hash=begin_data.content_hash,
+                    raw_actions=begin_data.actions,
+                )
+            else:
+                outcome = await execute_approved_proposal(
+                    session_maker=self._session_maker(),
+                    caller=caller,
+                    proposal_id=proposal_uuid,
+                    revision=request.revision,
+                    org_id=begin_data.org_id,
+                    variant=request.variant,
+                    expected_content_hash=begin_data.content_hash,
+                    raw_actions=begin_data.actions,
+                    expected_versions_map=begin_data.expected_versions,
+                )
         except ProposalExecutionError as exc:
             # Step 3 (failure): notify AI Engine (ZERO DB tx open!)
             finalize_payload: dict[str, Any]
             if exc.receipt is not None:
                 finalize_payload = _receipt_to_finalize_payload(exc.receipt)
             else:
-                should_revert = (
-                    exc.status_code == 403 and exc.code == "permission_denied"
+                should_revert = exc.code in (
+                    "permission_denied",
+                    "not_group_leader",
+                    "not_group_member",
+                    "transient_upstream_unavailable",
                 )
                 finalize_payload = {
                     "revision": request.revision,
@@ -1165,6 +1248,7 @@ class PersonalAssistantService:
         proposal_uuid: uuid.UUID,
         request: ProposalDecisionRequest,
         existing_receipt: AIApprovalReceipt,
+        begin_data: Optional[AIBeginDecisionOut] = None,
     ) -> ProposalDetailOut:
         """Handle idempotent replay or conflicting decision against an already-committed receipt."""
         if (
@@ -1196,7 +1280,7 @@ class PersonalAssistantService:
                 except AssistantProxyHTTPError:
                     org_name = await self._get_org_name(existing_receipt.org_id)
                     return _fallback_proposal_from_receipt(
-                        begin_data=None,
+                        begin_data=begin_data,
                         receipt=existing_receipt,
                         org_name=org_name,
                     )
@@ -1205,9 +1289,16 @@ class PersonalAssistantService:
             err_msg = existing_receipt.error_message or "Proposal execution previously failed"
             status_code = (
                 409
-                if err_code in ("stale_activity", "window_overlap", "content_hash_mismatch")
+                if err_code
+                in (
+                    "stale_activity",
+                    "window_overlap",
+                    "content_hash_mismatch",
+                    "request_limit_reached",
+                    "acting_president_active",
+                )
                 else 403
-                if err_code == "permission_denied"
+                if err_code in ("permission_denied", "not_group_leader", "not_group_member")
                 else 422
             )
             current_prop = await self._best_effort_get_proposal_dict(

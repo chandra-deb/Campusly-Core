@@ -13,11 +13,15 @@ Invariants:
 """
 from __future__ import annotations
 
+import asyncio
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 import hmac
+import json
+import logging
 from types import SimpleNamespace
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Literal, Optional, Sequence
 import uuid
 
 from pydantic import ValidationError as PydanticValidationError
@@ -27,8 +31,20 @@ from sqlalchemy.orm import selectinload
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.ai.client import AIEngineClient, AIEngineUnavailableError
 from app.core.constants import ATTENDANCE_EARLY_OPENING_MINUTES
-from app.exceptions import AuthorizationError, ValidationError
+from app.exceptions import (
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationError,
+)
+from app.messaging.engine_client import (
+    EngineError,
+    EngineHTTPStatusError,
+    MessagingEngineClient,
+)
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.activity_session import ActivitySession
@@ -37,35 +53,70 @@ from app.models.enums import (
     ActivityEntryMode,
     ActivityStatus,
     AttendanceMode,
+    OrgRole,
     RegistrationStatus,
     SessionStatus,
+    UserType,
     WaitlistStatus,
 )
-from app.models.messaging import AIApprovalReceipt
+from app.models.messaging import (
+    AIApprovalReceipt,
+    MessagingGroup,
+    MessagingGroupActivity,
+)
 from app.models.organization import Organization
+from app.models.organization_power_grant import OrganizationPowerGrant
+from app.models.organization_role import OrganizationRole
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.session_volunteer import SessionVolunteer
 from app.models.student import Student
 from app.models.user import User
 from app.schemas.ai_tools_v2 import (
+    EXTERNAL_EXECUTION_ACTION_TYPES,
     ActivateAttendanceWindowAction,
+    AddGroupKnowledgeAction,
+    AddOrgGroupLeaderAction,
+    AddOrgMemberAction,
     AddSessionAction,
+    AnswerGroupEscalationAction,
+    AssignActingPresidentAction,
     AssignSessionVolunteersAction,
     CreateActivityBundleAction,
     CreateAttendanceWindowAction,
     DeactivateAttendanceWindowAction,
     DeleteSessionAction,
+    DismissGroupEscalationAction,
     ExtendAttendanceWindowAction,
+    GrantPowerRequestPayload,
+    GroupDeliveryErrorOut,
+    GroupDeliveryItemOut,
+    GroupLeaderRequestPayload,
     HydratedActivityOut,
     HydratedEntitiesOut,
+    HydratedEscalationOut,
+    HydratedGroupOut,
+    HydratedKnowledgeOut,
+    HydratedOrgMemberOut,
+    HydratedPowerPresetOut,
     HydratedSessionOut,
+    PostGroupNoticeAction,
+    PostNoticeRequestPayload,
     ProposalExecutionResultOut,
     ProposalValidationErrorItem,
     ProposalVariant,
     PublishActivityAction,
+    PublishActivityRequestPayload,
+    RemoveGroupKnowledgeAction,
+    RemoveOrgMemberAction,
     RemoveSessionVolunteerAction,
+    ResolveGroupConflictAction,
+    RevokeActingPresidentAction,
     StudentSearchItemOut,
+    SubmitPresidentRequestAction,
     UpdateActivityAction,
+    UpdateGroupKnowledgeAction,
+    UpdateOrgMemberPowersAction,
+    UpdateOrgMemberTitleAction,
     UpdateSessionAction,
     V2Action,
     ValidateProposalInput,
@@ -73,24 +124,49 @@ from app.schemas.ai_tools_v2 import (
     build_receipt_idempotency_key,
     compute_activity_version,
     compute_proposal_content_hash,
+    format_notice_wire_text,
     validate_questionnaire_schema,
 )
 from app.services.activity_service import ActivityService
 from app.services.attendance_service import AttendanceService
+from app.services import org_member_service
 from app.services.permission_service import (
     POWER_ACTIVITY_CREATE,
     POWER_ACTIVITY_EDIT,
     POWER_ACTIVITY_PUBLISH,
     POWER_ATTENDANCE_MANAGE,
+    POWER_GROUP_ASSISTANT_MANAGE,
+    POWER_GROUP_NOTICE_SEND,
     POWER_PERSONAL_ASSISTANT_USE,
     POWER_VOLUNTEER_MANAGE,
     PermissionService,
 )
+from app.services.power_catalog import (
+    POWER_PRESETS,
+    compute_effective_org_powers,
+    expand_implied_powers,
+)
 from app.utils.datetime_utils import ensure_timezone_aware
+
+logger = logging.getLogger(__name__)
+
+AUTH_ORG_MANAGE_MEMBERS = "org.manage_members"
+AUTH_ORG_REAL_PRESIDENT = "org.real_president"
+_LINKABLE_EXCLUDED_STATUSES = (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED)
+_EXPIRES_AT_MIN_LEAD_SECONDS = 60
+_MESSAGING_CONCURRENCY = 5
+_MESSAGING_PER_GROUP_TIMEOUT = 3.0
+_MESSAGING_OVERALL_TIMEOUT = 10.0
+_MAX_METADATA_BYTES = 4096
+
+
+def is_external_execution_bundle(actions: Sequence[V2Action]) -> bool:
+    """Return True iff the proposal executes via two-phase external Messaging/AI HTTP."""
+    return any(a.type in EXTERNAL_EXECUTION_ACTION_TYPES for a in actions)
 
 
 def required_power_for_action(action: V2Action) -> str:
-    """Map a typed V2 action to its mandatory C6 PermissionService power."""
+    """Map any of the 27 typed V2/V3-M2 actions to its C6 power or governance sentinel."""
     if isinstance(action, CreateActivityBundleAction):
         return POWER_ACTIVITY_CREATE
     if isinstance(
@@ -112,7 +188,267 @@ def required_power_for_action(action: V2Action) -> str:
         return POWER_ATTENDANCE_MANAGE
     if isinstance(action, (AssignSessionVolunteersAction, RemoveSessionVolunteerAction)):
         return POWER_VOLUNTEER_MANAGE
+    if isinstance(action, PostGroupNoticeAction):
+        return POWER_GROUP_NOTICE_SEND
+    if isinstance(
+        action,
+        (
+            AnswerGroupEscalationAction,
+            ResolveGroupConflictAction,
+            DismissGroupEscalationAction,
+            AddGroupKnowledgeAction,
+            UpdateGroupKnowledgeAction,
+            RemoveGroupKnowledgeAction,
+        ),
+    ):
+        return POWER_GROUP_ASSISTANT_MANAGE
+    if isinstance(
+        action,
+        (
+            AddOrgMemberAction,
+            UpdateOrgMemberPowersAction,
+            UpdateOrgMemberTitleAction,
+            RemoveOrgMemberAction,
+            AddOrgGroupLeaderAction,
+        ),
+    ):
+        return AUTH_ORG_MANAGE_MEMBERS
+    if isinstance(action, (AssignActingPresidentAction, RevokeActingPresidentAction)):
+        return AUTH_ORG_REAL_PRESIDENT
+    if isinstance(action, SubmitPresidentRequestAction):
+        return POWER_PERSONAL_ASSISTANT_USE
     raise ValueError(f"Unsupported action type: {type(action).__name__}")
+
+
+async def check_action_authorization(
+    session: AsyncSession,
+    actor: User,
+    org_id: int,
+    action: V2Action,
+) -> Optional[str]:
+    """Return missing power/governance sentinel if `actor` lacks authority, else None."""
+    req = required_power_for_action(action)
+    if req == AUTH_ORG_MANAGE_MEMBERS:
+        if not await PermissionService.can_manage_org_members(session, actor, org_id):
+            return AUTH_ORG_MANAGE_MEMBERS
+        return None
+    if req == AUTH_ORG_REAL_PRESIDENT:
+        if not await PermissionService.is_real_president(session, actor, org_id):
+            return AUTH_ORG_REAL_PRESIDENT
+        return None
+    if not await PermissionService.can(session, actor, req, org_id=org_id):
+        return req
+    return None
+
+
+def _normalize_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    ellipsis = "…"
+    ellipsis_bytes = ellipsis.encode("utf-8")
+    if max_bytes <= len(ellipsis_bytes):
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    cut = encoded[: max_bytes - len(ellipsis_bytes)].decode("utf-8", errors="ignore")
+    return f"{cut}{ellipsis}"
+
+
+def _build_org_notice_metadata(
+    *,
+    org_id: int,
+    org_name: str,
+    title: Optional[str],
+    proposal_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Build Schema-v6 compliant `org_notice` metadata (<= 4096 UTF-8 B, depth <= 6, no floats)."""
+    clean_org = _truncate_utf8((org_name or "").strip(), 256)
+    meta: dict[str, Any] = {
+        "v": 1,
+        "kind": "org_notice",
+        "skipKnowledgeExtraction": True,
+        "orgId": int(org_id),
+        "orgName": clean_org,
+        "proposalId": str(proposal_id),
+    }
+    if title is not None and title.strip():
+        meta["title"] = _truncate_utf8(title.strip(), 360)
+
+    def _byte_len(payload: dict[str, Any]) -> int:
+        return len(
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode(
+                "utf-8"
+            )
+        )
+
+    if _byte_len(meta) > _MAX_METADATA_BYTES:
+        if "title" in meta:
+            meta["title"] = _truncate_utf8(str(meta["title"]), 120)
+        if _byte_len(meta) > _MAX_METADATA_BYTES:
+            meta["orgName"] = _truncate_utf8(clean_org, 120)
+    return meta
+
+
+def _build_group_reply_metadata(
+    *,
+    kind: Literal["escalation_reply", "conflict_clarification"],
+    org_id: int,
+    proposal_id: uuid.UUID,
+) -> dict[str, Any]:
+    return {
+        "v": 1,
+        "kind": kind,
+        "skipKnowledgeExtraction": True,
+        "orgId": int(org_id),
+        "proposalId": str(proposal_id),
+    }
+
+
+def _derive_notice_knowledge(
+    action: PostGroupNoticeAction | PostNoticeRequestPayload,
+) -> tuple[str, str, bool]:
+    """Return `(topic, statement, was_truncated)` for notice knowledge sync."""
+    topic = (action.knowledge_topic or action.title or "Announcement").strip()[:120]
+    if action.knowledge_statement is not None:
+        return topic, action.knowledge_statement.strip(), False
+    raw = action.text.strip()
+    if len(raw) > 1000:
+        return topic, raw[:999] + "…", True
+    return topic, raw, False
+
+
+async def _resolve_real_president(
+    session: AsyncSession,
+    org_id: int,
+) -> Optional[tuple[OrganizationRole, Student, User]]:
+    """Deterministically resolve the active Real President (`is_acting=False`) of `org_id`."""
+    row = (
+        await session.exec(
+            select(OrganizationRole, Student, User)
+            .join(Student, Student.id == OrganizationRole.student_id)
+            .join(User, User.id == Student.user_id)
+            .where(
+                OrganizationRole.org_id == org_id,
+                OrganizationRole.role == OrgRole.PRESIDENT,
+                OrganizationRole.is_acting == False,  # noqa: E712
+                OrganizationRole.is_active == True,  # noqa: E712
+                User.is_active == True,  # noqa: E712
+            )
+            .order_by(
+                OrganizationRole.assigned_at.desc().nulls_last(),
+                OrganizationRole.id.desc(),
+            )
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    return row[0], row[1], row[2]
+
+
+async def _load_group_primary_activity_ids(
+    session: AsyncSession,
+    group_ids: Sequence[uuid.UUID],
+) -> dict[uuid.UUID, list[int]]:
+    if not group_ids:
+        return {}
+    rows = (
+        await session.exec(
+            select(MessagingGroupActivity.group_id, MessagingGroupActivity.activity_id)
+            .where(MessagingGroupActivity.group_id.in_(list(group_ids)))
+            .order_by(MessagingGroupActivity.created_at.asc(), MessagingGroupActivity.activity_id.asc())
+        )
+    ).all()
+    out: dict[uuid.UUID, list[int]] = defaultdict(list)
+    for gid, aid in rows:
+        out[gid].append(int(aid))
+    return out
+
+
+def _parse_json_error(body: bytes, default_code: str) -> tuple[str, str]:
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+        if isinstance(parsed, dict):
+            code = str(parsed.get("error") or default_code)[:64]
+            msg = str(parsed.get("message") or code.replace("_", " "))[:500]
+            return code, msg
+    except Exception:
+        pass
+    return default_code, default_code.replace("_", " ")
+
+
+@dataclass(frozen=True)
+class _PhaseBMessagingCheck:
+    action_index: int
+    target_user_id: str
+    group_id: str
+    conversation_id: str
+    group_name: str
+    check_kind: Literal[
+        "notice_manager",
+        "assistant_member",
+        "president_notice_manager",
+        "already_group_leader_check",
+        "requester_notice_already_leader_check",
+        "hydrate_member_count",
+    ]
+    field_name: str
+
+
+@dataclass(frozen=True)
+class _PhaseBAIEscalationCheck:
+    action_index: int
+    group_id: str
+    conversation_id: str
+    escalation_id: int
+    expected_kind: Literal["question", "conflict", "any"]
+    resolution_action: Optional[Literal["choose_item", "confirm_core"]] = None
+    winning_item_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class _PhaseBAIKnowledgeCheck:
+    action_index: int
+    group_id: str
+    conversation_id: str
+    item_id: int
+
+
+@dataclass(frozen=True)
+class _PhaseBMemberRequestCapCheck:
+    action_index: int
+    org_id: int
+    requested_by_user_id: str
+
+
+@dataclass
+class DryRunPhaseAResult:
+    """Intermediate output of Phase A (`READ ONLY` DB TX) passed to Phase B HTTP checks."""
+
+    out: ValidateProposalOut
+    is_create_bundle: bool
+    actor_id: str
+    messaging_checks: list[_PhaseBMessagingCheck] = field(default_factory=list)
+    ai_escalation_checks: list[_PhaseBAIEscalationCheck] = field(default_factory=list)
+    ai_knowledge_checks: list[_PhaseBAIKnowledgeCheck] = field(default_factory=list)
+    member_request_cap_checks: list[_PhaseBMemberRequestCapCheck] = field(default_factory=list)
+    # Optional metadata for `submit_president_request` inner dry-run execution:
+    president_user_id: Optional[str] = None
+    president_name: Optional[str] = None
+    concrete_inner_action: Optional[V2Action] = None
+    inner_expected_versions: dict[str, str] = field(default_factory=dict)
+    inner_warnings: list[str] = field(default_factory=list)
+    already_leader_group_cids: list[str] = field(default_factory=list)
+    requester_already_notice_cids: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -534,22 +870,37 @@ def _simulate_activity_patch_in_memory(
 # ------------------------------------------------------------------
 
 
-async def validate_proposal_in_readonly_tx(
+async def validate_proposal_phase_a_in_readonly_tx(
     session: AsyncSession,
     *,
     actor: User,
     request: ValidateProposalInput,
-) -> ValidateProposalOut:
-    """Validate a candidate V2 proposal strictly read-only (zero DB mutations; caller rolls back)."""
+    now_utc: Optional[datetime] = None,
+) -> DryRunPhaseAResult:
+    """Phase A of two-phase dry-run validation (strictly PostgreSQL `READ ONLY`, zero HTTP)."""
     if not await PermissionService.can(session, actor, POWER_PERSONAL_ASSISTANT_USE):
         raise AuthorizationError("Actor does not hold personal_assistant.use permission")
+    if not await PermissionService.can(
+        session, actor, POWER_PERSONAL_ASSISTANT_USE, org_id=request.org_id
+    ):
+        raise AuthorizationError(
+            f"Actor is not authorized for organization {request.org_id}"
+        )
 
     for action in request.actions:
-        power = required_power_for_action(action)
-        if not await PermissionService.can(session, actor, power, org_id=request.org_id):
-            raise AuthorizationError(f"Actor lacks '{power}' for organization {request.org_id}")
+        if isinstance(action, PostGroupNoticeAction):
+            # Missing `group_notice.send` returns structured `missing_power` error so AI Engine
+            # can pivot to `submit_president_request`, while cross-org access stays 403.
+            continue
+        missing_auth = await check_action_authorization(
+            session, actor, request.org_id, action
+        )
+        if missing_auth is not None:
+            raise AuthorizationError(
+                f"Actor lacks '{missing_auth}' for organization {request.org_id}"
+            )
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = _normalize_utc(now_utc) or datetime.now(timezone.utc)
     errors: list[ProposalValidationErrorItem] = []
     warnings: list[str] = []
     publish_blockers: list[str] = []
@@ -557,6 +908,21 @@ async def validate_proposal_in_readonly_tx(
     hydrated_activities: dict[int, HydratedActivityOut] = {}
     hydrated_sessions: dict[int, HydratedSessionOut] = {}
     hydrated_students: dict[int, StudentSearchItemOut] = {}
+    hydrated_groups: dict[str, HydratedGroupOut] = {}
+    hydrated_org_members: dict[int, HydratedOrgMemberOut] = {}
+    hydrated_presets: dict[str, HydratedPowerPresetOut] = {}
+
+    messaging_checks: list[_PhaseBMessagingCheck] = []
+    ai_escalation_checks: list[_PhaseBAIEscalationCheck] = []
+    ai_knowledge_checks: list[_PhaseBAIKnowledgeCheck] = []
+    member_request_cap_checks: list[_PhaseBMemberRequestCapCheck] = []
+    president_user_id: Optional[str] = None
+    president_name: Optional[str] = None
+    concrete_inner_action: Optional[V2Action] = None
+    inner_expected_versions: dict[str, str] = {}
+    inner_warnings: list[str] = []
+    already_leader_group_cids: list[str] = []
+    requester_already_notice_cids: list[str] = []
 
     # In-memory virtual state for multi-action bundle simulation
     virtual_activities: dict[int, SimpleNamespace] = {}
@@ -564,6 +930,229 @@ async def validate_proposal_in_readonly_tx(
     virtual_windows_by_session: dict[int, list[SimpleNamespace]] = {}
     virtual_volunteers_by_session: dict[int, set[int]] = {}
     initial_version_by_act: dict[int, str] = {}
+    virtual_org_members: dict[int, SimpleNamespace] = {}
+    loaded_students_by_id: dict[int, Optional[Student]] = {}
+
+    async def _load_student(student_id: int) -> Optional[Student]:
+        if student_id not in loaded_students_by_id:
+            stu = (
+                await session.exec(
+                    select(Student)
+                    .options(selectinload(Student.user))  # pyright: ignore[reportArgumentType]
+                    .where(Student.id == student_id)
+                )
+            ).first()
+            loaded_students_by_id[student_id] = stu
+            if stu is not None and stu.id is not None and stu.user is not None:
+                hydrated_students[int(stu.id)] = StudentSearchItemOut(
+                    student_id=int(stu.id),
+                    university_id=stu.student_id,
+                    name=stu.user.name,
+                    department=(
+                        stu.department.value
+                        if hasattr(stu.department, "value")
+                        else str(stu.department)
+                    ),
+                    year=stu.year,
+                )
+        return loaded_students_by_id[student_id]
+
+    async def _load_org_member_state(student_id: int) -> SimpleNamespace:
+        if student_id in virtual_org_members:
+            return virtual_org_members[student_id]
+        role_rows = list(
+            (
+                await session.exec(
+                    select(OrganizationRole).where(
+                        OrganizationRole.org_id == request.org_id,
+                        OrganizationRole.student_id == student_id,
+                        OrganizationRole.is_active == True,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        member_row = next((r for r in role_rows if r.role == OrgRole.MEMBER), None)
+        is_real_pres = any(
+            r.role == OrgRole.PRESIDENT and not r.is_acting for r in role_rows
+        )
+        is_acting_pres = any(
+            r.role == OrgRole.PRESIDENT and r.is_acting for r in role_rows
+        )
+        grant_rows = list(
+            (
+                await session.exec(
+                    select(OrganizationPowerGrant.power).where(
+                        OrganizationPowerGrant.org_id == request.org_id,
+                        OrganizationPowerGrant.student_id == student_id,
+                        OrganizationPowerGrant.revoked_at.is_(None),
+                        sa.or_(
+                            OrganizationPowerGrant.expires_at.is_(None),
+                            OrganizationPowerGrant.expires_at > now_utc,
+                        ),
+                    )
+                )
+            ).all()
+        )
+        direct_powers = sorted(set(grant_rows))
+        effective_powers = list(compute_effective_org_powers(direct_powers))
+        if member_row is not None or is_acting_pres or is_real_pres:
+            hydrated_org_members[student_id] = HydratedOrgMemberOut(
+                student_id=student_id,
+                display_title=member_row.display_title if member_row is not None else None,
+                is_acting_president=is_acting_pres,
+                direct_powers=direct_powers,
+                effective_powers=effective_powers,
+            )
+        state = SimpleNamespace(
+            is_real_president=is_real_pres,
+            is_acting_president=is_acting_pres,
+            is_member=(member_row is not None),
+            display_title=member_row.display_title if member_row is not None else None,
+            direct_powers=set(direct_powers),
+        )
+        virtual_org_members[student_id] = state
+        return state
+
+    def _hydrate_preset(preset_id: Optional[str]) -> None:
+        if preset_id and preset_id in POWER_PRESETS and preset_id not in hydrated_presets:
+            p = POWER_PRESETS[preset_id]
+            hydrated_presets[preset_id] = HydratedPowerPresetOut(
+                id=p.id,
+                label=p.label,
+                direct_powers=list(p.direct_powers),
+                effective_powers=list(p.effective_powers),
+            )
+
+    def _validate_expires_at(
+        idx_num: int, field_name: str, expires_at: Optional[datetime]
+    ) -> bool:
+        if expires_at is None:
+            return True
+        norm = _normalize_utc(expires_at)
+        assert norm is not None
+        if norm <= now_utc + timedelta(seconds=_EXPIRES_AT_MIN_LEAD_SECONDS):
+            errors.append(
+                ProposalValidationErrorItem(
+                    action_index=idx_num,
+                    field=field_name,
+                    code="expires_at_too_soon",
+                    message="Expiration time must be at least 60 seconds in the future.",
+                )
+            )
+            return False
+        return True
+
+    async def _validate_linkable_activity(
+        idx_num: int, field_name: str, activity_id: int
+    ) -> None:
+        act = await session.get(Activity, activity_id)
+        if act is None:
+            errors.append(
+                ProposalValidationErrorItem(
+                    action_index=idx_num,
+                    field=field_name,
+                    code="invalid_activity_id",
+                    message=f"Activity {activity_id} not found.",
+                )
+            )
+            return
+        if act.org_id != request.org_id:
+            raise AuthorizationError("Referenced activity belongs to another organization")
+        if act.status in _LINKABLE_EXCLUDED_STATUSES:
+            errors.append(
+                ProposalValidationErrorItem(
+                    action_index=idx_num,
+                    field=field_name,
+                    code="invalid_activity_id",
+                    message=f"Activity {activity_id} ({act.status.value}) cannot be linked.",
+                )
+            )
+            return
+        hydrated_activities[activity_id] = HydratedActivityOut(
+            id=activity_id,
+            title=act.title,
+            status=act.status.value,
+        )
+
+    async def _load_groups_by_cids(
+        cids: Sequence[str],
+    ) -> tuple[dict[str, MessagingGroup], dict[uuid.UUID, list[int]]]:
+        cid_uuids = [uuid.UUID(c) for c in cids]
+        rows = list(
+            (
+                await session.exec(
+                    select(MessagingGroup).where(
+                        MessagingGroup.conversation_id.in_(cid_uuids),
+                        MessagingGroup.status == "active",
+                    )
+                )
+            ).all()
+        )
+        by_cid: dict[str, MessagingGroup] = {}
+        for g in rows:
+            if g.org_id != request.org_id:
+                raise AuthorizationError(
+                    "Referenced group belongs to another organization"
+                )
+            assert g.conversation_id is not None
+            by_cid[str(g.conversation_id)] = g
+        linked = await _load_group_primary_activity_ids(
+            session, [g.id for g in by_cid.values()]
+        )
+        for g in by_cid.values():
+            gid_str = str(g.id)
+            assert g.conversation_id is not None
+            act_ids = linked.get(g.id, [])
+            if gid_str not in hydrated_groups:
+                hydrated_groups[gid_str] = HydratedGroupOut(
+                    group_id=gid_str,
+                    conversation_id=str(g.conversation_id),
+                    name=g.name,
+                    activity_id=act_ids[0] if act_ids else None,
+                    assistant_enabled=g.assistant_enabled,
+                    member_count=None,
+                )
+        return by_cid, linked
+
+    async def _load_groups_by_gids(
+        gids: Sequence[str],
+    ) -> tuple[dict[str, MessagingGroup], dict[uuid.UUID, list[int]]]:
+        gid_uuids = [uuid.UUID(g) for g in gids]
+        rows = list(
+            (
+                await session.exec(
+                    select(MessagingGroup).where(
+                        MessagingGroup.id.in_(gid_uuids),
+                        MessagingGroup.status == "active",
+                        MessagingGroup.conversation_id.is_not(None),
+                    )
+                )
+            ).all()
+        )
+        by_gid: dict[str, MessagingGroup] = {}
+        for g in rows:
+            if g.org_id != request.org_id:
+                raise AuthorizationError(
+                    "Referenced group belongs to another organization"
+                )
+            by_gid[str(g.id)] = g
+        linked = await _load_group_primary_activity_ids(
+            session, [g.id for g in by_gid.values()]
+        )
+        for g in by_gid.values():
+            gid_str = str(g.id)
+            assert g.conversation_id is not None
+            act_ids = linked.get(g.id, [])
+            if gid_str not in hydrated_groups:
+                hydrated_groups[gid_str] = HydratedGroupOut(
+                    group_id=gid_str,
+                    conversation_id=str(g.conversation_id),
+                    name=g.name,
+                    activity_id=act_ids[0] if act_ids else None,
+                    assistant_enabled=g.assistant_enabled,
+                    member_count=None,
+                )
+        return by_gid, linked
 
     async def _load_activity_state(
         act_id: int,
@@ -1515,6 +2104,897 @@ async def validate_proposal_in_readonly_tx(
                 continue
             existing_vols.discard(action.student_id)
 
+        # --------------------------------------------------------------
+        # V3-M2 Pillar 1: Multi-Group Approved Notices
+        # --------------------------------------------------------------
+
+        elif isinstance(action, PostGroupNoticeAction):
+            has_notice_power = await PermissionService.can(
+                session, actor, POWER_GROUP_NOTICE_SEND, org_id=request.org_id
+            )
+            if not has_notice_power:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="type",
+                        code="missing_power",
+                        message=(
+                            f"Missing required power '{POWER_GROUP_NOTICE_SEND}' "
+                            f"for organization {request.org_id}."
+                        ),
+                    )
+                )
+            by_cid, _ = await _load_groups_by_cids(action.conversation_ids)
+            missing_cids = [c for c in action.conversation_ids if c not in by_cid]
+            if missing_cids:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="conversation_ids",
+                        code="group_not_found",
+                        message=f"Active organization group(s) not found: {', '.join(missing_cids)}.",
+                    )
+                )
+            else:
+                disabled_names: list[str] = []
+                for cid in action.conversation_ids:
+                    grp = by_cid[cid]
+                    if action.save_as_knowledge and not grp.assistant_enabled:
+                        disabled_names.append(grp.name)
+                    if has_notice_power:
+                        messaging_checks.append(
+                            _PhaseBMessagingCheck(
+                                action_index=idx,
+                                target_user_id=actor.id,
+                                group_id=str(grp.id),
+                                conversation_id=cid,
+                                group_name=grp.name,
+                                check_kind="notice_manager",
+                                field_name="conversation_ids",
+                            )
+                        )
+                if disabled_names:
+                    warnings.append(
+                        f"Group assistant is disabled in {', '.join(disabled_names)}; "
+                        "notice will be posted without saving group knowledge there."
+                    )
+            if action.save_as_knowledge:
+                _, _, was_truncated = _derive_notice_knowledge(action)
+                if was_truncated:
+                    warnings.append(
+                        "Notice text exceeds 1000 characters; saved group knowledge will "
+                        "be shortened to 1000 characters unless knowledge_statement is provided."
+                    )
+                if action.knowledge_activity_id is not None:
+                    await _validate_linkable_activity(
+                        idx, "knowledge_activity_id", action.knowledge_activity_id
+                    )
+
+        # --------------------------------------------------------------
+        # V3-M2 Pillar 2: Zero-Hop Group Escalations, Conflicts & Knowledge
+        # --------------------------------------------------------------
+
+        elif isinstance(action, AnswerGroupEscalationAction):
+            by_gid, _ = await _load_groups_by_gids([action.group_id])
+            grp = by_gid.get(action.group_id)
+            if grp is None or grp.conversation_id is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="group_not_found",
+                        message=f"Active organization group {action.group_id} not found.",
+                    )
+                )
+                continue
+            if not grp.assistant_enabled:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="assistant_disabled",
+                        message=f"Group assistant is disabled in {grp.name}.",
+                    )
+                )
+                continue
+            if action.save_to_knowledge:
+                if action.knowledge_statement is None and len(action.reply_text.strip()) > 1000:
+                    warnings.append(
+                        "Reply text exceeds 1000 characters; saved group knowledge will "
+                        "be shortened to 1000 characters unless knowledge_statement is provided."
+                    )
+                if action.knowledge_activity_id is not None:
+                    await _validate_linkable_activity(
+                        idx, "knowledge_activity_id", action.knowledge_activity_id
+                    )
+            messaging_checks.append(
+                _PhaseBMessagingCheck(
+                    action_index=idx,
+                    target_user_id=actor.id,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    group_name=grp.name,
+                    check_kind="assistant_member",
+                    field_name="group_id",
+                )
+            )
+            ai_escalation_checks.append(
+                _PhaseBAIEscalationCheck(
+                    action_index=idx,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    escalation_id=action.escalation_id,
+                    expected_kind="question",
+                )
+            )
+
+        elif isinstance(action, ResolveGroupConflictAction):
+            by_gid, _ = await _load_groups_by_gids([action.group_id])
+            grp = by_gid.get(action.group_id)
+            if grp is None or grp.conversation_id is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="group_not_found",
+                        message=f"Active organization group {action.group_id} not found.",
+                    )
+                )
+                continue
+            if not grp.assistant_enabled:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="assistant_disabled",
+                        message=f"Group assistant is disabled in {grp.name}.",
+                    )
+                )
+                continue
+            messaging_checks.append(
+                _PhaseBMessagingCheck(
+                    action_index=idx,
+                    target_user_id=actor.id,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    group_name=grp.name,
+                    check_kind="assistant_member",
+                    field_name="group_id",
+                )
+            )
+            ai_escalation_checks.append(
+                _PhaseBAIEscalationCheck(
+                    action_index=idx,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    escalation_id=action.conflict_id,
+                    expected_kind="conflict",
+                    resolution_action=action.resolution_action,
+                    winning_item_id=action.winning_item_id,
+                )
+            )
+
+        elif isinstance(action, DismissGroupEscalationAction):
+            by_gid, _ = await _load_groups_by_gids([action.group_id])
+            grp = by_gid.get(action.group_id)
+            if grp is None or grp.conversation_id is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="group_not_found",
+                        message=f"Active organization group {action.group_id} not found.",
+                    )
+                )
+                continue
+            if not grp.assistant_enabled:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="assistant_disabled",
+                        message=f"Group assistant is disabled in {grp.name}.",
+                    )
+                )
+                continue
+            messaging_checks.append(
+                _PhaseBMessagingCheck(
+                    action_index=idx,
+                    target_user_id=actor.id,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    group_name=grp.name,
+                    check_kind="assistant_member",
+                    field_name="group_id",
+                )
+            )
+            ai_escalation_checks.append(
+                _PhaseBAIEscalationCheck(
+                    action_index=idx,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    escalation_id=action.escalation_id,
+                    expected_kind="any",
+                )
+            )
+
+        elif isinstance(action, AddGroupKnowledgeAction):
+            by_gid, _ = await _load_groups_by_gids(action.group_ids)
+            missing_gids = [g for g in action.group_ids if g not in by_gid]
+            if missing_gids:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_ids",
+                        code="group_not_found",
+                        message=f"Active organization group(s) not found: {', '.join(missing_gids)}.",
+                    )
+                )
+            else:
+                for gid in action.group_ids:
+                    grp = by_gid[gid]
+                    assert grp.conversation_id is not None
+                    if not grp.assistant_enabled:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="group_ids",
+                                code="assistant_disabled",
+                                message=f"Group assistant is disabled in {grp.name}.",
+                            )
+                        )
+                    else:
+                        messaging_checks.append(
+                            _PhaseBMessagingCheck(
+                                action_index=idx,
+                                target_user_id=actor.id,
+                                group_id=str(grp.id),
+                                conversation_id=str(grp.conversation_id),
+                                group_name=grp.name,
+                                check_kind="assistant_member",
+                                field_name="group_ids",
+                            )
+                        )
+            if action.activity_id is not None:
+                await _validate_linkable_activity(idx, "activity_id", action.activity_id)
+
+        elif isinstance(action, UpdateGroupKnowledgeAction):
+            by_gid, _ = await _load_groups_by_gids([action.group_id])
+            grp = by_gid.get(action.group_id)
+            if grp is None or grp.conversation_id is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="group_not_found",
+                        message=f"Active organization group {action.group_id} not found.",
+                    )
+                )
+                continue
+            if not grp.assistant_enabled:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="assistant_disabled",
+                        message=f"Group assistant is disabled in {grp.name}.",
+                    )
+                )
+                continue
+            if "activity_id" in action.model_fields_set and action.activity_id is not None:
+                await _validate_linkable_activity(idx, "activity_id", action.activity_id)
+            messaging_checks.append(
+                _PhaseBMessagingCheck(
+                    action_index=idx,
+                    target_user_id=actor.id,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    group_name=grp.name,
+                    check_kind="assistant_member",
+                    field_name="group_id",
+                )
+            )
+            ai_knowledge_checks.append(
+                _PhaseBAIKnowledgeCheck(
+                    action_index=idx,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    item_id=action.item_id,
+                )
+            )
+
+        elif isinstance(action, RemoveGroupKnowledgeAction):
+            by_gid, _ = await _load_groups_by_gids([action.group_id])
+            grp = by_gid.get(action.group_id)
+            if grp is None or grp.conversation_id is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="group_not_found",
+                        message=f"Active organization group {action.group_id} not found.",
+                    )
+                )
+                continue
+            if not grp.assistant_enabled:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="group_id",
+                        code="assistant_disabled",
+                        message=f"Group assistant is disabled in {grp.name}.",
+                    )
+                )
+                continue
+            messaging_checks.append(
+                _PhaseBMessagingCheck(
+                    action_index=idx,
+                    target_user_id=actor.id,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    group_name=grp.name,
+                    check_kind="assistant_member",
+                    field_name="group_id",
+                )
+            )
+            ai_knowledge_checks.append(
+                _PhaseBAIKnowledgeCheck(
+                    action_index=idx,
+                    group_id=str(grp.id),
+                    conversation_id=str(grp.conversation_id),
+                    item_id=action.item_id,
+                )
+            )
+
+        # --------------------------------------------------------------
+        # V3-M2 Pillar 3: Conversational Org Delegation
+        # --------------------------------------------------------------
+
+        elif isinstance(action, AddOrgMemberAction):
+            stu = await _load_student(action.student_id)
+            if stu is None or stu.user is None or not stu.user.is_active:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="student_not_found",
+                        message=f"Active student {action.student_id} not found.",
+                    )
+                )
+                continue
+            _hydrate_preset(action.preset_id)
+            state = await _load_org_member_state(action.student_id)
+            if not _validate_expires_at(idx, "expires_at", action.expires_at):
+                continue
+            if state.is_real_president:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="already_president",
+                        message="This student is already the organization's Real President.",
+                    )
+                )
+                continue
+            if state.is_member:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="already_org_member",
+                        message="This student is already an active organization member.",
+                    )
+                )
+                continue
+            initial_powers = (
+                set(POWER_PRESETS[action.preset_id].direct_powers)
+                if action.preset_id is not None
+                else set(action.powers or [])
+            )
+            state.is_member = True
+            state.display_title = action.display_title
+            state.direct_powers = initial_powers
+
+        elif isinstance(action, UpdateOrgMemberPowersAction):
+            stu = await _load_student(action.student_id)
+            if stu is None or stu.user is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="student_not_found",
+                        message=f"Student {action.student_id} not found.",
+                    )
+                )
+                continue
+            _hydrate_preset(action.preset_id)
+            state = await _load_org_member_state(action.student_id)
+            if not state.is_member:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="member_not_found",
+                        message=f"Student {action.student_id} is not an active member of this organization.",
+                    )
+                )
+                continue
+            if not _validate_expires_at(idx, "expires_at", action.expires_at):
+                continue
+            if action.mode == "revoke":
+                assert action.powers is not None
+                remaining_direct = state.direct_powers - set(action.powers)
+                remaining_effective = expand_implied_powers(remaining_direct)
+                for p in action.powers:
+                    if p in remaining_effective:
+                        warnings.append(
+                            f"Revoking '{p}' still leaves it effectively granted because "
+                            "another retained power implies it."
+                        )
+                state.direct_powers = remaining_direct
+            elif action.mode == "add":
+                to_add = (
+                    set(POWER_PRESETS[action.preset_id].direct_powers)
+                    if action.preset_id is not None
+                    else set(action.powers or [])
+                )
+                state.direct_powers = state.direct_powers | to_add
+            else:
+                new_set = (
+                    set(POWER_PRESETS[action.preset_id].direct_powers)
+                    if action.preset_id is not None
+                    else set(action.powers or [])
+                )
+                state.direct_powers = new_set
+
+        elif isinstance(action, UpdateOrgMemberTitleAction):
+            stu = await _load_student(action.student_id)
+            if stu is None or stu.user is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="student_not_found",
+                        message=f"Student {action.student_id} not found.",
+                    )
+                )
+                continue
+            state = await _load_org_member_state(action.student_id)
+            if not state.is_member:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="member_not_found",
+                        message=f"Student {action.student_id} is not an active member of this organization.",
+                    )
+                )
+                continue
+            state.display_title = action.display_title
+
+        elif isinstance(action, RemoveOrgMemberAction):
+            stu = await _load_student(action.student_id)
+            if stu is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="student_not_found",
+                        message=f"Student {action.student_id} not found.",
+                    )
+                )
+                continue
+            state = await _load_org_member_state(action.student_id)
+            if state.is_real_president:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="cannot_remove_president",
+                        message="Cannot remove the organization's Real President.",
+                    )
+                )
+                continue
+            if state.is_acting_president:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="acting_president_active",
+                        message="Revoke acting president status before removing this member.",
+                    )
+                )
+                continue
+            if not state.is_member:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="member_not_found",
+                        message=f"Student {action.student_id} is not an active member of this organization.",
+                    )
+                )
+                continue
+            state.is_member = False
+            state.direct_powers.clear()
+
+        elif isinstance(action, AssignActingPresidentAction):
+            stu = await _load_student(action.student_id)
+            if stu is None or stu.user is None or not stu.user.is_active:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="student_not_found",
+                        message=f"Active student {action.student_id} not found.",
+                    )
+                )
+                continue
+            state = await _load_org_member_state(action.student_id)
+            if stu.user_id == actor.id or state.is_real_president:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="cannot_assign_self_acting",
+                        message="The organization's Real President cannot be assigned as acting president.",
+                    )
+                )
+                continue
+            if state.is_acting_president:
+                warnings.append(
+                    f"{stu.user.name} is already an active Acting President."
+                )
+            state.is_acting_president = True
+
+        elif isinstance(action, RevokeActingPresidentAction):
+            stu = await _load_student(action.student_id)
+            if stu is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="student_not_found",
+                        message=f"Student {action.student_id} not found.",
+                    )
+                )
+                continue
+            state = await _load_org_member_state(action.student_id)
+            if not state.is_acting_president:
+                stu_label = stu.user.name if stu.user is not None else f"Student {action.student_id}"
+                warnings.append(
+                    f"{stu_label} is not currently an active Acting President (no-op)."
+                )
+            state.is_acting_president = False
+
+        elif isinstance(action, AddOrgGroupLeaderAction):
+            stu = await _load_student(action.student_id)
+            if stu is None or stu.user is None or not stu.user.is_active:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="student_not_found",
+                        message=f"Active student {action.student_id} not found.",
+                    )
+                )
+                continue
+            state = await _load_org_member_state(action.student_id)
+            if not (
+                state.is_member
+                or state.is_acting_president
+                or state.is_real_president
+                or stu.user.user_type == UserType.ADMIN
+            ):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="student_id",
+                        code="not_org_member",
+                        message="Target student must be an active member or president of this organization.",
+                    )
+                )
+                continue
+            by_cid, _ = await _load_groups_by_cids(action.conversation_ids)
+            missing_cids = [c for c in action.conversation_ids if c not in by_cid]
+            if missing_cids:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="conversation_ids",
+                        code="group_not_found",
+                        message=f"Active organization group(s) not found: {', '.join(missing_cids)}.",
+                    )
+                )
+            else:
+                for cid in action.conversation_ids:
+                    grp = by_cid[cid]
+                    messaging_checks.append(
+                        _PhaseBMessagingCheck(
+                            action_index=idx,
+                            target_user_id=actor.id,
+                            group_id=str(grp.id),
+                            conversation_id=cid,
+                            group_name=grp.name,
+                            check_kind="hydrate_member_count",
+                            field_name="conversation_ids",
+                        )
+                    )
+
+        # --------------------------------------------------------------
+        # V3-M2 Pillar 4: Unified Member -> President Approval Handoff
+        # --------------------------------------------------------------
+
+        elif isinstance(action, SubmitPresidentRequestAction):
+            inner_req = action.requested_action
+            if await PermissionService.is_real_president(session, actor, request.org_id):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="type",
+                        code="already_org_president",
+                        message="You are already the Real President of this organization and can execute this directly.",
+                    )
+                )
+                continue
+
+            requester_student: Optional[Student] = (
+                await session.exec(
+                    select(Student)
+                    .options(selectinload(Student.user))  # pyright: ignore[reportArgumentType]
+                    .where(Student.user_id == actor.id)
+                )
+            ).first()
+
+            org_row = await session.get(Organization, request.org_id)
+            if actor.user_type == UserType.ADMIN:
+                if org_row is not None and org_row.created_by == actor.id:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="type",
+                            code="already_authorized",
+                            message="Organization-owning admins already have full authority to execute this directly.",
+                        )
+                    )
+                    continue
+                if inner_req.type != "add_org_group_leader":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="requested_action",
+                            code="already_authorized",
+                            message="Platform admins already hold this operational power and can execute it directly.",
+                        )
+                    )
+                    continue
+                if requester_student is None or requester_student.id is None:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="requested_action",
+                            code="student_profile_required",
+                            message="A linked student profile is required to request group leadership.",
+                        )
+                    )
+                    continue
+            else:
+                if requester_student is None or requester_student.id is None:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="requested_action",
+                            code="student_profile_required",
+                            message="A linked student profile is required for this request.",
+                        )
+                    )
+                    continue
+                req_state = await _load_org_member_state(int(requester_student.id))
+                if req_state.is_acting_president:
+                    if inner_req.type != "add_org_group_leader":
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="requested_action",
+                                code="already_authorized",
+                                message="Acting Presidents already hold all operational powers and can execute this directly.",
+                            )
+                        )
+                        continue
+                else:
+                    # Delegated MEMBER eligibility checks
+                    if inner_req.type == "publish_activity":
+                        if await PermissionService.can(
+                            session, actor, POWER_ACTIVITY_PUBLISH, org_id=request.org_id
+                        ):
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="requested_action",
+                                    code="already_authorized",
+                                    message="You already hold activity.publish permission and can publish directly.",
+                                )
+                            )
+                            continue
+                    elif isinstance(inner_req, GrantPowerRequestPayload):
+                        if not req_state.is_member:
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="requested_action",
+                                    code="member_not_found",
+                                    message="You must be an active organization member to request additional powers.",
+                                )
+                            )
+                            continue
+                        target_powers = (
+                            set(POWER_PRESETS[inner_req.preset_id].direct_powers)
+                            if inner_req.preset_id is not None
+                            else set(inner_req.powers or [])
+                        )
+                        current_eff = expand_implied_powers(req_state.direct_powers)
+                        if target_powers and target_powers.issubset(current_eff):
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="requested_action",
+                                    code="already_authorized",
+                                    message="You already hold all requested permissions.",
+                                )
+                            )
+                            continue
+
+            real_pres = await _resolve_real_president(session, request.org_id)
+            if real_pres is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="requested_action",
+                        code="no_real_president",
+                        message="This organization does not have an active Real President to approve requests.",
+                    )
+                )
+                continue
+
+            _, _, pres_user = real_pres
+            president_user_id = pres_user.id
+            president_name = pres_user.name
+
+            # Translate requested_action into the concrete V2Action for Real President.
+            if isinstance(inner_req, PublishActivityRequestPayload):
+                translated: V2Action = PublishActivityAction(
+                    type="publish_activity",
+                    activity_id=inner_req.activity_id,
+                    expected_version=inner_req.expected_version,
+                    create_group=inner_req.create_group,
+                )
+            elif isinstance(inner_req, GrantPowerRequestPayload):
+                assert requester_student is not None and requester_student.id is not None
+                translated = UpdateOrgMemberPowersAction(
+                    type="update_org_member_powers",
+                    student_id=int(requester_student.id),
+                    mode="add",
+                    preset_id=inner_req.preset_id,
+                    powers=inner_req.powers,
+                    expires_at=inner_req.expires_at,
+                )
+            elif isinstance(inner_req, GroupLeaderRequestPayload):
+                assert requester_student is not None and requester_student.id is not None
+                translated = AddOrgGroupLeaderAction(
+                    type="add_org_group_leader",
+                    student_id=int(requester_student.id),
+                    conversation_ids=list(inner_req.conversation_ids),
+                )
+            else:
+                assert isinstance(inner_req, PostNoticeRequestPayload)
+                translated = PostGroupNoticeAction(
+                    type="post_group_notice",
+                    conversation_ids=list(inner_req.conversation_ids),
+                    title=inner_req.title,
+                    text=inner_req.text,
+                    save_as_knowledge=inner_req.save_as_knowledge,
+                    knowledge_topic=inner_req.knowledge_topic,
+                    knowledge_statement=inner_req.knowledge_statement,
+                    knowledge_activity_id=inner_req.knowledge_activity_id,
+                )
+
+            concrete_inner_action = translated
+            inner_phase_a = await validate_proposal_phase_a_in_readonly_tx(
+                session,
+                actor=pres_user,
+                request=ValidateProposalInput(
+                    org_id=request.org_id,
+                    actions=[translated],
+                ),
+                now_utc=now_utc,
+            )
+
+            # Merge hydrated entities & inner expected_versions (outer p1 keeps expected_versions={}).
+            inner_expected_versions = dict(inner_phase_a.out.expected_versions)
+            inner_warnings = list(inner_phase_a.out.warnings)
+            warnings.extend(inner_phase_a.out.warnings)
+            for a_ent in inner_phase_a.out.hydrated_entities.activities:
+                hydrated_activities[a_ent.id] = a_ent
+            for s_ent in inner_phase_a.out.hydrated_entities.sessions:
+                hydrated_sessions[s_ent.id] = s_ent
+            for stu_ent in inner_phase_a.out.hydrated_entities.students:
+                hydrated_students[stu_ent.student_id] = stu_ent
+            for g_ent in inner_phase_a.out.hydrated_entities.groups:
+                hydrated_groups[g_ent.group_id] = g_ent
+            for m_ent in inner_phase_a.out.hydrated_entities.org_members:
+                hydrated_org_members[m_ent.student_id] = m_ent
+            for p_ent in inner_phase_a.out.hydrated_entities.presets:
+                hydrated_presets[p_ent.id] = p_ent
+
+            for inner_err in inner_phase_a.out.errors:
+                remapped_field = (
+                    f"requested_action.{inner_err.field}"
+                    if inner_err.field
+                    else "requested_action"
+                )
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field=remapped_field,
+                        code=inner_err.code,
+                        message=inner_err.message,
+                    )
+                )
+
+            # Remap Phase B checks for the inner action.
+            if isinstance(translated, PostGroupNoticeAction):
+                requester_has_notice_power = await PermissionService.can(
+                    session, actor, POWER_GROUP_NOTICE_SEND, org_id=request.org_id
+                )
+                for chk in inner_phase_a.messaging_checks:
+                    if chk.check_kind == "notice_manager":
+                        messaging_checks.append(
+                            _PhaseBMessagingCheck(
+                                action_index=idx,
+                                target_user_id=pres_user.id,
+                                group_id=chk.group_id,
+                                conversation_id=chk.conversation_id,
+                                group_name=chk.group_name,
+                                check_kind="president_notice_manager",
+                                field_name="requested_action.conversation_ids",
+                            )
+                        )
+                        if requester_has_notice_power:
+                            requester_already_notice_cids.append(chk.conversation_id)
+                            messaging_checks.append(
+                                _PhaseBMessagingCheck(
+                                    action_index=idx,
+                                    target_user_id=actor.id,
+                                    group_id=chk.group_id,
+                                    conversation_id=chk.conversation_id,
+                                    group_name=chk.group_name,
+                                    check_kind="requester_notice_already_leader_check",
+                                    field_name="requested_action.conversation_ids",
+                                )
+                            )
+            elif isinstance(translated, AddOrgGroupLeaderAction):
+                for chk in inner_phase_a.messaging_checks:
+                    already_leader_group_cids.append(chk.conversation_id)
+                    messaging_checks.append(
+                        _PhaseBMessagingCheck(
+                            action_index=idx,
+                            target_user_id=actor.id,
+                            group_id=chk.group_id,
+                            conversation_id=chk.conversation_id,
+                            group_name=chk.group_name,
+                            check_kind="already_group_leader_check",
+                            field_name="requested_action.conversation_ids",
+                        )
+                    )
+
+            member_request_cap_checks.append(
+                _PhaseBMemberRequestCapCheck(
+                    action_index=idx,
+                    org_id=request.org_id,
+                    requested_by_user_id=actor.id,
+                )
+            )
+
     valid = len(errors) == 0
     allowed_variants: list[ProposalVariant]
     if not valid:
@@ -1524,7 +3004,7 @@ async def validate_proposal_in_readonly_tx(
     else:
         allowed_variants = ["execute"]
 
-    return ValidateProposalOut(
+    out = ValidateProposalOut(
         valid=valid,
         allowed_variants=allowed_variants,
         publish_blockers=publish_blockers,
@@ -1535,6 +3015,530 @@ async def validate_proposal_in_readonly_tx(
             activities=list(hydrated_activities.values()),
             sessions=list(hydrated_sessions.values()),
             students=list(hydrated_students.values()),
+            groups=list(hydrated_groups.values()),
+            org_members=list(hydrated_org_members.values()),
+            presets=list(hydrated_presets.values()),
+        ),
+    )
+    return DryRunPhaseAResult(
+        out=out,
+        is_create_bundle=is_create_bundle,
+        actor_id=actor.id,
+        messaging_checks=messaging_checks,
+        ai_escalation_checks=ai_escalation_checks,
+        ai_knowledge_checks=ai_knowledge_checks,
+        member_request_cap_checks=member_request_cap_checks,
+        president_user_id=president_user_id,
+        president_name=president_name,
+        concrete_inner_action=concrete_inner_action,
+        inner_expected_versions=inner_expected_versions,
+        inner_warnings=inner_warnings,
+        already_leader_group_cids=already_leader_group_cids,
+        requester_already_notice_cids=requester_already_notice_cids,
+    )
+
+
+async def validate_proposal_in_readonly_tx(
+    session: AsyncSession,
+    *,
+    actor: User,
+    request: ValidateProposalInput,
+) -> ValidateProposalOut:
+    """Backward-compatible single-phase read-only dry-run helper (Phase A only)."""
+    phase_a = await validate_proposal_phase_a_in_readonly_tx(
+        session,
+        actor=actor,
+        request=request,
+    )
+    return phase_a.out
+
+
+async def _fetch_conversation_members_bounded(
+    engine_client: MessagingEngineClient,
+    conversation_ids: Sequence[str],
+) -> dict[str, tuple[Optional[list[Any]], Optional[str]]]:
+    """Fetch Messaging members for unique conversations with Semaphore(5), 3s/group, 10s total.
+
+    Returns `{cid: (members_list, None)}` on success, `{cid: (None, "not_found")}` on 404,
+    or `{cid: (None, "unavailable")}` on timeout/5xx/transport error.
+    """
+    unique_cids = list(dict.fromkeys(conversation_ids))
+    if not unique_cids:
+        return {}
+
+    sem = asyncio.Semaphore(_MESSAGING_CONCURRENCY)
+    results: dict[str, tuple[Optional[list[Any]], Optional[str]]] = {}
+
+    async def _one(cid: str) -> None:
+        async with sem:
+            try:
+                members = await asyncio.wait_for(
+                    engine_client.list_all_members_as_service(cid),
+                    timeout=_MESSAGING_PER_GROUP_TIMEOUT,
+                )
+                results[cid] = (list(members), None)
+            except EngineHTTPStatusError as exc:
+                if exc.status_code == 404:
+                    results[cid] = (None, "not_found")
+                else:
+                    results[cid] = (None, "unavailable")
+            except (EngineError, asyncio.TimeoutError):
+                results[cid] = (None, "unavailable")
+
+    tasks = [asyncio.create_task(_one(cid)) for cid in unique_cids]
+    _, pending = await asyncio.wait(tasks, timeout=_MESSAGING_OVERALL_TIMEOUT)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    for cid in unique_cids:
+        if cid not in results:
+            results[cid] = (None, "unavailable")
+    return results
+
+
+async def run_validate_proposal_phase_b(
+    *,
+    phase_a: DryRunPhaseAResult,
+    engine_client: Optional[MessagingEngineClient],
+    ai_client: Optional[AIEngineClient],
+    skip_member_request_cap: bool = False,
+    viewer_user_id: Optional[str] = None,
+) -> ValidateProposalOut:
+    """Phase B of two-phase dry-run validation: Messaging & AI Engine HTTP outside any DB TX."""
+    has_external = bool(
+        phase_a.messaging_checks
+        or phase_a.ai_escalation_checks
+        or phase_a.ai_knowledge_checks
+        or (phase_a.member_request_cap_checks and not skip_member_request_cap)
+    )
+    if not has_external:
+        return phase_a.out
+
+    errors = list(phase_a.out.errors)
+    warnings = list(phase_a.out.warnings)
+    groups_by_gid = {g.group_id: g for g in phase_a.out.hydrated_entities.groups}
+    hydrated_escalations: dict[tuple[str, int], HydratedEscalationOut] = {
+        (e.group_id, e.id): e for e in phase_a.out.hydrated_entities.escalations
+    }
+    hydrated_knowledge: dict[tuple[str, int], HydratedKnowledgeOut] = {
+        (k.group_id, k.id): k for k in phase_a.out.hydrated_entities.knowledge_items
+    }
+
+    # 1. Messaging membership / role checks
+    if phase_a.messaging_checks:
+        need_required_messaging = any(
+            c.check_kind != "hydrate_member_count" for c in phase_a.messaging_checks
+        )
+        if engine_client is None:
+            if need_required_messaging:
+                raise ServiceUnavailableError(
+                    "Messaging service temporarily unavailable",
+                    details={"code": "messaging_unavailable"},
+                )
+        else:
+            all_cids = [c.conversation_id for c in phase_a.messaging_checks]
+            member_map = await _fetch_conversation_members_bounded(engine_client, all_cids)
+
+            # Enrich HydratedGroupOut.member_count (human-only, nulled when viewer is non-member!)
+            effective_viewer_id = viewer_user_id or phase_a.actor_id
+            for cid, (members, err_kind) in member_map.items():
+                if err_kind is not None or members is None:
+                    continue
+                viewer_is_member = any(
+                    m.kind == "human" and m.sub == effective_viewer_id for m in members
+                )
+                human_count = sum(1 for m in members if m.kind == "human")
+                for gid, g_ent in list(groups_by_gid.items()):
+                    if g_ent.conversation_id == cid:
+                        groups_by_gid[gid] = g_ent.model_copy(
+                            update={"member_count": human_count if viewer_is_member else None}
+                        )
+
+            not_leader_by_idx: dict[tuple[int, str], list[str]] = defaultdict(list)
+            pres_not_leader_by_idx: dict[tuple[int, str], list[str]] = defaultdict(list)
+            not_member_by_idx: dict[tuple[int, str], list[str]] = defaultdict(list)
+            already_leader_hits: dict[int, set[str]] = defaultdict(set)
+            requester_notice_leader_hits: dict[int, set[str]] = defaultdict(set)
+
+            for chk in phase_a.messaging_checks:
+                members, err_kind = member_map.get(chk.conversation_id, (None, "unavailable"))
+                if chk.check_kind == "hydrate_member_count":
+                    continue
+                if err_kind == "not_found":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=chk.action_index,
+                            field=chk.field_name,
+                            code="group_not_found",
+                            message=f"Group '{chk.group_name}' ({chk.conversation_id}) was not found in Messaging.",
+                        )
+                    )
+                    continue
+                if err_kind is not None or members is None:
+                    raise ServiceUnavailableError(
+                        "Messaging service temporarily unavailable",
+                        details={"code": "messaging_unavailable"},
+                    )
+                target_member = next(
+                    (m for m in members if m.kind == "human" and m.sub == chk.target_user_id),
+                    None,
+                )
+                if chk.check_kind == "notice_manager":
+                    if target_member is None or target_member.role != "manager":
+                        not_leader_by_idx[(chk.action_index, chk.field_name)].append(
+                            f"{chk.group_name} ({chk.conversation_id})"
+                        )
+                elif chk.check_kind == "president_notice_manager":
+                    if target_member is None or target_member.role != "manager":
+                        pres_not_leader_by_idx[(chk.action_index, chk.field_name)].append(
+                            f"{chk.group_name} ({chk.conversation_id})"
+                        )
+                elif chk.check_kind == "assistant_member":
+                    if target_member is None:
+                        not_member_by_idx[(chk.action_index, chk.field_name)].append(
+                            f"{chk.group_name} ({chk.group_id})"
+                        )
+                elif chk.check_kind == "already_group_leader_check":
+                    if target_member is not None and target_member.role == "manager":
+                        already_leader_hits[chk.action_index].add(chk.conversation_id)
+                elif chk.check_kind == "requester_notice_already_leader_check":
+                    if target_member is not None and target_member.role == "manager":
+                        requester_notice_leader_hits[chk.action_index].add(chk.conversation_id)
+
+            for (a_idx, f_name), labels in not_leader_by_idx.items():
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=a_idx,
+                        field=f_name,
+                        code="not_group_leader",
+                        message=(
+                            "You must be a Messaging group leader (manager) to post notices "
+                            f"in: {', '.join(labels)}."
+                        ),
+                    )
+                )
+            for (a_idx, f_name), labels in pres_not_leader_by_idx.items():
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=a_idx,
+                        field=f_name,
+                        code="president_not_group_leader",
+                        message=(
+                            "The organization's Real President is not a group leader (manager) "
+                            f"of: {', '.join(labels)}."
+                        ),
+                    )
+                )
+            for (a_idx, f_name), labels in not_member_by_idx.items():
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=a_idx,
+                        field=f_name,
+                        code="not_group_member",
+                        message=(
+                            "You must be a member of the group to manage its assistant: "
+                            f"{', '.join(labels)}."
+                        ),
+                    )
+                )
+            if phase_a.already_leader_group_cids:
+                all_req_cids = set(phase_a.already_leader_group_cids)
+                for a_idx, hit_cids in already_leader_hits.items():
+                    if all_req_cids.issubset(hit_cids):
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=a_idx,
+                                field="requested_action.conversation_ids",
+                                code="already_group_leader",
+                                message="You are already a group leader (manager) of all requested groups.",
+                            )
+                        )
+                    elif hit_cids:
+                        warnings.append(
+                            "You are already a group leader in some of the requested groups."
+                        )
+            if phase_a.requester_already_notice_cids:
+                all_req_notice = set(phase_a.requester_already_notice_cids)
+                for a_idx, hit_cids in requester_notice_leader_hits.items():
+                    if all_req_notice.issubset(hit_cids):
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=a_idx,
+                                field="requested_action",
+                                code="already_authorized",
+                                message="You already hold group_notice.send and lead all target groups, so you can post directly.",
+                            )
+                        )
+
+    # 2. AI Engine escalation / conflict checks
+    if phase_a.ai_escalation_checks:
+        if ai_client is None:
+            raise ServiceUnavailableError(
+                "Assistant service temporarily unavailable",
+                details={"code": "assistant_unavailable"},
+            )
+        for esc_chk in phase_a.ai_escalation_checks:
+            try:
+                res = await ai_client.get_group_escalation(
+                    group_id=esc_chk.group_id,
+                    escalation_id=esc_chk.escalation_id,
+                    actor_id=phase_a.actor_id,
+                )
+            except AIEngineUnavailableError:
+                raise ServiceUnavailableError(
+                    "Assistant service temporarily unavailable",
+                    details={"code": "assistant_unavailable"},
+                ) from None
+
+            if res.status_code == 404:
+                code = (
+                    "conflict_not_found"
+                    if esc_chk.expected_kind == "conflict"
+                    else "escalation_not_found"
+                )
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=esc_chk.action_index,
+                        field="conflict_id" if esc_chk.expected_kind == "conflict" else "escalation_id",
+                        code=code,
+                        message=f"Escalation {esc_chk.escalation_id} was not found in group {esc_chk.group_id}.",
+                    )
+                )
+                continue
+            if res.status_code != 200:
+                raise ServiceUnavailableError(
+                    "Assistant service temporarily unavailable",
+                    details={"code": "assistant_unavailable"},
+                )
+            esc_data = json.loads(res.body.decode("utf-8"))
+            esc_kind = str(esc_data.get("kind") or "question")
+            esc_status = str(esc_data.get("status") or "")
+            if esc_status != "open":
+                code = (
+                    "conflict_not_open"
+                    if esc_chk.expected_kind == "conflict"
+                    else "escalation_not_open"
+                )
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=esc_chk.action_index,
+                        field="conflict_id" if esc_chk.expected_kind == "conflict" else "escalation_id",
+                        code=code,
+                        message=f"Escalation {esc_chk.escalation_id} is already {esc_status}.",
+                    )
+                )
+                continue
+            if esc_chk.expected_kind == "question" and esc_kind != "question":
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=esc_chk.action_index,
+                        field="escalation_id",
+                        code="escalation_not_question",
+                        message=f"Escalation {esc_chk.escalation_id} is a conflict, not a question.",
+                    )
+                )
+                continue
+            if esc_chk.expected_kind == "conflict" and esc_kind != "conflict":
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=esc_chk.action_index,
+                        field="conflict_id",
+                        code="escalation_not_conflict",
+                        message=f"Escalation {esc_chk.escalation_id} is a question, not a conflict.",
+                    )
+                )
+                continue
+            if esc_chk.expected_kind == "conflict":
+                item_ids = list(esc_data.get("knowledge_item_ids") or [])
+                if esc_chk.resolution_action == "choose_item":
+                    if esc_chk.winning_item_id not in item_ids:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=esc_chk.action_index,
+                                field="winning_item_id",
+                                code="invalid_winning_item",
+                                message=(
+                                    f"winning_item_id {esc_chk.winning_item_id} is not one "
+                                    f"of the conflicting items ({item_ids})."
+                                ),
+                            )
+                        )
+                        continue
+                elif esc_chk.resolution_action == "confirm_core":
+                    if esc_data.get("conflict_type") != "leader_vs_core":
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=esc_chk.action_index,
+                                field="resolution_action",
+                                code="conflict_not_core_type",
+                                message="confirm_core is only valid for leader_vs_core conflicts.",
+                            )
+                        )
+                        continue
+                # Hydrate conflict knowledge items
+                for k_item in esc_data.get("items") or []:
+                    if isinstance(k_item, dict) and isinstance(k_item.get("id"), int):
+                        hydrated_knowledge[(esc_chk.group_id, int(k_item["id"]))] = (
+                            HydratedKnowledgeOut(
+                                id=int(k_item["id"]),
+                                group_id=str(k_item.get("group_id") or esc_chk.group_id),
+                                conversation_id=esc_chk.conversation_id,
+                                topic=str(k_item.get("topic") or ""),
+                                statement=str(k_item.get("statement") or ""),
+                            )
+                        )
+
+            summary_text = str(esc_data.get("topic") or "")
+            if esc_kind == "conflict" and isinstance(esc_data.get("conflict_details"), dict):
+                detail_summary = esc_data["conflict_details"].get("summary")
+                if isinstance(detail_summary, str) and detail_summary.strip():
+                    summary_text = detail_summary.strip()
+            hydrated_escalations[(esc_chk.group_id, esc_chk.escalation_id)] = (
+                HydratedEscalationOut(
+                    id=esc_chk.escalation_id,
+                    group_id=esc_chk.group_id,
+                    conversation_id=esc_chk.conversation_id,
+                    kind="conflict" if esc_kind == "conflict" else "question",
+                    topic=str(esc_data.get("topic") or ""),
+                    summary=summary_text,
+                    message_seq=(
+                        int(esc_data["message_seq"])
+                        if isinstance(esc_data.get("message_seq"), int)
+                        else None
+                    ),
+                )
+            )
+
+    # 3. AI Engine active knowledge checks (deduplicated per group_id)
+    if phase_a.ai_knowledge_checks:
+        if ai_client is None:
+            raise ServiceUnavailableError(
+                "Assistant service temporarily unavailable",
+                details={"code": "assistant_unavailable"},
+            )
+        items_by_group: dict[str, dict[int, dict[str, Any]]] = {}
+        unique_gids = list(dict.fromkeys(c.group_id for c in phase_a.ai_knowledge_checks))
+        for gid in unique_gids:
+            found_map: dict[int, dict[str, Any]] = {}
+            cursor: Optional[int] = None
+            for _ in range(10):
+                try:
+                    res = await ai_client.list_group_knowledge(
+                        group_id=gid,
+                        actor_id=phase_a.actor_id,
+                        limit=200,
+                        cursor=cursor,
+                    )
+                except AIEngineUnavailableError:
+                    raise ServiceUnavailableError(
+                        "Assistant service temporarily unavailable",
+                        details={"code": "assistant_unavailable"},
+                    ) from None
+                if res.status_code == 404:
+                    break
+                if res.status_code != 200:
+                    raise ServiceUnavailableError(
+                        "Assistant service temporarily unavailable",
+                        details={"code": "assistant_unavailable"},
+                    )
+                payload = json.loads(res.body.decode("utf-8"))
+                for item in payload.get("items") or []:
+                    if isinstance(item, dict) and isinstance(item.get("id"), int):
+                        found_map[int(item["id"])] = item
+                next_cur = payload.get("next_cursor")
+                if not isinstance(next_cur, int):
+                    break
+                cursor = next_cur
+            items_by_group[gid] = found_map
+
+        for k_chk in phase_a.ai_knowledge_checks:
+            k_item = items_by_group.get(k_chk.group_id, {}).get(k_chk.item_id)
+            if k_item is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=k_chk.action_index,
+                        field="item_id",
+                        code="knowledge_not_found",
+                        message=f"Active knowledge item {k_chk.item_id} was not found in group {k_chk.group_id}.",
+                    )
+                )
+                continue
+            hydrated_knowledge[(k_chk.group_id, k_chk.item_id)] = HydratedKnowledgeOut(
+                id=k_chk.item_id,
+                group_id=k_chk.group_id,
+                conversation_id=k_chk.conversation_id,
+                topic=str(k_item.get("topic") or ""),
+                statement=str(k_item.get("statement") or ""),
+            )
+
+    # 4. AI Engine open member-request anti-spam cap check
+    if phase_a.member_request_cap_checks and not skip_member_request_cap:
+        if ai_client is None:
+            raise ServiceUnavailableError(
+                "Assistant service temporarily unavailable",
+                details={"code": "assistant_unavailable"},
+            )
+        for cap_chk in phase_a.member_request_cap_checks:
+            try:
+                res = await ai_client.get_open_member_request_count(
+                    org_id=cap_chk.org_id,
+                    requested_by_user_id=cap_chk.requested_by_user_id,
+                    actor_id=phase_a.actor_id,
+                )
+            except AIEngineUnavailableError:
+                raise ServiceUnavailableError(
+                    "Assistant service temporarily unavailable",
+                    details={"code": "assistant_unavailable"},
+                ) from None
+            if res.status_code != 200:
+                raise ServiceUnavailableError(
+                    "Assistant service temporarily unavailable",
+                    details={"code": "assistant_unavailable"},
+                )
+            cap_data = json.loads(res.body.decode("utf-8"))
+            open_count = int(cap_data.get("open_count") or 0)
+            limit = int(cap_data.get("limit") or 5)
+            if open_count >= limit:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=cap_chk.action_index,
+                        field="requested_action",
+                        code="request_limit_reached",
+                        message=(
+                            f"You already have {open_count} open approval requests (limit {limit}) "
+                            "for this organization. Wait for the President to review existing requests first."
+                        ),
+                    )
+                )
+
+    valid = len(errors) == 0
+    allowed_variants: list[ProposalVariant]
+    if not valid:
+        allowed_variants = []
+    elif phase_a.is_create_bundle:
+        allowed_variants = (
+            ["publish", "draft"] if not phase_a.out.publish_blockers else ["draft"]
+        )
+    else:
+        allowed_variants = ["execute"]
+
+    return ValidateProposalOut(
+        valid=valid,
+        allowed_variants=allowed_variants,
+        publish_blockers=list(phase_a.out.publish_blockers),
+        errors=errors,
+        warnings=warnings,
+        expected_versions=dict(phase_a.out.expected_versions),
+        hydrated_entities=HydratedEntitiesOut(
+            activities=list(phase_a.out.hydrated_entities.activities),
+            sessions=list(phase_a.out.hydrated_entities.sessions),
+            students=list(phase_a.out.hydrated_entities.students),
+            groups=list(groups_by_gid.values()),
+            escalations=list(hydrated_escalations.values()),
+            knowledge_items=list(hydrated_knowledge.values()),
+            org_members=list(phase_a.out.hydrated_entities.org_members),
+            presets=list(phase_a.out.hydrated_entities.presets),
         ),
     )
 
@@ -1556,6 +3560,7 @@ async def _record_failed_receipt(
     idempotency_key: str,
     error_code: str,
     error_message: str,
+    execution_result: Optional[dict[str, Any]] = None,
 ) -> Optional[AIApprovalReceipt]:
     """Persist a terminal failed receipt cleanly AFTER rolling back business mutations."""
     async with session_maker() as session:
@@ -1573,7 +3578,7 @@ async def _record_failed_receipt(
                 content_hash=content_hash,
                 idempotency_key=idempotency_key,
                 execution_status="failed",
-                execution_result=None,
+                execution_result=execution_result,
                 error_code=error_code[:64],
                 error_message=error_message[:500],
                 ai_synced_at=None,
@@ -1702,6 +3707,10 @@ async def execute_approved_proposal(
         raise err from None
 
     actions = parsed_bundle.actions
+    if is_external_execution_bundle(actions):
+        raise ValueError(
+            "External execution bundles must run via execute_external_proposal, not execute_approved_proposal"
+        )
     is_create_bundle = isinstance(actions[0], CreateActivityBundleAction)
     if is_create_bundle and variant not in ("draft", "publish"):
         raise ProposalExecutionError(
@@ -1723,7 +3732,7 @@ async def execute_approved_proposal(
                 await session.execute(sa.select(sa.func.statement_timestamp()))
             ).scalar_one()
 
-            # 1. C6 permission check BEFORE touching any business tables or claiming receipt.
+            # 1. C6 permission & governance check BEFORE touching business tables or claiming receipt.
             if not await PermissionService.can(session, caller, POWER_PERSONAL_ASSISTANT_USE):
                 raise ProposalExecutionError(
                     status_code=403,
@@ -1732,15 +3741,25 @@ async def execute_approved_proposal(
                     record_failed_receipt=False,
                 )
 
-            required_powers = {required_power_for_action(a) for a in actions}
-            if is_create_bundle and variant == "publish":
-                required_powers.add(POWER_ACTIVITY_PUBLISH)
-            for power in sorted(required_powers):
-                if not await PermissionService.can(session, caller, power, org_id=org_id):
+            for action_item in actions:
+                missing_auth = await check_action_authorization(
+                    session, caller, org_id, action_item
+                )
+                if missing_auth is not None:
                     raise ProposalExecutionError(
                         status_code=403,
                         code="permission_denied",
-                        message=f"Missing required organizer permission: {power}.",
+                        message=f"Missing required organizer permission: {missing_auth}.",
+                        record_failed_receipt=False,
+                    )
+            if is_create_bundle and variant == "publish":
+                if not await PermissionService.can(
+                    session, caller, POWER_ACTIVITY_PUBLISH, org_id=org_id
+                ):
+                    raise ProposalExecutionError(
+                        status_code=403,
+                        code="permission_denied",
+                        message=f"Missing required organizer permission: {POWER_ACTIVITY_PUBLISH}.",
                         record_failed_receipt=False,
                     )
 
@@ -1922,11 +3941,18 @@ async def execute_approved_proposal(
             # 4. Execute all 1..10 typed actions in order (flush only, ZERO commits!).
             primary_activity_id: Optional[int] = None
             primary_activity_status: Optional[str] = None
+            primary_activity_title: Optional[str] = None
+            notice_follow_up_kind: Optional[str] = None
             created_session_ids: list[int] = []
             created_window_ids: list[int] = []
             assigned_volunteer_student_ids: list[int] = []
+            affected_student_ids: list[int] = []
             summary_parts: list[str] = []
             post_commit_effects: list[PostCommitActivityEffect] = []
+
+            def _track_affected_student(sid: int) -> None:
+                if sid not in affected_student_ids:
+                    affected_student_ids.append(sid)
 
             for action in actions:
                 if isinstance(action, CreateActivityBundleAction):
@@ -2853,6 +4879,231 @@ async def execute_approved_proposal(
                         f"Removed volunteer from Session {act_sess.session_number}."
                     )
 
+                # ----------------------------------------------------------
+                # V3-M2 Pillar 3: Atomic Core-DB Org Delegation Actions
+                # ----------------------------------------------------------
+
+                elif isinstance(action, AddOrgMemberAction):
+                    if action.expires_at is not None:
+                        exp_norm = _normalize_utc(action.expires_at)
+                        assert exp_norm is not None
+                        if exp_norm <= db_now + timedelta(seconds=_EXPIRES_AT_MIN_LEAD_SECONDS):
+                            raise ProposalExecutionError(
+                                status_code=422,
+                                code="expires_at_too_soon",
+                                message="Expiration time must be at least 60 seconds in the future.",
+                                record_failed_receipt=True,
+                            )
+                    try:
+                        _, student_row, _ = await org_member_service._add_org_member_tx(
+                            session,
+                            org_id,
+                            caller,
+                            student_id=action.student_id,
+                            display_title=action.display_title,
+                            preset_id=action.preset_id,
+                            powers=action.powers,
+                            expires_at=action.expires_at,
+                            now_utc=db_now,
+                        )
+                    except (ValidationError, NotFoundError) as exc:
+                        err_code = str((exc.details or {}).get("code") or "validation_failed")
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    except ConflictError as exc:
+                        err_code = str((exc.details or {}).get("code") or "conflict")
+                        raise ProposalExecutionError(
+                            status_code=409,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    _track_affected_student(action.student_id)
+                    stu_name = student_row.user.name if student_row.user else f"Student #{action.student_id}"
+                    summary_parts.append(f"Added {stu_name} as organization member.")
+
+                elif isinstance(action, UpdateOrgMemberPowersAction):
+                    if action.expires_at is not None:
+                        exp_norm = _normalize_utc(action.expires_at)
+                        assert exp_norm is not None
+                        if exp_norm <= db_now + timedelta(seconds=_EXPIRES_AT_MIN_LEAD_SECONDS):
+                            raise ProposalExecutionError(
+                                status_code=422,
+                                code="expires_at_too_soon",
+                                message="Expiration time must be at least 60 seconds in the future.",
+                                record_failed_receipt=True,
+                            )
+                    try:
+                        await org_member_service._update_org_member_powers_tx(
+                            session,
+                            org_id,
+                            action.student_id,
+                            caller,
+                            mode=action.mode,
+                            preset_id=action.preset_id,
+                            powers=action.powers,
+                            expires_at=action.expires_at,
+                            now_utc=db_now,
+                        )
+                    except (ValidationError, NotFoundError) as exc:
+                        err_code = str((exc.details or {}).get("code") or "validation_failed")
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    _track_affected_student(action.student_id)
+                    verb = (
+                        "Added powers for"
+                        if action.mode == "add"
+                        else "Revoked powers for"
+                        if action.mode == "revoke"
+                        else "Updated powers for"
+                    )
+                    summary_parts.append(f"{verb} member #{action.student_id}.")
+
+                elif isinstance(action, UpdateOrgMemberTitleAction):
+                    try:
+                        await org_member_service._update_org_member_title_tx(
+                            session,
+                            org_id,
+                            action.student_id,
+                            action.display_title,
+                        )
+                    except (ValidationError, NotFoundError) as exc:
+                        err_code = str((exc.details or {}).get("code") or "validation_failed")
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    _track_affected_student(action.student_id)
+                    summary_parts.append(
+                        f"Updated title for member #{action.student_id}"
+                        + (f" to '{action.display_title}'." if action.display_title else " (cleared).")
+                    )
+
+                elif isinstance(action, RemoveOrgMemberAction):
+                    try:
+                        await org_member_service._remove_org_member_tx(
+                            session,
+                            org_id,
+                            action.student_id,
+                            caller,
+                            now_utc=db_now,
+                        )
+                    except (ValidationError, NotFoundError) as exc:
+                        err_code = str((exc.details or {}).get("code") or "validation_failed")
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    except ConflictError as exc:
+                        err_code = str((exc.details or {}).get("code") or "acting_president_active")
+                        raise ProposalExecutionError(
+                            status_code=409,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    _track_affected_student(action.student_id)
+                    summary_parts.append(f"Removed member #{action.student_id} from organization.")
+
+                elif isinstance(action, AssignActingPresidentAction):
+                    try:
+                        await org_member_service._assign_acting_president_tx(
+                            session,
+                            org_id,
+                            caller,
+                            action.student_id,
+                            now_utc=db_now,
+                        )
+                    except (ValidationError, NotFoundError) as exc:
+                        err_code = str((exc.details or {}).get("code") or "validation_failed")
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    _track_affected_student(action.student_id)
+                    summary_parts.append(
+                        f"Appointed student #{action.student_id} as Acting President."
+                    )
+
+                elif isinstance(action, RevokeActingPresidentAction):
+                    try:
+                        await org_member_service._revoke_acting_president_tx(
+                            session,
+                            org_id,
+                            action.student_id,
+                            now_utc=db_now,
+                        )
+                    except (ValidationError, NotFoundError) as exc:
+                        err_code = str((exc.details or {}).get("code") or "validation_failed")
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code=err_code,
+                            message=exc.message,
+                            record_failed_receipt=True,
+                        ) from None
+                    _track_affected_student(action.student_id)
+                    summary_parts.append(
+                        f"Revoked Acting President status for student #{action.student_id}."
+                    )
+
+            # Determine follow_up_suggestions (pure DB check, ZERO HTTP inside DB TX!)
+            for act_item in actions:
+                if isinstance(act_item, CreateActivityBundleAction) and variant == "publish":
+                    notice_follow_up_kind = "published"
+                    primary_activity_title = primary_activity_title or act_item.title
+                elif isinstance(act_item, PublishActivityAction):
+                    notice_follow_up_kind = "published"
+                    if act_item.activity_id in locked_activities:
+                        primary_activity_title = locked_activities[act_item.activity_id].title
+                elif isinstance(act_item, (UpdateActivityAction, UpdateSessionAction)):
+                    notice_follow_up_kind = notice_follow_up_kind or "updated"
+                    if act_item.activity_id in locked_activities and primary_activity_title is None:
+                        primary_activity_title = locked_activities[act_item.activity_id].title
+                elif isinstance(act_item, CreateAttendanceWindowAction):
+                    notice_follow_up_kind = notice_follow_up_kind or "attendance"
+                    if act_item.activity_id in locked_activities and primary_activity_title is None:
+                        primary_activity_title = locked_activities[act_item.activity_id].title
+
+            follow_up_suggestions: list[str] = []
+            if notice_follow_up_kind is not None:
+                if await PermissionService.can(
+                    session, caller, POWER_GROUP_NOTICE_SEND, org_id=org_id
+                ):
+                    has_active_group = (
+                        await session.exec(
+                            select(MessagingGroup.id)
+                            .where(
+                                MessagingGroup.org_id == org_id,
+                                MessagingGroup.status == "active",
+                                MessagingGroup.conversation_id.is_not(None),
+                            )
+                            .limit(1)
+                        )
+                    ).first() is not None
+                    if has_active_group:
+                        title_label = (primary_activity_title or "this activity").strip()
+                        if notice_follow_up_kind == "attendance":
+                            raw_sug = f"Notify org groups that attendance is open for {title_label}"
+                        elif notice_follow_up_kind == "updated":
+                            raw_sug = f"Notify org groups about updates to {title_label}"
+                        else:
+                            raw_sug = f"Notify org groups about {title_label}"
+                        follow_up_suggestions.append(raw_sug[:80])
+
             # Refresh post-commit effect snapshots from final committed-to-be activity state
             # so bundles like `[publish_activity, update_activity]` never use stale metadata.
             final_effects: list[PostCommitActivityEffect] = []
@@ -2887,6 +5138,8 @@ async def execute_approved_proposal(
                 created_window_ids=created_window_ids,
                 assigned_volunteer_student_ids=assigned_volunteer_student_ids,
                 group_conversation_id=None,
+                affected_student_ids=affected_student_ids,
+                follow_up_suggestions=follow_up_suggestions,
             )
             receipt_row = await session.get(AIApprovalReceipt, claimed_id)
             assert receipt_row is not None
@@ -2928,3 +5181,1566 @@ async def execute_approved_proposal(
             error_message=exec_error.message,
         )
     raise exec_error
+
+
+# ------------------------------------------------------------------
+# Two-Phase External Action Executor (V3-M2: Zero DB TX Across HTTP)
+# ------------------------------------------------------------------
+
+
+def _build_member_request_p2_title_and_summary(
+    *,
+    requester_name: str,
+    inner_action: V2Action,
+    hydrated: HydratedEntitiesOut,
+) -> tuple[str, str]:
+    """Build concise, bounded title (<=120) and summary (<=240) for President's inbound card."""
+    req = (requester_name or "Member").strip()
+    if isinstance(inner_action, PublishActivityAction):
+        act_title = next(
+            (a.title for a in hydrated.activities if a.id == inner_action.activity_id),
+            f"Activity #{inner_action.activity_id}",
+        )
+        title = f"Publish request: {act_title}"[:120]
+        summary = f"{req} requested publishing '{act_title}'."[:240]
+        return title, summary
+    if isinstance(inner_action, UpdateOrgMemberPowersAction):
+        if inner_action.preset_id:
+            preset_lbl = next(
+                (p.label for p in hydrated.presets if p.id == inner_action.preset_id),
+                inner_action.preset_id,
+            )
+            title = f"Permission request: {preset_lbl} for {req}"[:120]
+            summary = f"{req} requested the {preset_lbl} permission preset."[:240]
+        else:
+            p_str = ", ".join(inner_action.powers or [])
+            title = f"Permission request from {req}"[:120]
+            summary = f"{req} requested additional permissions: {p_str}."[:240]
+        return title, summary
+    if isinstance(inner_action, AddOrgGroupLeaderAction):
+        grp_names = [
+            g.name
+            for g in hydrated.groups
+            if g.conversation_id in set(inner_action.conversation_ids)
+        ]
+        grp_str = ", ".join(grp_names) if grp_names else f"{len(inner_action.conversation_ids)} group(s)"
+        title = f"Group leader request from {req}"[:120]
+        summary = f"{req} requested group leader access for {grp_str}."[:240]
+        return title, summary
+    if isinstance(inner_action, PostGroupNoticeAction):
+        notice_label = inner_action.title or "Organization Notice"
+        grp_count = len(inner_action.conversation_ids)
+        title = f"Notice request: {notice_label}"[:120]
+        summary = f"{req} requested posting '{notice_label}' to {grp_count} group(s)."[:240]
+        return title, summary
+    return f"Approval request from {req}"[:120], f"{req} submitted an approval request."[:240]
+
+
+def _replay_existing_receipt_or_raise(
+    *,
+    existing: AIApprovalReceipt,
+    variant: ProposalVariant,
+) -> ProposalExecutionOutcome:
+    if existing.decision == "approve" and existing.variant == variant:
+        if existing.execution_status == "succeeded" and existing.execution_result:
+            res_out = ProposalExecutionResultOut.model_validate(existing.execution_result)
+            return ProposalExecutionOutcome(
+                receipt=existing,
+                execution_result=res_out,
+                idempotent_replay=True,
+                post_commit_effects=[],
+            )
+        if existing.execution_status == "failed":
+            err_code = existing.error_code or "validation_failed"
+            status_code = (
+                409
+                if err_code
+                in (
+                    "stale_activity",
+                    "window_overlap",
+                    "content_hash_mismatch",
+                    "request_limit_reached",
+                    "acting_president_active",
+                )
+                else 403
+                if err_code in ("permission_denied", "not_group_leader", "not_group_member")
+                else 422
+            )
+            raise ProposalExecutionError(
+                status_code=status_code,
+                code=err_code,
+                message=existing.error_message or "Proposal execution previously failed.",
+                record_failed_receipt=False,
+                receipt=existing,
+            )
+    raise ProposalExecutionError(
+        status_code=409,
+        code="proposal_already_decided",
+        message="Proposal revision was already decided with a different action or variant.",
+        record_failed_receipt=False,
+        receipt=existing,
+    )
+
+
+async def execute_external_proposal(
+    *,
+    session_maker: Callable[[], AsyncSession],
+    engine_client: MessagingEngineClient,
+    ai_client: AIEngineClient,
+    ensure_personal_dm_for_user: Callable[[User], Awaitable[tuple[str, str]]],
+    caller: User,
+    proposal_id: uuid.UUID,
+    revision: int,
+    org_id: int,
+    variant: ProposalVariant,
+    expected_content_hash: str,
+    raw_actions: list[dict[str, Any]],
+) -> ProposalExecutionOutcome:
+    """Two-phase external executor (Step 2a read TX -> 2b live TOCTOU -> 2c writes -> 2d receipt TX).
+
+    Guarantees:
+        - ZERO PostgreSQL transactions held open across Messaging or AI Engine HTTP calls.
+        - Step 2b re-verifies live Messaging manager/member status BEFORE any external write;
+          demotion, removal, or transient Messaging 5xx aborts with `record_failed_receipt=False`
+          so Step 3 cleanly reverts to `pending_approval` with zero side effects and zero receipt.
+        - Deterministic Schema-v6-safe `client_key`/`idempotency_key` on every write.
+        - Honest partial-delivery reporting (`delivered_groups`, `failed_groups`, 3-state `knowledge_saved`).
+    """
+    recomputed_hash = compute_proposal_content_hash(
+        proposal_id=proposal_id,
+        revision=revision,
+        org_id=org_id,
+        variant=variant,
+        actions=raw_actions,
+    )
+    idempotency_key = build_receipt_idempotency_key(
+        proposal_id=proposal_id,
+        revision=revision,
+        variant=variant,
+    )
+
+    # ------------------------------------------------------------------
+    # Step 2a: Short DB read TX (closed completely BEFORE any HTTP call)
+    # ------------------------------------------------------------------
+    org_name = ""
+    groups_by_cid: dict[str, SimpleNamespace] = {}
+    groups_by_gid: dict[str, SimpleNamespace] = {}
+    target_users_by_student_id: dict[int, SimpleNamespace] = {}
+    handoff_president_user: Optional[User] = None
+    handoff_phase_a: Optional[DryRunPhaseAResult] = None
+    actions: list[V2Action] = []
+
+    async with session_maker() as session:
+        if not await PermissionService.can(session, caller, POWER_PERSONAL_ASSISTANT_USE):
+            raise ProposalExecutionError(
+                status_code=403,
+                code="permission_denied",
+                message="Organizer access is no longer active.",
+                record_failed_receipt=False,
+            )
+        org = await session.get(Organization, org_id)
+        if (
+            org is None
+            or not org.is_active
+            or not await PermissionService.can(
+                session, caller, POWER_PERSONAL_ASSISTANT_USE, org_id=org_id
+            )
+        ):
+            raise ProposalExecutionError(
+                status_code=403,
+                code="permission_denied",
+                message="Caller is not authorized for this organization.",
+                record_failed_receipt=False,
+            )
+        org_name = org.name
+
+        existing = (
+            await session.exec(
+                select(AIApprovalReceipt).where(
+                    AIApprovalReceipt.proposal_id == proposal_id,
+                    AIApprovalReceipt.revision == revision,
+                    AIApprovalReceipt.user_id == caller.id,
+                )
+            )
+        ).first()
+        if existing is not None:
+            session.expunge(existing)
+            return _replay_existing_receipt_or_raise(existing=existing, variant=variant)
+
+    # Verify C7 content hash before parsing/executing
+    if not hmac.compare_digest(recomputed_hash, expected_content_hash.lower()):
+        err = ProposalExecutionError(
+            status_code=409,
+            code="content_hash_mismatch",
+            message="Proposal content hash mismatch; execution refused.",
+            record_failed_receipt=True,
+        )
+        err.receipt = await _record_failed_receipt(
+            session_maker,
+            proposal_id=proposal_id,
+            revision=revision,
+            user_id=caller.id,
+            org_id=org_id,
+            variant=variant,
+            content_hash=recomputed_hash,
+            idempotency_key=idempotency_key,
+            error_code=err.code,
+            error_message=err.message,
+        )
+        raise err
+
+    try:
+        parsed_bundle = ValidateProposalInput.model_validate(
+            {"org_id": org_id, "actions": raw_actions}
+        )
+    except PydanticValidationError as exc:
+        msg = f"Invalid proposal actions schema: {exc.errors()[0]['msg']}"
+        err = ProposalExecutionError(
+            status_code=422,
+            code="validation_failed",
+            message=msg,
+            record_failed_receipt=True,
+        )
+        err.receipt = await _record_failed_receipt(
+            session_maker,
+            proposal_id=proposal_id,
+            revision=revision,
+            user_id=caller.id,
+            org_id=org_id,
+            variant=variant,
+            content_hash=recomputed_hash,
+            idempotency_key=idempotency_key,
+            error_code=err.code,
+            error_message=err.message,
+        )
+        raise err from None
+
+    actions = parsed_bundle.actions
+    if variant != "execute":
+        raise ProposalExecutionError(
+            status_code=409,
+            code="invalid_variant",
+            message="V3-M2 proposals require variant 'execute'.",
+            record_failed_receipt=False,
+        )
+
+    # Short DB read TX for C6 auth, active groups, activity link validation, and handoff prep.
+    step2a_err: Optional[ProposalExecutionError] = None
+    try:
+        async with session_maker() as session:
+            db_now: datetime = (
+                await session.execute(sa.select(sa.func.statement_timestamp()))
+            ).scalar_one()
+
+            for action_item in actions:
+                missing_auth = await check_action_authorization(
+                    session, caller, org_id, action_item
+                )
+                if missing_auth is not None:
+                    raise ProposalExecutionError(
+                        status_code=403,
+                        code="permission_denied",
+                        message=f"Missing required organizer permission: {missing_auth}.",
+                        record_failed_receipt=False,
+                    )
+
+            # Load referenced groups & verify active + same org + assistant_enabled where required.
+            need_cids: set[str] = set()
+            need_gids: set[str] = set()
+            need_activity_ids: set[int] = set()
+            need_student_ids: set[int] = set()
+            for act_item in actions:
+                if isinstance(act_item, PostGroupNoticeAction):
+                    need_cids.update(act_item.conversation_ids)
+                    if act_item.save_as_knowledge and act_item.knowledge_activity_id is not None:
+                        need_activity_ids.add(act_item.knowledge_activity_id)
+                elif isinstance(
+                    act_item,
+                    (
+                        AnswerGroupEscalationAction,
+                        ResolveGroupConflictAction,
+                        DismissGroupEscalationAction,
+                        UpdateGroupKnowledgeAction,
+                        RemoveGroupKnowledgeAction,
+                    ),
+                ):
+                    need_gids.add(act_item.group_id)
+                    if isinstance(act_item, AnswerGroupEscalationAction):
+                        if act_item.save_to_knowledge and act_item.knowledge_activity_id is not None:
+                            need_activity_ids.add(act_item.knowledge_activity_id)
+                    elif isinstance(act_item, UpdateGroupKnowledgeAction):
+                        if (
+                            "activity_id" in act_item.model_fields_set
+                            and act_item.activity_id is not None
+                        ):
+                            need_activity_ids.add(act_item.activity_id)
+                elif isinstance(act_item, AddGroupKnowledgeAction):
+                    need_gids.update(act_item.group_ids)
+                    if act_item.activity_id is not None:
+                        need_activity_ids.add(act_item.activity_id)
+                elif isinstance(act_item, AddOrgGroupLeaderAction):
+                    need_cids.update(act_item.conversation_ids)
+                    need_student_ids.add(act_item.student_id)
+
+            if need_cids:
+                cid_uuids = [uuid.UUID(c) for c in need_cids]
+                g_rows = list(
+                    (
+                        await session.exec(
+                            select(MessagingGroup).where(
+                                MessagingGroup.conversation_id.in_(cid_uuids),
+                                MessagingGroup.status == "active",
+                            )
+                        )
+                    ).all()
+                )
+                for g in g_rows:
+                    if g.org_id != org_id:
+                        raise ProposalExecutionError(
+                            status_code=403,
+                            code="permission_denied",
+                            message="Referenced group does not belong to this organization.",
+                            record_failed_receipt=False,
+                        )
+                    assert g.conversation_id is not None
+                    snap = SimpleNamespace(
+                        id=str(g.id),
+                        conversation_id=str(g.conversation_id),
+                        name=g.name,
+                        assistant_enabled=g.assistant_enabled,
+                    )
+                    groups_by_cid[snap.conversation_id] = snap
+                    groups_by_gid[snap.id] = snap
+                missing_c = [c for c in need_cids if c not in groups_by_cid]
+                if missing_c:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="group_not_found",
+                        message=f"Active organization group(s) not found: {', '.join(sorted(missing_c))}.",
+                        record_failed_receipt=True,
+                    )
+
+            if need_gids:
+                gid_uuids = [uuid.UUID(g) for g in need_gids]
+                g_rows = list(
+                    (
+                        await session.exec(
+                            select(MessagingGroup).where(
+                                MessagingGroup.id.in_(gid_uuids),
+                                MessagingGroup.status == "active",
+                                MessagingGroup.conversation_id.is_not(None),
+                            )
+                        )
+                    ).all()
+                )
+                for g in g_rows:
+                    if g.org_id != org_id:
+                        raise ProposalExecutionError(
+                            status_code=403,
+                            code="permission_denied",
+                            message="Referenced group does not belong to this organization.",
+                            record_failed_receipt=False,
+                        )
+                    assert g.conversation_id is not None
+                    snap = SimpleNamespace(
+                        id=str(g.id),
+                        conversation_id=str(g.conversation_id),
+                        name=g.name,
+                        assistant_enabled=g.assistant_enabled,
+                    )
+                    groups_by_gid[snap.id] = snap
+                    groups_by_cid[snap.conversation_id] = snap
+                missing_g = [g for g in need_gids if g not in groups_by_gid]
+                if missing_g:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="group_not_found",
+                        message=f"Active organization group(s) not found: {', '.join(sorted(missing_g))}.",
+                        record_failed_receipt=True,
+                    )
+                for g_id in need_gids:
+                    if not groups_by_gid[g_id].assistant_enabled:
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="assistant_disabled",
+                            message=f"Group assistant is disabled in {groups_by_gid[g_id].name}.",
+                            record_failed_receipt=True,
+                        )
+
+            for aid in sorted(need_activity_ids):
+                act_row = await session.get(Activity, aid)
+                if act_row is None or act_row.status in _LINKABLE_EXCLUDED_STATUSES:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="invalid_activity_id",
+                        message=f"Activity {aid} is not found or cannot be linked.",
+                        record_failed_receipt=True,
+                    )
+                if act_row.org_id != org_id:
+                    raise ProposalExecutionError(
+                        status_code=403,
+                        code="permission_denied",
+                        message="Referenced activity does not belong to this organization.",
+                        record_failed_receipt=False,
+                    )
+
+            for sid in sorted(need_student_ids):
+                stu = (
+                    await session.exec(
+                        select(Student)
+                        .options(selectinload(Student.user))  # pyright: ignore[reportArgumentType]
+                        .where(Student.id == sid)
+                    )
+                ).first()
+                if stu is None or stu.user is None or not stu.user.is_active:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="student_not_found",
+                        message=f"Active student {sid} not found.",
+                        record_failed_receipt=True,
+                    )
+                has_org_role = (
+                    await session.exec(
+                        select(OrganizationRole.id).where(
+                            OrganizationRole.org_id == org_id,
+                            OrganizationRole.student_id == sid,
+                            OrganizationRole.is_active == True,  # noqa: E712
+                            OrganizationRole.role.in_([OrgRole.MEMBER, OrgRole.PRESIDENT]),
+                        )
+                    )
+                ).first() is not None
+                if not has_org_role and stu.user.user_type != UserType.ADMIN:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="not_org_member",
+                        message="Target student is no longer an active member or president of this organization.",
+                        record_failed_receipt=True,
+                    )
+                target_users_by_student_id[sid] = SimpleNamespace(
+                    student_id=sid,
+                    user_id=stu.user_id,
+                    name=stu.user.name,
+                )
+
+            if isinstance(actions[0], SubmitPresidentRequestAction):
+                try:
+                    handoff_phase_a = await validate_proposal_phase_a_in_readonly_tx(
+                        session,
+                        actor=caller,
+                        request=ValidateProposalInput(org_id=org_id, actions=actions),
+                        now_utc=db_now,
+                    )
+                except AuthorizationError as exc:
+                    raise ProposalExecutionError(
+                        status_code=403,
+                        code="permission_denied",
+                        message=exc.message,
+                        record_failed_receipt=False,
+                    ) from None
+
+                if handoff_phase_a.out.errors:
+                    first_e = handoff_phase_a.out.errors[0]
+                    err_status = 409 if first_e.code == "stale_activity" else 422
+                    raise ProposalExecutionError(
+                        status_code=err_status,
+                        code=first_e.code,
+                        message=first_e.message,
+                        record_failed_receipt=True,
+                    )
+
+                real_pres = await _resolve_real_president(session, org_id)
+                if real_pres is None or handoff_phase_a.concrete_inner_action is None:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="no_real_president",
+                        message="This organization does not have an active Real President.",
+                        record_failed_receipt=True,
+                    )
+                _, _, pres_u = real_pres
+                session.expunge(pres_u)
+                handoff_president_user = pres_u
+
+            await session.rollback()
+    except ProposalExecutionError as exc:
+        step2a_err = exc
+
+    if step2a_err is not None:
+        if step2a_err.record_failed_receipt and step2a_err.receipt is None:
+            step2a_err.receipt = await _record_failed_receipt(
+                session_maker,
+                proposal_id=proposal_id,
+                revision=revision,
+                user_id=caller.id,
+                org_id=org_id,
+                variant=variant,
+                content_hash=recomputed_hash,
+                idempotency_key=idempotency_key,
+                error_code=step2a_err.code,
+                error_message=step2a_err.message,
+            )
+        raise step2a_err
+
+    # ------------------------------------------------------------------
+    # Step 2b: Live Messaging role/membership TOCTOU pre-flight (OUTSIDE DB TX!)
+    # ------------------------------------------------------------------
+    preflight_notice_cids: list[str] = []
+    preflight_member_gids: list[str] = []
+    for act_item in actions:
+        if isinstance(act_item, PostGroupNoticeAction):
+            preflight_notice_cids.extend(act_item.conversation_ids)
+        elif isinstance(
+            act_item,
+            (
+                AnswerGroupEscalationAction,
+                ResolveGroupConflictAction,
+                DismissGroupEscalationAction,
+                UpdateGroupKnowledgeAction,
+                RemoveGroupKnowledgeAction,
+            ),
+        ):
+            preflight_member_gids.append(act_item.group_id)
+        elif isinstance(act_item, AddGroupKnowledgeAction):
+            preflight_member_gids.extend(act_item.group_ids)
+
+    preflight_cids = list(
+        dict.fromkeys(
+            preflight_notice_cids
+            + [groups_by_gid[gid].conversation_id for gid in preflight_member_gids]
+        )
+    )
+    if preflight_cids:
+        member_map = await _fetch_conversation_members_bounded(engine_client, preflight_cids)
+        for cid in preflight_cids:
+            members, err_kind = member_map.get(cid, (None, "unavailable"))
+            if err_kind == "not_found":
+                err = ProposalExecutionError(
+                    status_code=422,
+                    code="group_not_found",
+                    message=f"Group {cid} was not found in Messaging.",
+                    record_failed_receipt=True,
+                )
+                err.receipt = await _record_failed_receipt(
+                    session_maker,
+                    proposal_id=proposal_id,
+                    revision=revision,
+                    user_id=caller.id,
+                    org_id=org_id,
+                    variant=variant,
+                    content_hash=recomputed_hash,
+                    idempotency_key=idempotency_key,
+                    error_code=err.code,
+                    error_message=err.message,
+                )
+                raise err
+            if err_kind is not None or members is None:
+                # Zero external writes have occurred -> revert to pending_approval cleanly!
+                raise ProposalExecutionError(
+                    status_code=503,
+                    code="transient_upstream_unavailable",
+                    message="Messaging service temporarily unavailable; please retry.",
+                    record_failed_receipt=False,
+                )
+
+        not_leader_labels: list[str] = []
+        for cid in dict.fromkeys(preflight_notice_cids):
+            members = member_map[cid][0]
+            assert members is not None
+            m = next((x for x in members if x.kind == "human" and x.sub == caller.id), None)
+            if m is None or m.role != "manager":
+                not_leader_labels.append(f"{groups_by_cid[cid].name} ({cid})")
+        if not_leader_labels:
+            raise ProposalExecutionError(
+                status_code=403,
+                code="not_group_leader",
+                message=(
+                    "You are no longer a Messaging group leader (manager) of: "
+                    f"{', '.join(not_leader_labels)}."
+                ),
+                record_failed_receipt=False,
+            )
+
+        not_member_labels: list[str] = []
+        for gid in dict.fromkeys(preflight_member_gids):
+            cid = groups_by_gid[gid].conversation_id
+            members = member_map[cid][0]
+            assert members is not None
+            m = next((x for x in members if x.kind == "human" and x.sub == caller.id), None)
+            if m is None:
+                not_member_labels.append(f"{groups_by_gid[gid].name} ({gid})")
+        if not_member_labels:
+            raise ProposalExecutionError(
+                status_code=403,
+                code="not_group_member",
+                message=(
+                    "You are no longer a member of the group(s): "
+                    f"{', '.join(not_member_labels)}."
+                ),
+                record_failed_receipt=False,
+            )
+
+    # For `submit_president_request`, run Phase B checks on the inner Real-President action
+    # BEFORE provisioning/creating `p2` (re-verifies `president_not_group_leader` etc.!).
+    handoff_hydrated: Optional[HydratedEntitiesOut] = None
+    if isinstance(actions[0], SubmitPresidentRequestAction):
+        assert handoff_phase_a is not None
+        assert handoff_president_user is not None
+        try:
+            handoff_val_out = await run_validate_proposal_phase_b(
+                phase_a=handoff_phase_a,
+                engine_client=engine_client,
+                ai_client=ai_client,
+                skip_member_request_cap=True,  # AI Engine advisory-locked POST is authoritative!
+                viewer_user_id=handoff_president_user.id,
+            )
+        except ServiceUnavailableError as exc:
+            raise ProposalExecutionError(
+                status_code=503,
+                code="transient_upstream_unavailable",
+                message=exc.message,
+                record_failed_receipt=False,
+            ) from None
+
+        if not handoff_val_out.valid:
+            first_e = handoff_val_out.errors[0]
+            err = ProposalExecutionError(
+                status_code=422,
+                code=first_e.code,
+                message=first_e.message,
+                record_failed_receipt=True,
+            )
+            err.receipt = await _record_failed_receipt(
+                session_maker,
+                proposal_id=proposal_id,
+                revision=revision,
+                user_id=caller.id,
+                org_id=org_id,
+                variant=variant,
+                content_hash=recomputed_hash,
+                idempotency_key=idempotency_key,
+                error_code=err.code,
+                error_message=err.message,
+            )
+            raise err
+        handoff_hydrated = handoff_val_out.hydrated_entities
+
+    # ------------------------------------------------------------------
+    # Step 2c: Execute idempotent external writes OUTSIDE DB TX
+    # ------------------------------------------------------------------
+    any_side_effect_succeeded = False
+    all_transient = True
+    delivered_groups: list[GroupDeliveryItemOut] = []
+    failed_groups: list[GroupDeliveryErrorOut] = []
+    affected_student_ids: list[int] = []
+    closed_escalation_ids: list[int] = []
+    closed_conflict_ids: list[int] = []
+    knowledge_item_ids: list[int] = []
+    handed_off_proposal_id: Optional[str] = None
+    summary_parts: list[str] = []
+    first_error_code: Optional[str] = None
+    first_error_msg: Optional[str] = None
+    first_error_status: int = 422
+
+    def _record_failure(code: str, msg: str, *, status_code: int = 422, transient: bool = False) -> None:
+        nonlocal all_transient, first_error_code, first_error_msg, first_error_status
+        if not transient:
+            all_transient = False
+        if first_error_code is None:
+            first_error_code = code
+            first_error_msg = msg
+            first_error_status = status_code
+
+    def _mark_success() -> None:
+        nonlocal any_side_effect_succeeded, all_transient
+        any_side_effect_succeeded = True
+        all_transient = False
+
+    def _append_unique(target_list: list[int], val: int) -> None:
+        if val not in target_list:
+            target_list.append(val)
+
+    for action_index, action in enumerate(actions):
+        if isinstance(action, PostGroupNoticeAction):
+            wire_text = format_notice_wire_text(action.title, action.text)
+            notice_meta = _build_org_notice_metadata(
+                org_id=org_id,
+                org_name=org_name,
+                title=action.title,
+                proposal_id=proposal_id,
+            )
+            kb_topic, kb_statement, _ = (
+                _derive_notice_knowledge(action)
+                if action.save_as_knowledge
+                else ("", "", False)
+            )
+            ok_count = 0
+            fail_count = 0
+            kb_fail_count = 0
+            for cid in action.conversation_ids:
+                grp = groups_by_cid[cid]
+                send_ck = f"notice-{proposal_id}-r{revision}-{cid}"
+                try:
+                    msg = await engine_client.send_message_as_human(
+                        cid,
+                        caller.id,
+                        client_key=send_ck,
+                        text=wire_text,
+                        metadata=notice_meta,
+                    )
+                except EngineHTTPStatusError as exc:
+                    fail_count += 1
+                    is_trans = exc.status_code >= 500
+                    err_code = (
+                        "not_group_member"
+                        if exc.status_code == 404
+                        else "client_key_conflict"
+                        if exc.status_code == 409
+                        else "messaging_unavailable"
+                        if is_trans
+                        else "messaging_rejected"
+                    )
+                    err_msg = f"Failed to post notice in {grp.name}: {exc.error_code or exc.status_code}."
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code=err_code,
+                            error=err_msg,
+                        )
+                    )
+                    _record_failure(
+                        err_code,
+                        err_msg,
+                        status_code=503 if is_trans else (409 if exc.status_code == 409 else 422),
+                        transient=is_trans,
+                    )
+                    continue
+                except EngineError as exc:
+                    fail_count += 1
+                    err_msg = f"Messaging unavailable while posting to {grp.name}: {exc}"
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code="messaging_unavailable",
+                            error=err_msg,
+                        )
+                    )
+                    _record_failure(
+                        "messaging_unavailable",
+                        err_msg,
+                        status_code=503,
+                        transient=True,
+                    )
+                    continue
+
+                _mark_success()
+                ok_count += 1
+                msg_id = str(msg["id"])
+                msg_seq = int(msg["seq"])
+
+                # Exact 3-state knowledge_saved: None when disabled/not requested, True/False when attempted
+                kb_saved: Optional[bool] = None
+                kb_item_id: Optional[int] = None
+                kb_error: Optional[str] = None
+                if action.save_as_knowledge and grp.assistant_enabled:
+                    kb_body: dict[str, Any] = {
+                        "topic": kb_topic,
+                        "statement": kb_statement,
+                        "status": "answer",
+                        "author_sub": f"human:{caller.id}",
+                        "client_key": f"notice-kb-{proposal_id}-r{revision}-{grp.id}",
+                    }
+                    if action.knowledge_activity_id is not None:
+                        kb_body["activity_id"] = action.knowledge_activity_id
+                    try:
+                        kb_res = await ai_client.create_group_knowledge(
+                            group_id=grp.id,
+                            actor_id=caller.id,
+                            payload=kb_body,
+                        )
+                        if kb_res.status_code in (200, 201):
+                            kb_data = json.loads(kb_res.body.decode("utf-8"))
+                            kb_saved = True
+                            kb_item_id = int(kb_data["id"])
+                            _append_unique(knowledge_item_ids, kb_item_id)
+                        else:
+                            kb_saved = False
+                            kb_fail_count += 1
+                            e_c, e_m = _parse_json_error(kb_res.body, "knowledge_sync_failed")
+                            kb_error = f"{e_c}: {e_m}"
+                    except AIEngineUnavailableError:
+                        kb_saved = False
+                        kb_fail_count += 1
+                        kb_error = "assistant_unavailable"
+
+                delivered_groups.append(
+                    GroupDeliveryItemOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        message_id=msg_id,
+                        seq=msg_seq,
+                        knowledge_saved=kb_saved,
+                        knowledge_item_id=kb_item_id,
+                        knowledge_error=kb_error,
+                    )
+                )
+
+            total_g = len(action.conversation_ids)
+            if ok_count == total_g:
+                base_sum = (
+                    f"Posted notice to {ok_count} group."
+                    if ok_count == 1
+                    else f"Posted notice to {ok_count} groups."
+                )
+            elif ok_count > 0:
+                base_sum = f"Posted notice to {ok_count} of {total_g} groups ({fail_count} failed)."
+            else:
+                base_sum = f"Failed to post notice to all {total_g} group(s)."
+            if kb_fail_count > 0:
+                base_sum += f" Knowledge sync failed for {kb_fail_count} group(s)."
+            summary_parts.append(base_sum)
+
+        elif isinstance(action, AnswerGroupEscalationAction):
+            grp = groups_by_gid[action.group_id]
+            cid = grp.conversation_id
+            idem = f"esc-ans-{proposal_id}-r{revision}-{action.escalation_id}"
+            ans_payload: dict[str, Any] = {
+                "idempotency_key": idem,
+                "reply_text": action.reply_text,
+                "post_reply_to_group": action.post_reply_to_group,
+                "save_to_knowledge": action.save_to_knowledge,
+                "author_sub": f"human:{caller.id}",
+            }
+            if action.save_to_knowledge:
+                if action.knowledge_topic is not None:
+                    ans_payload["topic"] = action.knowledge_topic
+                if action.knowledge_statement is not None:
+                    ans_payload["statement"] = action.knowledge_statement
+                if action.knowledge_activity_id is not None:
+                    ans_payload["activity_id"] = action.knowledge_activity_id
+
+            # Close-first in AI Engine (zero orphan group messages!)
+            try:
+                ans_res = await ai_client.answer_group_escalation(
+                    group_id=grp.id,
+                    escalation_id=action.escalation_id,
+                    actor_id=caller.id,
+                    payload=ans_payload,
+                )
+            except AIEngineUnavailableError:
+                err_msg = f"Assistant unavailable while answering escalation #{action.escalation_id} in {grp.name}."
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code="assistant_unavailable",
+                        error=err_msg,
+                    )
+                )
+                _record_failure("assistant_unavailable", err_msg, status_code=503, transient=True)
+                continue
+
+            if ans_res.status_code != 200:
+                e_code, e_msg = _parse_json_error(ans_res.body, "escalation_answer_failed")
+                is_trans = ans_res.status_code >= 500
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code=e_code,
+                        error=e_msg,
+                    )
+                )
+                _record_failure(
+                    e_code,
+                    e_msg,
+                    status_code=503 if is_trans else (409 if ans_res.status_code == 409 else 422),
+                    transient=is_trans,
+                )
+                continue
+
+            _mark_success()
+            ans_data = json.loads(ans_res.body.decode("utf-8"))
+            reply_to_seq = int(ans_data["message_seq"])
+            kb_item_id = (
+                int(ans_data["knowledge_item_id"])
+                if ans_data.get("knowledge_item_id") is not None
+                else None
+            )
+            _append_unique(closed_escalation_ids, action.escalation_id)
+            if kb_item_id is not None:
+                _append_unique(knowledge_item_ids, kb_item_id)
+
+            if action.post_reply_to_group:
+                reply_meta = _build_group_reply_metadata(
+                    kind="escalation_reply",
+                    org_id=org_id,
+                    proposal_id=proposal_id,
+                )
+                try:
+                    sent = await engine_client.send_message_as_human(
+                        cid,
+                        caller.id,
+                        client_key=idem,
+                        text=action.reply_text,
+                        reply_to_seq=reply_to_seq,
+                        metadata=reply_meta,
+                    )
+                    delivered_groups.append(
+                        GroupDeliveryItemOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            message_id=str(sent["id"]),
+                            seq=int(sent["seq"]),
+                            knowledge_saved=(True if kb_item_id is not None else None),
+                            knowledge_item_id=kb_item_id,
+                        )
+                    )
+                    summary_parts.append(
+                        f"Answered escalation #{action.escalation_id} in {grp.name}."
+                    )
+                except EngineError as exc:
+                    err_code = (
+                        "not_group_member"
+                        if isinstance(exc, EngineHTTPStatusError) and exc.status_code == 404
+                        else "messaging_unavailable"
+                    )
+                    err_msg = f"Escalation #{action.escalation_id} closed, but posting reply to {grp.name} failed."
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code=err_code,
+                            error=err_msg,
+                        )
+                    )
+                    summary_parts.append(err_msg)
+            else:
+                summary_parts.append(
+                    f"Closed escalation #{action.escalation_id} in {grp.name}"
+                    + (" and saved knowledge." if kb_item_id is not None else ".")
+                )
+
+        elif isinstance(action, ResolveGroupConflictAction):
+            grp = groups_by_gid[action.group_id]
+            cid = grp.conversation_id
+            res_payload: dict[str, Any] = {
+                "action": action.resolution_action,
+                "idempotency_key": f"conf-res-{proposal_id}-r{revision}-{action.conflict_id}",
+            }
+            if action.resolution_action == "choose_item":
+                res_payload["winning_item_id"] = action.winning_item_id
+
+            try:
+                res = await ai_client.resolve_group_conflict(
+                    group_id=grp.id,
+                    conflict_id=action.conflict_id,
+                    actor_id=caller.id,
+                    payload=res_payload,
+                )
+            except AIEngineUnavailableError:
+                err_msg = f"Assistant unavailable while resolving conflict #{action.conflict_id} in {grp.name}."
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code="assistant_unavailable",
+                        error=err_msg,
+                    )
+                )
+                _record_failure("assistant_unavailable", err_msg, status_code=503, transient=True)
+                continue
+
+            if res.status_code != 200:
+                e_code, e_msg = _parse_json_error(res.body, "conflict_resolve_failed")
+                is_trans = res.status_code >= 500
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code=e_code,
+                        error=e_msg,
+                    )
+                )
+                _record_failure(
+                    e_code,
+                    e_msg,
+                    status_code=503 if is_trans else (409 if res.status_code == 409 else 422),
+                    transient=is_trans,
+                )
+                continue
+
+            _mark_success()
+            res_data = json.loads(res.body.decode("utf-8"))
+            _append_unique(closed_conflict_ids, action.conflict_id)
+            for rel_id in res_data.get("closed_related_conflict_ids") or []:
+                if isinstance(rel_id, int):
+                    _append_unique(closed_conflict_ids, rel_id)
+
+            if action.post_clarification_to_group and action.clarification_text:
+                clar_meta = _build_group_reply_metadata(
+                    kind="conflict_clarification",
+                    org_id=org_id,
+                    proposal_id=proposal_id,
+                )
+                try:
+                    sent = await engine_client.send_message_as_human(
+                        cid,
+                        caller.id,
+                        client_key=f"conf-clar-{proposal_id}-r{revision}-{action.conflict_id}",
+                        text=action.clarification_text,
+                        metadata=clar_meta,
+                    )
+                    delivered_groups.append(
+                        GroupDeliveryItemOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            message_id=str(sent["id"]),
+                            seq=int(sent["seq"]),
+                        )
+                    )
+                    summary_parts.append(
+                        f"Resolved conflict #{action.conflict_id} and posted clarification in {grp.name}."
+                    )
+                except EngineError as exc:
+                    err_code = (
+                        "not_group_member"
+                        if isinstance(exc, EngineHTTPStatusError) and exc.status_code == 404
+                        else "messaging_unavailable"
+                    )
+                    err_msg = f"Conflict #{action.conflict_id} resolved, but posting clarification to {grp.name} failed."
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code=err_code,
+                            error=err_msg,
+                        )
+                    )
+                    summary_parts.append(err_msg)
+            else:
+                summary_parts.append(f"Resolved conflict #{action.conflict_id} in {grp.name}.")
+
+        elif isinstance(action, DismissGroupEscalationAction):
+            grp = groups_by_gid[action.group_id]
+            cid = grp.conversation_id
+            try:
+                res = await ai_client.dismiss_group_escalation(
+                    group_id=grp.id,
+                    escalation_id=action.escalation_id,
+                    actor_id=caller.id,
+                )
+            except AIEngineUnavailableError:
+                err_msg = f"Assistant unavailable while dismissing escalation #{action.escalation_id}."
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code="assistant_unavailable",
+                        error=err_msg,
+                    )
+                )
+                _record_failure("assistant_unavailable", err_msg, status_code=503, transient=True)
+                continue
+
+            if res.status_code != 200:
+                e_code, e_msg = _parse_json_error(res.body, "escalation_dismiss_failed")
+                is_trans = res.status_code >= 500
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code=e_code,
+                        error=e_msg,
+                    )
+                )
+                _record_failure(
+                    e_code,
+                    e_msg,
+                    status_code=503 if is_trans else (409 if res.status_code == 409 else 422),
+                    transient=is_trans,
+                )
+                continue
+
+            _mark_success()
+            _append_unique(closed_escalation_ids, action.escalation_id)
+            summary_parts.append(f"Dismissed escalation #{action.escalation_id} in {grp.name}.")
+
+        elif isinstance(action, AddGroupKnowledgeAction):
+            added_cnt = 0
+            for gid in action.group_ids:
+                grp = groups_by_gid[gid]
+                cid = grp.conversation_id
+                kb_body = {
+                    "topic": action.topic,
+                    "statement": action.statement,
+                    "status": action.status,
+                    "author_sub": f"human:{caller.id}",
+                    "client_key": f"kb-add-{proposal_id}-r{revision}-{action_index}-{gid}",
+                }
+                if action.activity_id is not None:
+                    kb_body["activity_id"] = action.activity_id
+                try:
+                    res = await ai_client.create_group_knowledge(
+                        group_id=gid,
+                        actor_id=caller.id,
+                        payload=kb_body,
+                    )
+                except AIEngineUnavailableError:
+                    err_msg = f"Assistant unavailable while adding knowledge to {grp.name}."
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=gid,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code="assistant_unavailable",
+                            error=err_msg,
+                        )
+                    )
+                    _record_failure("assistant_unavailable", err_msg, status_code=503, transient=True)
+                    continue
+
+                if res.status_code not in (200, 201):
+                    e_code, e_msg = _parse_json_error(res.body, "knowledge_create_failed")
+                    is_trans = res.status_code >= 500
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=gid,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code=e_code,
+                            error=e_msg,
+                        )
+                    )
+                    _record_failure(
+                        e_code,
+                        e_msg,
+                        status_code=503 if is_trans else (409 if res.status_code == 409 else 422),
+                        transient=is_trans,
+                    )
+                    continue
+
+                _mark_success()
+                added_cnt += 1
+                item_data = json.loads(res.body.decode("utf-8"))
+                kid = int(item_data["id"])
+                _append_unique(knowledge_item_ids, kid)
+                delivered_groups.append(
+                    GroupDeliveryItemOut(
+                        group_id=gid,
+                        conversation_id=cid,
+                        name=grp.name,
+                        knowledge_saved=True,
+                        knowledge_item_id=kid,
+                    )
+                )
+            if added_cnt > 0:
+                summary_parts.append(
+                    f"Saved knowledge '{action.topic}' to {added_cnt} of {len(action.group_ids)} group(s)."
+                )
+
+        elif isinstance(action, UpdateGroupKnowledgeAction):
+            grp = groups_by_gid[action.group_id]
+            cid = grp.conversation_id
+            raw_act = raw_actions[action_index]
+            patch_body: dict[str, Any] = {
+                "author_sub": f"human:{caller.id}",
+                "client_key": f"kb-upd-{proposal_id}-r{revision}-{action_index}-{action.item_id}",
+            }
+            # Forward exact raw fields present (preserves explicit `activity_id: null`!)
+            for fname in ("topic", "statement", "status", "activity_id"):
+                if fname in raw_act:
+                    patch_body[fname] = getattr(action, fname)
+            try:
+                res = await ai_client.update_group_knowledge(
+                    group_id=grp.id,
+                    item_id=action.item_id,
+                    actor_id=caller.id,
+                    payload=patch_body,
+                )
+            except AIEngineUnavailableError:
+                err_msg = f"Assistant unavailable while updating knowledge #{action.item_id} in {grp.name}."
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code="assistant_unavailable",
+                        error=err_msg,
+                    )
+                )
+                _record_failure("assistant_unavailable", err_msg, status_code=503, transient=True)
+                continue
+
+            if res.status_code != 200:
+                e_code, e_msg = _parse_json_error(res.body, "knowledge_update_failed")
+                is_trans = res.status_code >= 500
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code=e_code,
+                        error=e_msg,
+                    )
+                )
+                _record_failure(
+                    e_code,
+                    e_msg,
+                    status_code=503 if is_trans else (409 if res.status_code == 409 else 422),
+                    transient=is_trans,
+                )
+                continue
+
+            _mark_success()
+            upd_data = json.loads(res.body.decode("utf-8"))
+            new_kid = int(upd_data["item"]["id"])
+            _append_unique(knowledge_item_ids, new_kid)
+            for cid_closed in upd_data.get("closed_conflict_ids") or []:
+                if isinstance(cid_closed, int):
+                    _append_unique(closed_conflict_ids, cid_closed)
+            delivered_groups.append(
+                GroupDeliveryItemOut(
+                    group_id=grp.id,
+                    conversation_id=cid,
+                    name=grp.name,
+                    knowledge_saved=True,
+                    knowledge_item_id=new_kid,
+                )
+            )
+            summary_parts.append(f"Updated knowledge item #{action.item_id} in {grp.name}.")
+
+        elif isinstance(action, RemoveGroupKnowledgeAction):
+            grp = groups_by_gid[action.group_id]
+            cid = grp.conversation_id
+            try:
+                res = await ai_client.delete_group_knowledge(
+                    group_id=grp.id,
+                    item_id=action.item_id,
+                    actor_id=caller.id,
+                )
+            except AIEngineUnavailableError:
+                err_msg = f"Assistant unavailable while removing knowledge #{action.item_id} in {grp.name}."
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code="assistant_unavailable",
+                        error=err_msg,
+                    )
+                )
+                _record_failure("assistant_unavailable", err_msg, status_code=503, transient=True)
+                continue
+
+            if res.status_code not in (200, 204):
+                e_code, e_msg = _parse_json_error(res.body, "knowledge_delete_failed")
+                is_trans = res.status_code >= 500
+                failed_groups.append(
+                    GroupDeliveryErrorOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        error_code=e_code,
+                        error=e_msg,
+                    )
+                )
+                _record_failure(
+                    e_code,
+                    e_msg,
+                    status_code=503 if is_trans else (409 if res.status_code == 409 else 422),
+                    transient=is_trans,
+                )
+                continue
+
+            _mark_success()
+            del_data: dict[str, Any] = {}
+            if res.body and res.body.strip():
+                try:
+                    parsed_del = json.loads(res.body.decode("utf-8"))
+                    if isinstance(parsed_del, dict):
+                        del_data = parsed_del
+                except Exception:
+                    del_data = {}
+            _append_unique(knowledge_item_ids, action.item_id)
+            for cid_closed in del_data.get("closed_conflict_ids") or []:
+                if isinstance(cid_closed, int):
+                    _append_unique(closed_conflict_ids, cid_closed)
+            summary_parts.append(f"Removed knowledge item #{action.item_id} from {grp.name}.")
+
+        elif isinstance(action, AddOrgGroupLeaderAction):
+            target = target_users_by_student_id[action.student_id]
+            promoted_cnt = 0
+            for cid in action.conversation_ids:
+                grp = groups_by_cid[cid]
+                member_added = False
+                try:
+                    await engine_client.add_member(cid, target.user_id)
+                    member_added = True
+                    await engine_client.set_member_role(cid, target.user_id, "manager")
+                except EngineHTTPStatusError as exc:
+                    is_trans = exc.status_code >= 500
+                    err_code = "group_not_found" if exc.status_code == 404 else (
+                        "messaging_unavailable" if is_trans else "messaging_rejected"
+                    )
+                    if member_added:
+                        err_msg = (
+                            f"Added {target.name} to {grp.name}, but promoting to group leader "
+                            f"failed: {exc.error_code or exc.status_code}."
+                        )
+                    else:
+                        err_msg = (
+                            f"Failed to promote {target.name} in {grp.name}: "
+                            f"{exc.error_code or exc.status_code}."
+                        )
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code=err_code,
+                            error=err_msg,
+                        )
+                    )
+                    _record_failure(
+                        err_code,
+                        err_msg,
+                        status_code=503 if is_trans else 422,
+                        # Once add_member mutated Messaging, never silently revert to pending!
+                        transient=is_trans and not member_added,
+                    )
+                    continue
+                except EngineError as exc:
+                    if member_added:
+                        err_msg = (
+                            f"Added {target.name} to {grp.name}, but Messaging became unavailable "
+                            f"while promoting to group leader: {exc}"
+                        )
+                    else:
+                        err_msg = (
+                            f"Messaging unavailable while promoting {target.name} in {grp.name}: "
+                            f"{exc}"
+                        )
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id=grp.id,
+                            conversation_id=cid,
+                            name=grp.name,
+                            error_code="messaging_unavailable",
+                            error=err_msg,
+                        )
+                    )
+                    _record_failure(
+                        "messaging_unavailable",
+                        err_msg,
+                        status_code=503,
+                        # Once add_member mutated Messaging, never silently revert to pending!
+                        transient=not member_added,
+                    )
+                    continue
+
+                _mark_success()
+                promoted_cnt += 1
+                _append_unique(affected_student_ids, action.student_id)
+                delivered_groups.append(
+                    GroupDeliveryItemOut(
+                        group_id=grp.id,
+                        conversation_id=cid,
+                        name=grp.name,
+                        message_id=None,
+                        seq=None,
+                    )
+                )
+            if promoted_cnt > 0:
+                summary_parts.append(
+                    f"Made {target.name} a group leader in {promoted_cnt} of {len(action.conversation_ids)} group(s)."
+                )
+
+        elif isinstance(action, SubmitPresidentRequestAction):
+            assert handoff_president_user is not None
+            assert handoff_phase_a is not None
+            assert handoff_phase_a.concrete_inner_action is not None
+            assert handoff_hydrated is not None
+
+            try:
+                pres_conv_id, _ = await ensure_personal_dm_for_user(handoff_president_user)
+            except Exception as exc:
+                _record_failure(
+                    "transient_upstream_unavailable",
+                    f"Unable to open President's Personal DM ({type(exc).__name__}); please retry.",
+                    status_code=503,
+                    transient=True,
+                )
+                continue
+
+            inner_act = handoff_phase_a.concrete_inner_action
+            p2_title, p2_summary = _build_member_request_p2_title_and_summary(
+                requester_name=caller.name,
+                inner_action=inner_act,
+                hydrated=handoff_hydrated,
+            )
+            member_req_body: dict[str, Any] = {
+                "source_proposal_id": f"{proposal_id}:{revision}",
+                "owner_user_id": handoff_president_user.id,
+                "conversation_id": pres_conv_id,
+                "org_id": org_id,
+                "org_name": org_name,
+                "requested_by_user_id": caller.id,
+                "requested_by_name": caller.name,
+                "request_reason": action.reason,
+                "kind": inner_act.type,
+                "title": p2_title,
+                "summary": p2_summary,
+                "actions": [inner_act.model_dump(mode="json")],
+                "allowed_variants": ["execute"],
+                "preferred_variant": "execute",
+                "expected_versions": dict(handoff_phase_a.inner_expected_versions),
+                "hydrated_entities": handoff_hydrated.model_dump(mode="json"),
+                "warnings": list(handoff_phase_a.inner_warnings),
+            }
+            try:
+                req_res = await ai_client.create_member_request_proposal(
+                    actor_id=caller.id,
+                    payload=member_req_body,
+                )
+            except AIEngineUnavailableError:
+                _record_failure(
+                    "transient_upstream_unavailable",
+                    "Assistant unavailable while delivering request to President; please retry.",
+                    status_code=503,
+                    transient=True,
+                )
+                continue
+
+            if req_res.status_code in (200, 201):
+                _mark_success()
+                p2_data = json.loads(req_res.body.decode("utf-8"))
+                handed_off_proposal_id = str(p2_data["proposal_id"])
+                summary_parts.append(
+                    f"Sent approval request to {handoff_president_user.name}."
+                )
+            else:
+                e_code, e_msg = _parse_json_error(req_res.body, "member_request_failed")
+                is_trans = req_res.status_code >= 500
+                _record_failure(
+                    e_code,
+                    e_msg,
+                    status_code=503 if is_trans else (409 if req_res.status_code == 409 else 422),
+                    transient=is_trans,
+                )
+
+    # ------------------------------------------------------------------
+    # Step 2d: Short DB receipt write TX
+    # ------------------------------------------------------------------
+    if not any_side_effect_succeeded:
+        if all_transient:
+            raise ProposalExecutionError(
+                status_code=503,
+                code="transient_upstream_unavailable",
+                message=first_error_msg or "Upstream service temporarily unavailable; please retry.",
+                record_failed_receipt=False,
+            )
+        failed_result_dict: Optional[dict[str, Any]] = None
+        if failed_groups:
+            failed_result_dict = ProposalExecutionResultOut(
+                summary=" ".join(summary_parts) or (first_error_msg or "Proposal execution failed."),
+                failed_groups=failed_groups,
+            ).model_dump(mode="json")
+        err = ProposalExecutionError(
+            status_code=first_error_status,
+            code=first_error_code or "validation_failed",
+            message=first_error_msg or "Proposal execution failed.",
+            record_failed_receipt=True,
+        )
+        err.receipt = await _record_failed_receipt(
+            session_maker,
+            proposal_id=proposal_id,
+            revision=revision,
+            user_id=caller.id,
+            org_id=org_id,
+            variant=variant,
+            content_hash=recomputed_hash,
+            idempotency_key=idempotency_key,
+            error_code=err.code,
+            error_message=err.message,
+            execution_result=failed_result_dict,
+        )
+        raise err
+
+    result_out = ProposalExecutionResultOut(
+        summary=" ".join(summary_parts) or "Changes applied.",
+        delivered_groups=delivered_groups,
+        failed_groups=failed_groups,
+        affected_student_ids=affected_student_ids,
+        closed_escalation_ids=closed_escalation_ids,
+        closed_conflict_ids=closed_conflict_ids,
+        knowledge_item_ids=knowledge_item_ids,
+        handed_off_proposal_id=handed_off_proposal_id,
+    )
+    async with session_maker() as session:
+        db_now = (
+            await session.execute(sa.select(sa.func.statement_timestamp()))
+        ).scalar_one()
+        receipt_id = uuid.uuid4()
+        claimed_id = (
+            await session.execute(
+                pg_insert(AIApprovalReceipt)
+                .values(
+                    id=receipt_id,
+                    proposal_id=proposal_id,
+                    revision=revision,
+                    user_id=caller.id,
+                    org_id=org_id,
+                    decision="approve",
+                    variant=variant,
+                    content_hash=recomputed_hash,
+                    idempotency_key=idempotency_key,
+                    execution_status="succeeded",
+                    execution_result=result_out.model_dump(mode="json"),
+                    error_code=None,
+                    error_message=None,
+                    ai_synced_at=None,
+                    decided_at=db_now,
+                )
+                .on_conflict_do_nothing()
+                .returning(AIApprovalReceipt.id)
+            )
+        ).scalar_one_or_none()
+        await session.commit()
+
+        if claimed_id is None:
+            existing = (
+                await session.exec(
+                    select(AIApprovalReceipt).where(
+                        AIApprovalReceipt.proposal_id == proposal_id,
+                        AIApprovalReceipt.revision == revision,
+                        AIApprovalReceipt.user_id == caller.id,
+                    )
+                )
+            ).first()
+            assert existing is not None
+            session.expunge(existing)
+            return _replay_existing_receipt_or_raise(existing=existing, variant=variant)
+
+        receipt_row = await session.get(AIApprovalReceipt, claimed_id)
+        assert receipt_row is not None
+        session.expunge(receipt_row)
+        return ProposalExecutionOutcome(
+            receipt=receipt_row,
+            execution_result=result_out,
+            idempotent_replay=False,
+            post_commit_effects=[],
+        )
