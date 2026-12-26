@@ -21,6 +21,7 @@ from app.models import (
     SessionVolunteer,
     Student,
 )
+from app.services.activity_cluster_service import resolve_host_id
 
 
 async def get_activity_special_volunteer(
@@ -29,26 +30,18 @@ async def get_activity_special_volunteer(
     db: Annotated[AsyncSession, Depends(get_session)],
 ) -> tuple[Activity, SessionVolunteer]:
     """
-    Verify the current student is an ON-SHIFT volunteer for the activity.
-
-    The student may be a volunteer for ANY session of the activity - special
-    checking is activity-wide. Being on shift means they started their shift
-    (their rotating secret exists), which is the same gate the normal
-    volunteer QR flow uses.
-
-    Returns:
-        (activity, the session volunteer assignment that is on shift)
-
-    Raises:
-        NotFoundError: Not assigned as a volunteer for any session of the activity
-        AuthorizationError: Assignment exists but was deactivated
-        ValidationError: Assigned and active, but not currently on shift
+    Verify the current student is an ON-SHIFT volunteer for the activity (or its Host cluster).
     """
+    activity = await db.get(Activity, activity_id)
+    if not activity:
+        raise NotFoundError(f"Activity with id {activity_id} not found")
+
+    host_id = resolve_host_id(activity)
     stmt = (
         select(SessionVolunteer)
         .options(selectinload(SessionVolunteer.session))
         .join(ActivitySession, SessionVolunteer.session_id == ActivitySession.id)  # type: ignore
-        .where(ActivitySession.activity_id == activity_id)
+        .where(ActivitySession.activity_id == host_id)
         .where(SessionVolunteer.student_id == student.id)
     )
     assignments = (await db.exec(stmt)).all()
@@ -69,9 +62,5 @@ async def get_activity_special_volunteer(
             "Start your shift for one of this activity's sessions before "
             "scanning special QR codes"
         )
-
-    activity = await db.get(Activity, activity_id)
-    if not activity:
-        raise NotFoundError(f"Activity with id {activity_id} not found")
 
     return activity, on_shift

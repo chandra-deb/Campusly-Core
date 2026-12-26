@@ -150,6 +150,11 @@ from app.schemas.ai_tools_v2 import (
     validate_questionnaire_schema,
 )
 from app.services.activity_service import ActivityService
+from app.services.activity_cluster_service import (
+    get_eligible_sessions,
+    resolve_host_id,
+    sync_cluster_redis_caches,
+)
 from app.services.attendance_service import AttendanceService
 from app.services import org_member_service
 from app.services.permission_service import (
@@ -579,6 +584,8 @@ class ProposalExecutionError(Exception):
 def _clone_activity_in_memory(activity: Activity) -> SimpleNamespace:
     return SimpleNamespace(
         id=activity.id,
+        parent_activity_id=activity.parent_activity_id,
+        role_label=activity.role_label,
         org_id=activity.org_id,
         created_by=activity.created_by,
         title=activity.title,
@@ -1292,14 +1299,8 @@ async def validate_proposal_phase_a_in_readonly_tx(
             return None
         if act.org_id != request.org_id:
             raise AuthorizationError("Referenced activity belongs to another organization")
-        sess_rows = list(
-            (
-                await session.exec(
-                    select(ActivitySession)
-                    .where(ActivitySession.activity_id == act_id)
-                    .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
-                )
-            ).all()
+        sess_rows = await get_eligible_sessions(
+            session, act_id, include_cancelled=True
         )
         ver = compute_activity_version(act, sess_rows)
         facts_ver = compute_activity_facts_version(act, sess_rows)
@@ -1643,6 +1644,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions on the Host activity.",
+                    )
+                )
+                continue
             if v_act.registration_mode == "TEAM":
                 errors.append(
                     ProposalValidationErrorItem(
@@ -1724,6 +1735,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="expected_version",
                         code="stale_activity",
                         message="Activity has been modified since it was inspected.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions on the Host activity.",
                     )
                 )
                 continue
@@ -1833,6 +1854,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="expected_version",
                         code="stale_activity",
                         message="Activity has been modified since it was inspected.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions on the Host activity.",
                     )
                 )
                 continue
@@ -6432,14 +6463,8 @@ async def execute_approved_proposal(
                         message="Activity does not belong to the proposal organization.",
                         record_failed_receipt=False,
                     )
-                sess_rows = list(
-                    (
-                        await session.exec(
-                            select(ActivitySession)
-                            .where(ActivitySession.activity_id == aid)
-                            .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
-                        )
-                    ).all()
+                sess_rows = await get_eligible_sessions(
+                    session, aid, include_cancelled=True
                 )
                 pre_bundle_versions[aid] = compute_activity_version(act, sess_rows)
                 locked_activities[aid] = act

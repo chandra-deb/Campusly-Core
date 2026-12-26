@@ -10,6 +10,7 @@ from app.models.student import Student
 from app.models.activity_session import ActivitySession
 from app.models.attendance_window import AttendanceWindow
 from app.models.attendance_check import AttendanceCheck
+from app.services.activity_cluster_service import get_eligible_sessions
 from app.services.attendance_service import AttendanceService
 from app.exceptions import NotFoundError, ValidationError
 
@@ -22,23 +23,17 @@ class EligibilityService:
         min_sessions: int,
         min_score: float
     ) -> dict:
-        # Load activity along with sessions and windows
-        stmt = (
-            select(Activity)
-            .options(
-                selectinload(Activity.sessions)
-                .selectinload(ActivitySession.attendance_windows)
-            )
-            .where(Activity.id == activity_id)
-        )
-        result = await session.exec(stmt)
-        activity = result.first()
+        activity = await session.get(Activity, activity_id)
         if not activity:
             raise NotFoundError("Activity not found")
 
+        eligible_sessions = await get_eligible_sessions(
+            session, activity_id, include_cancelled=False, with_windows=True
+        )
+
         # Create windows mapping
         windows_by_session = {}
-        for act_session in activity.sessions:
+        for act_session in eligible_sessions:
             if act_session.id:
                 windows_by_session[act_session.id] = list(act_session.attendance_windows)
 
@@ -122,10 +117,11 @@ class EligibilityService:
                         all_window_ids.append(w.id)
             
             if all_window_ids:
-                # Query all checks by these students for these windows
+                # Query all checks by these students for these windows matched to this role activity
                 checks_stmt = select(AttendanceCheck.student_id, AttendanceCheck.window_id).where(
                     AttendanceCheck.student_id.in_(internal_ids),
                     AttendanceCheck.window_id.in_(all_window_ids),
+                    AttendanceCheck.matched_activity_id == activity_id,
                     AttendanceCheck.is_valid == True
                 )
                 checks_res = await session.exec(checks_stmt)

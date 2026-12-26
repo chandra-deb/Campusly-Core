@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 import uuid
 
 import sqlalchemy as sa
@@ -32,6 +32,7 @@ from app.messaging.engine_client import MessagingEngineClient
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.activity_session import ActivitySession
+from app.models.activity_session_role import ActivitySessionRole
 from app.models.attendance_check import AttendanceCheck
 from app.models.attendance_window import AttendanceWindow
 from app.models.enums import (
@@ -78,6 +79,10 @@ from app.schemas.organization import (
     PowerCatalogResponse,
 )
 from app.services import org_member_service
+from app.services.activity_cluster_service import (
+    get_eligible_sessions,
+    get_eligible_sessions_batch,
+)
 from app.services.permission_service import (
     POWER_ACTIVITY_READ_INTERNAL,
     POWER_ATTENDANCE_READ_STATS,
@@ -102,6 +107,23 @@ def _escape_like(raw: str) -> str:
 
 def _enum_str(val: object) -> str:
     return str(val.value) if hasattr(val, "value") else str(val)
+
+
+def _effective_session_predicates() -> list[Any]:
+    """SQL predicates matching ActivitySession rows eligible for Activity (Host or Child)."""
+    role_exists = (
+        select(ActivitySessionRole.session_id)
+        .where(
+            ActivitySessionRole.session_id == ActivitySession.id,
+            ActivitySessionRole.activity_id == Activity.id,
+        )
+        .exists()
+    )
+    return [
+        ActivitySession.activity_id == func.coalesce(Activity.parent_activity_id, Activity.id),
+        ActivitySession.status != SessionStatus.CANCELLED,
+        sa.or_(ActivitySession.applies_to_all_roles == True, role_exists),  # noqa: E712
+    ]
 
 
 class AIToolsV2Service:
@@ -198,11 +220,7 @@ class AIToolsV2Service:
                 org_id=org_id,
             )
 
-            stmt = (
-                select(Activity)
-                .options(selectinload(Activity.sessions))
-                .where(Activity.org_id == org_id)
-            )
+            stmt = select(Activity).where(Activity.org_id == org_id)
             if statuses:
                 stmt = stmt.where(Activity.status.in_(list(statuses)))
 
@@ -236,8 +254,7 @@ class AIToolsV2Service:
                 sess_exists = (
                     select(ActivitySession.id)
                     .where(
-                        ActivitySession.activity_id == Activity.id,
-                        ActivitySession.status != SessionStatus.CANCELLED,
+                        *_effective_session_predicates(),
                         ActivitySession.session_date == session_date,
                     )
                     .exists()
@@ -245,10 +262,7 @@ class AIToolsV2Service:
                 stmt = stmt.where(sess_exists)
 
             if from_date is not None or to_date is not None:
-                sess_conds = [
-                    ActivitySession.activity_id == Activity.id,
-                    ActivitySession.status != SessionStatus.CANCELLED,
-                ]
+                sess_conds = list(_effective_session_predicates())
                 if from_date is not None:
                     sess_conds.append(ActivitySession.session_date >= from_date)
                 if to_date is not None:
@@ -277,8 +291,7 @@ class AIToolsV2Service:
                 upcoming_sess = (
                     select(ActivitySession.id)
                     .where(
-                        ActivitySession.activity_id == Activity.id,
-                        ActivitySession.status != SessionStatus.CANCELLED,
+                        *_effective_session_predicates(),
                         ActivitySession.end_time >= now_utc,
                     )
                     .exists()
@@ -319,12 +332,14 @@ class AIToolsV2Service:
                 ).all()
                 reg_counts = {int(aid): int(cnt) for aid, cnt in reg_rows}
 
+            sessions_by_act = await get_eligible_sessions_batch(
+                session, act_ids, include_cancelled=False
+            )
+
             items: list[OrgActivityListItemOut] = []
             for act in activities:
                 assert act.id is not None
-                active_sessions = [
-                    s for s in act.sessions if s.status != SessionStatus.CANCELLED
-                ]
+                active_sessions = sessions_by_act.get(act.id, [])
                 future_starts = [
                     ensure_timezone_aware(s.start_time)
                     for s in active_sessions
@@ -377,7 +392,6 @@ class AIToolsV2Service:
                     select(Activity)
                     .options(
                         selectinload(Activity.organization),
-                        selectinload(Activity.sessions),
                     )
                     .where(Activity.id == activity_id)
                 )
@@ -393,9 +407,8 @@ class AIToolsV2Service:
             )
 
             org_name = act.organization.name if act.organization is not None else ""
-            ordered_sessions = sorted(
-                act.sessions,
-                key=lambda s: (s.session_number, s.id or 0),
+            ordered_sessions = await get_eligible_sessions(
+                session, act.id, include_cancelled=True
             )
             sess_ids = [int(s.id) for s in ordered_sessions if s.id is not None]
 
@@ -535,18 +548,16 @@ class AIToolsV2Service:
         assert activity.id is not None
         act_id = activity.id
 
-        sess_stmt = (
-            select(ActivitySession)
-            .options(selectinload(ActivitySession.attendance_windows))
-            .where(ActivitySession.activity_id == act_id)
-            .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
+        all_eligible_sessions = await get_eligible_sessions(
+            session, act_id, include_cancelled=True, with_windows=True
         )
-        if session_id is not None:
-            sess_stmt = sess_stmt.where(ActivitySession.id == session_id)
-        if session_date is not None:
-            sess_stmt = sess_stmt.where(ActivitySession.session_date == session_date)
-
-        sessions_list = list((await session.exec(sess_stmt)).all())
+        eligible_sess_ids_all = {int(s.id) for s in all_eligible_sessions if s.id is not None}
+        sessions_list = [
+            s
+            for s in all_eligible_sessions
+            if (session_id is None or s.id == session_id)
+            and (session_date is None or s.session_date == session_date)
+        ]
         if session_id is not None and not sessions_list:
             raise NotFoundError(f"Session {session_id} not found for activity {act_id}")
 
@@ -561,16 +572,16 @@ class AIToolsV2Service:
             ).one()
         )
 
-        # Validate include_unscanned_window_id belongs to this activity
+        # Validate include_unscanned_window_id belongs to an eligible Host session for this activity
         unscanned_students: Optional[list[UnscannedStudentOut]] = None
         if include_unscanned_window_id is not None:
             win_check = (
                 await session.exec(
-                    select(AttendanceWindow.id)
-                    .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
-                    .where(
+                    select(AttendanceWindow.id).where(
                         AttendanceWindow.id == include_unscanned_window_id,
-                        ActivitySession.activity_id == act_id,
+                        AttendanceWindow.session_id.in_(list(eligible_sess_ids_all))
+                        if eligible_sess_ids_all
+                        else sa.false(),
                     )
                 )
             ).first()
@@ -590,6 +601,7 @@ class AIToolsV2Service:
                         sa.and_(
                             AttendanceCheck.student_id == Student.id,
                             AttendanceCheck.window_id == include_unscanned_window_id,
+                            AttendanceCheck.matched_activity_id == act_id,
                             AttendanceCheck.is_valid == True,  # noqa: E712
                         ),
                     )
@@ -620,7 +632,7 @@ class AIToolsV2Service:
             if w.id is not None
         ]
 
-        # Batch window scan counts
+        # Batch window scan counts (scoped to matched_activity_id == act_id)
         win_scan_map: dict[int, int] = {}
         if all_win_ids:
             scan_rows = (
@@ -628,6 +640,7 @@ class AIToolsV2Service:
                     select(AttendanceCheck.window_id, func.count(AttendanceCheck.id))
                     .where(
                         AttendanceCheck.window_id.in_(all_win_ids),
+                        AttendanceCheck.matched_activity_id == act_id,
                         AttendanceCheck.is_valid == True,  # noqa: E712
                     )
                     .group_by(AttendanceCheck.window_id)
@@ -696,6 +709,7 @@ class AIToolsV2Service:
                             sa.and_(
                                 AttendanceCheck.student_id == ActivityRegistration.student_id,
                                 AttendanceCheck.window_id.in_(sess_win_ids),
+                                AttendanceCheck.matched_activity_id == act_id,
                                 AttendanceCheck.is_valid == True,  # noqa: E712
                             ),
                         )
@@ -861,8 +875,7 @@ class AIToolsV2Service:
                 sess_exists = (
                     select(ActivitySession.id)
                     .where(
-                        ActivitySession.activity_id == Activity.id,
-                        ActivitySession.status != SessionStatus.CANCELLED,
+                        *_effective_session_predicates(),
                         ActivitySession.session_date == session_date,
                     )
                     .exists()

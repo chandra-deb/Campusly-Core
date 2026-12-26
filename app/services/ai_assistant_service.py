@@ -56,6 +56,8 @@ from app.messaging.engine_client import (
 from app.models.activity import Activity
 from app.models.activity_registration import ActivityRegistration
 from app.models.activity_session import ActivitySession
+from app.services.activity_cluster_service import get_eligible_sessions_batch
+from app.utils.datetime_utils import ensure_timezone_aware
 from app.models.attendance_check import AttendanceCheck
 from app.models.attendance_window import AttendanceWindow
 from app.models.enums import (
@@ -210,12 +212,12 @@ def _find_human_member(members: Sequence[EngineMember], user_id: str) -> Optiona
     return None
 
 
-def _first_session_venue(activity: Activity) -> Optional[str]:
-    sessions = [s for s in activity.sessions if s.status != SessionStatus.CANCELLED]
-    if not sessions:
+def _first_session_venue(sessions: Sequence[ActivitySession]) -> Optional[str]:
+    active = [s for s in sessions if s.status != SessionStatus.CANCELLED]
+    if not active:
         return None
-    sessions.sort(key=lambda s: (s.session_number, s.start_time))
-    return sessions[0].location
+    active.sort(key=lambda s: (s.session_number, s.start_time))
+    return active[0].location
 
 
 def _registration_mode_label(activity: Activity) -> str:
@@ -224,7 +226,9 @@ def _registration_mode_label(activity: Activity) -> str:
     return "team" if activity.registration_mode == "TEAM" else "individual"
 
 
-def _to_linked_summary(activity: Activity) -> LinkedActivitySummary:
+def _to_linked_summary(
+    activity: Activity, sessions: Sequence[ActivitySession]
+) -> LinkedActivitySummary:
     assert activity.id is not None
     return LinkedActivitySummary(
         id=activity.id,
@@ -234,7 +238,7 @@ def _to_linked_summary(activity: Activity) -> LinkedActivitySummary:
         start_date=activity.start_date,
         end_date=activity.end_date,
         registration_close=activity.registration_close,
-        venue=_first_session_venue(activity),
+        venue=_first_session_venue(sessions),
         registration_mode=_registration_mode_label(activity),
     )
 
@@ -387,17 +391,24 @@ async def load_linked_activities(
     *,
     public_only: bool = False,
 ) -> list[LinkedActivitySummary]:
-    """Load linked activities for a group with sessions eager-loaded, ordered by activity_id ASC."""
+    """Load linked activities for a group with effective Host sessions, ordered by activity_id ASC."""
     stmt = (
         select(Activity)
         .join(MessagingGroupActivity, MessagingGroupActivity.activity_id == Activity.id)
-        .options(selectinload(Activity.sessions))
         .where(MessagingGroupActivity.group_id == group_id)
     )
     if public_only:
         stmt = stmt.where(Activity.status.in_(PUBLIC_ACTIVITY_STATUSES))
-    rows = (await session.exec(stmt.order_by(Activity.id.asc()))).all()
-    return [_to_linked_summary(act) for act in rows if act.id is not None]
+    rows = list((await session.exec(stmt.order_by(Activity.id.asc()))).all())
+    act_ids = [int(act.id) for act in rows if act.id is not None]
+    sessions_by_act = await get_eligible_sessions_batch(
+        session, act_ids, include_cancelled=False
+    )
+    return [
+        _to_linked_summary(act, sessions_by_act.get(int(act.id), []))
+        for act in rows
+        if act.id is not None
+    ]
 
 
 class AIAssistantService:
@@ -482,19 +493,24 @@ class AIAssistantService:
             if assistant_org_ids:
                 cond = sa.or_(cond, Activity.org_id.in_(assistant_org_ids))
 
-            rows = (
-                await session.exec(
-                    select(Activity, Organization.name)
-                    .join(Organization, Organization.id == Activity.org_id)
-                    .options(selectinload(Activity.sessions))
-                    .where(
-                        cond,
-                        Organization.is_active == True,  # noqa: E712
-                        Activity.status.notin_(_LINKABLE_EXCLUDED_STATUSES),
+            rows = list(
+                (
+                    await session.exec(
+                        select(Activity, Organization.name)
+                        .join(Organization, Organization.id == Activity.org_id)
+                        .where(
+                            cond,
+                            Organization.is_active == True,  # noqa: E712
+                            Activity.status.notin_(_LINKABLE_EXCLUDED_STATUSES),
+                        )
+                        .order_by(Activity.id.desc())
                     )
-                    .order_by(Activity.id.desc())
-                )
-            ).all()
+                ).all()
+            )
+            act_ids = [int(act.id) for act, _ in rows if act.id is not None]
+            sessions_by_act = await get_eligible_sessions_batch(
+                session, act_ids, include_cancelled=False
+            )
 
         return EligibleActivitiesResponse(
             activities=[
@@ -508,7 +524,7 @@ class AIAssistantService:
                     start_date=act.start_date,
                     end_date=act.end_date,
                     registration_close=act.registration_close,
-                    venue=_first_session_venue(act),
+                    venue=_first_session_venue(sessions_by_act.get(int(act.id), [])),
                     registration_mode=_registration_mode_label(act),
                 )
                 for act, org_name in rows
@@ -1106,33 +1122,29 @@ class AIAssistantService:
 
             act_ids = [act.id for act in activities if act.id is not None]
 
-            # Batch-load open windows, valid checks, registrations, teams, and waitlists
-            # (eliminating N+1 queries and preserving multi-session/multi-window check-in priority).
-            open_win_rows = (
-                await session.exec(
-                    select(ActivitySession.activity_id, AttendanceWindow.id)
-                    .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
-                    .where(
-                        ActivitySession.activity_id.in_(act_ids),
-                        ActivitySession.status != SessionStatus.CANCELLED,
-                        AttendanceWindow.is_active == True,  # noqa: E712
-                        AttendanceWindow.opens_at <= now_utc,
-                        AttendanceWindow.closes_at >= now_utc,
-                    )
-                )
-            ).all()
+            # Batch-load open windows (via eligible Host sessions), valid checks (via matched_activity_id),
+            # registrations, teams, and waitlists.
+            sessions_by_act = await get_eligible_sessions_batch(
+                session, act_ids, include_cancelled=False, with_windows=True
+            )
             open_windows_by_act: dict[int, set[int]] = {}
-            for aid, wid in open_win_rows:
-                if wid is not None:
-                    open_windows_by_act.setdefault(int(aid), set()).add(int(wid))
+            for aid in act_ids:
+                for sess in sessions_by_act.get(aid, []):
+                    for win in sess.attendance_windows:
+                        if win.id is None or not win.is_active:
+                            continue
+                        opens = ensure_timezone_aware(win.opens_at)
+                        closes = ensure_timezone_aware(win.closes_at)
+                        if opens is not None and closes is not None and opens <= now_utc <= closes:
+                            open_windows_by_act.setdefault(int(aid), set()).add(int(win.id))
 
             check_rows = (
                 await session.exec(
-                    select(ActivitySession.activity_id, AttendanceCheck.window_id)
-                    .join(AttendanceWindow, AttendanceWindow.id == AttendanceCheck.window_id)
-                    .join(ActivitySession, ActivitySession.id == AttendanceWindow.session_id)
-                    .where(
-                        ActivitySession.activity_id.in_(act_ids),
+                    select(
+                        AttendanceCheck.matched_activity_id,
+                        AttendanceCheck.window_id,
+                    ).where(
+                        AttendanceCheck.matched_activity_id.in_(act_ids),
                         AttendanceCheck.student_id == student_id,
                         AttendanceCheck.is_valid == True,  # noqa: E712
                     )
@@ -1140,7 +1152,7 @@ class AIAssistantService:
             ).all()
             checked_windows_by_act: dict[int, set[int]] = {}
             for aid, wid in check_rows:
-                if wid is not None:
+                if aid is not None and wid is not None:
                     checked_windows_by_act.setdefault(int(aid), set()).add(int(wid))
 
             reg_rows = (

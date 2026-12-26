@@ -32,6 +32,13 @@ from app.schemas.team_registration import (
     TeamCandidate, TeamCandidatesResponse, TeamEventsResponse, TeamEventResponse,
 )
 from app.services.block_service import BlockService
+from app.services.activity_cluster_service import (
+    find_other_active_role,
+    has_manual_organizer_cancellation_in_siblings,
+    lock_cluster_activity,
+    resolve_host_id,
+    sync_cluster_redis_caches,
+)
 from app.services.registration_policy import withdrawal_deadline
 from app.utils.datetime_utils import ensure_timezone_aware
 
@@ -67,10 +74,10 @@ class TeamRegistrationService:
 
     async def _lock(self, activity_id):
         await self.session.exec(text("SET LOCAL lock_timeout = '5s'"))
-        self.activity = (await self.session.exec(select(Activity).where(
-            Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-        if not self.activity:
-            raise NotFoundError("Activity not found", details={"code": "ACTIVITY_NOT_FOUND"})
+        try:
+            _host, self.activity, _ = await lock_cluster_activity(self.session, activity_id)
+        except NotFoundError:
+            raise NotFoundError("Activity not found", details={"code": "ACTIVITY_NOT_FOUND"}) from None
         if self.activity.registration_mode != RegistrationMode.TEAM:
             fail("TEAM_MODE_REQUIRED", "This activity uses individual registration.")
         self.now = ensure_timezone_aware(await self._time())
@@ -187,6 +194,29 @@ class TeamRegistrationService:
                 ActivityTeamMembership.student_id == sid, ActivityTeamMembership.left_at.is_(None)))).first()
             if membership:
                 conflicting.append(sid)
+            other_role = await find_other_active_role(self.session, self.activity.id, sid)
+            if other_role is not None:
+                raise ConflictError(
+                    f"A selected student already holds an active role ('{other_role.role_label}') in this event.",
+                    details={
+                        "error_code": "ALREADY_IN_OTHER_ROLE",
+                        "code": "ALREADY_IN_OTHER_ROLE",
+                        "active_activity_id": other_role.activity_id,
+                        "active_role_label": other_role.role_label,
+                        "student_ids": [sid],
+                    },
+                )
+            if await has_manual_organizer_cancellation_in_siblings(
+                self.session, self.activity.id, sid
+            ):
+                raise AuthorizationError(
+                    "A selected student's registration for this event was cancelled by an organizer.",
+                    details={
+                        "error_code": "CANCELLED_FROM_EVENT",
+                        "code": "CANCELLED_FROM_EVENT",
+                        "student_ids": [sid],
+                    },
+                )
             projection = await self._projection(sid)
             if projection and (projection.team_id is None or projection.status not in (RegistrationStatus.WITHDRAWN, RegistrationStatus.CANCELLED)):
                 if not membership:
@@ -595,19 +625,38 @@ class TeamRegistrationService:
                             activity_id, sorted((exc.details or {}).get("student_ids", [])))
                     error = exc
                     self.promotions = self.promotions[:promotion_count]
-                except IntegrityError:
-                    # Expose the candidate IDs from this request so the caller
-                    # can refresh exactly the rosters that raced.
-                    students = []
-                    for attr in ("student_ids", "member_student_ids"):
-                        students.extend(getattr(body, attr, None) or [])
-                    for attr in ("student_id", "leader_student_id"):
-                        value = getattr(body, attr, None)
-                        if value is not None:
-                            students.append(value)
-                    error = ConflictError("Team membership or capacity changed. Refresh and retry.",
-                        details={"code": "TEAM_MEMBERSHIP_CONFLICT", "refetch": True,
-                                 "student_ids": sorted(set(students))})
+                except IntegrityError as exc:
+                    orig = getattr(exc, "orig", None)
+                    constraint_name = (
+                        getattr(orig, "constraint_name", None)
+                        or getattr(getattr(orig, "__cause__", None), "constraint_name", None)
+                        or getattr(getattr(orig, "diag", None), "constraint_name", None)
+                        or ""
+                    )
+                    if (
+                        str(constraint_name) == "ck_cluster_single_active_role"
+                        or "ck_cluster_single_active_role" in str(orig)
+                    ):
+                        error = ConflictError(
+                            "A selected student already holds an active role in this event.",
+                            details={
+                                "error_code": "ALREADY_IN_OTHER_ROLE",
+                                "code": "ALREADY_IN_OTHER_ROLE",
+                            },
+                        )
+                    else:
+                        # Expose the candidate IDs from this request so the caller
+                        # can refresh exactly the rosters that raced.
+                        students = []
+                        for attr in ("student_ids", "member_student_ids"):
+                            students.extend(getattr(body, attr, None) or [])
+                        for attr in ("student_id", "leader_student_id"):
+                            value = getattr(body, attr, None)
+                            if value is not None:
+                                students.append(value)
+                        error = ConflictError("Team membership or capacity changed. Refresh and retry.",
+                            details={"code": "TEAM_MEMBERSHIP_CONFLICT", "refetch": True,
+                                     "student_ids": sorted(set(students))})
                     self.promotions = self.promotions[:promotion_count]
                 try:
                     await self.session.commit()
@@ -652,6 +701,10 @@ class TeamRegistrationService:
         if redis_client:
             try:
                 await redis_client.delete(f"activity:{activity_id}:details")
+                if self.activity is not None:
+                    await sync_cluster_redis_caches(
+                        self.session, redis_client, resolve_host_id(self.activity)
+                    )
             except Exception:
                 logger.exception("Team metadata invalidation failed activity=%s", activity_id)
         try:
