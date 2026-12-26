@@ -5,11 +5,12 @@ ActivitySession model - Represents individual days/sessions within an activity.
 from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Column, func
-from sqlalchemy import Integer, ForeignKey, DateTime
+from sqlalchemy import Boolean, Integer, ForeignKey, DateTime, text
 from app.models.enums import SessionStatus
 
 if TYPE_CHECKING:
     from app.models.activity import Activity
+    from app.models.activity_session_role import ActivitySessionRole
     from app.models.attendance_window import AttendanceWindow
     from app.models.session_volunteer import SessionVolunteer
 
@@ -52,6 +53,12 @@ class ActivitySession(SQLModel, table=True):
         default=SessionStatus.SCHEDULED,
         sa_column_kwargs={"nullable": False}
     )
+
+    # Multi-role session eligibility (TRUE = every cluster member may attend)
+    applies_to_all_roles: bool = Field(
+        default=True,
+        sa_column=Column(Boolean, nullable=False, server_default=text("true")),
+    )
     
     # Timestamps
     created_at: datetime = Field(
@@ -61,6 +68,13 @@ class ActivitySession(SQLModel, table=True):
     
     # Relationships
     activity: Optional["Activity"] = Relationship(back_populates="sessions")
+    role_links: list["ActivitySessionRole"] = Relationship(
+        back_populates="session",
+        sa_relationship_kwargs={
+            "cascade": "all, delete-orphan",
+            "passive_deletes": True,
+        },
+    )
     attendance_windows: list["AttendanceWindow"] = Relationship(
         back_populates="session",
         sa_relationship_kwargs={

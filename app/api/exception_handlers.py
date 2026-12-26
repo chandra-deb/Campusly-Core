@@ -109,15 +109,88 @@ async def service_unavailable_exception_handler(request: Request, exc: Exception
     return create_exception_response(status.HTTP_503_SERVICE_UNAVAILABLE, "Service Unavailable", exc)
 
 
+def _extract_pg_constraint_name(exc: sqlalchemy.exc.DBAPIError) -> Optional[str]:
+    """Extract PostgreSQL constraint name from asyncpg/psycopg2 DBAPI errors."""
+    orig = getattr(exc, "orig", None)
+    for obj in (orig, getattr(orig, "__cause__", None), getattr(orig, "diag", None)):
+        name = getattr(obj, "constraint_name", None)
+        if name:
+            return str(name)
+    return None
+
+
 async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIError):
     """
-    Handles database errors from SQLAlchemy (500 → 400).
-    Converts low-level database errors into user-friendly validation errors.
+    Handles database errors from SQLAlchemy (500 → 400/409).
+    Converts low-level database errors into user-friendly validation/conflict errors.
     """
     logger = logging.getLogger(__name__)
     logger.error(f"Database error: {exc}", exc_info=True)
     
     error_msg = str(exc.orig) if hasattr(exc, 'orig') else str(exc)
+    constraint_name = _extract_pg_constraint_name(exc) or ""
+
+    # Deterministic mapping for related-activity PostgreSQL trigger constraints
+    if (
+        constraint_name == "ck_cluster_single_active_role"
+        or "ck_cluster_single_active_role" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": "Conflict Error",
+                "message": "You already hold an active role in this event.",
+                "details": {
+                    "error_code": "ALREADY_IN_OTHER_ROLE",
+                    "code": "ALREADY_IN_OTHER_ROLE",
+                },
+            },
+        )
+    if (
+        constraint_name == "ck_cluster_unique_role_label"
+        or "ck_cluster_unique_role_label" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": "Conflict Error",
+                "message": "A role with this label already exists in this event.",
+                "details": {
+                    "error_code": "DUPLICATE_ROLE_LABEL",
+                    "code": "DUPLICATE_ROLE_LABEL",
+                },
+            },
+        )
+    if (
+        constraint_name == "ck_cluster_single_walk_in"
+        or "ck_cluster_single_walk_in" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": "Conflict Error",
+                "message": "This event already has a walk-in role.",
+                "details": {
+                    "error_code": "WALK_IN_ROLE_ALREADY_EXISTS",
+                    "code": "WALK_IN_ROLE_ALREADY_EXISTS",
+                },
+            },
+        )
+    if (
+        constraint_name == "ck_child_no_sessions"
+        or "ck_child_no_sessions" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "error": "Validation Error",
+                "message": "Manage sessions on the Host activity.",
+                "details": {
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            },
+        )
     
     # Handle specific database error types
     if "StringDataRightTruncationError" in error_msg or "value too long" in error_msg.lower():

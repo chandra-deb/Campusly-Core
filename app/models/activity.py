@@ -5,7 +5,7 @@ Activity model - Main entity for events/activities organized by student organiza
 from datetime import datetime, date, timezone
 from typing import TYPE_CHECKING, Optional
 from sqlmodel import SQLModel, Field, Relationship, Index, Column, func
-from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum, ARRAY, CheckConstraint
+from sqlalchemy import Integer, String, ForeignKey, DateTime, Enum as SAEnum, ARRAY, CheckConstraint, text
 from sqlalchemy.dialects.postgresql import JSON, JSONB
 from app.models.enums import ActivityEntryMode, ActivityStatus, ActivityType, PlatformType
 
@@ -30,14 +30,36 @@ class Activity(SQLModel, table=True):
     __tablename__ = "activities" # type: ignore
     __table_args__ = (
         Index("idx_activities_status_start", "status", "start_date"),
+        Index(
+            "idx_activities_parent_id",
+            "parent_activity_id",
+            postgresql_where=text("parent_activity_id IS NOT NULL"),
+        ),
         CheckConstraint("entry_mode IN ('REGISTERED', 'WALK_IN')", name="ck_activity_entry_mode"),
         CheckConstraint("registration_mode IN ('INDIVIDUAL','TEAM')", name="ck_activity_registration_mode"),
         CheckConstraint("(registration_mode = 'INDIVIDUAL' AND team_size_min IS NULL AND team_size_max IS NULL AND max_teams IS NULL AND max_waitlisted_teams IS NULL AND team_grace_seconds IS NULL AND team_boundary_resolved_at IS NULL AND team_boundary_effective_at IS NULL) OR (registration_mode = 'TEAM' AND team_size_min > 0 AND team_size_min IS NOT NULL AND team_size_max >= team_size_min AND team_size_max IS NOT NULL AND team_grace_seconds > 0 AND team_grace_seconds IS NOT NULL AND max_participants IS NULL AND waitlist_max IS NULL)", name="ck_activity_team_settings"),
         CheckConstraint("(max_teams IS NULL OR max_teams > 0) AND (max_waitlisted_teams IS NULL OR (max_waitlisted_teams > 0 AND has_waitlist))", name="ck_activity_team_capacity"),
+        CheckConstraint("parent_activity_id IS NULL OR parent_activity_id <> id", name="ck_activity_not_self_parent"),
+        CheckConstraint("role_label IS NULL OR char_length(btrim(role_label)) BETWEEN 1 AND 60", name="ck_activity_role_label_nonblank"),
+        CheckConstraint("parent_activity_id IS NULL OR role_label IS NOT NULL", name="ck_activity_child_has_role_label"),
     )
     
     # Primary Key
     id: int | None = Field(default=None, primary_key=True)
+
+    # Related Activities / Multi-Role Cluster (flat max depth = 1)
+    parent_activity_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("activities.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+    )
+    role_label: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(60), nullable=True),
+    )
 
     
     # Foreign Keys

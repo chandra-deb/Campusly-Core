@@ -34,6 +34,7 @@ from app.models.organization_power_grant import OrganizationPowerGrant
 # Activity models
 from app.models.activity import Activity
 from app.models.activity_session import ActivitySession
+from app.models.activity_session_role import ActivitySessionRole
 from app.models.stamp_rule import StampRule
 
 # Attendance models
@@ -104,6 +105,7 @@ __all__ = [
     # Activity models
     "Activity",
     "ActivitySession",
+    "ActivitySessionRole",
     "StampRule",
     # Attendance models
     "AttendanceWindow",
@@ -140,3 +142,4 @@ from app.models.team_registration import (
     ActivityTeam, ActivityTeamMembership, TeamRegistrationEvent, TeamRegistrationRequest,
 )
 from app.models import team_constraints  # install deferred PostgreSQL invariants
+from app.models import related_activity_constraints  # install related-activity DB invariants
