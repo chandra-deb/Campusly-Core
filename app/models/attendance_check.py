@@ -45,6 +45,7 @@ class AttendanceCheck(SQLModel, table=True):
         # Performance indexes
         Index("idx_attendance_checks_student_scanned", "student_id", "scanned_at"),
         Index("idx_attendance_checks_window_scanned", "window_id", "scanned_at"),
+        Index("idx_attendance_checks_matched_activity_student", "matched_activity_id", "student_id"),
     )
     
     # Primary Key
@@ -65,6 +66,16 @@ class AttendanceCheck(SQLModel, table=True):
         foreign_key="students.id",
         index=True,
         description="Which student performed this check"
+    )
+
+    matched_activity_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("activities.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        description="Immutable snapshot of which cluster activity authorized this check-in",
     )
     
     # Scan Details
