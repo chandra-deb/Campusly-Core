@@ -453,6 +453,8 @@ async def test_personal_dm_eligibility_lazy_provisioning_and_principal_resolve(
             "is_acting": False,
             "display_title": None,
             "powers": list(ALL_FULL_ORG_POWERS),
+            "can_manage_members": True,
+            "can_manage_acting_presidents": True,
         }
     ]
     conv_id = body1["conversation_id"]
@@ -1706,7 +1708,15 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
     assert r_get.status_code == 200, r_get.text
     get_body = r_get.json()
     assert get_body["org_name"] == "CESS"
-    assert get_body["hydrated_entities"] == hydrated_payload
+    expected_hydrated = {
+        **hydrated_payload,
+        "groups": [],
+        "escalations": [],
+        "knowledge_items": [],
+        "org_members": [],
+        "presets": [],
+    }
+    assert get_body["hydrated_entities"] == expected_hydrated
 
     r_dec = await client.post(
         f"/api/messaging/assistant/proposals/{p_vol}/decisions",
@@ -1716,7 +1726,7 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
     assert r_dec.status_code == 200, r_dec.text
     dec_body = r_dec.json()
     assert dec_body["status"] == "executed"
-    assert dec_body["hydrated_entities"] == hydrated_payload
+    assert dec_body["hydrated_entities"] == expected_hydrated
 
     # 2. Step-3 finalize blip returns empty default hydrated_entities on fallback, and subsequent
     #    GET receipt overlay preserves AI Engine's hydrated_entities verbatim!
@@ -1757,6 +1767,11 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
             "activities": [],
             "sessions": [],
             "students": [],
+            "groups": [],
+            "escalations": [],
+            "knowledge_items": [],
+            "org_members": [],
+            "presets": [],
         }
     finally:
         fake_ai.fail_finalize_status = None
@@ -1764,7 +1779,14 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
     r_overlay = await client.get(f"/api/messaging/assistant/proposals/{p_rem}", headers=headers)
     assert r_overlay.status_code == 200, r_overlay.text
     assert r_overlay.json()["status"] == "executed"
-    assert r_overlay.json()["hydrated_entities"] == hydrated_remove
+    assert r_overlay.json()["hydrated_entities"] == {
+        **hydrated_remove,
+        "groups": [],
+        "escalations": [],
+        "knowledge_items": [],
+        "org_members": [],
+        "presets": [],
+    }
 
     # 3. Strict extra="forbid" fails closed (503) on GET if AI Engine emits unknown keys in
     #    hydrated_entities, while POST /decisions falls back cleanly to the committed receipt
@@ -1803,6 +1825,11 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
         "activities": [],
         "sessions": [],
         "students": [],
+        "groups": [],
+        "escalations": [],
+        "knowledge_items": [],
+        "org_members": [],
+        "presets": [],
     }
 
     p_bad_fail = str(uuid.uuid4())
@@ -1838,4 +1865,9 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
         "activities": [],
         "sessions": [],
         "students": [],
+        "groups": [],
+        "escalations": [],
+        "knowledge_items": [],
+        "org_members": [],
+        "presets": [],
     }

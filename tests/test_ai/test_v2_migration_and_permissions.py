@@ -272,8 +272,8 @@ async def test_permission_service_v2_matrix(db_session: AsyncSession):
     db_session.add_all([act_a, act_b])
     await db_session.flush()
 
-    assert len(ALL_OPERATIONAL_POWERS) == 10
-    assert len(ALL_FULL_ORG_POWERS) == 11
+    assert len(ALL_OPERATIONAL_POWERS) == 11
+    assert len(ALL_FULL_ORG_POWERS) == 12
     org_scoped_powers = (
         POWER_ACTIVITY_READ_INTERNAL,
         POWER_ACTIVITY_CREATE,
