@@ -1710,11 +1710,13 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
     assert get_body["org_name"] == "CESS"
     expected_hydrated = {
         **hydrated_payload,
+        "activities": [{**a, "facts_version": None} for a in hydrated_payload["activities"]],
         "groups": [],
         "escalations": [],
         "knowledge_items": [],
         "org_members": [],
         "presets": [],
+        "scheduled_actions": [],
     }
     assert get_body["hydrated_entities"] == expected_hydrated
 
@@ -1772,6 +1774,7 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
             "knowledge_items": [],
             "org_members": [],
             "presets": [],
+            "scheduled_actions": [],
         }
     finally:
         fake_ai.fail_finalize_status = None
@@ -1781,11 +1784,13 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
     assert r_overlay.json()["status"] == "executed"
     assert r_overlay.json()["hydrated_entities"] == {
         **hydrated_remove,
+        "activities": [{**a, "facts_version": None} for a in hydrated_remove["activities"]],
         "groups": [],
         "escalations": [],
         "knowledge_items": [],
         "org_members": [],
         "presets": [],
+        "scheduled_actions": [],
     }
 
     # 3. Strict extra="forbid" fails closed (503) on GET if AI Engine emits unknown keys in
@@ -1830,6 +1835,7 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
         "knowledge_items": [],
         "org_members": [],
         "presets": [],
+        "scheduled_actions": [],
     }
 
     p_bad_fail = str(uuid.uuid4())
@@ -1870,4 +1876,5 @@ async def test_proposal_hydrated_entities_passthrough_overlay_fallback_and_stric
         "knowledge_items": [],
         "org_members": [],
         "presets": [],
+        "scheduled_actions": [],
     }
