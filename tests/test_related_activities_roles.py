@@ -1761,3 +1761,625 @@ async def test_schedule_cascades_jobs_visibility_and_ai_callers(
     assert (await db_session.get(Activity, secret_draft_id)).status == ActivityStatus.CANCELLED
     cancelled_team = await db_session.get(ActivityTeam, team_resp.team_id)
     assert cancelled_team.status == "CANCELLED"
+
+
+async def test_review_hardening_guards_narrowing_cancel_redis_and_contract_fields(
+    client, db_session, fake_redis, monkeypatch
+):
+    """Verify child-path guards, None narrowing semantics, Redis cancel cleanup, and contract fields."""
+    from app.models.stamp_rule import StampRule
+    from app.models.enums import StampRuleType
+    from app.services.attendance_service import AttendanceService
+
+    monkeypatch.setattr(settings, "TEAM_REGISTRATION_ENABLED", True)
+    monkeypatch.setattr(settings, "TEAM_MEMBERSHIP_GRACE_MINUTES", 60)
+
+    org = await create_organization(db_session, name="Hardening Club")
+    pres = await create_student(db_session, student_id="20269901")
+    await assign_president(db_session, student=pres, organization=org)
+    pres_hdr = auth(pres)
+
+    student = await create_student(db_session, student_id="20269902")
+    student_hdr = auth(student)
+    now = datetime.now(timezone.utc)
+
+    # Create standalone activity first -> verify cluster_sessions is empty
+    r_solo = await client.post(
+        "/api/activities",
+        json={
+            "org_id": org.id,
+            "title": "Standalone Talk",
+            "type": "GENERAL",
+            "entry_mode": "REGISTERED",
+            "max_participants": 20,
+        },
+        headers=pres_hdr,
+    )
+    assert r_solo.status_code == 201
+    solo_id = r_solo.json()["id"]
+    r_solo_detail = await client.get(f"/api/activities/{solo_id}", headers=pres_hdr)
+    assert r_solo_detail.status_code == 200
+    assert r_solo_detail.json()["cluster_sessions"] == []
+
+    # Attach a StampRule to standalone activity -> retroactive link MUST refuse!
+    db_session.add(
+        StampRule(
+            activity_id=solo_id,
+            name="Solo Stamp",
+            rule_type=StampRuleType.ALL_SESSIONS,
+            display_order=1,
+        )
+    )
+    await db_session.commit()
+
+    # Create Host with 2 sessions
+    r_host = await client.post(
+        "/api/activities",
+        json={
+            "org_id": org.id,
+            "title": "Hardening Summit",
+            "type": "GENERAL",
+            "entry_mode": "REGISTERED",
+            "max_participants": 30,
+            "registration_open": (now - timedelta(days=1)).isoformat(),
+            "registration_close": (now + timedelta(days=3)).isoformat(),
+        },
+        headers=pres_hdr,
+    )
+    assert r_host.status_code == 201
+    host_id = r_host.json()["id"]
+
+    s1_start = now + timedelta(days=5)
+    s2_start = now + timedelta(days=6)
+    r_s1 = await client.post(
+        f"/api/activities/{host_id}/sessions",
+        json={
+            "session_date": s1_start.date().isoformat(),
+            "start_time": s1_start.isoformat(),
+            "end_time": (s1_start + timedelta(hours=2)).isoformat(),
+            "location": "Room 101",
+        },
+        headers=pres_hdr,
+    )
+    r_s2 = await client.post(
+        f"/api/activities/{host_id}/sessions",
+        json={
+            "session_date": s2_start.date().isoformat(),
+            "start_time": s2_start.isoformat(),
+            "end_time": (s2_start + timedelta(hours=2)).isoformat(),
+            "location": "Room 102",
+        },
+        headers=pres_hdr,
+    )
+    assert r_s1.status_code == 201 and r_s2.status_code == 201
+    s1_id, s2_id = r_s1.json()["id"], r_s2.json()["id"]
+
+    # I2: link_role rejects standalone activity that already has stamp rules
+    r_link_stamp = await client.post(
+        f"/api/activities/{host_id}/roles/link",
+        json={"child_activity_id": solo_id, "role_label": "Blocked Stamp Role"},
+        headers=pres_hdr,
+    )
+    assert r_link_stamp.status_code == 400
+    assert "stamp rules" in r_link_stamp.json()["message"].lower()
+
+    # I3: create_role enforces V2 registration window & waitlist invariants
+    r_bad_win = await client.post(
+        f"/api/activities/{host_id}/roles",
+        json={
+            "role_label": "Bad Window",
+            "entry_mode": "REGISTERED",
+            "registration_mode": "INDIVIDUAL",
+            "max_participants": 10,
+            "registration_open": (now + timedelta(days=3)).isoformat(),
+            "registration_close": (now + timedelta(days=2)).isoformat(),
+        },
+        headers=pres_hdr,
+    )
+    assert r_bad_win.status_code == 400
+
+    r_bad_wl = await client.post(
+        f"/api/activities/{host_id}/roles",
+        json={
+            "role_label": "Bad Waitlist",
+            "entry_mode": "REGISTERED",
+            "registration_mode": "INDIVIDUAL",
+            "max_participants": 10,
+            "has_waitlist": False,
+            "waitlist_max": 5,
+        },
+        headers=pres_hdr,
+    )
+    assert r_bad_wl.status_code == 400
+
+    # B7: Create Role A restricted to [s2] (narrows s1 -> applies_to_all_roles=False)
+    r_role_a = await client.post(
+        f"/api/activities/{host_id}/roles",
+        json={
+            "role_label": "Audience",
+            "host_role_label": "Participant",
+            "entry_mode": "REGISTERED",
+            "registration_mode": "INDIVIDUAL",
+            "max_participants": 50,
+            "registration_open": (now - timedelta(days=1)).isoformat(),
+            "registration_close": (now + timedelta(days=3)).isoformat(),
+            "eligible_session_ids": [s2_id],
+        },
+        headers=pres_hdr,
+    )
+    assert r_role_a.status_code == 201
+    role_a_id = r_role_a.json()["id"]
+    assert [s["id"] for s in r_role_a.json()["sessions"]] == [s2_id]
+
+    # Now create Role B with eligible_session_ids=None -> MUST be eligible for BOTH s1 and s2!
+    r_role_b = await client.post(
+        f"/api/activities/{host_id}/roles",
+        json={
+            "role_label": "Volunteer",
+            "entry_mode": "REGISTERED",
+            "registration_mode": "INDIVIDUAL",
+            "max_participants": 20,
+            "registration_open": (now - timedelta(days=1)).isoformat(),
+            "registration_close": (now + timedelta(days=3)).isoformat(),
+        },
+        headers=pres_hdr,
+    )
+    assert r_role_b.status_code == 201
+    role_b_id = r_role_b.json()["id"]
+    assert [s["id"] for s in r_role_b.json()["sessions"]] == [s1_id, s2_id]
+
+    # I1: Child ID passed as host_id path parameter MUST be rejected across create/unlink/set_session_roles
+    r_child_create = await client.post(
+        f"/api/activities/{role_a_id}/roles",
+        json={"role_label": "Illegal Nested", "entry_mode": "WALK_IN"},
+        headers=pres_hdr,
+    )
+    assert r_child_create.status_code == 400
+    assert r_child_create.json()["details"]["error_code"] == "CHILD_SESSIONS_MANAGED_ON_HOST"
+
+    r_child_unlink = await client.delete(
+        f"/api/activities/{role_a_id}/roles/{role_b_id}/link",
+        headers=pres_hdr,
+    )
+    assert r_child_unlink.status_code == 400
+    assert r_child_unlink.json()["details"]["error_code"] == "CHILD_SESSIONS_MANAGED_ON_HOST"
+
+    r_child_sroles = await client.put(
+        f"/api/activities/{role_a_id}/sessions/{s2_id}/roles",
+        json={"applies_to_all_roles": True, "activity_ids": []},
+        headers=pres_hdr,
+    )
+    assert r_child_sroles.status_code == 400
+    assert r_child_sroles.json()["details"]["error_code"] == "CHILD_SESSIONS_MANAGED_ON_HOST"
+
+    # Restrict s2 exclusively to Role B (DRAFT), then unlink Role B -> s2 must reset to applies_to_all_roles=True!
+    r_only_b = await client.put(
+        f"/api/activities/{host_id}/sessions/{s2_id}/roles",
+        json={"applies_to_all_roles": False, "activity_ids": [role_b_id]},
+        headers=pres_hdr,
+    )
+    assert r_only_b.status_code == 200
+    assert r_only_b.json()["applies_to_all_roles"] is False
+    assert r_only_b.json()["eligible_activity_ids"] == [role_b_id]
+
+    # Verify cluster_sessions on Host includes s2 even when Host is not eligible for s2!
+    r_host_detail = await client.get(f"/api/activities/{host_id}", headers=pres_hdr)
+    assert r_host_detail.status_code == 200
+    assert [s["id"] for s in r_host_detail.json()["sessions"]] == [s1_id]
+    assert [s["id"] for s in r_host_detail.json()["cluster_sessions"]] == [s1_id, s2_id]
+
+    r_unlink_b = await client.delete(
+        f"/api/activities/{host_id}/roles/{role_b_id}/link",
+        headers=pres_hdr,
+    )
+    assert r_unlink_b.status_code == 200
+    assert r_unlink_b.json()["host_activity_id"] == host_id
+    s2_refreshed = await db_session.get(ActivitySession, s2_id)
+    assert s2_refreshed is not None and s2_refreshed.applies_to_all_roles is True
+
+    # Publish Host + Role A (Audience)
+    r_pub = await client.post(
+        f"/api/activities/{host_id}/publish?publish_children=true",
+        headers=pres_hdr,
+    )
+    assert r_pub.status_code == 200
+
+    # Stamp eligibility for child returns 0 rules and uses eligible Host sessions
+    stamp_elig = await AttendanceService.get_activity_stamp_eligibility(db_session, role_a_id)
+    assert stamp_elig.activity_id == role_a_id
+    assert stamp_elig.stamp_rules == []
+
+    # Manual organizer cancellation on Host -> sibling /for-student exposes persistent cancelled_from_event=True
+    db_session.add(
+        ActivityRegistration(
+            activity_id=host_id,
+            student_id=student.id,
+            status=RegistrationStatus.CANCELLED,
+            cancelled_by=pres.user_id,
+            cancelled_at=now,
+            cancellation_reason="Removed by organizer",
+        )
+    )
+    await db_session.commit()
+
+    r_for_student = await client.get(
+        f"/api/activities/{role_a_id}/for-student",
+        headers=student_hdr,
+    )
+    assert r_for_student.status_code == 200
+    rs = r_for_student.json()["registration_status"]
+    assert rs["cancelled_from_event"] is True
+    assert rs["actions"]["can_register"] is False
+
+    # AttendanceMarkResponse includes session_number and window_number
+    vol_student = await create_student(db_session, student_id="20269903")
+    attendee = await create_student(db_session, student_id="20269904")
+    await create_registration(
+        db_session,
+        student=attendee,
+        activity=await db_session.get(Activity, role_a_id),
+    )
+    sv = SessionVolunteer(
+        session_id=s2_id,
+        student_id=vol_student.id,
+        assigned_by_user_id=pres.user_id,
+        secret_key=generate_secret_key(),
+        shift_started_at=now,
+    )
+    db_session.add(sv)
+    w = AttendanceWindow(
+        session_id=s2_id,
+        window_number=2,
+        attendance_mode=AttendanceMode.VOLUNTEER,
+        qr_token=f"tok-{uuid4().hex}",
+        opens_at=now - timedelta(minutes=5),
+        closes_at=now + timedelta(minutes=30),
+        is_active=True,
+    )
+    db_session.add(w)
+    await db_session.commit()
+    await db_session.refresh(sv)
+    await db_session.refresh(w)
+
+    token = generate_current_token(sv.secret_key, sv.student_id, w.id)
+    mark_res = await AttendanceService.mark_attendance_volunteer(
+        db_session, w.id, sv.student_id, token, attendee.id
+    )
+    assert mark_res.session_number == 2
+    assert mark_res.window_number == 2
+    assert mark_res.matched_activity_id == role_a_id
+    assert mark_res.role_label == "Audience"
+
+    # B6: Stale Redis receipt on child MUST be cleared by Host cancel_activity and never override /for-student
+    await fake_redis.hset(
+        f"activity:{role_a_id}:participants",
+        str(attendee.id),
+        json.dumps({"status": "REGISTERED", "ticket_number": 1}),
+    )
+    await fake_redis.set(f"activity:{role_a_id}:count", "1")
+    pres_user = await db_session.get(User, pres.user_id)
+    await ActivityService.cancel_activity(
+        db_session, fake_redis, host_id, reason="Cancelled for test", actor=pres_user
+    )
+    assert await fake_redis.exists(f"activity:{role_a_id}:participants") == 0
+    assert await fake_redis.exists(f"activity:{role_a_id}:count") == 0
+
+    r_after_cancel = await client.get(
+        f"/api/activities/{role_a_id}/for-student",
+        headers=auth(attendee),
+    )
+    assert r_after_cancel.status_code == 200
+    assert r_after_cancel.json()["registration_status"]["user_state"] == "NOT_REGISTERED"
+    assert r_after_cancel.json()["registration_status"]["activity_state"] == "NOT_AVAILABLE"
+    assert r_after_cancel.json()["registration_status"]["is_pending"] is False
+
+
+async def test_v3_scheduler_and_v2_executor_cluster_integration(
+    db_session, fake_redis, monkeypatch
+):
+    """Verify V3-S1B child scheduled-action reconciliation, root-first locking, V2 child publish/guards, and team child audit."""
+    from app.models.scheduled_action import ScheduledAction
+    from app.models.team_registration import TeamRegistrationEvent
+    from app.schemas.activity import ActivityRoleCreateRequest, ActivitySessionUpdateRequest
+    from app.schemas.ai_tools_v2 import (
+        PublishActivityAction,
+        UpdateSessionAction,
+        DeleteSessionAction,
+        compute_activity_facts_version,
+        compute_activity_version,
+        compute_scheduled_payload_hash,
+    )
+    from app.services.activity_cluster_service import (
+        create_role,
+        get_eligible_sessions,
+        lock_cluster_activities_root_first,
+    )
+    from app.services.personal_assistant_executor import (
+        ProposalExecutionError,
+        execute_single_core_db_action_in_tx,
+    )
+    from app.services.scheduled_action_service import run_publish_non_group_effects
+
+    monkeypatch.setattr(settings, "TEAM_REGISTRATION_ENABLED", True)
+    monkeypatch.setattr(settings, "TEAM_MEMBERSHIP_GRACE_MINUTES", 60)
+
+    org = await create_organization(db_session, name="Scheduler Cluster Org")
+    pres = await create_student(db_session, student_id="20269911")
+    await assign_president(db_session, student=pres, organization=org)
+    pres_user = await db_session.get(User, pres.user_id)
+    assert pres_user is not None
+
+    now = datetime.now(timezone.utc)
+    # Create an older standalone activity first so we can retroactively link a child with ID < host.id!
+    older_child = Activity(
+        org_id=org.id,
+        created_by=pres.user_id,
+        title="Older Standalone",
+        type=ActivityType.GENERAL,
+        entry_mode=ActivityEntryMode.REGISTERED,
+        registration_mode=RegistrationMode.INDIVIDUAL,
+        max_participants=15,
+        status=ActivityStatus.DRAFT,
+    )
+    db_session.add(older_child)
+    await db_session.flush()
+
+    host = Activity(
+        org_id=org.id,
+        created_by=pres.user_id,
+        title="Cluster Scheduler Host",
+        role_label="Host Team",
+        type=ActivityType.GENERAL,
+        entry_mode=ActivityEntryMode.REGISTERED,
+        registration_mode=RegistrationMode.TEAM,
+        team_size_min=2,
+        team_size_max=4,
+        max_teams=5,
+        team_grace_seconds=3600,
+        registration_open=now - timedelta(days=1),
+        registration_close=now + timedelta(days=3),
+        status=ActivityStatus.DRAFT,
+    )
+    db_session.add(host)
+    await db_session.flush()
+    assert older_child.id < host.id
+
+    s1 = ActivitySession(
+        activity_id=host.id,
+        session_number=1,
+        session_date=(now + timedelta(days=5)).date(),
+        start_time=now + timedelta(days=5),
+        end_time=now + timedelta(days=5, hours=2),
+        location="Main Hall",
+    )
+    db_session.add(s1)
+    await db_session.commit()
+    await db_session.refresh(host)
+    await db_session.refresh(s1)
+
+    # Retroactively link older_child (ID < host.id) under host
+    from app.schemas.activity import ActivityRoleLinkRequest
+    from app.services.activity_cluster_service import link_role
+
+    await link_role(
+        db_session,
+        fake_redis,
+        host_id=host.id,
+        request=ActivityRoleLinkRequest(
+            child_activity_id=older_child.id,
+            role_label="Audience",
+            host_role_label="Host Team",
+        ),
+    )
+
+    # B5: lock_cluster_activities_root_first handles child.id < host.id cleanly without deadlock
+    locked = await lock_cluster_activities_root_first(
+        db_session, [older_child.id, host.id], org_id=org.id
+    )
+    assert set(locked.keys()) == {older_child.id, host.id}
+
+    # V2 executor: rejects PublishActivityAction on child while Host is still DRAFT
+    with pytest.raises(ProposalExecutionError) as exc_pub_draft:
+        await execute_single_core_db_action_in_tx(
+            db_session,
+            caller=pres_user,
+            org_id=org.id,
+            action=PublishActivityAction(
+                type="publish_activity",
+                activity_id=older_child.id,
+                expected_version="dummy",
+            ),
+            locked_activities=locked,
+            db_now=now,
+        )
+    assert "Host activity must be published" in exc_pub_draft.value.message
+
+    # V2 executor: rejects Add/Update/DeleteSessionAction on child with CHILD_SESSIONS_MANAGED_ON_HOST
+    for bad_action in (
+        AddSessionAction(
+            type="add_session",
+            activity_id=older_child.id,
+            expected_version="v",
+            session=SessionSpec(
+                session_date=(now + timedelta(days=7)).date(),
+                start_time=now + timedelta(days=7),
+                end_time=now + timedelta(days=7, hours=1),
+                location="Nope",
+            ),
+        ),
+        UpdateSessionAction(
+            type="update_session",
+            activity_id=older_child.id,
+            session_id=s1.id,
+            expected_version="v",
+            session=SessionSpec(
+                session_date=(now + timedelta(days=7)).date(),
+                start_time=now + timedelta(days=7),
+                end_time=now + timedelta(days=7, hours=1),
+                location="Nope",
+            ),
+        ),
+        DeleteSessionAction(
+            type="delete_session",
+            activity_id=older_child.id,
+            session_id=s1.id,
+            expected_version="v",
+        ),
+    ):
+        with pytest.raises(ProposalExecutionError) as exc_child_sess:
+            await execute_single_core_db_action_in_tx(
+                db_session,
+                caller=pres_user,
+                org_id=org.id,
+                action=bad_action,
+                locked_activities=locked,
+                db_now=now,
+            )
+        assert exc_child_sess.value.code == "CHILD_SESSIONS_MANAGED_ON_HOST"
+
+    # Publish Host, then publish child via V2 executor + run_publish_non_group_effects -> Redis cluster sync!
+    await ActivityService.publish_activity(db_session, fake_redis, host.id)
+    locked = await lock_cluster_activities_root_first(
+        db_session, [older_child.id, host.id], org_id=org.id
+    )
+    step_res, effects = await execute_single_core_db_action_in_tx(
+        db_session,
+        caller=pres_user,
+        org_id=org.id,
+        action=PublishActivityAction(
+            type="publish_activity",
+            activity_id=older_child.id,
+            expected_version="v",
+        ),
+        locked_activities=locked,
+        db_now=now,
+    )
+    assert step_res.activity_status == "PUBLISHED"
+    await db_session.commit()
+
+    class _ReuseCtx:
+        async def __aenter__(self):
+            return db_session
+
+        async def __aexit__(self, *args):
+            return False
+
+    await run_publish_non_group_effects(
+        effects[0],
+        redis_client=fake_redis,
+        session_maker=lambda: _ReuseCtx(),
+        ai_client=None,
+    )
+    host_cfg = await fake_redis.hgetall(f"activity:{host.id}:config")
+    assert host_cfg.get("cluster_host_id") == str(host.id)
+
+    # B4: Scheduled action linked to child role reconciles on Host session update & Host cancel!
+    child_obj = await db_session.get(Activity, older_child.id)
+    assert child_obj is not None
+    child_sessions = await get_eligible_sessions(db_session, older_child.id, include_cancelled=True)
+    assert [s.id for s in child_sessions] == [s1.id]
+    payload = {"type": "post_group_notice", "conversation_ids": [str(uuid4())], "text": "Reminder"}
+    sched_row = ScheduledAction(
+        org_id=org.id,
+        owner_user_id=pres.user_id,
+        action_type="post_group_notice",
+        action_payload=payload,
+        payload_sha256=compute_scheduled_payload_hash(payload),
+        title="Audience Reminder",
+        status="pending",
+        trigger_type="at_time",
+        run_at=now + timedelta(days=4),
+        next_attempt_at=now + timedelta(days=4),
+        linked_activity_id=older_child.id,
+        linked_session_id=s1.id,
+        expected_activity_version=None,
+        expected_facts_version=compute_activity_facts_version(child_obj, child_sessions),
+    )
+    db_session.add(sched_row)
+    await db_session.commit()
+    await db_session.refresh(sched_row)
+
+    # Update Host session s1 -> child-linked ScheduledAction pauses stale because facts changed!
+    new_s1_start = now + timedelta(days=5, hours=3)
+    await ActivityService.update_session(
+        db_session,
+        host.id,
+        s1.id,
+        ActivitySessionUpdateRequest(
+            session_date=new_s1_start.date(),
+            start_time=new_s1_start,
+            end_time=new_s1_start + timedelta(hours=2),
+            location="Auditorium B",
+        ),
+    )
+    await db_session.refresh(sched_row)
+    assert sched_row.status == "paused_stale"
+    assert sched_row.pause_reason == "activity_facts_changed"
+
+    # I6: Add a TEAM child role, create a team, run Host schedule_correction -> child team gets ADMIN_SCHEDULE_CORRECTED audit event!
+    team_child_detail = await create_role(
+        db_session,
+        fake_redis,
+        host_id=host.id,
+        request=ActivityRoleCreateRequest(
+            role_label="Sub-Team",
+            entry_mode=ActivityEntryMode.REGISTERED,
+            registration_mode=RegistrationMode.TEAM,
+            team_size_min=2,
+            team_size_max=4,
+            max_teams=3,
+            registration_open=now - timedelta(days=1),
+            registration_close=now + timedelta(days=3),
+        ),
+        created_by_user_id=pres.user_id,
+    )
+    team_child_id = team_child_detail.id
+    await ActivityService.publish_activity(db_session, fake_redis, team_child_id)
+
+    s_leader = await create_student(db_session, student_id="20269912")
+    s_mate = await create_student(db_session, student_id="20269913")
+    leader_user = await db_session.get(User, s_leader.user_id)
+    team_resp = await TeamRegistrationService(db_session, leader_user).command(
+        team_child_id,
+        "create",
+        TeamCreate(name="Audit Squad", member_student_ids=[s_leader.id, s_mate.id]),
+        f"idem-{uuid4().hex}",
+        path=f"/api/activities/{team_child_id}/teams",
+    )
+
+    shifted_start = now + timedelta(days=6)
+    await TeamActivityCommandService(db_session, pres_user).command(
+        host.id,
+        "schedule_correction",
+        TeamScheduleCorrection(
+            operation="update",
+            session_id=s1.id,
+            session_date=shifted_start.date(),
+            start_time=shifted_start,
+            end_time=shifted_start + timedelta(hours=2),
+            location="Shifted Hall",
+            reason="Room conflict",
+        ),
+        f"idem-sc-{uuid4().hex}",
+        path=f"/api/activities/{host.id}/correct-team-schedule",
+    )
+    child_events = list(
+        (
+            await db_session.exec(
+                select(TeamRegistrationEvent).where(
+                    TeamRegistrationEvent.activity_id == team_child_id,
+                    TeamRegistrationEvent.team_id == team_resp.team_id,
+                    TeamRegistrationEvent.event_type == "ADMIN_SCHEDULE_CORRECTED",
+                )
+            )
+        ).all()
+    )
+    assert len(child_events) == 1
+    assert child_events[0].reason == "Room conflict"
+
+    # Cancel Host -> child-linked ScheduledAction transitions to cancelled!
+    await ActivityService.cancel_activity(
+        db_session, fake_redis, host.id, reason="Final cancel", actor=pres_user
+    )
+    await db_session.refresh(sched_row)
+    assert sched_row.status == "cancelled"
