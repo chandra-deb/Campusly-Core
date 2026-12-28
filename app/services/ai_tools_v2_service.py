@@ -62,11 +62,14 @@ from app.schemas.ai_tools_v2 import (
     OrganizerContextOut,
     OrganizerOrgContextOut,
     OrganizerSessionOut,
+    ScheduledActionDetailOut,
+    ScheduledActionsListOut,
     StudentSearchItemOut,
     StudentSearchOut,
     UnscannedStudentOut,
     ValidateProposalInput,
     ValidateProposalOut,
+    compute_activity_facts_version,
     compute_activity_version,
 )
 from app.schemas.organization import (
@@ -455,6 +458,7 @@ class AIToolsV2Service:
             ).first()
 
             version_token = compute_activity_version(act, ordered_sessions)
+            facts_token = compute_activity_facts_version(act, ordered_sessions)
             levels = [
                 lv.value if hasattr(lv, "value") else str(lv)
                 for lv in (act.priority_academic_levels or [])
@@ -495,6 +499,7 @@ class AIToolsV2Service:
                 waitlist_count=waitlist_count,
                 pending_approval_count=reg_map.get(RegistrationStatus.PENDING_APPROVAL, 0),
                 version=version_token,
+                facts_version=facts_token,
                 sessions=[
                     OrganizerSessionOut(
                         id=int(s.id),
@@ -1214,4 +1219,44 @@ class AIToolsV2Service:
             phase_a=phase_a,
             engine_client=self._engine,
             ai_client=self._ai,
+        )
+
+    # ------------------------------------------------------------------
+    # V3 Slice 1: Read-Only Scheduled Actions (`/ai-tools/v2/orgs/{id}/scheduled-actions*`)
+    # ------------------------------------------------------------------
+
+    async def list_scheduled_actions(
+        self,
+        *,
+        actor_id: str,
+        org_id: int,
+        status: Optional[str] = None,
+        activity_id: Optional[int] = None,
+        limit: int = 50,
+    ) -> ScheduledActionsListOut:
+        from app.services.scheduled_action_service import ScheduledActionService
+
+        svc = ScheduledActionService(session_maker=self._session_maker_override)
+        return await svc.list_for_ai_tools(
+            actor_id=actor_id,
+            org_id=org_id,
+            status_filter=status,
+            activity_id=activity_id,
+            limit=limit,
+        )
+
+    async def get_scheduled_action(
+        self,
+        *,
+        actor_id: str,
+        org_id: int,
+        scheduled_action_id: str,
+    ) -> Optional[ScheduledActionDetailOut]:
+        from app.services.scheduled_action_service import ScheduledActionService
+
+        svc = ScheduledActionService(session_maker=self._session_maker_override)
+        return await svc.get_for_ai_tools(
+            actor_id=actor_id,
+            org_id=org_id,
+            scheduled_action_id=scheduled_action_id,
         )

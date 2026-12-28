@@ -52,6 +52,11 @@ from app.services.ai_assistant_service import (
     sweep_unsynced_assistant_groups,
 )
 from app.services.personal_assistant_service import sweep_unsynced_proposal_receipts
+from app.services.scheduled_action_service import (
+    sweep_due_scheduled_actions,
+    sweep_terminal_scheduled_actions,
+    sweep_unsynced_scheduled_action_notifications,
+)
 import redis.asyncio as redis
 
 
@@ -114,6 +119,41 @@ async def lifespan(app: FastAPI):
             jitter=10,
         )
         print("✅ AI group & proposal receipt sync sweeps scheduled")
+
+    if settings.AI_SCHEDULER_SLICE1_ENABLED:
+        scheduler.add_job(
+            sweep_due_scheduled_actions,
+            trigger=IntervalTrigger(
+                seconds=settings.AI_SCHEDULED_ACTION_SWEEP_INTERVAL_SECONDS
+            ),
+            id="ai_scheduled_action_sweep",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            jitter=3,
+        )
+        scheduler.add_job(
+            sweep_terminal_scheduled_actions,
+            trigger=IntervalTrigger(hours=24),
+            id="ai_scheduled_action_retention_sweep",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            jitter=60,
+        )
+        if settings.AI_ENGINE_ENABLED:
+            scheduler.add_job(
+                sweep_unsynced_scheduled_action_notifications,
+                trigger=IntervalTrigger(
+                    seconds=settings.AI_SCHEDULED_ACTION_NOTIFY_SWEEP_INTERVAL_SECONDS
+                ),
+                id="ai_scheduled_action_notify_sweep",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                jitter=5,
+            )
+        print("✅ V3 Slice 1 scheduled action sweeps registered")
     
     # Re-schedule pending waitlist expirations
     async with async_session_maker() as session:

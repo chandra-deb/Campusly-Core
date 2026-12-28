@@ -63,14 +63,21 @@ from app.schemas.messaging import (
     ViewerStatusesResponse,
 )
 from app.schemas.ai_tools_v2 import (
+    CancelScheduledActionRequest,
+    PatchScheduledActionRequest,
     PersonalDmOut,
     PersonalDmRequest,
     ProposalDecisionRequest,
     ProposalDetailOut,
+    ResumeScheduledActionRequest,
+    RunNowScheduledActionRequest,
+    ScheduledActionDetailOut,
+    ScheduledActionsListOut,
 )
 from app.services.ai_assistant_service import AIAssistantService
 from app.services.messaging_service import MessagingService
 from app.services.personal_assistant_service import PersonalAssistantService
+from app.services.scheduled_action_service import ScheduledActionService
 
 router = APIRouter(
     prefix="/messaging",
@@ -109,6 +116,18 @@ def get_personal_assistant_service(
     redis_client: Annotated[redis.Redis, Depends(get_redis)],
 ) -> PersonalAssistantService:
     return PersonalAssistantService(
+        engine_client=engine_client,
+        ai_client=ai_client,
+        redis_client=redis_client,
+    )
+
+
+def get_scheduled_action_service(
+    engine_client: Annotated[MessagingEngineClient, Depends(get_engine_client)],
+    ai_client: Annotated[Optional[AIEngineClient], Depends(get_optional_ai_client)],
+    redis_client: Annotated[redis.Redis, Depends(get_redis)],
+) -> ScheduledActionService:
+    return ScheduledActionService(
         engine_client=engine_client,
         ai_client=ai_client,
         redis_client=redis_client,
@@ -400,6 +419,131 @@ async def decide_personal_assistant_proposal(
         caller=current_user,
         proposal_id=proposal_id,
         request=body,
+    )
+
+
+# ------------------------------------------------------------------
+# V3 Slice 1 Composable Scheduled Actions H5 REST Routes
+# ------------------------------------------------------------------
+
+
+@router.get("/assistant/scheduled-actions", response_model=ScheduledActionsListOut)
+async def list_scheduled_actions(
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[ScheduledActionService, Depends(get_scheduled_action_service)],
+    org_id: Optional[int] = Query(default=None, ge=1),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    activity_id: Optional[int] = Query(default=None, ge=1),
+    limit: int = Query(default=50, ge=1, le=50),
+) -> ScheduledActionsListOut:
+    """List the caller's scheduled actions with hydrated titles and campus-local labels."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.list_for_h5(
+        caller=current_user,
+        org_id=org_id,
+        status_filter=status_filter,
+        activity_id=activity_id,
+        limit=limit,
+    )
+
+
+@router.get(
+    "/assistant/scheduled-actions/{scheduled_action_id}",
+    response_model=ScheduledActionDetailOut,
+)
+async def get_scheduled_action(
+    scheduled_action_id: str,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[ScheduledActionService, Depends(get_scheduled_action_service)],
+) -> ScheduledActionDetailOut:
+    """Get a single owner-scoped scheduled action and its audit event trail."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.get_for_h5(
+        caller=current_user,
+        scheduled_action_id=scheduled_action_id,
+    )
+
+
+@router.patch(
+    "/assistant/scheduled-actions/{scheduled_action_id}",
+    response_model=ScheduledActionDetailOut,
+)
+async def patch_scheduled_action(
+    scheduled_action_id: str,
+    body: PatchScheduledActionRequest,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[ScheduledActionService, Depends(get_scheduled_action_service)],
+) -> ScheduledActionDetailOut:
+    """Reschedule or edit notice text for a waiting_parent/pending scheduled action."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.patch_for_h5(
+        caller=current_user,
+        scheduled_action_id=scheduled_action_id,
+        request=body,
+    )
+
+
+@router.post(
+    "/assistant/scheduled-actions/{scheduled_action_id}/resume",
+    response_model=ScheduledActionDetailOut,
+)
+async def resume_scheduled_action(
+    scheduled_action_id: str,
+    body: ResumeScheduledActionRequest,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[ScheduledActionService, Depends(get_scheduled_action_service)],
+) -> ScheduledActionDetailOut:
+    """Resume a paused_stale scheduled action after refreshing versions/facts and optional edits."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.resume_for_h5(
+        caller=current_user,
+        scheduled_action_id=scheduled_action_id,
+        request=body,
+    )
+
+
+@router.post(
+    "/assistant/scheduled-actions/{scheduled_action_id}/cancel",
+    response_model=ScheduledActionDetailOut,
+)
+async def cancel_scheduled_action(
+    scheduled_action_id: str,
+    body: CancelScheduledActionRequest,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[ScheduledActionService, Depends(get_scheduled_action_service)],
+) -> ScheduledActionDetailOut:
+    """Cancel a scheduled action and atomically cascade-cancel any waiting children."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.cancel_for_h5(
+        caller=current_user,
+        scheduled_action_id=scheduled_action_id,
+        expected_edit_rev=body.expected_edit_rev,
+    )
+
+
+@router.post(
+    "/assistant/scheduled-actions/{scheduled_action_id}/run-now",
+    response_model=ScheduledActionDetailOut,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def run_scheduled_action_now(
+    scheduled_action_id: str,
+    body: RunNowScheduledActionRequest,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[ScheduledActionService, Depends(get_scheduled_action_service)],
+) -> ScheduledActionDetailOut:
+    """Enqueue an immediate asynchronous execution (202 Accepted) for a pending scheduled action."""
+    response.headers["Cache-Control"] = "no-store"
+    return await service.run_now_for_h5(
+        caller=current_user,
+        scheduled_action_id=scheduled_action_id,
+        expected_edit_rev=body.expected_edit_rev,
     )
 
 

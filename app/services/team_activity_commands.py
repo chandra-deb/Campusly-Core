@@ -81,6 +81,22 @@ class TeamActivityCommandService(TeamRegistrationService):
         self.session.add(self.activity)
         await self.session.flush()
 
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        deleted_sid = (
+            body.session_id
+            if action == "schedule_correction" and getattr(body, "operation", None) == "delete"
+            else None
+        )
+        await reconcile_scheduled_actions_for_activity_tx(
+            self.session,
+            self.activity.id,
+            event_kind=f"team_{action}",
+            deleted_session_id=deleted_sid,
+            now_utc=self.now,
+        )
+
         # Keep the informational reminder in step with cancellations and
         # schedule corrections. Local import avoids a module-level cycle.
         from app.services.scheduler_service import (
