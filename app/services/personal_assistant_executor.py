@@ -1952,6 +1952,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and attendance windows on the Host activity.",
+                    )
+                )
+                continue
             if v_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
                 errors.append(
                     ProposalValidationErrorItem(
@@ -2038,6 +2048,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="activity_id",
                         code="activity_not_found",
                         message=f"Activity {action.activity_id} not found.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and attendance windows on the Host activity.",
                     )
                 )
                 continue
@@ -2151,6 +2171,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and volunteers on the Host activity.",
+                    )
+                )
+                continue
             if v_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
                 errors.append(
                     ProposalValidationErrorItem(
@@ -2227,6 +2257,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="activity_id",
                         code="activity_not_found",
                         message=f"Activity {action.activity_id} not found.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and volunteers on the Host activity.",
                     )
                 )
                 continue
@@ -4869,20 +4909,31 @@ async def execute_single_core_db_action_in_tx(
             activity=act,
             activity_session=new_sess,
         )
+        locked_children = list(
+            (
+                await session.exec(
+                    select(Activity)
+                    .where(Activity.parent_activity_id == action.activity_id)
+                    .order_by(Activity.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
         await sync_cluster_dates_in_tx(session, action.activity_id)
         act.updated_at = db_now
         session.add(act)
         await session.flush()
-        _, cluster_members = await get_cluster_members(session, action.activity_id)
-        for member in cluster_members:
-            if member.id is not None:
-                await reconcile_scheduled_actions_for_activity_tx(
-                    session,
-                    member.id,
-                    event_kind="session_added",
-                    exclude_schedule_id=exclude_schedule_id,
-                    now_utc=db_now,
-                )
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activities_tx,
+        )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            [action.activity_id, *(c.id for c in locked_children if c.id is not None)],
+            event_kind="session_added",
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=db_now,
+        )
         primary_activity_id = act.id
         primary_activity_status = act.status.value
         if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
@@ -5003,20 +5054,31 @@ async def execute_single_core_db_action_in_tx(
         act_sess.location = action.session.location
         session.add(act_sess)
         await session.flush()
+        locked_children = list(
+            (
+                await session.exec(
+                    select(Activity)
+                    .where(Activity.parent_activity_id == action.activity_id)
+                    .order_by(Activity.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
         await sync_cluster_dates_in_tx(session, action.activity_id)
         act.updated_at = db_now
         session.add(act)
         await session.flush()
-        _, cluster_members = await get_cluster_members(session, action.activity_id)
-        for member in cluster_members:
-            if member.id is not None:
-                await reconcile_scheduled_actions_for_activity_tx(
-                    session,
-                    member.id,
-                    event_kind="session_updated",
-                    exclude_schedule_id=exclude_schedule_id,
-                    now_utc=db_now,
-                )
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activities_tx,
+        )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            [action.activity_id, *(c.id for c in locked_children if c.id is not None)],
+            event_kind="session_updated",
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=db_now,
+        )
         primary_activity_id = act.id
         primary_activity_status = act.status.value
         if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
@@ -5092,8 +5154,17 @@ async def execute_single_core_db_action_in_tx(
                     message="Cannot delete the last remaining session of a published or active activity.",
                     record_failed_receipt=True,
                 )
-        _, cluster_members = await get_cluster_members(session, action.activity_id)
-        cluster_children = [m for m in cluster_members if m.parent_activity_id == act.id]
+        cluster_children = list(
+            (
+                await session.exec(
+                    select(Activity)
+                    .where(Activity.parent_activity_id == act.id)
+                    .order_by(Activity.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
         try:
             await validate_host_session_change_for_cluster(
                 session, act, cluster_children, deleting_session_id=action.session_id
@@ -5112,16 +5183,17 @@ async def execute_single_core_db_action_in_tx(
         act.updated_at = db_now
         session.add(act)
         await session.flush()
-        for member in cluster_members:
-            if member.id is not None:
-                await reconcile_scheduled_actions_for_activity_tx(
-                    session,
-                    member.id,
-                    event_kind="session_deleted",
-                    deleted_session_id=action.session_id,
-                    exclude_schedule_id=exclude_schedule_id,
-                    now_utc=db_now,
-                )
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activities_tx,
+        )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            [action.activity_id, *(c.id for c in cluster_children if c.id is not None)],
+            event_kind="session_deleted",
+            deleted_session_id=action.session_id,
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=db_now,
+        )
         primary_activity_id = act.id
         primary_activity_status = act.status.value
         if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):

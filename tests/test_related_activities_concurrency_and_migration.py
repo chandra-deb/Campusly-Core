@@ -31,7 +31,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core import database as app_database
 from app.core.config import settings
-from app.exceptions import CAMSException
+from app.exceptions import CAMSException, ConflictError, NotFoundError, ValidationError
 from app.models import (
     Activity,
     ActivityRegistration,
@@ -706,7 +706,7 @@ async def test_concurrent_withdraw_child_vs_cancel_host_individual_and_team_zero
                 )
 
         res_a = await asyncio.gather(do_withdraw_ind(), do_cancel_host_ind())
-        assert isinstance(res_a[0], (dict, CAMSException))
+        assert isinstance(res_a[0], (dict, ValidationError, NotFoundError, ConflictError))
         assert isinstance(res_a[1], Activity) and res_a[1].status == ActivityStatus.CANCELLED
         async with maker() as s:
             assert (await s.get(Activity, ha_id)).status == ActivityStatus.CANCELLED
@@ -805,7 +805,9 @@ async def test_concurrent_withdraw_child_vs_cancel_host_individual_and_team_zero
                 )
 
         res_b = await asyncio.gather(do_withdraw_team(), do_cancel_team_host())
-        assert not isinstance(res_b[0], Exception) or isinstance(res_b[0], CAMSException)
+        assert not isinstance(res_b[0], Exception) or isinstance(
+            res_b[0], (ValidationError, NotFoundError, ConflictError)
+        )
         assert not isinstance(res_b[1], Exception) and res_b[1].status == ActivityStatus.CANCELLED
         async with maker() as s:
             assert (await s.get(Activity, hb_id)).status == ActivityStatus.CANCELLED
@@ -1030,4 +1032,143 @@ async def test_concurrent_walk_in_scan_vs_register_participant_strictly_one_wins
             if checks:
                 assert checks[0].matched_activity_id == regs[0].activity_id
     finally:
+        await _teardown_isolated_schema(schema, admin_engine, engine)
+
+
+async def test_concurrent_link_existing_smaller_child_vs_cluster_lock_zero_deadlock_and_no_receipt_rollback(
+    postgres_url,
+):
+    """Verify Blocker 2 & 3: root-first lock prevents deadlocks when child.id < host.id and preserves Core SQL writes."""
+    schema, admin_engine, engine, maker = await _setup_isolated_schema(postgres_url)
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    try:
+        admin_id, org_id, _ = await _seed_org_and_students(maker, count=1)
+        async with maker() as s:
+            # Create child FIRST so child.id < host.id!
+            child = Activity(
+                org_id=org_id,
+                created_by=admin_id,
+                title="Smaller ID Child",
+                role_label="Audience",
+                type=ActivityType.GENERAL,
+                status=ActivityStatus.DRAFT,
+            )
+            s.add(child)
+            await s.flush()
+            host = Activity(
+                org_id=org_id,
+                created_by=admin_id,
+                title="Larger ID Host",
+                role_label="Participant",
+                type=ActivityType.GENERAL,
+                status=ActivityStatus.DRAFT,
+            )
+            s.add(host)
+            await s.flush()
+            assert child.id < host.id
+            child.parent_activity_id = host.id
+            s.add(child)
+            await s.commit()
+            child_id, host_id = child.id, host.id
+
+        # Race 1: stale link_role(host=host_id, child=child_id) vs lock_cluster_activity(host_id, lock_all_children=True)
+        barrier = asyncio.Barrier(2)
+
+        async def do_stale_link():
+            async with maker() as s:
+                await asyncio.wait_for(barrier.wait(), timeout=10.0)
+                try:
+                    await link_role(
+                        s,
+                        fake_redis,
+                        host_id=host_id,
+                        request=ActivityRoleLinkRequest(
+                            child_activity_id=child_id,
+                            role_label="Duplicate",
+                        ),
+                    )
+                    return "unexpected_ok"
+                except ValidationError as exc:
+                    return exc
+
+        async def do_cluster_lock():
+            async with maker() as s:
+                await asyncio.wait_for(barrier.wait(), timeout=10.0)
+                h, t, children = await activity_cluster_service.lock_cluster_activity(
+                    s, host_id, lock_all_children=True
+                )
+                return (h.id, t.id, [c.id for c in children])
+
+        stale_res, lock_res = await asyncio.wait_for(
+            asyncio.gather(do_stale_link(), do_cluster_lock()),
+            timeout=15.0,
+        )
+        assert isinstance(stale_res, ValidationError)
+        assert "already linked" in stale_res.message.lower()
+        assert lock_res == (host_id, host_id, [child_id])
+
+        # Race 2: allow_rollback=False raises ConflictError on concurrent re-parenting
+        # WITHOUT rolling back a prior Core SQL write in the same transaction!
+        async with maker() as s:
+            solo = Activity(
+                org_id=org_id,
+                created_by=admin_id,
+                title="Concurrent Re-parent Target",
+                type=ActivityType.GENERAL,
+                status=ActivityStatus.DRAFT,
+            )
+            s.add(solo)
+            await s.commit()
+            solo_id = solo.id
+
+        # Commit re-parenting BEFORE opening s_outer so the deferred trigger's Host row lock
+        # cannot contend with s_outer's Core SQL write!
+        async with maker() as s_reparent:
+            solo_row = await s_reparent.get(Activity, solo_id)
+            solo_row.parent_activity_id = host_id
+            solo_row.role_label = "Latecomer"
+            s_reparent.add(solo_row)
+            await s_reparent.commit()
+
+        async def _run_race2():
+            async with maker() as s_outer:
+                await s_outer.exec(
+                    text("UPDATE activities SET title = 'Core SQL Touch' WHERE id = :id").bindparams(
+                        id=host_id
+                    )
+                )
+                orig_exec = s_outer.exec
+                peek_done = False
+
+                async def _stale_peek_exec(statement, *args, **kwargs):
+                    nonlocal peek_done
+                    if not peek_done and "FOR UPDATE" not in str(statement):
+                        peek_done = True
+
+                        class _FakeRes:
+                            def all(self):
+                                return [(solo_id, None)]
+
+                        return _FakeRes()
+                    return await orig_exec(statement, *args, **kwargs)
+
+                s_outer.exec = _stale_peek_exec  # type: ignore[method-assign]
+                with pytest.raises(ConflictError) as exc_race:
+                    await activity_cluster_service.lock_cluster_activities_root_first(
+                        s_outer, [solo_id], allow_rollback=False
+                    )
+                assert exc_race.value.details.get("error_code") == "CLUSTER_CONCURRENT_MODIFICATION"
+                # Verify prior Core SQL write was NOT rolled back!
+                s_outer.exec = orig_exec  # type: ignore[method-assign]
+                seen_title = (
+                    await s_outer.exec(
+                        text("SELECT title FROM activities WHERE id = :id").bindparams(id=host_id)
+                    )
+                ).scalar_one()
+                assert seen_title == "Core SQL Touch"
+                await s_outer.rollback()
+
+        await asyncio.wait_for(_run_race2(), timeout=15.0)
+    finally:
+        await fake_redis.aclose()
         await _teardown_isolated_schema(schema, admin_engine, engine)

@@ -1984,12 +1984,40 @@ async def test_review_hardening_guards_narrowing_cancel_redis_and_contract_field
     )
     assert r_pub.status_code == 200
 
+    # Blocker 1 + Minor 4: Host with >= 2 stamp rules (ALL_SESSIONS + PER_SESSION) and >= 1 student
+    host_stamp_student = await create_student(db_session, student_id="20269905")
+    host_obj_for_stamps = await db_session.get(Activity, host_id)
+    assert host_obj_for_stamps is not None
+    await create_registration(db_session, student=host_stamp_student, activity=host_obj_for_stamps)
+    db_session.add(
+        StampRule(
+            activity_id=host_id,
+            name="Full Summit Stamp",
+            rule_type=StampRuleType.ALL_SESSIONS,
+            display_order=1,
+        )
+    )
+    db_session.add(
+        StampRule(
+            activity_id=host_id,
+            name="Per Session Stamp",
+            rule_type=StampRuleType.PER_SESSION,
+            display_order=2,
+        )
+    )
+    await db_session.commit()
+
+    host_stamp_elig = await AttendanceService.get_activity_stamp_eligibility(db_session, host_id)
+    assert len(host_stamp_elig.stamp_rules) == 2
+    assert len(host_stamp_elig.students) == 1
+    assert len(host_stamp_elig.students[0].all_rules_evaluated) == 2
+
     # Stamp eligibility for child returns 0 rules and uses eligible Host sessions
     stamp_elig = await AttendanceService.get_activity_stamp_eligibility(db_session, role_a_id)
     assert stamp_elig.activity_id == role_a_id
     assert stamp_elig.stamp_rules == []
 
-    # Manual organizer cancellation on Host -> sibling /for-student exposes persistent cancelled_from_event=True
+    # Manual organizer cancellation on Host -> BOTH Host (same role) and sibling /for-student expose cancelled_from_event=True
     db_session.add(
         ActivityRegistration(
             activity_id=host_id,
@@ -2001,6 +2029,15 @@ async def test_review_hardening_guards_narrowing_cancel_redis_and_contract_field
         )
     )
     await db_session.commit()
+
+    r_for_student_host = await client.get(
+        f"/api/activities/{host_id}/for-student",
+        headers=student_hdr,
+    )
+    assert r_for_student_host.status_code == 200
+    rs_host = r_for_student_host.json()["registration_status"]
+    assert rs_host["cancelled_from_event"] is True
+    assert rs_host["actions"]["can_register"] is False
 
     r_for_student = await client.get(
         f"/api/activities/{role_a_id}/for-student",
@@ -2050,19 +2087,21 @@ async def test_review_hardening_guards_narrowing_cancel_redis_and_contract_field
     assert mark_res.matched_activity_id == role_a_id
     assert mark_res.role_label == "Audience"
 
-    # B6: Stale Redis receipt on child MUST be cleared by Host cancel_activity and never override /for-student
+    # B6: Stale Redis receipt & ticket_seq on child MUST be cleared by Host cancel_activity and never override /for-student
     await fake_redis.hset(
         f"activity:{role_a_id}:participants",
         str(attendee.id),
         json.dumps({"status": "REGISTERED", "ticket_number": 1}),
     )
     await fake_redis.set(f"activity:{role_a_id}:count", "1")
+    await fake_redis.set(f"activity:{role_a_id}:ticket_seq", "1")
     pres_user = await db_session.get(User, pres.user_id)
     await ActivityService.cancel_activity(
         db_session, fake_redis, host_id, reason="Cancelled for test", actor=pres_user
     )
     assert await fake_redis.exists(f"activity:{role_a_id}:participants") == 0
     assert await fake_redis.exists(f"activity:{role_a_id}:count") == 0
+    assert await fake_redis.exists(f"activity:{role_a_id}:ticket_seq") == 0
 
     r_after_cancel = await client.get(
         f"/api/activities/{role_a_id}/for-student",
@@ -2383,3 +2422,211 @@ async def test_v3_scheduler_and_v2_executor_cluster_integration(
     )
     await db_session.refresh(sched_row)
     assert sched_row.status == "cancelled"
+
+
+async def test_phase_a_child_window_volunteer_guards_published_unlink_sync_and_link_invariants(
+    db_session, fake_redis, monkeypatch
+):
+    """Verify Phase A child guards, published Host unlink date/schedule resync, and link_role V2 invariants."""
+    from app.models.scheduled_action import ScheduledAction
+    from app.schemas.activity import (
+        ActivityRoleCreateRequest,
+        ActivityRoleLinkRequest,
+        SessionRolesUpdateRequest,
+    )
+    from app.schemas.ai_tools_v2 import (
+        AssignSessionVolunteersAction,
+        CreateAttendanceWindowAction,
+        RemoveSessionVolunteerAction,
+        compute_activity_facts_version,
+        compute_scheduled_payload_hash,
+    )
+    from app.services.activity_cluster_service import (
+        create_role,
+        get_eligible_sessions,
+        link_role,
+        set_session_roles,
+        unlink_role,
+    )
+
+    org = await create_organization(db_session, name="Cluster Sync Club")
+    pres = await create_student(db_session, student_id="20269921")
+    await assign_president(db_session, student=pres, organization=org)
+    pres_user = await db_session.get(User, pres.user_id)
+    assert pres_user is not None
+
+    now = datetime.now(timezone.utc)
+    host = Activity(
+        org_id=org.id,
+        created_by=pres.user_id,
+        title="Published Unlink Event",
+        type=ActivityType.GENERAL,
+        entry_mode=ActivityEntryMode.REGISTERED,
+        registration_mode=RegistrationMode.INDIVIDUAL,
+        max_participants=30,
+        registration_open=now - timedelta(days=1),
+        registration_close=now + timedelta(days=2),
+        status=ActivityStatus.DRAFT,
+    )
+    db_session.add(host)
+    await db_session.flush()
+    s1 = ActivitySession(
+        activity_id=host.id,
+        session_number=1,
+        session_date=(now + timedelta(days=4)).date(),
+        start_time=now + timedelta(days=4),
+        end_time=now + timedelta(days=4, hours=2),
+        location="Hall 1",
+    )
+    s2 = ActivitySession(
+        activity_id=host.id,
+        session_number=2,
+        session_date=(now + timedelta(days=6)).date(),
+        start_time=now + timedelta(days=6),
+        end_time=now + timedelta(days=6, hours=2),
+        location="Hall 2",
+    )
+    db_session.add(s1)
+    db_session.add(s2)
+    await db_session.commit()
+    await db_session.refresh(host)
+    await db_session.refresh(s1)
+    await db_session.refresh(s2)
+
+    # Create Role A (published with Host) and Role B (DRAFT)
+    role_a = await create_role(
+        db_session,
+        fake_redis,
+        host_id=host.id,
+        request=ActivityRoleCreateRequest(
+            role_label="Audience",
+            host_role_label="Participant",
+            entry_mode=ActivityEntryMode.REGISTERED,
+            registration_mode=RegistrationMode.INDIVIDUAL,
+            max_participants=40,
+            registration_open=now - timedelta(days=1),
+            registration_close=now + timedelta(days=2),
+        ),
+        created_by_user_id=pres.user_id,
+    )
+    role_b = await create_role(
+        db_session,
+        fake_redis,
+        host_id=host.id,
+        request=ActivityRoleCreateRequest(
+            role_label="Performer",
+            entry_mode=ActivityEntryMode.REGISTERED,
+            registration_mode=RegistrationMode.INDIVIDUAL,
+            max_participants=10,
+        ),
+        created_by_user_id=pres.user_id,
+    )
+
+    # Restrict s2 exclusively to DRAFT Role B, then publish Host + Role A (only s1 eligible)
+    await set_session_roles(
+        db_session,
+        fake_redis,
+        host_id=host.id,
+        session_id=s2.id,
+        request=SessionRolesUpdateRequest(applies_to_all_roles=False, activity_ids=[role_b.id]),
+    )
+    await ActivityService.publish_activity(db_session, fake_redis, host.id)
+    await ActivityService.publish_activity(db_session, fake_redis, role_a.id)
+
+    # Important 5: Phase A rejects window & volunteer actions targeting a child role
+    vol_cand = await create_student(db_session, student_id="20269922")
+    for child_action in (
+        CreateAttendanceWindowAction(
+            type="create_attendance_window",
+            activity_id=role_a.id,
+            session_id=s1.id,
+            is_live=True,
+            duration_minutes=15,
+            attendance_mode="VOLUNTEER",
+        ),
+        AssignSessionVolunteersAction(
+            type="assign_session_volunteers",
+            activity_id=role_a.id,
+            session_id=s1.id,
+            student_ids=[vol_cand.id],
+        ),
+        RemoveSessionVolunteerAction(
+            type="remove_session_volunteer",
+            activity_id=role_a.id,
+            session_id=s1.id,
+            student_id=vol_cand.id,
+        ),
+    ):
+        val_out = await validate_proposal_in_readonly_tx(
+            db_session,
+            actor=pres_user,
+            request=ValidateProposalInput(org_id=org.id, actions=[child_action]),
+        )
+        assert val_out.valid is False
+        assert any(err.code == "CHILD_SESSIONS_MANAGED_ON_HOST" for err in val_out.errors)
+
+    # Important 2: Add scheduled action linked to sibling Role A (only s1 eligible),
+    # then unlink DRAFT Role B -> s2 resets to applies_to_all_roles=True,
+    # Host & Role A end_date expand to s2.end_time, and Role A's schedule reconciles!
+    role_a_obj = await db_session.get(Activity, role_a.id)
+    assert role_a_obj is not None
+    role_a_sessions_before = await get_eligible_sessions(db_session, role_a.id, include_cancelled=True)
+    assert [s.id for s in role_a_sessions_before] == [s1.id]
+
+    payload = {"type": "post_group_notice", "conversation_ids": [str(uuid4())], "text": "Update"}
+    sib_sched = ScheduledAction(
+        org_id=org.id,
+        owner_user_id=pres.user_id,
+        action_type="post_group_notice",
+        action_payload=payload,
+        payload_sha256=compute_scheduled_payload_hash(payload),
+        title="Audience Update",
+        status="pending",
+        trigger_type="at_time",
+        run_at=now + timedelta(days=3),
+        next_attempt_at=now + timedelta(days=3),
+        linked_activity_id=role_a.id,
+        linked_session_id=s1.id,
+        expected_activity_version=None,
+        expected_facts_version=compute_activity_facts_version(role_a_obj, role_a_sessions_before),
+    )
+    db_session.add(sib_sched)
+    await db_session.commit()
+    await db_session.refresh(sib_sched)
+
+    await unlink_role(db_session, fake_redis, host_id=host.id, child_id=role_b.id)
+
+    await db_session.refresh(host)
+    await db_session.refresh(role_a_obj)
+    await db_session.refresh(sib_sched)
+    assert host.end_date == s2.end_time
+    assert role_a_obj.end_date == s2.end_time
+    assert sib_sched.status == "paused_stale"
+    assert sib_sched.pause_reason == "activity_facts_changed"
+
+    # Important 3: link_role enforces validate_v2_activity_invariants (e.g. registration_close after first session)
+    bad_solo = Activity(
+        org_id=org.id,
+        created_by=pres.user_id,
+        title="Late Close Solo",
+        type=ActivityType.GENERAL,
+        entry_mode=ActivityEntryMode.REGISTERED,
+        registration_mode=RegistrationMode.INDIVIDUAL,
+        max_participants=15,
+        registration_open=now - timedelta(days=1),
+        registration_close=now + timedelta(days=10),  # AFTER Host's first session (day 4)!
+        status=ActivityStatus.DRAFT,
+    )
+    db_session.add(bad_solo)
+    await db_session.commit()
+    await db_session.refresh(bad_solo)
+    with pytest.raises(ValidationError, match="Registration must close"):
+        await link_role(
+            db_session,
+            fake_redis,
+            host_id=host.id,
+            request=ActivityRoleLinkRequest(
+                child_activity_id=bad_solo.id,
+                role_label="Late Role",
+            ),
+        )

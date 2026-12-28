@@ -726,44 +726,52 @@ async def lock_scheduled_actions_and_waiting_children(
 # ------------------------------------------------------------------
 
 
-async def reconcile_scheduled_actions_for_activity_tx(
+async def reconcile_scheduled_actions_for_activities_tx(
     session: AsyncSession,
-    activity_id: int,
+    activity_ids: Sequence[int],
     *,
     event_kind: str,
     deleted_session_id: Optional[int] = None,
     exclude_schedule_id: Optional[uuid.UUID] = None,
     now_utc: Optional[datetime] = None,
 ) -> dict[str, int]:
-    """Reconcile dependent `scheduled_actions` pre-commit inside the caller's locked DB TX.
+    """Atomically reconcile dependent `scheduled_actions` across one or more locked activities.
 
-    Preconditions:
-        - Caller ALREADY holds `Activity(id=activity_id) FOR UPDATE` and has flushed all
-          activity/session mutations + `_sync_activity_dates`.
-        - Never touches `running` rows (caught deterministically by TX2 / Step 2a).
-        - Never transitions `waiting_parent` rows to `paused_stale` (only cancels on `CANCELLED`).
-        - Strictly locks `scheduled_actions` in `ORDER BY chain_depth ASC, id ASC FOR UPDATE`.
+    Locks ALL affected `scheduled_actions` (and their `waiting_parent` children) in ONE single
+    `ORDER BY chain_depth ASC, id ASC FOR UPDATE` query, eliminating cross-activity lock-order
+    inversions when reconciling a Host + its child roles together.
     """
     counts = {"shifted": 0, "paused": 0, "cancelled": 0}
-    act = await session.get(Activity, activity_id)
-    if act is None:
+    unique_ids = list(dict.fromkeys(int(aid) for aid in activity_ids if aid is not None))
+    if not unique_ids:
+        return counts
+
+    state_by_aid: dict[int, tuple[Activity, dict[int, ActivitySession], str, str]] = {}
+    cancelled_act_by_id: dict[int, Activity] = {}
+    for aid in unique_ids:
+        act = await session.get(Activity, aid)
+        if act is None:
+            continue
+        all_sessions = await get_eligible_sessions(
+            session, aid, include_cancelled=True
+        )
+        sessions_by_id = {int(s.id): s for s in all_sessions if s.id is not None}
+        live_act_ver = compute_activity_version(act, all_sessions)
+        live_facts_ver = compute_activity_facts_version(act, all_sessions)
+        state_by_aid[aid] = (act, sessions_by_id, live_act_ver, live_facts_ver)
+        if act.status == ActivityStatus.CANCELLED:
+            cancelled_act_by_id[aid] = act
+
+    if not state_by_aid:
         return counts
 
     db_now: datetime = now_utc or (
         await session.execute(sa.select(sa.func.statement_timestamp()))
     ).scalar_one()
 
-    all_sessions = await get_eligible_sessions(
-        session, activity_id, include_cancelled=True
-    )
-    sessions_by_id = {int(s.id): s for s in all_sessions if s.id is not None}
-    live_act_ver = compute_activity_version(act, all_sessions)
-    live_facts_ver = compute_activity_facts_version(act, all_sessions)
-
-    # Lock directly linked rows + any waiting_parent children of those rows in strict
-    # `(chain_depth ASC, id ASC)` order.
+    target_aids = list(state_by_aid.keys())
     direct_subq = select(ScheduledAction.id).where(
-        ScheduledAction.linked_activity_id == activity_id,
+        ScheduledAction.linked_activity_id.in_(target_aids),
         ScheduledAction.status.in_(("waiting_parent", "pending", "paused_stale")),
     )
     if exclude_schedule_id is not None:
@@ -771,7 +779,7 @@ async def reconcile_scheduled_actions_for_activity_tx(
 
     where_clause = sa.or_(
         sa.and_(
-            ScheduledAction.linked_activity_id == activity_id,
+            ScheduledAction.linked_activity_id.in_(target_aids),
             ScheduledAction.status.in_(("waiting_parent", "pending", "paused_stale")),
         ),
         sa.and_(
@@ -793,9 +801,23 @@ async def reconcile_scheduled_actions_for_activity_tx(
     if not locked_rows:
         return counts
 
-    # Case A: Activity CANCELLED -> cancel all waiting_parent/pending/paused_stale rows & children
-    if act.status == ActivityStatus.CANCELLED:
-        for row in locked_rows:
+    # Depth-0 parents are always visited before depth-1 waiting_parent children due to ORDER BY.
+    cancelled_parent_title_by_id: dict[uuid.UUID, str] = {}
+
+    for row in locked_rows:
+        cancel_title: Optional[str] = None
+        if row.linked_activity_id in cancelled_act_by_id:
+            cancel_title = cancelled_act_by_id[row.linked_activity_id].title
+        elif (
+            row.depends_on_schedule_id is not None
+            and row.depends_on_schedule_id in cancelled_parent_title_by_id
+        ):
+            cancel_title = cancelled_parent_title_by_id[row.depends_on_schedule_id]
+
+        # Case A: Activity CANCELLED (or parent schedule cancelled due to activity cancellation)
+        if cancel_title is not None:
+            if row.id is not None:
+                cancelled_parent_title_by_id[row.id] = cancel_title
             prev_status = row.status
             if prev_status == "cancelled":
                 continue
@@ -805,7 +827,7 @@ async def reconcile_scheduled_actions_for_activity_tx(
             row.pause_reason = None
             row.next_attempt_at = None
             row.error_code = "activity_cancelled"
-            row.error_message = f"Activity '{act.title}' was cancelled."[:500]
+            row.error_message = f"Activity '{cancel_title}' was cancelled."[:500]
             row.updated_at = db_now
             session.add(row)
             _append_lifecycle_events(
@@ -818,27 +840,24 @@ async def reconcile_scheduled_actions_for_activity_tx(
                 now_utc=db_now,
                 notify_dm=True,
                 headline=f"Cancelled: {row.title}",
-                body=f"Scheduled action '{row.title}' was auto-cancelled because '{act.title}' was cancelled.",
+                body=f"Scheduled action '{row.title}' was auto-cancelled because '{cancel_title}' was cancelled.",
                 severity="warning",
                 owner_suggestions=[],
                 error_code="activity_cancelled",
                 extra={"event_kind": event_kind},
             )
             counts["cancelled"] += 1
-        await session.flush()
-        return counts
-
-    # Case B: Activity or session edited / published / deleted
-    for row in locked_rows:
-        # Only rows directly linked to this activity need edit/shift reconciliation.
-        if row.linked_activity_id != activity_id:
             continue
-        # Never pause `waiting_parent` rows (guarantees `run_at IS NOT NULL` on `paused_stale`).
+
+        # Case B: Non-cancelled activity or session edited / published / deleted
+        if row.linked_activity_id not in state_by_aid:
+            continue
         if row.status == "waiting_parent":
             continue
         if row.status not in ("pending", "paused_stale"):
             continue
 
+        act, sessions_by_id, live_act_ver, live_facts_ver = state_by_aid[row.linked_activity_id]
         prev_status = row.status
         prev_pause_reason = row.pause_reason
         old_run_at = ensure_timezone_aware(row.run_at)
@@ -955,6 +974,26 @@ async def reconcile_scheduled_actions_for_activity_tx(
 
     await session.flush()
     return counts
+
+
+async def reconcile_scheduled_actions_for_activity_tx(
+    session: AsyncSession,
+    activity_id: int,
+    *,
+    event_kind: str,
+    deleted_session_id: Optional[int] = None,
+    exclude_schedule_id: Optional[uuid.UUID] = None,
+    now_utc: Optional[datetime] = None,
+) -> dict[str, int]:
+    """Reconcile dependent `scheduled_actions` pre-commit inside the caller's locked DB TX."""
+    return await reconcile_scheduled_actions_for_activities_tx(
+        session,
+        [activity_id],
+        event_kind=event_kind,
+        deleted_session_id=deleted_session_id,
+        exclude_schedule_id=exclude_schedule_id,
+        now_utc=now_utc,
+    )
 
 
 # ------------------------------------------------------------------
