@@ -587,6 +587,13 @@ class ActivityDetailResponse(ActivityResponse):
     """Detailed activity response including sessions and rules."""
     
     sessions: list[ActivitySessionResponse] = Field(default_factory=list, description="Activity sessions")
+    cluster_sessions: list[ActivitySessionResponse] = Field(
+        default_factory=list,
+        description=(
+            "All Host sessions for a clustered event (including role-restricted sessions). "
+            "Empty for standalone activities."
+        ),
+    )
     stamp_rules: list[StampRuleResponse] = Field(default_factory=list, description="Stamp rules")
 
 
@@ -687,6 +694,13 @@ class StudentRegistrationStatusResponse(BaseModel):
             "Set when the student is blocked by this activity's organization. "
             "Registration actions are forced to false while blocked."
         )
+    )
+    cancelled_from_event: bool = Field(
+        default=False,
+        description=(
+            "True when the student was manually removed/cancelled by an organizer from "
+            "this or a sibling role in the same event cluster."
+        ),
     )
     other_active_role: Optional[OtherActiveRoleInfo] = Field(
         default=None,

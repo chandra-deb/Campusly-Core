@@ -39,6 +39,7 @@ from app.models.enums import (
 )
 from app.models.registration_waitlist import RegistrationWaitlist
 from app.models.session_volunteer import SessionVolunteer
+from app.models.stamp_rule import StampRule
 from app.models.team_registration import (
     ACTIVE_TEAM_STATUSES,
     CONFIRMED_TEAM_STATUSES,
@@ -492,6 +493,106 @@ async def lock_cluster_activity(
     )
 
 
+async def lock_cluster_activities_root_first(
+    session: AsyncSession,
+    activity_ids: Sequence[int],
+    *,
+    org_id: Optional[int] = None,
+) -> dict[int, Activity]:
+    """Lock multiple activities in canonical deadlock-free order: Host roots ASC, then targets ASC.
+
+    Matches `lock_cluster_activity` (Host before child) and `lock_for_retroactive_link`
+    (roots in ascending ID order) even when a retroactively linked child has an ID smaller
+    than its Host. Returns a dict mapping each found (and org-matching, if `org_id` given)
+    requested `activity_id` to its locked `Activity` row.
+    """
+    requested = sorted({int(aid) for aid in activity_ids if aid is not None})
+    if not requested:
+        return {}
+
+    for _ in range(5):
+        peek_rows = list(
+            (
+                await session.exec(
+                    select(Activity.id, Activity.parent_activity_id).where(
+                        Activity.id.in_(requested)
+                    )
+                )
+            ).all()
+        )
+        if not peek_rows:
+            return {}
+
+        candidate_root_by_req = {
+            int(row[0]): int(row[1] or row[0]) for row in peek_rows
+        }
+        root_ids = sorted(set(candidate_root_by_req.values()))
+        non_root_targets = sorted(
+            aid for aid in candidate_root_by_req if aid not in root_ids
+        )
+
+        locked_by_id: dict[int, Activity] = {}
+        needs_retry = False
+
+        # 1. Lock all candidate Host roots in ascending ID order.
+        for rid in root_ids:
+            root_act = (
+                await session.exec(
+                    select(Activity)
+                    .where(Activity.id == rid)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).first()
+            if root_act is None:
+                continue
+            if root_act.parent_activity_id is not None:
+                needs_retry = True
+                break
+            locked_by_id[rid] = root_act
+
+        if not needs_retry:
+            # 2. Lock all requested non-root child targets in ascending ID order.
+            for tid in non_root_targets:
+                target_act = (
+                    await session.exec(
+                        select(Activity)
+                        .where(Activity.id == tid)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                ).first()
+                if target_act is None:
+                    continue
+                actual_root = int(target_act.parent_activity_id or target_act.id)  # type: ignore[arg-type]
+                if actual_root != candidate_root_by_req[tid]:
+                    needs_retry = True
+                    break
+                locked_by_id[tid] = target_act
+
+        if needs_retry:
+            if not session.in_nested_transaction() and not (
+                session.new or session.dirty or session.deleted
+            ):
+                await session.rollback()
+            continue
+
+        result: dict[int, Activity] = {}
+        for aid in requested:
+            act = locked_by_id.get(aid)
+            if act is None:
+                continue
+            if org_id is not None and act.org_id != org_id:
+                continue
+            result[aid] = act
+        return result
+
+    raise ConflictError(
+        "Activity cluster state changed concurrently. Please retry.",
+        details={"error_code": "CLUSTER_CONCURRENT_MODIFICATION", "code": "CLUSTER_CONCURRENT_MODIFICATION"},
+    )
+
+
 async def lock_for_retroactive_link(
     session: AsyncSession,
     host_id: int,
@@ -781,6 +882,23 @@ async def compute_member_redis_cluster_fields(
     return host_id, live_ids, fields
 
 
+async def clear_cancelled_activity_redis(
+    redis_client: Optional[redis.Redis],
+    activity_ids: Sequence[int],
+) -> None:
+    """Remove stale Redis registration receipts, counts, and caches for cancelled activities."""
+    if redis_client is None:
+        return
+    for aid in activity_ids:
+        await redis_client.delete(
+            f"activity:{aid}:participants",
+            f"activity:{aid}:count",
+            f"activity:{aid}:details",
+            f"activity:{aid}:warmed",
+            f"activity:{aid}:config",
+        )
+
+
 async def sync_cluster_redis_caches(
     session: AsyncSession,
     redis_client: Optional[redis.Redis],
@@ -814,6 +932,11 @@ async def sync_cluster_redis_caches(
         config_key = f"activity:{member.id}:config"
         if member.status not in LIVE_CLUSTER_STATUSES:
             await redis_client.delete(config_key)
+            if member.status == ActivityStatus.CANCELLED:
+                await redis_client.delete(
+                    f"activity:{member.id}:participants",
+                    f"activity:{member.id}:count",
+                )
             continue
 
         if await redis_client.exists(config_key):
@@ -1479,6 +1602,38 @@ async def build_activity_detail_response(
     if activity.parent_activity_id is None and len(roles) <= 1:
         roles = []
 
+    cluster_session_responses: list[ActivitySessionResponse] = []
+    if activity.parent_activity_id is not None or len(roles) > 1:
+        all_host_sessions = list(
+            (
+                await session.exec(
+                    select(ActivitySession)
+                    .where(ActivitySession.activity_id == host_id)
+                    .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
+                )
+            ).all()
+        )
+        all_elig_map = await get_session_eligible_activity_ids_batch(
+            session, all_host_sessions, statuses=statuses
+        )
+        cluster_session_responses = [
+            ActivitySessionResponse(
+                id=int(s.id),
+                activity_id=s.activity_id,
+                session_number=s.session_number,
+                session_date=s.session_date,
+                location=s.location,
+                start_time=s.start_time,
+                end_time=s.end_time,
+                status=s.status.value if hasattr(s.status, "value") else str(s.status),
+                applies_to_all_roles=s.applies_to_all_roles,
+                eligible_activity_ids=all_elig_map.get(int(s.id), []),
+                created_at=s.created_at,
+            )
+            for s in all_host_sessions
+            if s.id is not None
+        ]
+
     from app.schemas.activity import ActivityResponse
 
     stamp_rules = sorted(
@@ -1499,6 +1654,7 @@ async def build_activity_detail_response(
         parent_summary=parent_summary,
         related_roles=roles,
         sessions=session_responses,
+        cluster_sessions=cluster_session_responses,
         stamp_rules=[StampRuleResponse.model_validate(r) for r in stamp_rules],
     )
 
@@ -1518,6 +1674,33 @@ async def _apply_eligible_session_ids(
 ) -> None:
     """Configure `applies_to_all_roles` and `activity_session_roles` for a newly added child."""
     if eligible_session_ids is None:
+        # Omitted `eligible_session_ids` means "all Host sessions": enroll the new child
+        # in any Host sessions that were previously narrowed (`applies_to_all_roles=False`).
+        restricted_sessions = list(
+            (
+                await session.exec(
+                    select(ActivitySession)
+                    .where(
+                        ActivitySession.activity_id == host_id,
+                        ActivitySession.applies_to_all_roles == False,  # noqa: E712
+                    )
+                    .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
+                )
+            ).all()
+        )
+        if restricted_sessions:
+            await session.exec(
+                pg_insert(ActivitySessionRole)
+                .values(
+                    [
+                        {"session_id": int(s.id), "activity_id": child_id}
+                        for s in restricted_sessions
+                        if s.id is not None
+                    ]
+                )
+                .on_conflict_do_nothing(index_elements=["session_id", "activity_id"])
+            )
+            await session.flush()
         return
 
     dedup_selected = list(dict.fromkeys(int(sid) for sid in eligible_session_ids))
@@ -1581,12 +1764,16 @@ async def create_role(
     """Path A: Create a new linked child role activity in DRAFT under `host_id`."""
     from app.services.activity_service import ActivityService
 
-    host, _, existing_children = await lock_cluster_activity(
+    host, target, existing_children = await lock_cluster_activity(
         session, host_id, lock_all_children=True
     )
-    if host.parent_activity_id is not None:
+    if target.parent_activity_id is not None or target.id != host.id:
         raise ValidationError(
-            "Cannot create a role under a child activity. Create roles under the Host activity."
+            "Cannot create a role under a child activity. Create roles under the Host activity.",
+            details={
+                "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+            },
         )
     if host.status not in (
         ActivityStatus.DRAFT,
@@ -1599,6 +1786,10 @@ async def create_role(
 
     effective_host_label = (host.role_label or request.host_role_label or "Participant").strip()
     new_label = request.role_label.strip()
+    if not new_label or len(new_label) > 60:
+        raise ValidationError("role_label must be between 1 and 60 characters.")
+    if not effective_host_label or len(effective_host_label) > 60:
+        raise ValidationError("host_role_label must be between 1 and 60 characters.")
     existing_labels = {effective_host_label.lower()} | {
         (c.role_label or "").strip().lower() for c in existing_children if c.role_label
     }
@@ -1668,9 +1859,11 @@ async def create_role(
         updated_at=now_utc,
     )
 
-    ActivityService.validate_walk_in_settings(child)
-    ActivityService.validate_team_settings(child, enabling=True)
-    ActivityService.validate_priority_settings(child)
+    if child.registration_mode == RegistrationMode.TEAM:
+        ActivityService.validate_walk_in_settings(child)
+        ActivityService.validate_team_settings(child, enabling=True)
+    else:
+        ActivityService.validate_v2_activity_invariants(child)
 
     session.add(child)
     await session.flush()
@@ -1686,16 +1879,12 @@ async def create_role(
     )
 
     await sync_activity_dates_from_eligible_sessions(session, child)
-    if child.registration_close and child.start_date and child.registration_mode != RegistrationMode.TEAM:
-        ActivityService.validate_priority_settings(child, first_session_start=child.start_date)
-        reg_close = ensure_timezone_aware(child.registration_close)
-        start_dt = ensure_timezone_aware(child.start_date)
-        assert reg_close is not None and start_dt is not None
-        latest_close = start_dt - timedelta(days=REGISTRATION_LOCKDOWN_DAYS)
-        if reg_close > latest_close:
-            raise ValidationError(
-                f"Registration must close at least {REGISTRATION_LOCKDOWN_DAYS} day(s) before the first eligible session starts."
-            )
+    if child.registration_mode != RegistrationMode.TEAM:
+        ActivityService.validate_v2_activity_invariants(
+            child,
+            earliest_session_start=child.start_date,
+            validate_questionnaire=False,
+        )
 
     await session.commit()
     await sync_cluster_redis_caches(session, redis_client, host.id)
@@ -1813,7 +2002,17 @@ async def link_role(
             "Cannot link a PUBLISHED activity under a DRAFT Host activity."
         )
 
-    # Guardrail 4: Zero attendance history on child (0 checks, 0 windows, 0 scan logs)
+    # Guardrail 4: Zero attendance history and zero stamp rules on child
+    has_stamp_rule = (
+        await session.exec(
+            select(StampRule.id).where(StampRule.activity_id == child.id).limit(1)
+        )
+    ).first()
+    if has_stamp_rule is not None:
+        raise ValidationError(
+            "Cannot link an activity that already has stamp rules. Remove stamp rules before linking."
+        )
+
     child_session_ids = list(
         (
             await session.exec(
@@ -1971,6 +2170,29 @@ async def link_role(
 
     await session.exec(text("SET CONSTRAINTS ALL IMMEDIATE"))
     await session.exec(text("SET CONSTRAINTS ALL DEFERRED"))
+
+    from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activity_tx,
+    )
+    if child_session_ids:
+        for deleted_sid in child_session_ids:
+            if deleted_sid is not None:
+                await reconcile_scheduled_actions_for_activity_tx(
+                    session,
+                    child.id,
+                    event_kind="session_deleted",
+                    deleted_session_id=int(deleted_sid),
+                )
+    await reconcile_scheduled_actions_for_activity_tx(
+        session,
+        child.id,
+        event_kind="role_linked",
+    )
+    await reconcile_scheduled_actions_for_activity_tx(
+        session,
+        host.id,
+        event_kind="role_linked",
+    )
     await session.commit()
 
     if child.status == ActivityStatus.PUBLISHED:
@@ -1998,11 +2220,18 @@ async def unlink_role(
     child_id: int,
 ) -> ActivityRoleUnlinkResponse:
     """Unlink a DRAFT child role with zero checks and zero participation records."""
-    host, _, children = await lock_cluster_activity(
+    host, target, children = await lock_cluster_activity(
         session, host_id, lock_all_children=True
     )
-    if host.parent_activity_id is not None:
-        raise ValidationError("Must unlink roles from the Host activity.")
+    if target.parent_activity_id is not None or target.id != host.id:
+        raise ValidationError(
+            "Must unlink roles from the Host activity.",
+            details={
+                "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+            },
+        )
+    assert host.id is not None
 
     child = next((c for c in children if c.id == child_id), None)
     if child is None:
@@ -2052,19 +2281,57 @@ async def unlink_role(
     await session.exec(
         delete(ActivitySessionRole).where(ActivitySessionRole.activity_id == child_id)
     )
+    await session.flush()
+
+    # Never leave a Host session with `applies_to_all_roles=False` and zero eligible roles.
+    restricted_host_sessions = list(
+        (
+            await session.exec(
+                select(ActivitySession).where(
+                    ActivitySession.activity_id == host.id,
+                    ActivitySession.applies_to_all_roles == False,  # noqa: E712
+                )
+            )
+        ).all()
+    )
+    for hs in restricted_host_sessions:
+        if hs.id is None:
+            continue
+        remaining_role = (
+            await session.exec(
+                select(ActivitySessionRole.activity_id)
+                .where(ActivitySessionRole.session_id == hs.id)
+                .limit(1)
+            )
+        ).first()
+        if remaining_role is None:
+            hs.applies_to_all_roles = True
+            session.add(hs)
+
     child.parent_activity_id = None
     child.start_date = None
     child.end_date = None
     child.updated_at = datetime.now(timezone.utc)
     session.add(child)
+    await session.flush()
+
+    from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activity_tx,
+    )
+    await reconcile_scheduled_actions_for_activity_tx(
+        session, child_id, event_kind="role_unlinked"
+    )
+    await reconcile_scheduled_actions_for_activity_tx(
+        session, host.id, event_kind="role_unlinked"
+    )
     await session.commit()
 
     await sync_cluster_redis_caches(
-        session, redis_client, host_id, extra_invalidated_ids=[child_id]
+        session, redis_client, host.id, extra_invalidated_ids=[child_id]
     )
     return ActivityRoleUnlinkResponse(
         unlinked=True,
-        host_activity_id=host_id,
+        host_activity_id=host.id,
         child_activity_id=child_id,
     )
 
@@ -2102,10 +2369,10 @@ async def set_session_roles(
 ) -> ActivitySessionResponse:
     """Update per-session role eligibility on a Host session."""
     await ensure_cluster_teams_current(session, host_id)
-    host, _, children = await lock_cluster_activity(
+    host, target, children = await lock_cluster_activity(
         session, host_id, lock_all_children=True
     )
-    if host.parent_activity_id is not None:
+    if target.parent_activity_id is not None or target.id != host.id:
         raise ValidationError(
             "Manage sessions on the Host activity.",
             details={
@@ -2113,6 +2380,7 @@ async def set_session_roles(
                 "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
             },
         )
+    assert host.id is not None
 
     activity_session = await session.get(ActivitySession, session_id)
     if activity_session is None or activity_session.activity_id != host.id:
@@ -2181,12 +2449,22 @@ async def set_session_roles(
         )
     await session.flush()
 
-    await sync_cluster_dates_in_tx(session, host_id)
+    await sync_cluster_dates_in_tx(session, host.id)
+    await session.flush()
+    from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activity_tx,
+    )
+    for member_id in (host.id, *(c.id for c in children if c.id is not None)):
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            member_id,
+            event_kind="session_updated",
+        )
     await session.commit()
     await session.refresh(activity_session)
 
-    await reschedule_cluster_member_jobs(session, host_id)
-    await sync_cluster_redis_caches(session, redis_client, host_id)
+    await reschedule_cluster_member_jobs(session, host.id)
+    await sync_cluster_redis_caches(session, redis_client, host.id)
 
     elig_ids = await get_session_eligible_activity_ids(session, activity_session)
     return ActivitySessionResponse(

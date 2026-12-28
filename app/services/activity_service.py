@@ -1108,12 +1108,27 @@ class ActivityService:
             )
             cancelled_ids.extend(child_ids)
 
+        await session.flush()
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        for cid in cancelled_ids:
+            await reconcile_scheduled_actions_for_activity_tx(
+                session,
+                cid,
+                event_kind="activity_cancelled",
+                now_utc=now_utc,
+            )
+
         await session.commit()
         await session.refresh(target)
 
         for cid in cancelled_ids:
             cancel_activity_jobs(cid)
         assert host.id is not None
+        from app.services.activity_cluster_service import clear_cancelled_activity_redis
+
+        await clear_cancelled_activity_redis(redis_client, cancelled_ids)
         await sync_cluster_redis_caches(session, redis_client, host.id)
         return target
 
@@ -1146,6 +1161,17 @@ class ActivityService:
                 session, host, children, new_status, now=now_utc, actor=actor, reason=reason
             )
             affected_ids.extend(cascaded)
+        await session.flush()
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        for aid in affected_ids:
+            await reconcile_scheduled_actions_for_activity_tx(
+                session,
+                aid,
+                event_kind="activity_status_changed",
+                now_utc=now_utc,
+            )
         await session.commit()
         await session.refresh(target)
         if new_status in (ActivityStatus.COMPLETED, ActivityStatus.ARCHIVED):
@@ -1609,6 +1635,7 @@ class ActivityService:
                 ),
                 deadlines=RegistrationStatusDeadlines(withdrawal_deadline=None),
                 other_active_role=other_active_role,
+                cancelled_from_event=manually_cancelled_sibling,
             )
 
         if activity.registration_mode == "TEAM":
@@ -1635,7 +1662,8 @@ class ActivityService:
                 deadlines=RegistrationStatusDeadlines(withdrawal_deadline=team_status.withdrawal_deadline),
                 waitlist_position=team.queue_position if team else None,
                 team_registration=team_dump,
-                other_active_role=other_active_role)
+                other_active_role=other_active_role,
+                cancelled_from_event=manually_cancelled_sibling)
 
         now = datetime.now(timezone.utc)
 
@@ -1650,6 +1678,7 @@ class ActivityService:
                 now=now
             )
             resp_unavail.other_active_role = other_active_role
+            resp_unavail.cancelled_from_event = manually_cancelled_sibling
             return resp_unavail
         
         # =====================================================================
@@ -1798,6 +1827,7 @@ class ActivityService:
             student = await session.get(Student, student_id)
             response.is_student_level_priority = bool(student and student.academic_level in activity.priority_academic_levels)
         response.other_active_role = other_active_role
+        response.cancelled_from_event = manually_cancelled_sibling
         if blocked_by_sibling:
             response.actions.can_register = False
             response.actions.can_apply = False

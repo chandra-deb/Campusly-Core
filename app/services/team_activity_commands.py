@@ -154,10 +154,23 @@ class TeamActivityCommandService(TeamRegistrationService):
                         child_svc.now = self.now
                         child_svc.teams = child_teams
                         child_svc.request_id = self.request_id
+                        child_snapshots = {
+                            c_team.id: await child_svc._snapshot(c_team)
+                            for c_team in child_teams
+                            if c_team.id is not None
+                        }
                         for c_team in child_teams:
                             if c_team.status == 'GRACE' and child_svc.deadline > c_team.grace_started_at:
                                 c_team.grace_expires_at = min(c_team.grace_expires_at, child_svc.deadline)
                                 self.session.add(c_team)
+                            if c_team.id in child_snapshots:
+                                await child_svc._event(
+                                    c_team,
+                                    'ADMIN_SCHEDULE_CORRECTED',
+                                    child_snapshots[c_team.id],
+                                    reason=body.reason,
+                                    administrative=True,
+                                )
                         await self.session.flush()
                         await child_svc.reconcile()
                         self.promotions.extend(child_svc.promotions)
@@ -194,6 +207,7 @@ class TeamActivityCommandService(TeamRegistrationService):
         await super().after_commit(activity_id, redis_client=redis_client)
         host_id = resolve_host_id(self.activity) if self.activity else activity_id
         if self.activity and self.activity.status == ActivityStatus.CANCELLED:
+            cancelled_ids: list[int] = [activity_id]
             if self.activity.parent_activity_id is None:
                 child_ids = list(
                     (
@@ -202,11 +216,12 @@ class TeamActivityCommandService(TeamRegistrationService):
                         )
                     ).all()
                 )
-                for cid in (activity_id, *child_ids):
-                    if cid is not None:
-                        cancel_activity_jobs(int(cid))
-            else:
-                cancel_activity_jobs(activity_id)
+                cancelled_ids.extend(int(cid) for cid in child_ids if cid is not None)
+            for cid in cancelled_ids:
+                cancel_activity_jobs(cid)
+            from app.services.activity_cluster_service import clear_cancelled_activity_redis
+
+            await clear_cancelled_activity_redis(redis_client, cancelled_ids)
         else:
             await reschedule_cluster_member_jobs(self.session, host_id)
         await sync_cluster_redis_caches(self.session, redis_client, host_id)

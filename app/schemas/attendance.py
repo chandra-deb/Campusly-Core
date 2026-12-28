@@ -313,6 +313,14 @@ class AttendanceMarkResponse(BaseModel):
         default=None,
         description="Role label of the matched activity (if clustered)",
     )
+    session_number: Optional[int] = Field(
+        default=None,
+        description="1-indexed session number for this check-in",
+    )
+    window_number: Optional[int] = Field(
+        default=None,
+        description="1-indexed attendance window number within the session",
+    )
     
     model_config = {
         "json_schema_extra": {

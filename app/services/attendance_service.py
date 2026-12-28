@@ -954,11 +954,11 @@ class AttendanceService:
         if not window:
             raise ValidationError("Invalid QR code.")
         
-        # Get activity_id from window's session if not from JWT
+        # Get activity_session for response metadata and activity_id fallback
+        activity_session = await session.get(ActivitySession, window.session_id)
+        if not activity_session:
+            raise ValidationError("Invalid QR code.")
         if activity_id is None:
-            activity_session = await session.get(ActivitySession, window.session_id)
-            if not activity_session:
-                raise ValidationError("Invalid QR code.")
             activity_id = activity_session.activity_id
         
         await AttendanceService._require_static_check_in(
@@ -1034,7 +1034,10 @@ class AttendanceService:
         return AttendanceMarkResponse(
             success=True,
             marked_at=attendance_check.scanned_at,
-            message="Attendance marked successfully!"
+            message="Attendance marked successfully!",
+            matched_activity_id=activity_id,
+            session_number=activity_session.session_number,
+            window_number=window.window_number,
         )
 
     @staticmethod
@@ -1213,8 +1216,8 @@ class AttendanceService:
             await session.refresh(attendance_check)
         except IntegrityError as exc:
             await session.rollback()
-            orig = getattr(exc, "orig", None)
-            if "ck_cluster_single_active_role" in str(orig):
+            orig_text = str(getattr(exc, "orig", exc))
+            if "ck_cluster_single_active_role" in orig_text:
                 raise ConflictError(
                     "You already hold an active role in this event.",
                     details={
@@ -1222,7 +1225,17 @@ class AttendanceService:
                         "code": "ALREADY_IN_OTHER_ROLE",
                     },
                 )
-            raise ConflictError("You have already marked attendance for this window.")
+            if "ck_attendance_check_matched_activity" in orig_text:
+                raise AuthorizationError(
+                    "Your role is not eligible for this session.",
+                    details={
+                        "error_code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                        "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                    },
+                )
+            if "uq_student_window_attendance" in orig_text or "unique" in orig_text.lower() or "duplicate key" in orig_text.lower():
+                raise ConflictError("You have already marked attendance for this window.")
+            raise
         
         # Get volunteer's name for response
         volunteer_with_student = await session.exec(
@@ -1242,6 +1255,8 @@ class AttendanceService:
             verified_by=volunteer_name,
             matched_activity_id=matched_activity.id,
             role_label=role_label,
+            session_number=activity_session.session_number,
+            window_number=window.window_number,
         )
 
     @staticmethod
@@ -1443,8 +1458,8 @@ class AttendanceService:
             await session.refresh(attendance_check)
         except IntegrityError as exc:
             await session.rollback()
-            orig = getattr(exc, "orig", None)
-            if "ck_cluster_single_active_role" in str(orig):
+            orig_text = str(getattr(exc, "orig", exc))
+            if "ck_cluster_single_active_role" in orig_text:
                 raise ConflictError(
                     "This student already holds an active role in this event.",
                     details={
@@ -1452,7 +1467,17 @@ class AttendanceService:
                         "code": "ALREADY_IN_OTHER_ROLE",
                     },
                 )
-            raise ConflictError("This student has already been marked for this window.")
+            if "ck_attendance_check_matched_activity" in orig_text:
+                raise AuthorizationError(
+                    "This student's role is not eligible for this session.",
+                    details={
+                        "error_code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                        "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                    },
+                )
+            if "uq_student_window_attendance" in orig_text or "unique" in orig_text.lower() or "duplicate key" in orig_text.lower():
+                raise ConflictError("This student has already been marked for this window.")
+            raise
 
         volunteer_name = volunteer.student.user.name if volunteer.student else "Volunteer"
         role_label = matched_activity.role_label
@@ -1465,6 +1490,8 @@ class AttendanceService:
             verified_by=volunteer_name,
             matched_activity_id=matched_activity.id,
             role_label=role_label,
+            session_number=activity_session.session_number,
+            window_number=window.window_number,
         )
 
     @staticmethod
@@ -2452,8 +2479,11 @@ class AttendanceService:
                 checks_by_student[check.student_id] = []
             checks_by_student[check.student_id].append(check)
         
-        # Load all windows grouped by session (for per-session logic)
-        session_ids = [s.id for s in activity.sessions if s.id is not None]
+        # Load eligible sessions (Host sessions eligible for this activity/role)
+        eligible_sessions = await get_eligible_sessions(
+            session, activity_id, include_cancelled=False, with_windows=False
+        )
+        session_ids = [s.id for s in eligible_sessions if s.id is not None]
         windows_by_session: dict[int, list[AttendanceWindow]] = {}
         
         if session_ids:
@@ -2471,10 +2501,10 @@ class AttendanceService:
                 windows_by_session[window.session_id].append(window)
         
         # Create session number lookup
-        session_by_id = {s.id: s for s in activity.sessions if s.id is not None}
+        session_by_id = {s.id: s for s in eligible_sessions if s.id is not None}
         
         # Sort stamp rules by created_at (for deduplication priority)
-        stamp_rules = sorted(activity.stamp_rules, key=lambda r: r.created_at)
+        stamp_rules = [] if activity.parent_activity_id is not None else sorted(activity.stamp_rules, key=lambda r: r.created_at)
         
         # Separate general rules from PER_SESSION rules
         general_rules = [r for r in stamp_rules if r.rule_type != StampRuleType.PER_SESSION]
@@ -2521,7 +2551,7 @@ class AttendanceService:
                 is_eligible, reason = AttendanceService._evaluate_stamp_rule(
                     rule=rule,
                     attended_session_numbers=attended_session_numbers,
-                    total_sessions=len(activity.sessions)
+                    total_sessions=len(eligible_sessions)
                 )
                 
                 eligible_sessions = None

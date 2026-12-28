@@ -691,14 +691,7 @@ async def update_activity_reviewers(
     """
     await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
 
-    activity = (
-        await session.exec(
-            select(Activity)
-            .where(Activity.id == activity_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).one()
+    _, activity, _ = await lock_cluster_activity(session, activity_id)
     require_advance_registration(activity.entry_mode)
     activity.reviewer_emails = request.reviewer_emails
     activity.updated_at = datetime.now(timezone.utc)
@@ -1032,7 +1025,13 @@ async def get_activity_for_student(
         activity.registration_close is not None and
         ensure_timezone_aware(activity.registration_close) < now
     )
-    skip_redis_override = is_priority_activity and registration_closed
+    skip_redis_override = (
+        (is_priority_activity and registration_closed)
+        or activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
+        or registration_status_response.cancelled_from_event
+        or activity.entry_mode == ActivityEntryMode.WALK_IN
+        or activity.registration_mode == "TEAM"
+    )
     
     if not skip_redis_override:
         # Check for Redis Receipt (Override DB if Redis is more recent)
