@@ -6,6 +6,7 @@ Conforms strictly to:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -13,6 +14,7 @@ import math
 import re
 from typing import Annotated, Any, Literal, Optional, Sequence
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -27,10 +29,26 @@ from app.models.enums import (
 from app.services.power_catalog import POWER_CATALOG, POWER_PRESETS
 
 _SIMPLE_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_FACTS_VERSION_RE = re.compile(r"^facts-[0-9a-f]{16}$")
 _VALID_DEPARTMENTS: frozenset[str] = frozenset(d.value for d in Department)
 _MAX_NOTICE_TITLE_BYTES = 360
 _MAX_WIRE_TEXT_BYTES = 7600
 _MAX_REASON_BYTES = 1500
+_LOCAL_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_LOCAL_MONTHS = (
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+)
 
 ProposalVariant = Literal["publish", "draft", "execute"]
 ProposalOrigin = Literal["self", "member_request"]
@@ -42,6 +60,37 @@ ProposalStatus = Literal[
     "cancelled",
     "failed",
     "expired",
+]
+
+RelativeAnchorLiteral = Literal[
+    "activity_start",
+    "activity_end",
+    "session_start",
+    "session_end",
+    "registration_open",
+    "registration_close",
+]
+StalePolicyLiteral = Literal["pause_on_change", "auto_shift_only"]
+ScheduledActionStatus = Literal[
+    "waiting_parent",
+    "pending",
+    "running",
+    "paused_stale",
+    "succeeded",
+    "failed",
+    "cancelled",
+]
+ScheduledActionTriggerType = Literal["at_time", "relative_to_event", "after_schedule"]
+ScheduledActionEventType = Literal[
+    "created",
+    "rescheduled",
+    "edited",
+    "paused_stale",
+    "resumed",
+    "attempted",
+    "succeeded",
+    "failed",
+    "cancelled",
 ]
 
 
@@ -141,6 +190,40 @@ def _validate_preset_id(value: Optional[str]) -> Optional[str]:
     if trimmed not in POWER_PRESETS:
         raise ValueError(f"Unknown preset_id: {value!r}")
     return trimmed
+
+
+def _validate_facts_version(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    trimmed = value.strip()
+    if not _FACTS_VERSION_RE.fullmatch(trimmed):
+        raise ValueError("'expected_facts_version' must match ^facts-[0-9a-f]{16}$")
+    return trimmed
+
+
+def _reject_bool_int(value: Any, field_name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"'{field_name}' must be an integer, not a boolean")
+    return value
+
+
+def format_campus_local_label(
+    dt: Optional[datetime],
+    tz_name: str = "Asia/Shanghai",
+) -> Optional[str]:
+    """Format an aware UTC timestamp into a concise campus local label (e.g. `Mon 28 Dec, 10:00`)."""
+    if dt is None:
+        return None
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    try:
+        tz = ZoneInfo(tz_name or "Asia/Shanghai")
+    except Exception:
+        tz = ZoneInfo("Asia/Shanghai")
+    local = aware.astimezone(tz)
+    return (
+        f"{_LOCAL_WEEKDAYS[local.weekday()]} {local.day} "
+        f"{_LOCAL_MONTHS[local.month - 1]}, {local.hour:02d}:{local.minute:02d}"
+    )
 
 
 def format_notice_wire_text(title: Optional[str], text: str) -> str:
@@ -295,6 +378,73 @@ def compute_activity_version(activity: Any, sessions: Sequence[Any]) -> str:
         allow_nan=False,
     ).encode("utf-8")
     return "act-" + hashlib.sha256(canonical).hexdigest()[:16]
+
+
+def compute_activity_facts_version(activity: Any, sessions: Sequence[Any]) -> str:
+    """Compute stable public-facts hash `'facts-<16-hex>'` per `core-scheduler-v3.md` §1.4.
+
+    Works identically across `DRAFT`, `PUBLISHED`, `ACTIVE`, and `COMPLETED` activities while
+    excluding volatile status, signup counts, reviewer emails, and `updated_at`.
+    """
+    def _iso(dt: Optional[datetime]) -> Optional[str]:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc).isoformat()
+        return dt.astimezone(timezone.utc).isoformat()
+
+    def _enum_val(val: Any) -> Any:
+        return val.value if hasattr(val, "value") else val
+
+    ordered_sessions = sorted(
+        sessions,
+        key=lambda s: (s.id or 0, s.session_number),
+    )
+    snapshot = {
+        "id": activity.id,
+        "org_id": activity.org_id,
+        "title": activity.title,
+        "description": activity.description,
+        "category": activity.category,
+        "type": _enum_val(activity.type),
+        "entry_mode": _enum_val(activity.entry_mode),
+        "registration_open": _iso(activity.registration_open),
+        "registration_close": _iso(activity.registration_close),
+        "start_date": _iso(activity.start_date),
+        "end_date": _iso(activity.end_date),
+        "sessions": [
+            {
+                "id": s.id,
+                "session_number": s.session_number,
+                "session_date": s.session_date.isoformat() if s.session_date else None,
+                "location": s.location,
+                "start_time": _iso(s.start_time),
+                "end_time": _iso(s.end_time),
+                "status": _enum_val(s.status),
+            }
+            for s in ordered_sessions
+        ],
+    }
+    canonical = json.dumps(
+        snapshot,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return "facts-" + hashlib.sha256(canonical).hexdigest()[:16]
+
+
+def compute_scheduled_payload_hash(action_payload: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 hex digest for `scheduled_actions.action_payload`."""
+    canonical = json.dumps(
+        action_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 # ------------------------------------------------------------------
@@ -1206,11 +1356,526 @@ class PostNoticeRequestPayload(BaseModel):
         return self
 
 
+class SchedulablePostNoticeRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["post_group_notice"]
+    conversation_ids: list[str] = Field(..., min_length=1, max_length=10)
+    title: Optional[str] = Field(default=None, max_length=120)
+    text: str = Field(..., min_length=1, max_length=2000)
+    save_as_knowledge: bool = False
+    knowledge_topic: Optional[str] = Field(default=None, max_length=120)
+    knowledge_statement: Optional[str] = Field(default=None, max_length=1000)
+    knowledge_activity_id: Optional[int] = Field(default=None, ge=1)
+    linked_activity_id: Optional[int] = Field(default=None, ge=1)
+    expected_facts_version: Optional[str] = Field(default=None, max_length=64)
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _val_cids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=10)
+
+    @field_validator("linked_activity_id", mode="before")
+    @classmethod
+    def _val_laid_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "linked_activity_id")
+
+    @field_validator("knowledge_activity_id", mode="before")
+    @classmethod
+    def _val_kaid_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "knowledge_activity_id")
+
+    @field_validator("expected_facts_version")
+    @classmethod
+    def _val_facts_ver(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_facts_version(v)
+
+    @model_validator(mode="after")
+    def _validate_notice(self) -> "SchedulablePostNoticeRequestPayload":
+        if self.title is not None:
+            self.title = _clean_optional_non_blank(
+                self.title, "title", max_len=120, max_bytes=_MAX_NOTICE_TITLE_BYTES
+            )
+        self.text = _clean_non_blank(self.text, "text", min_len=1, max_len=2000)
+        wire = format_notice_wire_text(self.title, self.text)
+        if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+            raise ValueError(f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes")
+        if self.knowledge_topic is not None:
+            self.knowledge_topic = _clean_optional_non_blank(
+                self.knowledge_topic, "knowledge_topic", max_len=120
+            )
+        if self.knowledge_statement is not None:
+            self.knowledge_statement = _clean_optional_non_blank(
+                self.knowledge_statement, "knowledge_statement", max_len=1000
+            )
+        if not self.save_as_knowledge and (
+            self.knowledge_topic is not None
+            or self.knowledge_statement is not None
+            or self.knowledge_activity_id is not None
+        ):
+            raise ValueError(
+                "knowledge_topic, knowledge_statement, and knowledge_activity_id must be "
+                "omitted or null when save_as_knowledge is false"
+            )
+        if self.linked_activity_id is not None:
+            if self.expected_facts_version is None:
+                raise ValueError(
+                    "expected_facts_version is required when linked_activity_id is set"
+                )
+        elif self.expected_facts_version is not None:
+            raise ValueError(
+                "expected_facts_version must be omitted when linked_activity_id is null"
+            )
+        return self
+
+
+# ------------------------------------------------------------------
+# V3 Slice 1 Composable Scheduler Triggers & Actions (`extra="forbid"`)
+# ------------------------------------------------------------------
+
+
+class AtTimeTrigger(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["at_time"]
+    run_at: datetime
+
+    @field_validator("run_at")
+    @classmethod
+    def _val_run_at(cls, v: datetime) -> datetime:
+        return _ensure_utc(v, "run_at")
+
+
+class RelativeToEventTrigger(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["relative_to_event"]
+    activity_id: int = Field(..., ge=1)
+    session_id: Optional[int] = Field(default=None, ge=1)
+    anchor: RelativeAnchorLiteral
+    offset_minutes: int = Field(..., ge=-43200, le=43200)
+    expected_resolved_run_at: datetime
+
+    @field_validator("activity_id", mode="before")
+    @classmethod
+    def _val_aid_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "activity_id")
+
+    @field_validator("session_id", mode="before")
+    @classmethod
+    def _val_sid_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "session_id")
+
+    @field_validator("offset_minutes", mode="before")
+    @classmethod
+    def _val_offset_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "offset_minutes")
+
+    @field_validator("expected_resolved_run_at")
+    @classmethod
+    def _val_expected_run_at(cls, v: datetime) -> datetime:
+        return _ensure_utc(v, "expected_resolved_run_at")
+
+    @model_validator(mode="after")
+    def _validate_session_anchor(self) -> "RelativeToEventTrigger":
+        if self.anchor in ("session_start", "session_end"):
+            if self.session_id is None:
+                raise ValueError(
+                    "session_id is required when anchor is 'session_start' or 'session_end'"
+                )
+        elif self.session_id is not None:
+            raise ValueError(
+                "session_id must be omitted unless anchor is 'session_start' or 'session_end'"
+            )
+        return self
+
+
+class AfterScheduleTrigger(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["after_schedule"]
+    depends_on_ref: str = Field(..., pattern=r"^[a-z0-9_-]{1,32}$")
+    delay_minutes: int = Field(default=0, ge=0, le=10080)
+
+    @field_validator("delay_minutes", mode="before")
+    @classmethod
+    def _val_delay_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "delay_minutes")
+
+
+ScheduleTrigger = Annotated[
+    AtTimeTrigger | RelativeToEventTrigger | AfterScheduleTrigger,
+    Field(discriminator="type"),
+]
+
+EditableScheduleTrigger = Annotated[
+    AtTimeTrigger | RelativeToEventTrigger,
+    Field(discriminator="type"),
+]
+
+
+class SchedulablePostGroupNoticeAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["post_group_notice"]
+    conversation_ids: list[str] = Field(default_factory=list, max_length=10)
+    title: Optional[str] = Field(default=None, max_length=120)
+    text: str = Field(..., min_length=1, max_length=2000)
+    save_as_knowledge: bool = False
+    knowledge_topic: Optional[str] = Field(default=None, max_length=120)
+    knowledge_statement: Optional[str] = Field(default=None, max_length=1000)
+    knowledge_activity_id: Optional[int] = Field(default=None, ge=1)
+    linked_activity_id: Optional[int] = Field(default=None, ge=1)
+    expected_facts_version: Optional[str] = Field(default=None, max_length=64)
+    include_parent_created_group: bool = False
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _val_cids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=0, max_len=10)
+
+    @field_validator("linked_activity_id", mode="before")
+    @classmethod
+    def _val_laid_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "linked_activity_id")
+
+    @field_validator("knowledge_activity_id", mode="before")
+    @classmethod
+    def _val_kaid_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "knowledge_activity_id")
+
+    @field_validator("expected_facts_version")
+    @classmethod
+    def _val_facts_ver(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_facts_version(v)
+
+    @model_validator(mode="after")
+    def _validate_notice(self) -> "SchedulablePostGroupNoticeAction":
+        total_targets = len(self.conversation_ids) + (1 if self.include_parent_created_group else 0)
+        if not (1 <= total_targets <= 10):
+            raise ValueError(
+                "Total notice targets (conversation_ids + include_parent_created_group) "
+                "must be between 1 and 10"
+            )
+        if self.title is not None:
+            self.title = _clean_optional_non_blank(
+                self.title, "title", max_len=120, max_bytes=_MAX_NOTICE_TITLE_BYTES
+            )
+        self.text = _clean_non_blank(self.text, "text", min_len=1, max_len=2000)
+        wire = format_notice_wire_text(self.title, self.text)
+        if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+            raise ValueError(f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes")
+        if self.knowledge_topic is not None:
+            self.knowledge_topic = _clean_optional_non_blank(
+                self.knowledge_topic, "knowledge_topic", max_len=120
+            )
+        if self.knowledge_statement is not None:
+            self.knowledge_statement = _clean_optional_non_blank(
+                self.knowledge_statement, "knowledge_statement", max_len=1000
+            )
+        if not self.save_as_knowledge and (
+            self.knowledge_topic is not None
+            or self.knowledge_statement is not None
+            or self.knowledge_activity_id is not None
+        ):
+            raise ValueError(
+                "knowledge_topic, knowledge_statement, and knowledge_activity_id must be "
+                "omitted or null when save_as_knowledge is false"
+            )
+        if self.linked_activity_id is not None:
+            if self.expected_facts_version is None:
+                raise ValueError(
+                    "expected_facts_version is required when linked_activity_id is set"
+                )
+        elif self.expected_facts_version is not None:
+            raise ValueError(
+                "expected_facts_version must be omitted when linked_activity_id is null"
+            )
+        return self
+
+
+SchedulableAction = Annotated[
+    SchedulablePostGroupNoticeAction
+    | PublishActivityAction
+    | UpdateActivityAction
+    | AddSessionAction
+    | UpdateSessionAction
+    | CreateAttendanceWindowAction
+    | ExtendAttendanceWindowAction
+    | ActivateAttendanceWindowAction
+    | DeactivateAttendanceWindowAction
+    | AssignSessionVolunteersAction
+    | RemoveSessionVolunteerAction
+    | AddGroupKnowledgeAction
+    | UpdateGroupKnowledgeAction
+    | RemoveGroupKnowledgeAction,
+    Field(discriminator="type"),
+]
+
+SCHEDULABLE_ACTION_TYPES: frozenset[str] = frozenset(
+    {
+        "post_group_notice",
+        "publish_activity",
+        "update_activity",
+        "add_session",
+        "update_session",
+        "create_attendance_window",
+        "extend_attendance_window",
+        "activate_attendance_window",
+        "deactivate_attendance_window",
+        "assign_session_volunteers",
+        "remove_session_volunteer",
+        "add_group_knowledge",
+        "update_group_knowledge",
+        "remove_group_knowledge",
+    }
+)
+VERSIONED_SCHEDULE_ACTION_TYPES: frozenset[str] = frozenset(
+    {"publish_activity", "update_activity", "add_session", "update_session"}
+)
+FACT_MUTATING_SCHEDULE_ACTION_TYPES: frozenset[str] = frozenset(
+    {"update_activity", "add_session", "update_session"}
+)
+
+
+class ScheduleActionAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["schedule_action"]
+    step_ref: Optional[str] = Field(default=None, pattern=r"^[a-z0-9_-]{1,32}$")
+    title: str = Field(..., min_length=1, max_length=160)
+    trigger: ScheduleTrigger
+    action: SchedulableAction
+    stale_policy: Optional[StalePolicyLiteral] = None
+
+    @model_validator(mode="after")
+    def _validate_schedule_action(self) -> "ScheduleActionAction":
+        self.title = _clean_non_blank(self.title, "title", min_len=1, max_len=160)
+
+        requires_pause = self.action.type in VERSIONED_SCHEDULE_ACTION_TYPES or (
+            isinstance(self.action, SchedulablePostGroupNoticeAction)
+            and self.action.linked_activity_id is not None
+        )
+        if requires_pause and self.stale_policy == "auto_shift_only":
+            raise ValueError(
+                "stale_policy='auto_shift_only' is not allowed for versioned activity actions "
+                "or activity-linked notices"
+            )
+        if self.stale_policy is None:
+            self.stale_policy = "pause_on_change" if requires_pause else "auto_shift_only"
+
+        if (
+            isinstance(self.trigger, RelativeToEventTrigger)
+            and isinstance(self.action, CreateAttendanceWindowAction)
+            and not self.action.is_live
+        ):
+            raise ValueError(
+                "fixed_window_relative_unsupported: fixed attendance windows (is_live=false) "
+                "cannot use relative_to_event triggers"
+            )
+
+        if (
+            isinstance(self.action, SchedulablePostGroupNoticeAction)
+            and self.action.include_parent_created_group
+            and not isinstance(self.trigger, AfterScheduleTrigger)
+        ):
+            raise ValueError(
+                "include_parent_created_group is only allowed when trigger.type='after_schedule'"
+            )
+
+        if isinstance(self.trigger, RelativeToEventTrigger):
+            if isinstance(self.action, SchedulablePostGroupNoticeAction):
+                if self.action.linked_activity_id != self.trigger.activity_id:
+                    raise ValueError(
+                        "activity_mismatch: post_group_notice with relative_to_event trigger "
+                        "must set linked_activity_id equal to trigger.activity_id"
+                    )
+            else:
+                inner_aid = getattr(self.action, "activity_id", None)
+                if inner_aid is not None and inner_aid != self.trigger.activity_id:
+                    raise ValueError(
+                        "activity_mismatch: trigger.activity_id must match inner action activity_id"
+                    )
+
+        return self
+
+
+class RescheduleScheduledActionAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["reschedule_scheduled_action"]
+    scheduled_action_id: str
+    expected_edit_rev: int = Field(..., ge=1)
+    trigger: Optional[EditableScheduleTrigger] = None
+    delay_minutes: Optional[int] = Field(default=None, ge=0, le=10080)
+    updated_notice_title: Optional[str] = Field(default=None, max_length=120)
+    updated_notice_text: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("scheduled_action_id")
+    @classmethod
+    def _val_sid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "scheduled_action_id")
+
+    @field_validator("expected_edit_rev", mode="before")
+    @classmethod
+    def _val_rev_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "expected_edit_rev")
+
+    @field_validator("delay_minutes", mode="before")
+    @classmethod
+    def _val_delay_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "delay_minutes")
+
+    @model_validator(mode="after")
+    def _validate_reschedule(self) -> "RescheduleScheduledActionAction":
+        mutable = {"trigger", "delay_minutes", "updated_notice_title", "updated_notice_text"}
+        if not (self.model_fields_set & mutable):
+            raise ValueError(
+                "At least one of trigger, delay_minutes, updated_notice_title, or "
+                "updated_notice_text is required"
+            )
+        if "trigger" in self.model_fields_set and self.trigger is None:
+            raise ValueError("'trigger' cannot be null")
+        if "delay_minutes" in self.model_fields_set and self.delay_minutes is None:
+            raise ValueError("'delay_minutes' cannot be null")
+        if "updated_notice_text" in self.model_fields_set and self.updated_notice_text is None:
+            raise ValueError("'updated_notice_text' cannot be null")
+        if self.trigger is not None and self.delay_minutes is not None:
+            raise ValueError("Cannot provide both 'trigger' and 'delay_minutes'")
+        if self.updated_notice_title is not None:
+            if not self.updated_notice_title.strip():
+                self.updated_notice_title = None
+            else:
+                self.updated_notice_title = _clean_optional_non_blank(
+                    self.updated_notice_title,
+                    "updated_notice_title",
+                    max_len=120,
+                    max_bytes=_MAX_NOTICE_TITLE_BYTES,
+                )
+        if self.updated_notice_text is not None:
+            self.updated_notice_text = _clean_non_blank(
+                self.updated_notice_text,
+                "updated_notice_text",
+                min_len=1,
+                max_len=2000,
+                max_bytes=_MAX_WIRE_TEXT_BYTES,
+            )
+            wire = format_notice_wire_text(self.updated_notice_title, self.updated_notice_text)
+            if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+                raise ValueError(
+                    f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes"
+                )
+        return self
+
+
+class CancelScheduledActionAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["cancel_scheduled_action"]
+    scheduled_action_id: str
+    expected_edit_rev: int = Field(..., ge=1)
+
+    @field_validator("scheduled_action_id")
+    @classmethod
+    def _val_sid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "scheduled_action_id")
+
+    @field_validator("expected_edit_rev", mode="before")
+    @classmethod
+    def _val_rev_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "expected_edit_rev")
+
+
+class ResumeScheduledActionAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["resume_scheduled_action"]
+    scheduled_action_id: str
+    expected_edit_rev: int = Field(..., ge=1)
+    trigger: Optional[EditableScheduleTrigger] = None
+    updated_notice_title: Optional[str] = Field(default=None, max_length=120)
+    updated_notice_text: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("scheduled_action_id")
+    @classmethod
+    def _val_sid(cls, v: str) -> str:
+        return _validate_uuid_str(v, "scheduled_action_id")
+
+    @field_validator("expected_edit_rev", mode="before")
+    @classmethod
+    def _val_rev_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "expected_edit_rev")
+
+    @model_validator(mode="after")
+    def _validate_resume(self) -> "ResumeScheduledActionAction":
+        if "trigger" in self.model_fields_set and self.trigger is None:
+            raise ValueError("'trigger' cannot be null")
+        if "updated_notice_text" in self.model_fields_set and self.updated_notice_text is None:
+            raise ValueError("'updated_notice_text' cannot be null")
+        if self.updated_notice_title is not None:
+            if not self.updated_notice_title.strip():
+                self.updated_notice_title = None
+            else:
+                self.updated_notice_title = _clean_optional_non_blank(
+                    self.updated_notice_title,
+                    "updated_notice_title",
+                    max_len=120,
+                    max_bytes=_MAX_NOTICE_TITLE_BYTES,
+                )
+        if self.updated_notice_text is not None:
+            self.updated_notice_text = _clean_non_blank(
+                self.updated_notice_text,
+                "updated_notice_text",
+                min_len=1,
+                max_len=2000,
+                max_bytes=_MAX_WIRE_TEXT_BYTES,
+            )
+            wire = format_notice_wire_text(self.updated_notice_title, self.updated_notice_text)
+            if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+                raise ValueError(
+                    f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes"
+                )
+        return self
+
+
+ScheduleActionRequestInnerAction = Annotated[
+    PublishActivityRequestPayload | SchedulablePostNoticeRequestPayload,
+    Field(discriminator="type"),
+]
+
+
+class ScheduleActionRequestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["schedule_action"]
+    title: str = Field(..., min_length=1, max_length=160)
+    trigger: EditableScheduleTrigger
+    action: ScheduleActionRequestInnerAction
+
+    @model_validator(mode="after")
+    def _validate_request(self) -> "ScheduleActionRequestPayload":
+        self.title = _clean_non_blank(self.title, "title", min_len=1, max_len=160)
+        if isinstance(self.trigger, RelativeToEventTrigger):
+            if isinstance(self.action, PublishActivityRequestPayload):
+                if self.action.activity_id != self.trigger.activity_id:
+                    raise ValueError(
+                        "activity_mismatch: trigger.activity_id must match "
+                        "publish_activity.activity_id"
+                    )
+            elif self.action.linked_activity_id != self.trigger.activity_id:
+                raise ValueError(
+                    "activity_mismatch: post_group_notice with relative_to_event trigger "
+                    "must set linked_activity_id equal to trigger.activity_id"
+                )
+        return self
+
+
 MemberRequestInnerAction = Annotated[
     PublishActivityRequestPayload
     | GrantPowerRequestPayload
     | GroupLeaderRequestPayload
-    | PostNoticeRequestPayload,
+    | PostNoticeRequestPayload
+    | ScheduleActionRequestPayload,
     Field(discriminator="type"),
 ]
 
@@ -1255,7 +1920,11 @@ V2Action = Annotated[
     | AssignActingPresidentAction
     | RevokeActingPresidentAction
     | AddOrgGroupLeaderAction
-    | SubmitPresidentRequestAction,
+    | SubmitPresidentRequestAction
+    | ScheduleActionAction
+    | RescheduleScheduledActionAction
+    | CancelScheduledActionAction
+    | ResumeScheduledActionAction,
     Field(discriminator="type"),
 ]
 
@@ -1273,9 +1942,200 @@ EXTERNAL_GROUP_OPS_ACTION_TYPES: frozenset[str] = frozenset(
         "add_org_group_leader",
     }
 )
+SCHEDULE_CREATION_ACTION_TYPES: frozenset[str] = frozenset({"schedule_action"})
+SCHEDULE_MANAGEMENT_ACTION_TYPES: frozenset[str] = frozenset(
+    {
+        "reschedule_scheduled_action",
+        "cancel_scheduled_action",
+        "resume_scheduled_action",
+    }
+)
+SCHEDULER_ACTION_TYPES: frozenset[str] = (
+    SCHEDULE_CREATION_ACTION_TYPES | SCHEDULE_MANAGEMENT_ACTION_TYPES
+)
 EXTERNAL_EXECUTION_ACTION_TYPES: frozenset[str] = (
     EXTERNAL_GROUP_OPS_ACTION_TYPES | {"post_group_notice", "submit_president_request"}
 )
+
+
+def _serialize_schedulable_action(action: SchedulableAction) -> dict[str, Any]:
+    """Serialize inner `SchedulableAction` preserving `exclude_unset=True` on PATCH actions."""
+    if isinstance(action, UpdateActivityAction):
+        return {
+            "type": "update_activity",
+            "activity_id": action.activity_id,
+            "expected_version": action.expected_version,
+            "patch": action.patch.model_dump(mode="json", exclude_unset=True),
+        }
+    if isinstance(action, UpdateGroupKnowledgeAction):
+        dumped = action.model_dump(mode="json", exclude_unset=True)
+        dumped["type"] = "update_group_knowledge"
+        dumped["group_id"] = action.group_id
+        dumped["item_id"] = action.item_id
+        return dumped
+    return action.model_dump(mode="json")
+
+
+def serialize_v2_action(action: V2Action) -> dict[str, Any]:
+    """Serialize a typed `V2Action` matching AI Engine's recursive `exclude_unset=True` C7 rules."""
+    if isinstance(action, UpdateActivityAction):
+        return {
+            "type": "update_activity",
+            "activity_id": action.activity_id,
+            "expected_version": action.expected_version,
+            "patch": action.patch.model_dump(mode="json", exclude_unset=True),
+        }
+    if isinstance(action, UpdateGroupKnowledgeAction):
+        dumped = action.model_dump(mode="json", exclude_unset=True)
+        dumped["type"] = "update_group_knowledge"
+        dumped["group_id"] = action.group_id
+        dumped["item_id"] = action.item_id
+        return dumped
+    if isinstance(action, ScheduleActionAction):
+        dumped = action.model_dump(mode="json", exclude={"action"})
+        dumped["action"] = _serialize_schedulable_action(action.action)
+        return dumped
+    if isinstance(action, RescheduleScheduledActionAction):
+        dumped = action.model_dump(mode="json", exclude_unset=True)
+        dumped["type"] = "reschedule_scheduled_action"
+        dumped["scheduled_action_id"] = action.scheduled_action_id
+        dumped["expected_edit_rev"] = action.expected_edit_rev
+        if action.trigger is not None and isinstance(dumped.get("trigger"), dict):
+            dumped["trigger"]["type"] = action.trigger.type
+        return dumped
+    if isinstance(action, ResumeScheduledActionAction):
+        dumped = action.model_dump(mode="json", exclude_unset=True)
+        dumped["type"] = "resume_scheduled_action"
+        dumped["scheduled_action_id"] = action.scheduled_action_id
+        dumped["expected_edit_rev"] = action.expected_edit_rev
+        if action.trigger is not None and isinstance(dumped.get("trigger"), dict):
+            dumped["trigger"]["type"] = action.trigger.type
+        return dumped
+    if isinstance(action, SubmitPresidentRequestAction) and isinstance(
+        action.requested_action, ScheduleActionRequestPayload
+    ):
+        req = action.requested_action
+        req_dumped = req.model_dump(mode="json", exclude_unset=True)
+        req_dumped["type"] = "schedule_action"
+        req_dumped["title"] = req.title
+        trig_dumped = req.trigger.model_dump(mode="json", exclude_unset=True)
+        trig_dumped["type"] = req.trigger.type
+        req_dumped["trigger"] = trig_dumped
+        inner_dumped = req.action.model_dump(mode="json", exclude_unset=True)
+        inner_dumped["type"] = req.action.type
+        req_dumped["action"] = inner_dumped
+        return {
+            "type": "submit_president_request",
+            "reason": action.reason,
+            "requested_action": req_dumped,
+        }
+    return action.model_dump(mode="json")
+
+
+def _validate_schedule_creation_bundle(items: Sequence[ScheduleActionAction]) -> None:
+    steps_by_ref: dict[str, ScheduleActionAction] = {}
+    children_per_parent: dict[str, int] = {}
+    versioned_activity_ids: set[int] = set()
+    messaging_targets: set[str] = set()
+
+    for item in items:
+        if item.step_ref is not None and item.step_ref in steps_by_ref:
+            raise ValueError(
+                f"duplicate_step_ref: duplicate step_ref {item.step_ref!r} in schedule bundle"
+            )
+
+        if isinstance(item.trigger, AfterScheduleTrigger):
+            parent_ref = item.trigger.depends_on_ref
+            parent = steps_by_ref.get(parent_ref)
+            if parent is None:
+                raise ValueError(
+                    f"invalid_depends_on_ref: depends_on_ref {parent_ref!r} must reference an "
+                    "earlier step_ref in this bundle"
+                )
+            if isinstance(parent.trigger, AfterScheduleTrigger):
+                raise ValueError(
+                    f"chain_depth_exceeded: depends_on_ref {parent_ref!r} cannot chain off "
+                    "another after_schedule step (max chain depth is 1)"
+                )
+            children_per_parent[parent_ref] = children_per_parent.get(parent_ref, 0) + 1
+            if children_per_parent[parent_ref] > 5:
+                raise ValueError(
+                    f"chain_children_limit_exceeded: parent step {parent_ref!r} may have at "
+                    "most 5 chained child steps"
+                )
+
+            if isinstance(item.action, SchedulablePostGroupNoticeAction):
+                if item.action.include_parent_created_group:
+                    if not (
+                        isinstance(parent.action, PublishActivityAction)
+                        and parent.action.create_group
+                    ):
+                        raise ValueError(
+                            "invalid_parent_created_group: include_parent_created_group requires "
+                            "parent step to be publish_activity with create_group=true"
+                        )
+                    if item.action.linked_activity_id != parent.action.activity_id:
+                        raise ValueError(
+                            "activity_mismatch: post_group_notice with "
+                            "include_parent_created_group=true must set linked_activity_id equal "
+                            "to parent publish_activity.activity_id"
+                        )
+                if (
+                    item.action.linked_activity_id is not None
+                    and parent.action.type in FACT_MUTATING_SCHEDULE_ACTION_TYPES
+                    and getattr(parent.action, "activity_id", None)
+                    == item.action.linked_activity_id
+                ):
+                    raise ValueError(
+                        "cannot_chain_notice_after_fact_mutation: cannot chain an activity-linked "
+                        "post_group_notice after update_activity/add_session/update_session on "
+                        "the same activity"
+                    )
+
+        if item.action.type in VERSIONED_SCHEDULE_ACTION_TYPES:
+            aid = getattr(item.action, "activity_id", None)
+            if isinstance(aid, int):
+                if aid in versioned_activity_ids:
+                    raise ValueError(
+                        f"duplicate_activity_mutation_in_bundle: at most one versioned "
+                        f"activity/session mutation per activity_id ({aid}) is allowed"
+                    )
+                versioned_activity_ids.add(aid)
+
+        if isinstance(item.action, SchedulablePostGroupNoticeAction):
+            messaging_targets.update(item.action.conversation_ids)
+            if item.action.include_parent_created_group and isinstance(
+                item.trigger, AfterScheduleTrigger
+            ):
+                messaging_targets.add(f"parent_created:{item.trigger.depends_on_ref}")
+        elif isinstance(item.action, AddGroupKnowledgeAction):
+            messaging_targets.update(item.action.group_ids)
+        elif isinstance(item.action, (UpdateGroupKnowledgeAction, RemoveGroupKnowledgeAction)):
+            messaging_targets.add(item.action.group_id)
+
+        if item.step_ref is not None:
+            steps_by_ref[item.step_ref] = item
+
+    if len(messaging_targets) > 10:
+        raise ValueError(
+            "bundle_target_limit_exceeded: schedule bundle may reference at most 10 distinct "
+            "Messaging targets"
+        )
+
+
+def _validate_schedule_management_bundle(
+    items: Sequence[
+        RescheduleScheduledActionAction | CancelScheduledActionAction | ResumeScheduledActionAction
+    ],
+) -> None:
+    seen_ids: set[str] = set()
+    for item in items:
+        if item.scheduled_action_id in seen_ids:
+            raise ValueError(
+                f"duplicate_schedule_target: duplicate scheduled_action_id "
+                f"{item.scheduled_action_id!r} in schedule management bundle"
+            )
+        seen_ids.add(item.scheduled_action_id)
 
 
 # ------------------------------------------------------------------
@@ -1406,6 +2266,7 @@ class OrganizerActivityDetailOut(BaseModel):
     waitlist_count: int
     pending_approval_count: int
     version: str
+    facts_version: str
     sessions: list[OrganizerSessionOut] = Field(default_factory=list)
     linked_group_conversation_id: Optional[UUID] = None
 
@@ -1517,19 +2378,52 @@ class ValidateProposalInput(BaseModel):
         for sole_type in SOLE_ACTION_TYPES:
             if any(action.type == sole_type for action in self.actions) and len(self.actions) != 1:
                 raise ValueError(f"{sole_type} must be the sole action in a proposal")
+        has_schedule_creation = any(
+            action.type in SCHEDULE_CREATION_ACTION_TYPES for action in self.actions
+        )
+        has_schedule_management = any(
+            action.type in SCHEDULE_MANAGEMENT_ACTION_TYPES for action in self.actions
+        )
         has_external = any(
             action.type in EXTERNAL_GROUP_OPS_ACTION_TYPES for action in self.actions
         )
         has_core_db = any(
             action.type not in EXTERNAL_GROUP_OPS_ACTION_TYPES
             and action.type not in SOLE_ACTION_TYPES
+            and action.type not in SCHEDULER_ACTION_TYPES
             for action in self.actions
         )
-        if has_external and has_core_db:
-            raise ValueError(
-                "mixed_execution_bundle: cannot mix Core DB actions with external "
-                "group/messaging actions in one proposal"
+        active_categories = sum(
+            bool(flag)
+            for flag in (
+                has_schedule_creation,
+                has_schedule_management,
+                has_external,
+                has_core_db,
             )
+        )
+        if active_categories > 1:
+            raise ValueError(
+                "mixed_execution_bundle: cannot mix Core DB actions, external group/messaging "
+                "actions, schedule creation actions, or schedule management actions in one proposal"
+            )
+        if has_schedule_creation:
+            sched_items = [a for a in self.actions if isinstance(a, ScheduleActionAction)]
+            _validate_schedule_creation_bundle(sched_items)
+        elif has_schedule_management:
+            mgmt_items = [
+                a
+                for a in self.actions
+                if isinstance(
+                    a,
+                    (
+                        RescheduleScheduledActionAction,
+                        CancelScheduledActionAction,
+                        ResumeScheduledActionAction,
+                    ),
+                )
+            ]
+            _validate_schedule_management_bundle(mgmt_items)
         return self
 
 
@@ -1548,6 +2442,7 @@ class HydratedActivityOut(BaseModel):
     id: int
     title: str
     status: str
+    facts_version: Optional[str] = None
 
 
 class HydratedSessionOut(BaseModel):
@@ -1614,6 +2509,21 @@ class HydratedPowerPresetOut(BaseModel):
     effective_powers: list[str] = Field(default_factory=list)
 
 
+class HydratedScheduledActionOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    title: str
+    edit_rev: int
+    action_type: str
+    status: ScheduledActionStatus
+    trigger_type: ScheduledActionTriggerType
+    run_at: Optional[datetime] = None
+    run_at_local_label: Optional[str] = None
+    linked_activity_id: Optional[int] = None
+    pause_reason: Optional[str] = None
+
+
 class HydratedEntitiesOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1625,6 +2535,7 @@ class HydratedEntitiesOut(BaseModel):
     knowledge_items: list[HydratedKnowledgeOut] = Field(default_factory=list)
     org_members: list[HydratedOrgMemberOut] = Field(default_factory=list)
     presets: list[HydratedPowerPresetOut] = Field(default_factory=list)
+    scheduled_actions: list[HydratedScheduledActionOut] = Field(default_factory=list)
 
 
 class ValidateProposalOut(BaseModel):
@@ -1636,6 +2547,7 @@ class ValidateProposalOut(BaseModel):
     errors: list[ProposalValidationErrorItem] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     expected_versions: dict[str, str] = Field(default_factory=dict)
+    expected_facts_versions: dict[str, str] = Field(default_factory=dict)
     hydrated_entities: HydratedEntitiesOut = Field(default_factory=HydratedEntitiesOut)
 
 
@@ -1730,6 +2642,202 @@ class ProposalExecutionResultOut(BaseModel):
     knowledge_item_ids: list[int] = Field(default_factory=list)
     handed_off_proposal_id: Optional[str] = None
     follow_up_suggestions: list[str] = Field(default_factory=list, max_length=3)
+    scheduled_action_ids: list[str] = Field(default_factory=list)
+    cancelled_scheduled_action_ids: list[str] = Field(default_factory=list)
+    resumed_scheduled_action_ids: list[str] = Field(default_factory=list)
+
+
+# ------------------------------------------------------------------
+# V3 Slice 1 Scheduled Actions Read & H5 REST DTOs (`core-scheduler-v3.md` §3, §5)
+# ------------------------------------------------------------------
+
+
+class ScheduledActionSummaryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    org_id: int
+    org_name: str
+    title: str
+    edit_rev: int
+    action_type: str
+    action_payload: dict[str, Any]
+    trigger_type: ScheduledActionTriggerType
+    run_at: Optional[datetime] = None
+    run_at_local_label: Optional[str] = None
+    display_timezone: str
+    linked_activity_id: Optional[int] = None
+    linked_activity_title: Optional[str] = None
+    linked_session_id: Optional[int] = None
+    relative_anchor: Optional[RelativeAnchorLiteral] = None
+    offset_minutes: Optional[int] = None
+    depends_on_schedule_id: Optional[str] = None
+    depends_on_title: Optional[str] = None
+    delay_minutes: int = 0
+    stale_policy: StalePolicyLiteral
+    status: ScheduledActionStatus
+    pause_reason: Optional[str] = None
+    attempts: int
+    max_attempts: int
+    execution_result: Optional[ProposalExecutionResultOut] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    executed_at: Optional[datetime] = None
+    cancelled_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class ScheduledActionEventOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    event_type: ScheduledActionEventType
+    edit_rev: int
+    from_status: Optional[ScheduledActionStatus] = None
+    to_status: ScheduledActionStatus
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class ScheduledActionDetailOut(ScheduledActionSummaryOut):
+    model_config = ConfigDict(extra="forbid")
+
+    events: list[ScheduledActionEventOut] = Field(default_factory=list)
+
+
+class ScheduledActionsListOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ScheduledActionSummaryOut] = Field(default_factory=list)
+    total: int
+
+
+class PatchScheduledActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_edit_rev: int = Field(..., ge=1)
+    trigger: Optional[EditableScheduleTrigger] = None
+    delay_minutes: Optional[int] = Field(default=None, ge=0, le=10080)
+    updated_notice_title: Optional[str] = Field(default=None, max_length=120)
+    updated_notice_text: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("expected_edit_rev", mode="before")
+    @classmethod
+    def _val_rev_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "expected_edit_rev")
+
+    @field_validator("delay_minutes", mode="before")
+    @classmethod
+    def _val_delay_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "delay_minutes")
+
+    @model_validator(mode="after")
+    def _validate_patch(self) -> "PatchScheduledActionRequest":
+        mutable = {"trigger", "delay_minutes", "updated_notice_title", "updated_notice_text"}
+        if not (self.model_fields_set & mutable):
+            raise ValueError(
+                "At least one of trigger, delay_minutes, updated_notice_title, or "
+                "updated_notice_text is required"
+            )
+        if "trigger" in self.model_fields_set and self.trigger is None:
+            raise ValueError("'trigger' cannot be null")
+        if "delay_minutes" in self.model_fields_set and self.delay_minutes is None:
+            raise ValueError("'delay_minutes' cannot be null")
+        if "updated_notice_text" in self.model_fields_set and self.updated_notice_text is None:
+            raise ValueError("'updated_notice_text' cannot be null")
+        if self.trigger is not None and self.delay_minutes is not None:
+            raise ValueError("Cannot provide both 'trigger' and 'delay_minutes'")
+        if self.updated_notice_title is not None:
+            if not self.updated_notice_title.strip():
+                self.updated_notice_title = None
+            else:
+                self.updated_notice_title = _clean_optional_non_blank(
+                    self.updated_notice_title,
+                    "updated_notice_title",
+                    max_len=120,
+                    max_bytes=_MAX_NOTICE_TITLE_BYTES,
+                )
+        if self.updated_notice_text is not None:
+            self.updated_notice_text = _clean_non_blank(
+                self.updated_notice_text,
+                "updated_notice_text",
+                min_len=1,
+                max_len=2000,
+                max_bytes=_MAX_WIRE_TEXT_BYTES,
+            )
+            wire = format_notice_wire_text(self.updated_notice_title, self.updated_notice_text)
+            if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+                raise ValueError(
+                    f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes"
+                )
+        return self
+
+
+class ResumeScheduledActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_edit_rev: int = Field(..., ge=1)
+    trigger: Optional[EditableScheduleTrigger] = None
+    updated_notice_title: Optional[str] = Field(default=None, max_length=120)
+    updated_notice_text: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator("expected_edit_rev", mode="before")
+    @classmethod
+    def _val_rev_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "expected_edit_rev")
+
+    @model_validator(mode="after")
+    def _validate_resume(self) -> "ResumeScheduledActionRequest":
+        if "trigger" in self.model_fields_set and self.trigger is None:
+            raise ValueError("'trigger' cannot be null")
+        if "updated_notice_text" in self.model_fields_set and self.updated_notice_text is None:
+            raise ValueError("'updated_notice_text' cannot be null")
+        if self.updated_notice_title is not None:
+            if not self.updated_notice_title.strip():
+                self.updated_notice_title = None
+            else:
+                self.updated_notice_title = _clean_optional_non_blank(
+                    self.updated_notice_title,
+                    "updated_notice_title",
+                    max_len=120,
+                    max_bytes=_MAX_NOTICE_TITLE_BYTES,
+                )
+        if self.updated_notice_text is not None:
+            self.updated_notice_text = _clean_non_blank(
+                self.updated_notice_text,
+                "updated_notice_text",
+                min_len=1,
+                max_len=2000,
+                max_bytes=_MAX_WIRE_TEXT_BYTES,
+            )
+            wire = format_notice_wire_text(self.updated_notice_title, self.updated_notice_text)
+            if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+                raise ValueError(
+                    f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes"
+                )
+        return self
+
+
+class CancelScheduledActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_edit_rev: int = Field(..., ge=1)
+
+    @field_validator("expected_edit_rev", mode="before")
+    @classmethod
+    def _val_rev_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "expected_edit_rev")
+
+
+class RunNowScheduledActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_edit_rev: int = Field(..., ge=1)
+
+    @field_validator("expected_edit_rev", mode="before")
+    @classmethod
+    def _val_rev_not_bool(cls, v: Any) -> Any:
+        return _reject_bool_int(v, "expected_edit_rev")
 
 
 class ProposalErrorOut(BaseModel):

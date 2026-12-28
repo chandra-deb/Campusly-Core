@@ -694,3 +694,40 @@ class AIEngineClient:
             resp.status_code,
         )
         raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
+    # ------------------------------------------------------------------
+    # V3 Slice 1 Scheduler: Core -> AI Personal DM Notifications
+    # ------------------------------------------------------------------
+
+    async def send_personal_dm_notification(
+        self,
+        *,
+        user_id: str,
+        payload: dict[str, Any],
+    ) -> AIEngineProxyResult:
+        """POST /v1/personal-dms/{user_id}/notifications (scope `personal_dms:notify`)."""
+        resp = await self._request(
+            "POST",
+            f"/v1/personal-dms/{user_id}/notifications",
+            scope="personal_dms:notify",
+            actor_id=None,
+            json_body=payload,
+        )
+        if resp.status_code in (401, 403):
+            logger.error(
+                "AI Engine rejected Core service token on send_personal_dm_notification: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code in (200, 202, 404, 409, 422):
+            return AIEngineProxyResult(
+                status_code=resp.status_code,
+                body=bytes(resp.content),
+                content_type=resp.headers.get("content-type", "application/json"),
+            )
+        logger.warning(
+            "AI Engine send_personal_dm_notification unavailable: user_id=%s status=%s",
+            user_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
