@@ -1,7 +1,7 @@
 """Add related activities multi-role participation schema, backfill, and DB backstops.
 
 Revision ID: b7e2c9d4a108
-Revises: a9d4e7c2f510
+Revises: b4c8e1f3a920
 Create Date: 2026-12-26
 
 Changes:
@@ -26,7 +26,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b7e2c9d4a108"
-down_revision = "a9d4e7c2f510"
+down_revision = "b4c8e1f3a920"
 branch_labels = None
 depends_on = None
 
@@ -535,7 +535,7 @@ END $$
     )
     op.execute(
         "CREATE CONSTRAINT TRIGGER activity_session_roles_delete_attendance_guard "
-        "AFTER DELETE ON activity_session_roles "
+        "AFTER DELETE OR UPDATE OF activity_id ON activity_session_roles "
         "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
         "EXECUTE FUNCTION check_session_role_attendance_guard()"
     )
@@ -577,6 +577,9 @@ def downgrade() -> None:
             END IF;
             IF EXISTS (SELECT 1 FROM activity_session_roles) THEN
                 RAISE EXCEPTION 'Cannot downgrade b7e2c9d4a108 while activity_session_roles rows exist';
+            END IF;
+            IF EXISTS (SELECT 1 FROM activity_sessions WHERE applies_to_all_roles = FALSE) THEN
+                RAISE EXCEPTION 'Cannot downgrade b7e2c9d4a108 while role-restricted sessions exist';
             END IF;
             IF EXISTS (
                 SELECT 1

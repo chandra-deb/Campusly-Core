@@ -4,7 +4,7 @@
 **Date:** 2026-12-26  
 **Target Repos:** `CAMS` (FastAPI + PostgreSQL + Redis), `cams-h5` (UniApp H5 / Android)  
 **Supersedes:** Unmerged `feature/related-activities` (`activity_groups`) experiment branch (which introduced an `activity_groups` grouping table without Host-owned shared sessions, per-session role eligibility, or unified walk-in/registered attendance).  
-**Base Migration Head:** `a9d4e7c2f510_add_org_members_and_power_grants.py`
+**Base Migration Head:** `b4c8e1f3a920_add_v3_scheduled_actions.py`
 
 ---
 
@@ -154,7 +154,8 @@ Because child role activities own **zero** `ActivitySession` rows, **every** rea
 | `app/services/ai_tools_service.py` | Use `get_eligible_sessions(activity_id)` + expose public `parent_activity_id`, `role_label`, `related_roles[]` (strictly `PUBLIC_ACTIVITY_STATUSES`). |
 | `app/services/ai_tools_v2_service.py` | Join/filter against effective Host sessions via `get_eligible_sessions` / `(ActivitySession.activity_id == COALESCE(Activity.parent_activity_id, Activity.id))` + `applies_to_all_roles / activity_session_roles` predicate. |
 | `app/services/ai_assistant_service.py` | Use `get_eligible_sessions` and `AttendanceCheck.matched_activity_id`. |
-| `app/services/personal_assistant_executor.py` | Read sessions via `get_eligible_sessions`; reject session create/update/delete proposals targeting a child activity with a clear validation error directing edits to the Host. |
+| `app/services/personal_assistant_executor.py` | Read sessions via `get_eligible_sessions`; use root-first cluster locking; reject session create/update/delete proposals targeting a child activity with `CHILD_SESSIONS_MANAGED_ON_HOST`; cascade Host session edits and post-publish Redis sync to cluster members. |
+| `app/services/scheduled_action_service.py` | Read sessions via `get_eligible_sessions`; lock activities root-first (`lock_cluster_activities_root_first`); reconcile child-linked scheduled actions whenever Host sessions, role eligibility, link/unlink, or Host status changes; call `sync_cluster_redis_caches` in post-publish/live-update effects. |
 
 ---
 

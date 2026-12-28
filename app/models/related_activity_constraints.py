@@ -397,7 +397,7 @@ TRIGGER_STATEMENTS = {
     ),
     "activity_session_roles_delete_guard": (
         "CREATE CONSTRAINT TRIGGER activity_session_roles_delete_attendance_guard "
-        "AFTER DELETE ON activity_session_roles "
+        "AFTER DELETE OR UPDATE OF activity_id ON activity_session_roles "
         "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
         "EXECUTE FUNCTION check_session_role_attendance_guard()"
     ),

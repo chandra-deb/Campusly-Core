@@ -67,7 +67,7 @@ from app.utils.volunteer_token import generate_current_token, generate_secret_ke
 from app.workers import registration_worker
 from tests.migrations import downgrade, migrate
 
-PREVIOUS_REV = "a9d4e7c2f510"
+PREVIOUS_REV = "b4c8e1f3a920"
 NEW_REV = "b7e2c9d4a108"
 
 RELACT_TABLES = {"activity_session_roles"}
@@ -289,7 +289,7 @@ def test_related_activities_migration_backfill_catalog_and_downgrade_guard(postg
             assert _relact_catalog(conn, expected) == actual_catalog
             conn.commit()
 
-            # Insert linked child -> downgrade MUST refuse!
+            # Verify UPDATE OF activity_id on activity_session_roles is also guarded when attendance checks exist!
             conn.execute(text(f'SET search_path TO "{deployed}"'))
             conn.execute(text("UPDATE activities SET role_label = 'Participant' WHERE id = 10"))
             _insert_reflected(
@@ -305,14 +305,55 @@ def test_related_activities_migration_backfill_catalog_and_downgrade_guard(postg
                     status=ActivityStatus.DRAFT,
                 ),
             )
+            conn.execute(text("UPDATE activity_sessions SET applies_to_all_roles = FALSE WHERE id = 100"))
+            conn.execute(
+                text(
+                    "INSERT INTO activity_session_roles (session_id, activity_id) VALUES (100, 10)"
+                )
+            )
             conn.commit()
+            with pytest.raises(Exception, match="Cannot remove session role eligibility"):
+                conn.execute(
+                    text(
+                        "UPDATE activity_session_roles SET activity_id = 11 WHERE session_id = 100 AND activity_id = 10"
+                    )
+                )
+                conn.commit()
+            conn.rollback()
+
+            # Insert linked child -> downgrade MUST refuse!
+            conn.execute(text(f'SET search_path TO "{deployed}"'))
             with pytest.raises(Exception, match="Cannot downgrade b7e2c9d4a108 while linked child role activities exist"):
                 downgrade(conn, PREVIOUS_REV)
             conn.rollback()
 
-            # Clean linked child -> downgrade succeeds cleanly, then re-upgrade succeeds!
+            # Clean linked child and ASR rows, then create a fresh session with applies_to_all_roles=FALSE
+            # (no attendance checks) -> downgrade MUST still refuse!
             conn.execute(text(f'SET search_path TO "{deployed}"'))
+            conn.execute(text("UPDATE activity_sessions SET applies_to_all_roles = TRUE WHERE id = 100"))
+            conn.execute(text("DELETE FROM activity_session_roles WHERE session_id = 100"))
             conn.execute(text("DELETE FROM activities WHERE id = 11"))
+            _insert_reflected(
+                conn,
+                ActivitySession(
+                    id=101,
+                    activity_id=10,
+                    session_number=2,
+                    session_date=(now + timedelta(days=1)).date(),
+                    start_time=now + timedelta(days=1),
+                    end_time=now + timedelta(days=1, hours=2),
+                    location="Hall B",
+                    applies_to_all_roles=False,
+                ),
+            )
+            conn.commit()
+            with pytest.raises(Exception, match="Cannot downgrade b7e2c9d4a108 while role-restricted sessions exist"):
+                downgrade(conn, PREVIOUS_REV)
+            conn.rollback()
+
+            # Reset applies_to_all_roles -> downgrade succeeds cleanly, then re-upgrade succeeds!
+            conn.execute(text(f'SET search_path TO "{deployed}"'))
+            conn.execute(text("DELETE FROM activity_sessions WHERE id = 101"))
             conn.commit()
 
             downgrade(conn, PREVIOUS_REV)
@@ -648,7 +689,7 @@ async def test_concurrent_withdraw_child_vs_cancel_host_individual_and_team_zero
 
         async def do_withdraw_ind():
             async with maker() as s:
-                await barrier_a.wait()
+                await asyncio.wait_for(barrier_a.wait(), timeout=10.0)
                 try:
                     return await RegistrationService.withdraw_registration(
                         s, fake_redis, ca_id, students[0][0]
@@ -659,13 +700,14 @@ async def test_concurrent_withdraw_child_vs_cancel_host_individual_and_team_zero
         async def do_cancel_host_ind():
             async with maker() as s:
                 admin = await s.get(User, admin_id)
-                await barrier_a.wait()
+                await asyncio.wait_for(barrier_a.wait(), timeout=10.0)
                 return await ActivityService.cancel_activity(
                     s, fake_redis, ha_id, reason="Race cancel", actor=admin
                 )
 
         res_a = await asyncio.gather(do_withdraw_ind(), do_cancel_host_ind())
-        assert not isinstance(res_a[1], Exception)
+        assert isinstance(res_a[0], (dict, CAMSException))
+        assert isinstance(res_a[1], Activity) and res_a[1].status == ActivityStatus.CANCELLED
         async with maker() as s:
             assert (await s.get(Activity, ha_id)).status == ActivityStatus.CANCELLED
             assert (await s.get(Activity, ca_id)).status == ActivityStatus.CANCELLED
@@ -737,7 +779,7 @@ async def test_concurrent_withdraw_child_vs_cancel_host_individual_and_team_zero
         async def do_withdraw_team():
             async with maker() as s:
                 leader = await s.get(User, students[1][1])
-                await barrier_b.wait()
+                await asyncio.wait_for(barrier_b.wait(), timeout=10.0)
                 try:
                     return await TeamRegistrationService(s, leader).command(
                         cb_id,
@@ -753,7 +795,7 @@ async def test_concurrent_withdraw_child_vs_cancel_host_individual_and_team_zero
         async def do_cancel_team_host():
             async with maker() as s:
                 admin = await s.get(User, admin_id)
-                await barrier_b.wait()
+                await asyncio.wait_for(barrier_b.wait(), timeout=10.0)
                 return await TeamActivityCommandService(s, admin).command(
                     hb_id,
                     "cancel_activity",
@@ -763,7 +805,8 @@ async def test_concurrent_withdraw_child_vs_cancel_host_individual_and_team_zero
                 )
 
         res_b = await asyncio.gather(do_withdraw_team(), do_cancel_team_host())
-        assert not isinstance(res_b[1], Exception)
+        assert not isinstance(res_b[0], Exception) or isinstance(res_b[0], CAMSException)
+        assert not isinstance(res_b[1], Exception) and res_b[1].status == ActivityStatus.CANCELLED
         async with maker() as s:
             assert (await s.get(Activity, hb_id)).status == ActivityStatus.CANCELLED
             assert (await s.get(Activity, cb_id)).status == ActivityStatus.CANCELLED

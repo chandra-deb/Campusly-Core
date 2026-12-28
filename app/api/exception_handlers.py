@@ -191,6 +191,41 @@ async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIErro
                 },
             },
         )
+    if (
+        constraint_name == "ck_attendance_check_matched_activity"
+        or "ck_attendance_check_matched_activity" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "error": "Authorization Error",
+                "message": "Your role is not eligible for this session.",
+                "details": {
+                    "error_code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                    "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                },
+            },
+        )
+    for _ck_name, _ck_status, _ck_msg in (
+        ("ck_cluster_same_org", status.HTTP_400_BAD_REQUEST, "All roles in an event must belong to the same organization."),
+        ("ck_cluster_max_depth", status.HTTP_400_BAD_REQUEST, "Linked roles cannot be nested more than one level under a Host activity."),
+        ("ck_cluster_status_order", status.HTTP_400_BAD_REQUEST, "Role status cannot advance ahead of its Host activity."),
+        ("ck_cluster_host_role_label", status.HTTP_400_BAD_REQUEST, "Host activity must have a role label when linked roles exist."),
+        ("ck_session_role_cluster_member", status.HTTP_400_BAD_REQUEST, "Session role eligibility must reference activities in the same cluster."),
+        ("ck_session_role_has_attendance", status.HTTP_400_BAD_REQUEST, "Cannot remove session role eligibility while attendance checks exist for that role."),
+    ):
+        if constraint_name == _ck_name or _ck_name in error_msg:
+            return JSONResponse(
+                status_code=_ck_status,
+                content={
+                    "error": "Validation Error",
+                    "message": _ck_msg,
+                    "details": {
+                        "error_code": _ck_name.upper(),
+                        "code": _ck_name.upper(),
+                    },
+                },
+            )
     
     # Handle specific database error types
     if "StringDataRightTruncationError" in error_msg or "value too long" in error_msg.lower():
