@@ -44,6 +44,29 @@ class ActivitySessionOut(BaseModel):
     venue: Optional[str] = None
 
 
+class PublicRelatedRoleOut(BaseModel):
+    """Publicly allowlisted role summary for `/ai-tools/v1/activities/{id}/public`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    role_label: str
+    status: str
+    entry_mode: str
+    registration_mode: str
+    max_participants: Optional[int] = None
+    max_teams: Optional[int] = None
+    current_participants: int = 0
+    confirmed_team_count: int = 0
+    has_waitlist: bool = False
+    requires_approval: bool = False
+    registration_open: Optional[datetime] = None
+    registration_close: Optional[datetime] = None
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    eligible_session_ids: list[int] = Field(default_factory=list)
+
+
 class PublicActivityOut(BaseModel):
     """Strict C5 public activity allowlist (zero private/internal fields)."""
 
@@ -55,6 +78,9 @@ class PublicActivityOut(BaseModel):
     description: Optional[str] = None
     category: Optional[str] = None
     status: str
+    parent_activity_id: Optional[int] = None
+    role_label: Optional[str] = None
+    related_roles: list[PublicRelatedRoleOut] = Field(default_factory=list)
     sessions: list[ActivitySessionOut] = Field(default_factory=list)
     registration_open: Optional[datetime] = None
     registration_close: Optional[datetime] = None

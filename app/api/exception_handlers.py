@@ -109,15 +109,135 @@ async def service_unavailable_exception_handler(request: Request, exc: Exception
     return create_exception_response(status.HTTP_503_SERVICE_UNAVAILABLE, "Service Unavailable", exc)
 
 
+def _extract_pg_constraint_name(exc: sqlalchemy.exc.DBAPIError) -> Optional[str]:
+    """Extract PostgreSQL constraint name from asyncpg/psycopg2 DBAPI errors."""
+    orig = getattr(exc, "orig", None)
+    for obj in (orig, getattr(orig, "__cause__", None), getattr(orig, "diag", None)):
+        name = getattr(obj, "constraint_name", None)
+        if name:
+            return str(name)
+    return None
+
+
 async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIError):
     """
-    Handles database errors from SQLAlchemy (500 → 400).
-    Converts low-level database errors into user-friendly validation errors.
+    Handles database errors from SQLAlchemy (500 → 400/409).
+    Converts low-level database errors into user-friendly validation/conflict errors.
     """
     logger = logging.getLogger(__name__)
     logger.error(f"Database error: {exc}", exc_info=True)
     
     error_msg = str(exc.orig) if hasattr(exc, 'orig') else str(exc)
+    constraint_name = _extract_pg_constraint_name(exc) or ""
+
+    # Deterministic mapping for related-activity PostgreSQL trigger constraints
+    if (
+        constraint_name == "ck_cluster_single_active_role"
+        or "ck_cluster_single_active_role" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": "Conflict Error",
+                "message": "You already hold an active role in this event.",
+                "details": {
+                    "error_code": "ALREADY_IN_OTHER_ROLE",
+                    "code": "ALREADY_IN_OTHER_ROLE",
+                },
+            },
+        )
+    if (
+        constraint_name == "ck_cluster_unique_role_label"
+        or "ck_cluster_unique_role_label" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": "Conflict Error",
+                "message": "A role with this label already exists in this event.",
+                "details": {
+                    "error_code": "DUPLICATE_ROLE_LABEL",
+                    "code": "DUPLICATE_ROLE_LABEL",
+                },
+            },
+        )
+    if (
+        constraint_name == "ck_cluster_single_walk_in"
+        or "ck_cluster_single_walk_in" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "error": "Conflict Error",
+                "message": "This event already has a walk-in role.",
+                "details": {
+                    "error_code": "WALK_IN_ROLE_ALREADY_EXISTS",
+                    "code": "WALK_IN_ROLE_ALREADY_EXISTS",
+                },
+            },
+        )
+    if (
+        constraint_name == "ck_child_no_sessions"
+        or "ck_child_no_sessions" in error_msg
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "error": "Validation Error",
+                "message": "Manage sessions on the Host activity.",
+                "details": {
+                    "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                    "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                },
+            },
+        )
+    if (
+        constraint_name == "ck_attendance_check_matched_activity"
+        or "ck_attendance_check_matched_activity" in error_msg
+    ):
+        if "Cannot unlink child role" in error_msg:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error": "Validation Error",
+                    "message": "Cannot unlink child role with existing attendance checks on Host sessions.",
+                    "details": {
+                        "error_code": "CANNOT_UNLINK_ROLE_WITH_ATTENDANCE",
+                        "code": "CANNOT_UNLINK_ROLE_WITH_ATTENDANCE",
+                    },
+                },
+            )
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "error": "Authorization Error",
+                "message": "Your role is not eligible for this session.",
+                "details": {
+                    "error_code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                    "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
+                },
+            },
+        )
+    for _ck_name, _ck_status, _ck_msg in (
+        ("ck_cluster_same_org", status.HTTP_400_BAD_REQUEST, "All roles in an event must belong to the same organization."),
+        ("ck_cluster_max_depth", status.HTTP_400_BAD_REQUEST, "Linked roles cannot be nested more than one level under a Host activity."),
+        ("ck_cluster_status_order", status.HTTP_400_BAD_REQUEST, "Role status cannot advance ahead of its Host activity."),
+        ("ck_cluster_host_role_label", status.HTTP_400_BAD_REQUEST, "Host activity must have a role label when linked roles exist."),
+        ("ck_session_role_cluster_member", status.HTTP_400_BAD_REQUEST, "Session role eligibility must reference activities in the same cluster."),
+        ("ck_session_role_has_attendance", status.HTTP_400_BAD_REQUEST, "Cannot remove session role eligibility while attendance checks exist for that role."),
+    ):
+        if constraint_name == _ck_name or _ck_name in error_msg:
+            return JSONResponse(
+                status_code=_ck_status,
+                content={
+                    "error": "Validation Error",
+                    "message": _ck_msg,
+                    "details": {
+                        "error_code": _ck_name.upper(),
+                        "code": _ck_name.upper(),
+                    },
+                },
+            )
     
     # Handle specific database error types
     if "StringDataRightTruncationError" in error_msg or "value too long" in error_msg.lower():

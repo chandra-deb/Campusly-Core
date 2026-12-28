@@ -150,6 +150,15 @@ from app.schemas.ai_tools_v2 import (
     validate_questionnaire_schema,
 )
 from app.services.activity_service import ActivityService
+from app.services.activity_cluster_service import (
+    get_cluster_members,
+    get_eligible_sessions,
+    lock_cluster_activities_root_first,
+    resolve_host_id,
+    sync_cluster_dates_in_tx,
+    sync_cluster_redis_caches,
+    validate_host_session_change_for_cluster,
+)
 from app.services.attendance_service import AttendanceService
 from app.services import org_member_service
 from app.services.permission_service import (
@@ -579,6 +588,8 @@ class ProposalExecutionError(Exception):
 def _clone_activity_in_memory(activity: Activity) -> SimpleNamespace:
     return SimpleNamespace(
         id=activity.id,
+        parent_activity_id=activity.parent_activity_id,
+        role_label=activity.role_label,
         org_id=activity.org_id,
         created_by=activity.created_by,
         title=activity.title,
@@ -1177,14 +1188,8 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 )
             )
             return
-        sess_rows = list(
-            (
-                await session.exec(
-                    select(ActivitySession)
-                    .where(ActivitySession.activity_id == activity_id)
-                    .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
-                )
-            ).all()
+        sess_rows = await get_eligible_sessions(
+            session, activity_id, include_cancelled=True
         )
         facts_ver = compute_activity_facts_version(act, sess_rows)
         initial_facts_version_by_act[activity_id] = facts_ver
@@ -1292,14 +1297,8 @@ async def validate_proposal_phase_a_in_readonly_tx(
             return None
         if act.org_id != request.org_id:
             raise AuthorizationError("Referenced activity belongs to another organization")
-        sess_rows = list(
-            (
-                await session.exec(
-                    select(ActivitySession)
-                    .where(ActivitySession.activity_id == act_id)
-                    .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
-                )
-            ).all()
+        sess_rows = await get_eligible_sessions(
+            session, act_id, include_cancelled=True
         )
         ver = compute_activity_version(act, sess_rows)
         facts_ver = compute_activity_facts_version(act, sess_rows)
@@ -1410,17 +1409,9 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         "Cannot clone an activity belonging to another organization"
                     )
                 else:
-                    src_sessions = list(
-                        (
-                            await session.exec(
-                                select(ActivitySession)
-                                .where(ActivitySession.activity_id == src.id)
-                                .order_by(
-                                    ActivitySession.session_number.asc(),
-                                    ActivitySession.id.asc(),
-                                )
-                            )
-                        ).all()
+                    assert src.id is not None
+                    src_sessions = await get_eligible_sessions(
+                        session, src.id, include_cancelled=True
                     )
                     hydrated_activities[action.cloned_from_activity_id] = HydratedActivityOut(
                         id=action.cloned_from_activity_id,
@@ -1594,6 +1585,23 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.parent_activity_id is not None:
+                v_host = virtual_activities.get(v_act.parent_activity_id)
+                if v_host is None:
+                    v_host = await session.get(Activity, v_act.parent_activity_id)
+                if v_host is None or v_host.status not in (
+                    ActivityStatus.PUBLISHED,
+                    ActivityStatus.ACTIVE,
+                ):
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="activity_id",
+                            code="host_not_published",
+                            message="Host activity must be published before publishing a linked role.",
+                        )
+                    )
+                    continue
             v_sessions = [
                 s
                 for s in virtual_sessions_by_act[action.activity_id]
@@ -1640,6 +1648,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="expected_version",
                         code="stale_activity",
                         message="Activity has been modified since it was inspected.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions on the Host activity.",
                     )
                 )
                 continue
@@ -1724,6 +1742,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="expected_version",
                         code="stale_activity",
                         message="Activity has been modified since it was inspected.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions on the Host activity.",
                     )
                 )
                 continue
@@ -1836,6 +1864,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions on the Host activity.",
+                    )
+                )
+                continue
             if v_act.registration_mode == "TEAM":
                 errors.append(
                     ProposalValidationErrorItem(
@@ -1911,6 +1949,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="activity_id",
                         code="activity_not_found",
                         message=f"Activity {action.activity_id} not found.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and attendance windows on the Host activity.",
                     )
                 )
                 continue
@@ -2000,6 +2048,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="activity_id",
                         code="activity_not_found",
                         message=f"Activity {action.activity_id} not found.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and attendance windows on the Host activity.",
                     )
                 )
                 continue
@@ -2113,6 +2171,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     )
                 )
                 continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and volunteers on the Host activity.",
+                    )
+                )
+                continue
             if v_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
                 errors.append(
                     ProposalValidationErrorItem(
@@ -2189,6 +2257,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         field="activity_id",
                         code="activity_not_found",
                         message=f"Activity {action.activity_id} not found.",
+                    )
+                )
+                continue
+            if v_act.parent_activity_id is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="activity_id",
+                        code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                        message="Manage sessions and volunteers on the Host activity.",
                     )
                 )
                 continue
@@ -4659,15 +4737,23 @@ async def execute_single_core_db_action_in_tx(
                 message=f"Only DRAFT activities can be published (current: {act.status.value}).",
                 record_failed_receipt=True,
             )
-        sess_rows = list(
-            (
-                await session.exec(
-                    select(ActivitySession).where(
-                        ActivitySession.activity_id == act.id,
-                        ActivitySession.status != SessionStatus.CANCELLED,
-                    )
+        assert act.id is not None
+        if act.parent_activity_id is not None:
+            host_act = locked_activities.get(act.parent_activity_id) or await session.get(
+                Activity, act.parent_activity_id
+            )
+            if host_act is None or host_act.status not in (
+                ActivityStatus.PUBLISHED,
+                ActivityStatus.ACTIVE,
+            ):
+                raise ProposalExecutionError(
+                    status_code=422,
+                    code="validation_failed",
+                    message="Host activity must be published before publishing a linked role.",
+                    record_failed_receipt=True,
                 )
-            ).all()
+        sess_rows = await get_eligible_sessions(
+            session, act.id, include_cancelled=False
         )
         if not sess_rows:
             raise ProposalExecutionError(
@@ -4677,6 +4763,8 @@ async def execute_single_core_db_action_in_tx(
                 record_failed_receipt=True,
             )
         earliest = min(ensure_timezone_aware(s.start_time) for s in sess_rows)
+        act.start_date = earliest
+        act.end_date = max(ensure_timezone_aware(s.end_time) for s in sess_rows)
         try:
             ActivityService.validate_v2_activity_invariants(
                 act,
@@ -4728,6 +4816,13 @@ async def execute_single_core_db_action_in_tx(
 
     elif isinstance(action, AddSessionAction):
         act = locked_activities[action.activity_id]
+        if act.parent_activity_id is not None:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                message="Manage sessions on the Host activity.",
+                record_failed_receipt=True,
+            )
         if act.registration_mode == "TEAM":
             raise ProposalExecutionError(
                 status_code=422,
@@ -4814,13 +4909,27 @@ async def execute_single_core_db_action_in_tx(
             activity=act,
             activity_session=new_sess,
         )
-        await ActivityService._sync_activity_dates(session, action.activity_id)
+        locked_children = list(
+            (
+                await session.exec(
+                    select(Activity)
+                    .where(Activity.parent_activity_id == action.activity_id)
+                    .order_by(Activity.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        await sync_cluster_dates_in_tx(session, action.activity_id)
         act.updated_at = db_now
         session.add(act)
         await session.flush()
-        await reconcile_scheduled_actions_for_activity_tx(
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activities_tx,
+        )
+        await reconcile_scheduled_actions_for_activities_tx(
             session,
-            action.activity_id,
+            [action.activity_id, *(c.id for c in locked_children if c.id is not None)],
             event_kind="session_added",
             exclude_schedule_id=exclude_schedule_id,
             now_utc=db_now,
@@ -4839,6 +4948,13 @@ async def execute_single_core_db_action_in_tx(
 
     elif isinstance(action, UpdateSessionAction):
         act = locked_activities[action.activity_id]
+        if act.parent_activity_id is not None:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                message="Manage sessions on the Host activity.",
+                record_failed_receipt=True,
+            )
         if act.registration_mode == "TEAM":
             raise ProposalExecutionError(
                 status_code=422,
@@ -4938,13 +5054,27 @@ async def execute_single_core_db_action_in_tx(
         act_sess.location = action.session.location
         session.add(act_sess)
         await session.flush()
-        await ActivityService._sync_activity_dates(session, action.activity_id)
+        locked_children = list(
+            (
+                await session.exec(
+                    select(Activity)
+                    .where(Activity.parent_activity_id == action.activity_id)
+                    .order_by(Activity.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        await sync_cluster_dates_in_tx(session, action.activity_id)
         act.updated_at = db_now
         session.add(act)
         await session.flush()
-        await reconcile_scheduled_actions_for_activity_tx(
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activities_tx,
+        )
+        await reconcile_scheduled_actions_for_activities_tx(
             session,
-            action.activity_id,
+            [action.activity_id, *(c.id for c in locked_children if c.id is not None)],
             event_kind="session_updated",
             exclude_schedule_id=exclude_schedule_id,
             now_utc=db_now,
@@ -4963,6 +5093,13 @@ async def execute_single_core_db_action_in_tx(
 
     elif isinstance(action, DeleteSessionAction):
         act = locked_activities[action.activity_id]
+        if act.parent_activity_id is not None:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="CHILD_SESSIONS_MANAGED_ON_HOST",
+                message="Manage sessions on the Host activity.",
+                record_failed_receipt=True,
+            )
         if act.registration_mode == "TEAM":
             raise ProposalExecutionError(
                 status_code=422,
@@ -5017,16 +5154,41 @@ async def execute_single_core_db_action_in_tx(
                     message="Cannot delete the last remaining session of a published or active activity.",
                     record_failed_receipt=True,
                 )
+        cluster_children = list(
+            (
+                await session.exec(
+                    select(Activity)
+                    .where(Activity.parent_activity_id == act.id)
+                    .order_by(Activity.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        try:
+            await validate_host_session_change_for_cluster(
+                session, act, cluster_children, deleting_session_id=action.session_id
+            )
+        except ValidationError as exc:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=exc.message,
+                record_failed_receipt=True,
+            ) from None
         sess_num = act_sess.session_number
         await session.delete(act_sess)
         await session.flush()
-        await ActivityService._sync_activity_dates(session, action.activity_id)
+        await sync_cluster_dates_in_tx(session, action.activity_id)
         act.updated_at = db_now
         session.add(act)
         await session.flush()
-        await reconcile_scheduled_actions_for_activity_tx(
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activities_tx,
+        )
+        await reconcile_scheduled_actions_for_activities_tx(
             session,
-            action.activity_id,
+            [action.activity_id, *(c.id for c in cluster_children if c.id is not None)],
             event_kind="session_deleted",
             deleted_session_id=action.session_id,
             exclude_schedule_id=exclude_schedule_id,
@@ -5988,17 +6150,8 @@ async def execute_approved_proposal(
                             message=f"Activity '{act.title}' is {act.status.value} and cannot be scheduled.",
                             record_failed_receipt=True,
                         )
-                    s_rows = list(
-                        (
-                            await session.exec(
-                                select(ActivitySession)
-                                .where(ActivitySession.activity_id == aid)
-                                .order_by(
-                                    ActivitySession.session_number.asc(),
-                                    ActivitySession.id.asc(),
-                                )
-                            )
-                        ).all()
+                    s_rows = await get_eligible_sessions(
+                        session, aid, include_cancelled=True
                     )
                     sessions_by_act[aid] = s_rows
                     act_versions_live[aid] = compute_activity_version(act, s_rows)
@@ -6399,7 +6552,7 @@ async def execute_approved_proposal(
                     post_commit_effects=[],
                 )
 
-            # 3. Lock referenced activities in ascending ID order to avoid deadlocks and check versions.
+            # 3. Lock referenced activities in canonical root-first order to avoid deadlocks and check versions.
             referenced_act_ids = sorted(
                 {
                     int(a.activity_id)
@@ -6407,17 +6560,13 @@ async def execute_approved_proposal(
                     if hasattr(a, "activity_id") and a.activity_id is not None
                 }
             )
+            locked_by_id = await lock_cluster_activities_root_first(
+                session, referenced_act_ids
+            )
             locked_activities: dict[int, Activity] = {}
             pre_bundle_versions: dict[int, str] = {}
             for aid in referenced_act_ids:
-                act = (
-                    await session.exec(
-                        select(Activity)
-                        .where(Activity.id == aid)
-                        .with_for_update()
-                        .execution_options(populate_existing=True)
-                    )
-                ).first()
+                act = locked_by_id.get(aid)
                 if act is None:
                     raise ProposalExecutionError(
                         status_code=422,
@@ -6432,14 +6581,8 @@ async def execute_approved_proposal(
                         message="Activity does not belong to the proposal organization.",
                         record_failed_receipt=False,
                     )
-                sess_rows = list(
-                    (
-                        await session.exec(
-                            select(ActivitySession)
-                            .where(ActivitySession.activity_id == aid)
-                            .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
-                        )
-                    ).all()
+                sess_rows = await get_eligible_sessions(
+                    session, aid, include_cancelled=True
                 )
                 pre_bundle_versions[aid] = compute_activity_version(act, sess_rows)
                 locked_activities[aid] = act

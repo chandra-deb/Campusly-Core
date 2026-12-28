@@ -657,12 +657,13 @@ class VolunteerService:
         if since:
             base_filters.append(VolunteerScanLog.scanned_at > since)
 
-        # Build query for scan logs
+        # Build query for scan logs (including attendance_check for matched_activity_id/role_label)
         scan_stmt = (
             select(VolunteerScanLog)
             .options(
                 selectinload(VolunteerScanLog.scanned_student).selectinload(Student.user),
                 selectinload(VolunteerScanLog.window),
+                selectinload(VolunteerScanLog.attendance_check),
             )
             .where(*base_filters)
             .order_by(VolunteerScanLog.scanned_at.desc())
@@ -677,6 +678,23 @@ class VolunteerService:
         if has_more:
             scans = scans[:limit]
 
+        matched_ids = list(
+            dict.fromkeys(
+                log.attendance_check.matched_activity_id
+                for log in scans
+                if log.attendance_check is not None
+                and log.attendance_check.matched_activity_id is not None
+            )
+        )
+        role_label_by_id: dict[int, Optional[str]] = {}
+        if matched_ids:
+            role_rows = (
+                await session.exec(
+                    select(Activity.id, Activity.role_label).where(Activity.id.in_(matched_ids))
+                )
+            ).all()
+            role_label_by_id = {int(aid): label for aid, label in role_rows if aid is not None}
+
         # Build response
         scan_responses = [
             VolunteerScanResponse(
@@ -684,6 +702,17 @@ class VolunteerService:
                 university_student_id=log.scanned_student.student_id,
                 scanned_at=log.scanned_at,
                 window_number=log.window.window_number,
+                matched_activity_id=(
+                    log.attendance_check.matched_activity_id
+                    if log.attendance_check is not None
+                    else None
+                ),
+                role_label=(
+                    role_label_by_id.get(log.attendance_check.matched_activity_id)
+                    if log.attendance_check is not None
+                    and log.attendance_check.matched_activity_id is not None
+                    else None
+                ),
             )
             for log in scans
         ]
@@ -1301,14 +1330,12 @@ class VolunteerService:
         if not activity:
             raise NotFoundError("Activity not found")
 
-        # Get all sessions for this activity
-        sessions_stmt = (
-            select(ActivitySession)
-            .where(ActivitySession.activity_id == activity_id)
-            .order_by(ActivitySession.session_number)
+        # Resolve eligible Host sessions (works for both Host and linked child roles)
+        from app.services.activity_cluster_service import get_eligible_sessions
+
+        activity_sessions = await get_eligible_sessions(
+            session, activity_id, include_cancelled=True
         )
-        sessions_result = await session.exec(sessions_stmt)
-        activity_sessions = list(sessions_result.all())
 
         if not activity_sessions:
             return ActivityVolunteerSummaryResponse(
@@ -1434,61 +1461,249 @@ class VolunteerService:
         *,
         attendance_session: ActivitySession | None = None,
     ) -> StudentSearchResponse:
-        """Search registrants, or any matching student for an open walk-in attendance window."""
-        stmt = (
-            select(Student)
-            .options(selectinload(Student.user))
-            .join(User, Student.user_id == User.id)
+        """Search eligible registered students across cluster roles, plus walk-in candidates
+        when an open VOLUNTEER window exists and an eligible PUBLISHED/ACTIVE WALK_IN role exists.
+        """
+        from app.models.enums import WaitlistStatus
+        from app.models.registration_waitlist import RegistrationWaitlist
+        from app.models.team_registration import (
+            ACTIVE_TEAM_STATUSES,
+            ActivityTeam,
+            ActivityTeamMembership,
         )
-        if attendance_session and attendance_session.activity.entry_mode == ActivityEntryMode.WALK_IN:
-            search_term = query.strip()
-            if (
-                len(search_term) < 2
-                or attendance_session.activity.status not in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE)
-                or attendance_session.status == SessionStatus.CANCELLED
-            ):
-                return StudentSearchResponse(query=query, results=[], total=0)
+        from app.services.activity_cluster_service import (
+            ACTIVE_REGISTRATION_STATUSES,
+            LIVE_CLUSTER_STATUSES,
+            ensure_cluster_teams_current,
+            get_cluster_members,
+            get_session_eligible_activity_ids,
+        )
 
-            now = datetime.now(timezone.utc)
-            open_window = select(AttendanceWindow.id).where(
-                AttendanceWindow.session_id == attendance_session.id,
-                AttendanceWindow.attendance_mode == AttendanceMode.VOLUNTEER,
-                AttendanceWindow.is_active == True,  # noqa: E712
-                AttendanceWindow.opens_at <= now,
-                AttendanceWindow.closes_at >= now,
-            ).exists()
-            stmt = stmt.where(
-                open_window,
-                User.name.icontains(search_term, autoescape=True)
-                | Student.student_id.icontains(search_term, autoescape=True),
-            )
-        else:
-            from app.services.team_registration_service import ensure_team_registration_current
+        search_term = query.strip()
+        if len(search_term) < 2:
+            return StudentSearchResponse(query=query, results=[], total=0)
 
-            await ensure_team_registration_current(session, activity_id)
-            search_pattern = f"%{query}%"
+        if attendance_session is None:
+            await ensure_cluster_teams_current(session, activity_id)
+            activity = await session.get(Activity, activity_id)
+            role_label = activity.role_label if activity else None
             stmt = (
-                stmt.join(ActivityRegistration, ActivityRegistration.student_id == Student.id)
+                select(Student)
+                .options(selectinload(Student.user))
+                .join(User, Student.user_id == User.id)
+                .join(ActivityRegistration, ActivityRegistration.student_id == Student.id)
                 .where(ActivityRegistration.activity_id == activity_id)
                 .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
-                .where(User.name.ilike(search_pattern) | Student.student_id.ilike(search_pattern))
+                .where(
+                    User.name.icontains(search_term, autoescape=True)
+                    | Student.student_id.icontains(search_term, autoescape=True)
+                )
+                .order_by(User.name)
+                .limit(limit)
             )
-
-        result = await session.exec(stmt.order_by(User.name).limit(limit))
-        students = list(result.all())
-
-        results = []
-        for student in students:
-            assert student.id is not None
-            results.append(
+            students = list((await session.exec(stmt)).all())
+            results = [
                 StudentSearchResult(
-                    student_id=student.id,
+                    student_id=student.id,  # type: ignore[arg-type]
                     university_id=student.student_id,
                     name=student.user.name,
                     department=student.department.value,
                     year=student.year,
+                    activity_id=activity_id,
+                    role_label=role_label,
+                    is_walk_in_candidate=False,
+                )
+                for student in students
+                if student.id is not None
+            ]
+            return StudentSearchResponse(query=query, results=results, total=len(results))
+
+        host_id = attendance_session.activity_id
+        await ensure_cluster_teams_current(session, host_id)
+        eligible_ids = await get_session_eligible_activity_ids(session, attendance_session)
+        _, cluster_members = await get_cluster_members(session, host_id)
+        member_by_id = {int(m.id): m for m in cluster_members if m.id is not None}
+        all_cluster_ids = list(member_by_id.keys())
+
+        walk_in_role = next(
+            (
+                member_by_id[aid]
+                for aid in eligible_ids
+                if aid in member_by_id
+                and member_by_id[aid].entry_mode == ActivityEntryMode.WALK_IN
+                and member_by_id[aid].status in LIVE_CLUSTER_STATUSES
+            ),
+            None,
+        )
+        registered_mode_ids = [
+            aid
+            for aid in eligible_ids
+            if aid in member_by_id
+            and member_by_id[aid].entry_mode != ActivityEntryMode.WALK_IN
+        ]
+
+        now = datetime.now(timezone.utc)
+        has_open_volunteer_window = False
+        if attendance_session.status != SessionStatus.CANCELLED and attendance_session.id is not None:
+            open_win_id = (
+                await session.exec(
+                    select(AttendanceWindow.id)
+                    .where(
+                        AttendanceWindow.session_id == attendance_session.id,
+                        AttendanceWindow.attendance_mode == AttendanceMode.VOLUNTEER,
+                        AttendanceWindow.is_active == True,  # noqa: E712
+                        AttendanceWindow.opens_at <= now,
+                        AttendanceWindow.closes_at >= now,
+                    )
+                    .limit(1)
+                )
+            ).first()
+            has_open_volunteer_window = open_win_id is not None
+
+        # Determine which activity IDs to search for existing REGISTERED rows:
+        # - Pre-registered roles are always searchable.
+        # - Walk-in role registrants are included while an open VOLUNTEER window exists
+        #   (preserving standalone walk-in returning [] when window is closed).
+        searchable_reg_ids = list(registered_mode_ids)
+        if walk_in_role is not None and walk_in_role.id is not None and has_open_volunteer_window:
+            searchable_reg_ids.append(walk_in_role.id)
+
+        results: list[StudentSearchResult] = []
+        seen_student_ids: set[int] = set()
+
+        if searchable_reg_ids:
+            reg_stmt = (
+                select(Student, ActivityRegistration.activity_id)
+                .options(selectinload(Student.user))
+                .join(User, Student.user_id == User.id)
+                .join(ActivityRegistration, ActivityRegistration.student_id == Student.id)
+                .where(ActivityRegistration.activity_id.in_(searchable_reg_ids))
+                .where(ActivityRegistration.status == RegistrationStatus.REGISTERED)
+                .where(
+                    User.name.icontains(search_term, autoescape=True)
+                    | Student.student_id.icontains(search_term, autoescape=True)
+                )
+                .order_by(User.name)
+                .limit(limit)
+            )
+            reg_rows = list((await session.exec(reg_stmt)).all())
+            for student, reg_aid in reg_rows:
+                if student.id is None or student.id in seen_student_ids:
+                    continue
+                seen_student_ids.add(student.id)
+                role_act = member_by_id.get(int(reg_aid))
+                results.append(
+                    StudentSearchResult(
+                        student_id=student.id,
+                        university_id=student.student_id,
+                        name=student.user.name,
+                        department=student.department.value,
+                        year=student.year,
+                        activity_id=int(reg_aid),
+                        role_label=role_act.role_label if role_act else None,
+                        is_walk_in_candidate=False,
+                    )
+                )
+
+        # Include matching unregistered walk-in candidates when open VOLUNTEER window & eligible WALK_IN role W exist
+        remaining = limit - len(results)
+        if (
+            walk_in_role is not None
+            and walk_in_role.id is not None
+            and has_open_volunteer_window
+            and remaining > 0
+        ):
+            excluded_ids: set[int] = set(seen_student_ids)
+            # Exclude students holding ANY active role in the cluster
+            active_reg_sids = (
+                await session.exec(
+                    select(ActivityRegistration.student_id).where(
+                        ActivityRegistration.activity_id.in_(all_cluster_ids),
+                        ActivityRegistration.status.in_(ACTIVE_REGISTRATION_STATUSES),
+                    )
+                )
+            ).all()
+            excluded_ids.update(int(s) for s in active_reg_sids)
+
+            active_wl_sids = (
+                await session.exec(
+                    select(RegistrationWaitlist.student_id).where(
+                        RegistrationWaitlist.activity_id.in_(all_cluster_ids),
+                        RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                    )
+                )
+            ).all()
+            excluded_ids.update(int(s) for s in active_wl_sids)
+
+            active_team_sids = (
+                await session.exec(
+                    select(ActivityTeamMembership.student_id)
+                    .join(ActivityTeam, ActivityTeam.id == ActivityTeamMembership.team_id)
+                    .where(
+                        ActivityTeamMembership.activity_id.in_(all_cluster_ids),
+                        ActivityTeamMembership.left_at.is_(None),
+                        ActivityTeam.status.in_(ACTIVE_TEAM_STATUSES),
+                    )
+                )
+            ).all()
+            excluded_ids.update(int(s) for s in active_team_sids)
+
+            # Exclude students manually cancelled by an organizer in any cluster sibling
+            if len(all_cluster_ids) > 1:
+                cancelled_sids = (
+                    await session.exec(
+                        select(ActivityRegistration.student_id).where(
+                            ActivityRegistration.activity_id.in_(all_cluster_ids),
+                            ActivityRegistration.status == RegistrationStatus.CANCELLED,
+                            ActivityRegistration.cancelled_by.is_not(None),
+                            (ActivityRegistration.cancellation_reason.is_(None))
+                            | (ActivityRegistration.cancellation_reason != "LEADER_REMOVAL"),
+                        )
+                    )
+                ).all()
+                excluded_ids.update(int(s) for s in cancelled_sids)
+
+            # Also exclude students with a non-REGISTERED terminal row on walk_in_role itself
+            # (since _walk_in_registration_status denies them on W)
+            walk_in_terminal_sids = (
+                await session.exec(
+                    select(ActivityRegistration.student_id).where(
+                        ActivityRegistration.activity_id == walk_in_role.id,
+                        ActivityRegistration.status != RegistrationStatus.REGISTERED,
+                    )
+                )
+            ).all()
+            excluded_ids.update(int(s) for s in walk_in_terminal_sids)
+
+            cand_stmt = (
+                select(Student)
+                .options(selectinload(Student.user))
+                .join(User, Student.user_id == User.id)
+                .where(
+                    User.name.icontains(search_term, autoescape=True)
+                    | Student.student_id.icontains(search_term, autoescape=True)
                 )
             )
+            if excluded_ids:
+                cand_stmt = cand_stmt.where(Student.id.notin_(list(excluded_ids)))  # type: ignore[union-attr]
+            cand_students = list(
+                (await session.exec(cand_stmt.order_by(User.name).limit(remaining))).all()
+            )
+            for student in cand_students:
+                if student.id is None:
+                    continue
+                results.append(
+                    StudentSearchResult(
+                        student_id=student.id,
+                        university_id=student.student_id,
+                        name=student.user.name,
+                        department=student.department.value,
+                        year=student.year,
+                        activity_id=walk_in_role.id,
+                        role_label=walk_in_role.role_label,
+                        is_walk_in_candidate=True,
+                    )
+                )
 
         return StudentSearchResponse(
             query=query,

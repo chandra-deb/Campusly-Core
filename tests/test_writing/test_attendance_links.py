@@ -36,7 +36,7 @@ async def seed_checks(session, activity_id, student_id, *, valid=True, mode=Veri
                                 is_active=False) for i in (1, 2)]
     session.add_all(windows)
     await session.flush()
-    check = AttendanceCheck(window_id=windows[0].id, student_id=student_id, is_valid=valid,
+    check = AttendanceCheck(window_id=windows[0].id, student_id=student_id, matched_activity_id=activity_id, is_valid=valid,
                             verification_mode=mode)
     session.add(check)
     await session.flush()
@@ -180,7 +180,7 @@ async def test_eligible_activity_keyset_deduplicates_checks(b1_client, student_t
     check = await seed_checks(db_session, another.id, student_profile.id)
     second_window_id = (await db_session.exec(select(AttendanceWindow.id).where(
         AttendanceWindow.id != check.window_id).order_by(AttendanceWindow.id.desc()))).first()
-    db_session.add(AttendanceCheck(window_id=second_window_id, student_id=student_profile.id))
+    db_session.add(AttendanceCheck(window_id=second_window_id, student_id=student_profile.id, matched_activity_id=another.id))
     await db_session.flush()
     first = (await b1_client.get("/api/me/writing-activities?limit=1", headers=bearer(student_token))).json()
     assert first["items"][0]["activity_id"] == another.id and first["has_more"]

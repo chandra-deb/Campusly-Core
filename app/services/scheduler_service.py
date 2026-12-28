@@ -262,7 +262,14 @@ async def expire_waitlist_for_activity(activity_id: int) -> int:
         Only entries with status=WAITING are affected.
     """
     print(f"⏰ Job triggered: expire_waitlist_for_activity({activity_id})")
+    from app.exceptions import NotFoundError
+    from app.services.activity_cluster_service import lock_cluster_activity
+
     async with async_session_maker() as session:
+        try:
+            await lock_cluster_activity(session, activity_id)
+        except NotFoundError:
+            return 0
         # Use bulk update for efficiency
         stmt = (
             update(RegistrationWaitlist)
@@ -427,10 +434,13 @@ async def finalize_priority_registrations(activity_id: int) -> dict:
     is retained for reconciliation by the worker and never reruns allocation.
     """
     try:
+        from app.exceptions import NotFoundError
+        from app.services.activity_cluster_service import lock_cluster_activity
+
         async with async_session_maker() as session:
-            activity = (await session.exec(select(Activity).where(
-                Activity.id == activity_id).with_for_update().execution_options(populate_existing=True))).first()
-            if not activity:
+            try:
+                _host, activity, _ = await lock_cluster_activity(session, activity_id)
+            except NotFoundError:
                 return {"error": "Activity not found", "activity_id": activity_id}
             # Defence in depth: individual priority allocation must never run on
             # a team-mode activity, even if a stale job was scheduled for one.

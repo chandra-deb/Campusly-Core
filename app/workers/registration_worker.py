@@ -30,7 +30,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import settings
 from app.core.database import async_session_maker, init_db, close_db
-from app.services.registration_service import RegistrationService
+from app.services.registration_service import AtomicSaveOutcome, RegistrationService
 
 
 # Worker configuration
@@ -90,8 +90,27 @@ async def process_message(redis_client, message_id, fields):
         if receipt.get("status") in ("WITHDRAWN", "CANCELLED", "LEFT_WAITLIST", "WAITLIST_CANCELLED"):
             payload["status"] = receipt["status"]
     async with async_session_maker() as session:
-        success = await RegistrationService.save_atomic_registration(session, payload)
-    if not success:
+        outcome = await RegistrationService.save_atomic_registration_outcome(session, payload)
+    if outcome == AtomicSaveOutcome.OTHER_ROLE_CONFLICT:
+        # Rare cross-role race against a sibling (TEAM/APPLY/WALK_IN/INDIVIDUAL):
+        # remove receipt cleanly (HDEL + DECR) with NO permanent CANCELLED tombstone
+        # so role switching remains possible after withdrawing from the sibling.
+        await redis_client.eval("""
+            local raw = redis.call('HGET', KEYS[1], ARGV[1])
+            if raw then
+                local receipt = cjson.decode(raw)
+                if receipt.status == 'REGISTERED' or receipt.status == 'WAITLIST' or receipt.status == 'PENDING_PRIORITY' then
+                    redis.call('HDEL', KEYS[1], ARGV[1])
+                    redis.call('DECR', KEYS[2])
+                end
+            end
+            return 1
+        """, 2, participants_key, f"activity:{activity_id}:count", str(student_id))
+        logging.getLogger(__name__).warning(
+            "Rolled back cross-role conflict registration event (no tombstone): id=%s",
+            message_id,
+        )
+    elif not outcome:
         # Permanent invalidity (e.g. a block already in force at acceptance).
         # Keep a tombstone so a retry cannot create a fresh application.
         await redis_client.eval("""

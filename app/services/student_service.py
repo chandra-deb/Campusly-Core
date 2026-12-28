@@ -27,6 +27,7 @@ from app.schemas.student import (
     CompetitionProfileResponse,
 )
 from app.exceptions import ConflictError, NotFoundError
+from app.services.activity_cluster_service import get_eligible_sessions_batch
 from app.services.attendance_service import AttendanceService
 
 logger = logging.getLogger(__name__)
@@ -142,42 +143,42 @@ class StudentService:
             reg_by_activity[reg.activity.id] = reg
 
         # ------------------------------------------------------------------ #
-        # Step 2: Bulk-fetch sessions + windows for all activities
+        # Step 2: Bulk-fetch eligible Host sessions + windows for all activities
         # ------------------------------------------------------------------ #
-        session_stmt = (
-            select(ActivitySession)
-            .options(selectinload(ActivitySession.attendance_windows))
-            .where(ActivitySession.activity_id.in_(activity_ids))  # type: ignore[attr-defined]
+        sessions_by_activity = await get_eligible_sessions_batch(
+            session, activity_ids, include_cancelled=False, with_windows=True
         )
-        session_result = await session.execute(session_stmt)
-        all_sessions = session_result.scalars().all()
-
-        # Group sessions by activity, and build windows_by_session mapping
-        sessions_by_activity: dict[int, list[ActivitySession]] = defaultdict(list)
         windows_by_session: dict[int, list[AttendanceWindow]] = defaultdict(list)
-        all_window_ids: list[int] = []
+        all_window_ids_set: set[int] = set()
 
-        for sess in all_sessions:
-            sessions_by_activity[sess.activity_id].append(sess)
-            assert sess.id is not None, "Session must have an ID"
-            for window in sess.attendance_windows:
-                assert window.id is not None, "Window must have an ID"
-                windows_by_session[sess.id].append(window)
-                all_window_ids.append(window.id)
+        for act_sessions in sessions_by_activity.values():
+            for sess in act_sessions:
+                assert sess.id is not None, "Session must have an ID"
+                if sess.id not in windows_by_session:
+                    windows_by_session[sess.id] = list(sess.attendance_windows)
+                    for window in sess.attendance_windows:
+                        assert window.id is not None, "Window must have an ID"
+                        all_window_ids_set.add(window.id)
 
         # ------------------------------------------------------------------ #
-        # Step 3: Bulk-fetch attendance checks for this student
+        # Step 3: Bulk-fetch attendance checks for this student (by matched_activity_id)
         # ------------------------------------------------------------------ #
-        scanned_window_ids: set[int] = set()
+        scanned_windows_by_activity: dict[int, set[int]] = defaultdict(set)
 
-        if all_window_ids:
-            check_stmt = select(AttendanceCheck.window_id).where(
+        if all_window_ids_set:
+            check_stmt = select(
+                AttendanceCheck.matched_activity_id,
+                AttendanceCheck.window_id,
+            ).where(
                 AttendanceCheck.student_id == student_id,
-                AttendanceCheck.window_id.in_(all_window_ids),  # type: ignore[attr-defined]
+                AttendanceCheck.matched_activity_id.in_(activity_ids),  # type: ignore[attr-defined]
+                AttendanceCheck.window_id.in_(list(all_window_ids_set)),  # type: ignore[attr-defined]
                 AttendanceCheck.is_valid == True,  # noqa: E712
             )
             check_result = await session.execute(check_stmt)
-            scanned_window_ids = set(check_result.scalars().all())
+            for matched_aid, win_id in check_result.all():
+                if matched_aid is not None and win_id is not None:
+                    scanned_windows_by_activity[int(matched_aid)].add(int(win_id))
 
         # ------------------------------------------------------------------ #
         # Step 4: In-memory computation of completion per activity
@@ -195,14 +196,14 @@ class StudentService:
             # Count completed sessions using the existing battle-tested helper
             attended_sessions = 0
             if total_sessions > 0 and reg.status == RegistrationStatus.REGISTERED:
-                # Build windows_by_session scoped to this activity's sessions
+                # Build windows_by_session scoped to this activity's eligible sessions
                 activity_windows: dict[int, list[AttendanceWindow]] = {}
                 for sess in activity_sessions:
                     assert sess.id is not None
                     activity_windows[sess.id] = windows_by_session.get(sess.id, [])
 
                 completed = AttendanceService._get_completed_sessions(
-                    scanned_window_ids=scanned_window_ids,
+                    scanned_window_ids=scanned_windows_by_activity.get(activity_id, set()),
                     windows_by_session=activity_windows,
                 )
                 attended_sessions = len(completed)
@@ -217,6 +218,8 @@ class StudentService:
             summaries.append(
                 ParticipationSummary(
                     activity_id=activity_id,
+                    parent_activity_id=activity.parent_activity_id,
+                    role_label=activity.role_label,
                     activity_title=activity.title,
                     activity_status=activity.status,
                     registration_status=reg.status,
@@ -270,34 +273,37 @@ class StudentService:
             activity_ids.append(reg.activity.id)
             reg_by_activity[reg.activity.id] = reg
 
-        session_stmt = (
-            select(ActivitySession)
-            .options(selectinload(ActivitySession.attendance_windows))
-            .where(ActivitySession.activity_id.in_(activity_ids))  # type: ignore[attr-defined]
+        sessions_by_activity = await get_eligible_sessions_batch(
+            session, activity_ids, include_cancelled=False, with_windows=True
         )
-        session_result = await session.execute(session_stmt)
-        activity_sessions = session_result.scalars().all()
-
-        sessions_by_activity: dict[int, list[ActivitySession]] = defaultdict(list)
         windows_by_session: dict[int, list[AttendanceWindow]] = defaultdict(list)
-        all_window_ids: list[int] = []
-        for activity_session in activity_sessions:
-            sessions_by_activity[activity_session.activity_id].append(activity_session)
-            assert activity_session.id is not None
-            for window in activity_session.attendance_windows:
-                assert window.id is not None
-                windows_by_session[activity_session.id].append(window)
-                all_window_ids.append(window.id)
+        all_window_ids_set: set[int] = set()
+        for act_sessions in sessions_by_activity.values():
+            for activity_session in act_sessions:
+                assert activity_session.id is not None
+                if activity_session.id not in windows_by_session:
+                    windows_by_session[activity_session.id] = list(
+                        activity_session.attendance_windows
+                    )
+                    for window in activity_session.attendance_windows:
+                        assert window.id is not None
+                        all_window_ids_set.add(window.id)
 
-        scanned_window_ids: set[int] = set()
-        if all_window_ids:
-            check_stmt = select(AttendanceCheck.window_id).where(
+        scanned_windows_by_activity: dict[int, set[int]] = defaultdict(set)
+        if all_window_ids_set:
+            check_stmt = select(
+                AttendanceCheck.matched_activity_id,
+                AttendanceCheck.window_id,
+            ).where(
                 AttendanceCheck.student_id == student_id,
-                AttendanceCheck.window_id.in_(all_window_ids),  # type: ignore[attr-defined]
+                AttendanceCheck.matched_activity_id.in_(activity_ids),  # type: ignore[attr-defined]
+                AttendanceCheck.window_id.in_(list(all_window_ids_set)),  # type: ignore[attr-defined]
                 AttendanceCheck.is_valid == True,  # noqa: E712
             )
             check_result = await session.execute(check_stmt)
-            scanned_window_ids = set(check_result.scalars().all())
+            for matched_aid, win_id in check_result.all():
+                if matched_aid is not None and win_id is not None:
+                    scanned_windows_by_activity[int(matched_aid)].add(int(win_id))
 
         summaries: list[ParticipationSummary] = []
         for activity_id in activity_ids:
@@ -312,7 +318,7 @@ class StudentService:
                 if activity_session.id is not None
             }
             completed = AttendanceService._get_completed_sessions(
-                scanned_window_ids=scanned_window_ids,
+                scanned_window_ids=scanned_windows_by_activity.get(activity_id, set()),
                 windows_by_session=activity_windows,
             )
             completed_sessions = len(completed)
@@ -324,6 +330,8 @@ class StudentService:
             summaries.append(
                 ParticipationSummary(
                     activity_id=activity_id,
+                    parent_activity_id=activity.parent_activity_id,
+                    role_label=activity.role_label,
                     activity_title=activity.title,
                     activity_status=activity.status,
                     registration_status=registration.status,

@@ -645,12 +645,14 @@ async def _seed_org_group(
 
 @pytest.mark.asyncio
 async def test_zero_cams_migration_power_catalog_and_send_message_validation(v3m2_env):
-    # 1. Single Alembic head: V3-S1b migration descends cleanly from V2 head a9d4e7c2f510
+    # 1. Single Alembic head: related-activities head descends cleanly from V3-S1b -> V2 head
     alembic_cfg = AlembicConfig("alembic.ini")
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["b4c8e1f3a920"]
-    head_rev = script.get_revision("b4c8e1f3a920")
-    assert head_rev is not None and head_rev.down_revision == "a9d4e7c2f510"
+    assert script.get_heads() == ["b7e2c9d4a108"]
+    head_rev = script.get_revision("b7e2c9d4a108")
+    assert head_rev is not None and head_rev.down_revision == "b4c8e1f3a920"
+    sched_rev = script.get_revision("b4c8e1f3a920")
+    assert sched_rev is not None and sched_rev.down_revision == "a9d4e7c2f510"
 
     # 2. group_notice.send registered & in event_manager preset
     assert POWER_GROUP_NOTICE_SEND in POWER_CATALOG
