@@ -88,6 +88,13 @@ from app.schemas.ai_tools_v2 import (
     format_notice_wire_text,
 )
 from app.services.activity_service import ActivityService
+from app.services.activity_cluster_service import (
+    get_eligible_sessions,
+    lock_cluster_activities_root_first,
+    reschedule_cluster_member_jobs,
+    resolve_host_id,
+    sync_cluster_redis_caches,
+)
 from app.services.ai_assistant_service import (
     AssistantProxyHTTPError,
     notify_activity_updated,
@@ -210,6 +217,9 @@ async def run_live_updated_post_effects(
                         redis_client=redis_client,
                         activity=act_obj,
                     )
+                    host_id = resolve_host_id(act_obj)
+                    await sync_cluster_redis_caches(session, redis_client, host_id)
+                    await reschedule_cluster_member_jobs(session, host_id)
                 else:
                     await redis_client.delete(
                         f"activity:{effect.activity_id}:details",
@@ -266,6 +276,11 @@ async def run_publish_non_group_effects(
                     redis_client=redis_client,
                     activity_id=effect.activity_id,
                 )
+                act_obj = await session.get(Activity, effect.activity_id)
+                if act_obj is not None:
+                    await sync_cluster_redis_caches(
+                        session, redis_client, resolve_host_id(act_obj)
+                    )
         except Exception as exc:
             logger.warning(
                 "Non-blocking post-publish Redis warm failed: activity_id=%s error=%s",
@@ -668,21 +683,12 @@ async def lock_activities_asc(
     *,
     org_id: Optional[int] = None,
 ) -> dict[int, Activity]:
-    """Lock referenced `activities` strictly in ascending `id` order (optionally scoped to `org_id`)."""
-    ordered_ids = sorted({int(aid) for aid in activity_ids if aid is not None})
-    locked: dict[int, Activity] = {}
-    for aid in ordered_ids:
-        stmt = select(Activity).where(Activity.id == aid)
-        if org_id is not None:
-            stmt = stmt.where(Activity.org_id == org_id)
-        act = (
-            await session.exec(
-                stmt.with_for_update().execution_options(populate_existing=True)
-            )
-        ).first()
-        if act is not None:
-            locked[aid] = act
-    return locked
+    """Lock referenced `activities` in canonical deadlock-free order (Host roots ASC, then targets ASC)."""
+    return await lock_cluster_activities_root_first(
+        session,
+        activity_ids,
+        org_id=org_id,
+    )
 
 
 async def lock_scheduled_actions_and_waiting_children(
@@ -747,14 +753,8 @@ async def reconcile_scheduled_actions_for_activity_tx(
         await session.execute(sa.select(sa.func.statement_timestamp()))
     ).scalar_one()
 
-    all_sessions = list(
-        (
-            await session.exec(
-                select(ActivitySession)
-                .where(ActivitySession.activity_id == activity_id)
-                .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
-            )
-        ).all()
+    all_sessions = await get_eligible_sessions(
+        session, activity_id, include_cancelled=True
     )
     sessions_by_id = {int(s.id): s for s in all_sessions if s.id is not None}
     live_act_ver = compute_activity_version(act, all_sessions)
@@ -1127,14 +1127,8 @@ async def apply_schedule_mutation_in_tx(
                 "activity_cancelled",
                 f"Activity '{act.title}' is {act.status.value} and cannot be scheduled.",
             )
-        sess_rows = list(
-            (
-                await session.exec(
-                    select(ActivitySession)
-                    .where(ActivitySession.activity_id == aid)
-                    .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
-                )
-            ).all()
+        sess_rows = await get_eligible_sessions(
+            session, aid, include_cancelled=True
         )
         return act, sess_rows, {int(s.id): s for s in sess_rows if s.id is not None}
 
@@ -2972,17 +2966,9 @@ async def _execute_claimed_core_db_action(
                 return "failed"
 
             if sched_snapshot.expected_activity_version is not None:
-                sess_rows = list(
-                    (
-                        await session.exec(
-                            select(ActivitySession)
-                            .where(ActivitySession.activity_id == act.id)
-                            .order_by(
-                                ActivitySession.session_number.asc(),
-                                ActivitySession.id.asc(),
-                            )
-                        )
-                    ).all()
+                assert act.id is not None
+                sess_rows = await get_eligible_sessions(
+                    session, act.id, include_cancelled=True
                 )
                 live_ver = compute_activity_version(act, sess_rows)
                 if live_ver != sched_snapshot.expected_activity_version:
@@ -3266,17 +3252,9 @@ async def _execute_claimed_external_action(
                 )
                 return "cancelled"
             if sched_snapshot.expected_facts_version is not None:
-                sess_rows = list(
-                    (
-                        await session.exec(
-                            select(ActivitySession)
-                            .where(ActivitySession.activity_id == act.id)
-                            .order_by(
-                                ActivitySession.session_number.asc(),
-                                ActivitySession.id.asc(),
-                            )
-                        )
-                    ).all()
+                assert act.id is not None
+                sess_rows = await get_eligible_sessions(
+                    session, act.id, include_cancelled=True
                 )
                 live_facts = compute_activity_facts_version(act, sess_rows)
                 if live_facts != sched_snapshot.expected_facts_version:
@@ -3662,17 +3640,9 @@ async def _execute_claimed_external_action(
                         error_message=msg_canc,
                     )
                     return "cancelled"
-                sess_rows = list(
-                    (
-                        await micro_session.exec(
-                            select(ActivitySession)
-                            .where(ActivitySession.activity_id == act.id)
-                            .order_by(
-                                ActivitySession.session_number.asc(),
-                                ActivitySession.id.asc(),
-                            )
-                        )
-                    ).all()
+                assert act.id is not None
+                sess_rows = await get_eligible_sessions(
+                    micro_session, act.id, include_cancelled=True
                 )
                 live_facts = compute_activity_facts_version(act, sess_rows)
                 if live_facts != sched_snapshot.expected_facts_version:
