@@ -229,6 +229,15 @@ class ActivityService:
         )
 
         await ActivityService._sync_activity_dates(session, activity_id)
+        await session.flush()
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            activity_id,
+            event_kind="session_added",
+        )
         await session.commit()
         await session.refresh(activity_session)
         if activity.registration_mode == "TEAM":
@@ -394,6 +403,15 @@ class ActivityService:
         session.add(activity_session)
         await session.flush()  # Flush so the updated session is included in the aggregation
         await ActivityService._sync_activity_dates(session, activity_id)
+        await session.flush()
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            activity_id,
+            event_kind="session_updated",
+        )
         await session.commit()
         await session.refresh(activity_session)
         if activity.registration_mode == "TEAM":
@@ -455,6 +473,16 @@ class ActivityService:
         await session.delete(activity_session)
         await session.flush()  # Flush so the deleted session is removed from the aggregation
         await ActivityService._sync_activity_dates(session, activity_id)
+        await session.flush()
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            activity_id,
+            event_kind="session_deleted",
+            deleted_session_id=session_id,
+        )
         await session.commit()
         
         if activity.registration_mode == "TEAM":
@@ -863,6 +891,15 @@ class ActivityService:
         activity.updated_at = datetime.now(timezone.utc)
         
         session.add(activity)
+        await session.flush()
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            activity_id,
+            event_kind="activity_published",
+        )
         await session.commit()
         await session.refresh(activity)
 
@@ -1957,10 +1994,11 @@ class ActivityService:
         activity: Activity,
         request: ActivityUpdateRequest,
         now: Optional[datetime] = None,
-    ) -> tuple[Activity, bool, bool]:
+        exclude_schedule_id: Optional[Any] = None,
+    ) -> tuple[Activity, bool, bool, bool, bool]:
         """Apply a guarded V2 activity update within the caller's open transaction (no commit).
 
-        Returns `(activity, is_live_status, registration_close_changed)`.
+        Returns `(activity, is_live_status, reschedule_priority, cancel_priority, reschedule_block_consumption)`.
         """
         assert activity.id is not None
         now_utc = now or datetime.now(timezone.utc)
@@ -2200,6 +2238,17 @@ class ActivityService:
         activity.updated_at = now_utc
         session.add(activity)
         await session.flush()
+
+        from app.services.scheduled_action_service import (
+            reconcile_scheduled_actions_for_activity_tx,
+        )
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            activity.id,
+            event_kind="activity_updated",
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=now_utc,
+        )
 
         new_reg_close = ensure_timezone_aware(activity.registration_close)
         reg_close_changed = new_reg_close != old_reg_close

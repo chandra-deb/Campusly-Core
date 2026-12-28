@@ -33,6 +33,8 @@ from app.schemas.ai_tools_v2 import (
     OrgGroupsListOut,
     OrganizerActivityDetailOut,
     OrganizerContextOut,
+    ScheduledActionDetailOut,
+    ScheduledActionsListOut,
     StudentSearchOut,
     ValidateProposalInput,
     ValidateProposalOut,
@@ -42,6 +44,7 @@ from app.schemas.organization import (
     OrgPowerAuditResponse,
     PowerCatalogResponse,
 )
+from app.services.ai_assistant_service import AssistantProxyHTTPError
 from app.services.ai_tools_v2_service import AIToolsV2Service
 
 router = APIRouter(
@@ -403,5 +406,67 @@ async def validate_proposal(
     except ServiceUnavailableError as exc:
         code = (exc.details or {}).get("code", "assistant_unavailable")
         return _error_json(status.HTTP_503_SERVICE_UNAVAILABLE, str(code), exc.message)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.get(
+    "/orgs/{org_id}/scheduled-actions",
+    response_model=ScheduledActionsListOut,
+)
+async def list_org_scheduled_actions(
+    org_id: int,
+    response: Response,
+    _claims: Annotated[AIToolClaims, Depends(require_ai_scope("schedules:read"))],
+    actor_id: Annotated[str, Depends(require_actor_id)],
+    service: Annotated[AIToolsV2Service, Depends(get_ai_tools_v2_service)],
+    status_filter: Annotated[Optional[str], Query(alias="status")] = None,
+    activity_id: Annotated[Optional[int], Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 50,
+) -> ScheduledActionsListOut | JSONResponse:
+    try:
+        out = await service.list_scheduled_actions(
+            actor_id=actor_id,
+            org_id=org_id,
+            status=status_filter,
+            activity_id=activity_id,
+            limit=limit,
+        )
+    except AuthorizationError as exc:
+        return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
+    except AssistantProxyHTTPError as exc:
+        return _error_json(exc.status_code, exc.code, exc.message)
+    response.headers["Cache-Control"] = "no-store"
+    return out
+
+
+@router.get(
+    "/orgs/{org_id}/scheduled-actions/{scheduled_action_id}",
+    response_model=ScheduledActionDetailOut,
+)
+async def get_org_scheduled_action(
+    org_id: int,
+    scheduled_action_id: str,
+    response: Response,
+    _claims: Annotated[AIToolClaims, Depends(require_ai_scope("schedules:read"))],
+    actor_id: Annotated[str, Depends(require_actor_id)],
+    service: Annotated[AIToolsV2Service, Depends(get_ai_tools_v2_service)],
+) -> ScheduledActionDetailOut | JSONResponse:
+    try:
+        out = await service.get_scheduled_action(
+            actor_id=actor_id,
+            org_id=org_id,
+            scheduled_action_id=scheduled_action_id,
+        )
+    except AuthorizationError as exc:
+        return _error_json(status.HTTP_403_FORBIDDEN, "permission_denied", exc.message)
+    except AssistantProxyHTTPError as exc:
+        return _error_json(exc.status_code, exc.code, exc.message)
+    if out is None:
+        return _error_json(
+            status.HTTP_404_NOT_FOUND,
+            "scheduled_action_not_found",
+            "Scheduled action not found",
+        )
     response.headers["Cache-Control"] = "no-store"
     return out

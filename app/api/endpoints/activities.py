@@ -485,11 +485,29 @@ async def update_activity_reviewers(
     
     **Permission**: President or Admin (owner of activity)
     """
-    activity = await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
+    await verifier.verify_power(activity_id, POWER_ACTIVITY_EDIT)
 
+    activity = (
+        await session.exec(
+            select(Activity)
+            .where(Activity.id == activity_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).one()
     require_advance_registration(activity.entry_mode)
     activity.reviewer_emails = request.reviewer_emails
+    activity.updated_at = datetime.now(timezone.utc)
     session.add(activity)
+    await session.flush()
+    from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activity_tx,
+    )
+    await reconcile_scheduled_actions_for_activity_tx(
+        session,
+        activity_id,
+        event_kind="reviewers_updated",
+    )
     await session.commit()
     await session.refresh(activity)
 
@@ -1471,9 +1489,19 @@ async def update_registration_close(
             raise ValidationError("Published team registration settings are frozen.")
     old_time = activity.registration_close
     activity.registration_close = ensure_timezone_aware(request.registration_close)
+    activity.updated_at = datetime.now(timezone.utc)
     ActivityService.validate_team_settings(activity)
     ActivityService.validate_priority_settings(activity)
     session.add(activity)
+    await session.flush()
+    from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activity_tx,
+    )
+    await reconcile_scheduled_actions_for_activity_tx(
+        session,
+        activity_id,
+        event_kind="registration_close_updated",
+    )
     await session.commit()
 
     if activity.is_priority_activity:
@@ -1604,7 +1632,17 @@ async def update_registration_settings(
     ActivityService.validate_walk_in_settings(activity)
     ActivityService.validate_team_settings(activity, enabling=True)
     ActivityService.validate_priority_settings(activity)
+    activity.updated_at = datetime.now(timezone.utc)
     session.add(activity)
+    await session.flush()
+    from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activity_tx,
+    )
+    await reconcile_scheduled_actions_for_activity_tx(
+        session,
+        activity_id,
+        event_kind="registration_settings_updated",
+    )
     response = ActivityResponse.model_validate(activity)
     await session.commit()
     return response

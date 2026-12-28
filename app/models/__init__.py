@@ -74,6 +74,10 @@ from app.models.messaging import (
     MessagingGroupInvite,
     MessagingGroupInviteRedemption,
 )
+from app.models.scheduled_action import (
+    ScheduledAction,
+    ScheduledActionEvent,
+)
 
 
 __all__ = [
@@ -134,6 +138,8 @@ __all__ = [
     "AILeaderNotification",
     "AIPersonalDm",
     "AIApprovalReceipt",
+    "ScheduledAction",
+    "ScheduledActionEvent",
 ]
 
 from app.models.team_registration import (

@@ -58,6 +58,7 @@ from app.schemas.ai_tools_v2 import (
     ProposalErrorOut,
     ProposalExecutionResultOut,
     ProposalStatus,
+    ScheduleActionRequestPayload,
     SubmitPresidentRequestAction,
     V2Action,
     build_receipt_idempotency_key,
@@ -83,6 +84,7 @@ from app.services.personal_assistant_executor import (
     check_action_authorization,
     execute_approved_proposal,
     execute_external_proposal,
+    proposal_error_status_code,
 )
 from app.services.scheduler_service import (
     cancel_priority_finalization,
@@ -412,6 +414,12 @@ class PersonalAssistantService:
                                 session, caller, POWER_ACTIVITY_PUBLISH, org_id=proposal.org_id
                             ):
                                 missing_set.add("already_authorized")
+                        elif isinstance(inner_req, ScheduleActionRequestPayload):
+                            if inner_req.action.type == "publish_activity":
+                                if await PermissionService.can(
+                                    session, caller, POWER_ACTIVITY_PUBLISH, org_id=proposal.org_id
+                                ):
+                                    missing_set.add("already_authorized")
                         elif isinstance(inner_req, GrantPowerRequestPayload):
                             target_powers = (
                                 set(POWER_PRESETS[inner_req.preset_id].direct_powers)
@@ -464,7 +472,7 @@ class PersonalAssistantService:
                 await session.commit()
 
     async def _ensure_personal_dm_for_user(
-        self, *, target_user: User
+        self, *, target_user: User, force_resync: bool = False
     ) -> tuple[str, str]:
         """Lazily provision canonical Messaging direct DM & register with AI Engine for any user."""
         async with self._open_session() as session:
@@ -480,7 +488,9 @@ class PersonalAssistantService:
             dm_joined_seq = existing_dm.agent_joined_seq if existing_dm is not None else 0
             dm_status = existing_dm.status if existing_dm is not None else None
             dm_synced = (
-                existing_dm.ai_synced_at is not None and existing_dm.status == "active"
+                (not force_resync)
+                and existing_dm.ai_synced_at is not None
+                and existing_dm.status == "active"
                 if existing_dm is not None
                 else False
             )
@@ -553,7 +563,7 @@ class PersonalAssistantService:
         assert dm_conv_id is not None and dm_agent_sub is not None
 
         # Ensure registered & active with AI Engine (`PUT /v1/personal-dms/{user_id}`, ZERO DB tx open!)
-        if not dm_synced or dm_status != "active":
+        if force_resync or not dm_synced or dm_status != "active":
             assert self._ai is not None
             try:
                 await self._ai.register_personal_dm(
@@ -744,138 +754,42 @@ class PersonalAssistantService:
         if outcome.idempotent_replay or not outcome.post_commit_effects:
             return
 
+        from app.services.scheduled_action_service import (
+            ensure_activity_group_created,
+            run_live_updated_post_effects,
+            run_publish_non_group_effects,
+        )
+
         group_conversation_id: Optional[str] = None
 
         for effect in outcome.post_commit_effects:
             if effect.kind == "published":
-                try:
-                    if effect.entry_mode != "WALK_IN":
-                        if effect.start_date is not None:
-                            schedule_attendance_reminder(effect.activity_id, effect.start_date)
-                            schedule_waitlist_expiration(effect.activity_id, effect.start_date)
-                        if effect.is_priority_activity and effect.registration_close is not None:
-                            schedule_priority_finalization(
-                                effect.activity_id, effect.registration_close
-                            )
-                        if effect.registration_close is not None:
-                            schedule_block_consumption(
-                                effect.activity_id, effect.registration_close
-                            )
-                    notify_activity_published_background(effect.activity_id, effect.title)
-                except Exception as exc:
-                    logger.warning(
-                        "Non-blocking post-publish scheduling failed: activity_id=%s error=%s",
-                        effect.activity_id,
-                        type(exc).__name__,
-                    )
-
-                if self._redis is not None:
-                    try:
-                        async with self._open_session() as session:
-                            await ActivityService.warm_activity_cache(
-                                session=session,
-                                redis_client=self._redis,
-                                activity_id=effect.activity_id,
-                            )
-                    except Exception as exc:
-                        logger.warning(
-                            "Non-blocking post-publish Redis warm failed: activity_id=%s error=%s",
-                            effect.activity_id,
-                            type(exc).__name__,
-                        )
-
-                await notify_activity_updated(
-                    activity_id=effect.activity_id,
-                    reason=effect.reason,
+                await run_publish_non_group_effects(
+                    effect,
+                    redis_client=self._redis,
                     session_maker=self._session_maker(),
                     ai_client=self._ai,
                 )
 
                 if effect.create_group and settings.MESSAGING_ENABLED:
-                    try:
-                        msg_svc = MessagingService(
-                            engine_client=self._engine,
-                            session_maker=self._session_maker(),
-                            ai_client=self._ai,
-                        )
-                        grp_resp, _ = await msg_svc.create_group(
-                            caller=caller,
-                            name=(effect.title or f"Activity {effect.activity_id}")[:100],
-                            description=(effect.description or "")[:500],
-                            client_key=f"pa-act-{effect.activity_id}",
-                            org_id=effect.org_id,
-                            activity_ids=[effect.activity_id],
-                            enable_assistant=True,
-                            assistant_mode="auto",
-                        )
+                    grp_outcome = await ensure_activity_group_created(
+                        caller,
+                        effect,
+                        engine_client=self._engine,
+                        session_maker=self._session_maker(),
+                        ai_client=self._ai,
+                    )
+                    if grp_outcome.status == "created" and grp_outcome.conversation_id is not None:
                         if (
                             group_conversation_id is None
                             or effect.activity_id == outcome.execution_result.activity_id
                         ):
-                            group_conversation_id = grp_resp.conversation_id
-                    except Exception as exc:
-                        logger.warning(
-                            "Non-blocking V1 activity group creation failed on publish: activity_id=%s error=%s",
-                            effect.activity_id,
-                            type(exc).__name__,
-                        )
+                            group_conversation_id = grp_outcome.conversation_id
 
             elif effect.kind == "live_updated":
-                if effect.reschedule_priority and effect.registration_close is not None:
-                    try:
-                        schedule_priority_finalization(
-                            effect.activity_id, effect.registration_close
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Non-blocking priority reschedule failed: activity_id=%s error=%s",
-                            effect.activity_id,
-                            type(exc).__name__,
-                        )
-                elif effect.cancel_priority:
-                    try:
-                        cancel_priority_finalization(effect.activity_id)
-                    except Exception as exc:
-                        logger.warning(
-                            "Non-blocking priority cancel failed: activity_id=%s error=%s",
-                            effect.activity_id,
-                            type(exc).__name__,
-                        )
-                if effect.reschedule_block_consumption and effect.registration_close is not None:
-                    try:
-                        schedule_block_consumption(
-                            effect.activity_id, effect.registration_close
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Non-blocking block consumption reschedule failed: activity_id=%s error=%s",
-                            effect.activity_id,
-                            type(exc).__name__,
-                        )
-                if self._redis is not None:
-                    try:
-                        async with self._open_session() as session:
-                            act_obj = await session.get(Activity, effect.activity_id)
-                            if act_obj is not None:
-                                await ActivityService.sync_live_activity_cache_after_update(
-                                    session=session,
-                                    redis_client=self._redis,
-                                    activity=act_obj,
-                                )
-                            else:
-                                await self._redis.delete(
-                                    f"activity:{effect.activity_id}:details",
-                                    f"activity:{effect.activity_id}:warmed",
-                                )
-                    except Exception as exc:
-                        logger.warning(
-                            "Non-blocking Redis cache sync failed: activity_id=%s error=%s",
-                            effect.activity_id,
-                            type(exc).__name__,
-                        )
-                await notify_activity_updated(
-                    activity_id=effect.activity_id,
-                    reason=effect.reason,
+                await run_live_updated_post_effects(
+                    effect,
+                    redis_client=self._redis,
                     session_maker=self._session_maker(),
                     ai_client=self._ai,
                 )
@@ -1159,6 +1073,9 @@ class PersonalAssistantService:
                     expected_content_hash=begin_data.content_hash,
                     raw_actions=begin_data.actions,
                     expected_versions_map=begin_data.expected_versions,
+                    requested_by_user_id=begin_data.requested_by_user_id,
+                    engine_client=self._engine,
+                    ai_client=self._ai,
                 )
         except ProposalExecutionError as exc:
             # Step 3 (failure): notify AI Engine (ZERO DB tx open!)
@@ -1335,20 +1252,7 @@ class PersonalAssistantService:
 
             err_code = existing_receipt.error_code or "validation_failed"
             err_msg = existing_receipt.error_message or "Proposal execution previously failed"
-            status_code = (
-                409
-                if err_code
-                in (
-                    "stale_activity",
-                    "window_overlap",
-                    "content_hash_mismatch",
-                    "request_limit_reached",
-                    "acting_president_active",
-                )
-                else 403
-                if err_code in ("permission_denied", "not_group_leader", "not_group_member")
-                else 422
-            )
+            status_code = proposal_error_status_code(err_code)
             current_prop = await self._best_effort_get_proposal_dict(
                 caller=caller, proposal_id=str(proposal_uuid)
             )

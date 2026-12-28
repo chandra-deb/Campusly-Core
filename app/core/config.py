@@ -181,6 +181,10 @@ class Settings(BaseSettings):
     AI_TOOLS_PUBLIC_KEYS_JSON: Optional[str] = None
     AI_GROUP_SYNC_SWEEP_INTERVAL_SECONDS: int = Field(default=60, ge=5)
     AI_RECEIPT_SYNC_SWEEP_INTERVAL_SECONDS: int = Field(default=60, ge=5)
+    AI_SCHEDULER_SLICE1_ENABLED: bool = False
+    AI_SCHEDULED_ACTION_SWEEP_INTERVAL_SECONDS: int = Field(default=15, ge=5)
+    AI_SCHEDULED_ACTION_NOTIFY_SWEEP_INTERVAL_SECONDS: int = Field(default=30, ge=5)
+    AI_SCHEDULED_ACTION_RETENTION_DAYS: int = Field(default=90, ge=1)
     AI_DRAFT_REPLY_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
     AI_DEFAULT_TIMEZONE: str = "Asia/Shanghai"
     
