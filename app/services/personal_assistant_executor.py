@@ -32,6 +32,7 @@ from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.ai.client import AIEngineClient, AIEngineUnavailableError
+from app.core.config import settings
 from app.core.constants import ATTENDANCE_EARLY_OPENING_MINUTES
 from app.exceptions import (
     AuthorizationError,
@@ -68,19 +69,27 @@ from app.models.organization import Organization
 from app.models.organization_power_grant import OrganizationPowerGrant
 from app.models.organization_role import OrganizationRole
 from app.models.registration_waitlist import RegistrationWaitlist
+from app.models.scheduled_action import ScheduledAction, ScheduledActionEvent
 from app.models.session_volunteer import SessionVolunteer
 from app.models.student import Student
 from app.models.user import User
 from app.schemas.ai_tools_v2 import (
     EXTERNAL_EXECUTION_ACTION_TYPES,
+    SCHEDULE_CREATION_ACTION_TYPES,
+    SCHEDULE_MANAGEMENT_ACTION_TYPES,
+    SCHEDULER_ACTION_TYPES,
+    VERSIONED_SCHEDULE_ACTION_TYPES,
     ActivateAttendanceWindowAction,
     AddGroupKnowledgeAction,
     AddOrgGroupLeaderAction,
     AddOrgMemberAction,
     AddSessionAction,
+    AfterScheduleTrigger,
     AnswerGroupEscalationAction,
     AssignActingPresidentAction,
     AssignSessionVolunteersAction,
+    AtTimeTrigger,
+    CancelScheduledActionAction,
     CreateActivityBundleAction,
     CreateAttendanceWindowAction,
     DeactivateAttendanceWindowAction,
@@ -98,6 +107,7 @@ from app.schemas.ai_tools_v2 import (
     HydratedKnowledgeOut,
     HydratedOrgMemberOut,
     HydratedPowerPresetOut,
+    HydratedScheduledActionOut,
     HydratedSessionOut,
     PostGroupNoticeAction,
     PostNoticeRequestPayload,
@@ -106,11 +116,19 @@ from app.schemas.ai_tools_v2 import (
     ProposalVariant,
     PublishActivityAction,
     PublishActivityRequestPayload,
+    RelativeToEventTrigger,
     RemoveGroupKnowledgeAction,
     RemoveOrgMemberAction,
     RemoveSessionVolunteerAction,
+    RescheduleScheduledActionAction,
     ResolveGroupConflictAction,
+    ResumeScheduledActionAction,
     RevokeActingPresidentAction,
+    SchedulableAction,
+    SchedulablePostGroupNoticeAction,
+    SchedulablePostNoticeRequestPayload,
+    ScheduleActionAction,
+    ScheduleActionRequestPayload,
     StudentSearchItemOut,
     SubmitPresidentRequestAction,
     UpdateActivityAction,
@@ -122,9 +140,13 @@ from app.schemas.ai_tools_v2 import (
     ValidateProposalInput,
     ValidateProposalOut,
     build_receipt_idempotency_key,
+    compute_activity_facts_version,
     compute_activity_version,
     compute_proposal_content_hash,
+    compute_scheduled_payload_hash,
+    format_campus_local_label,
     format_notice_wire_text,
+    serialize_v2_action,
     validate_questionnaire_schema,
 )
 from app.services.activity_service import ActivityService
@@ -158,14 +180,59 @@ _MESSAGING_PER_GROUP_TIMEOUT = 3.0
 _MESSAGING_OVERALL_TIMEOUT = 10.0
 _MAX_METADATA_BYTES = 4096
 
+_PROPOSAL_CONFLICT_409_CODES: frozenset[str] = frozenset(
+    {
+        "stale_activity",
+        "window_overlap",
+        "content_hash_mismatch",
+        "request_limit_reached",
+        "acting_president_active",
+        "stale_schedule_time",
+        "schedule_time_passed",
+        "schedule_limit_reached",
+        "stale_scheduled_action",
+        "schedule_paused_stale",
+        "delivery_already_started",
+        "activity_cancelled",
+        "feature_disabled",
+        "schedule_terminal",
+        "schedule_not_paused",
+        "already_running",
+        "waiting_parent",
+    }
+)
+_PROPOSAL_FORBIDDEN_403_CODES: frozenset[str] = frozenset(
+    {"permission_denied", "not_group_leader", "not_group_member"}
+)
+
+
+def proposal_error_status_code(err_code: str) -> int:
+    """Centralized HTTP status mapping for proposal & receipt replay error codes."""
+    if err_code in _PROPOSAL_CONFLICT_409_CODES:
+        return 409
+    if err_code in _PROPOSAL_FORBIDDEN_403_CODES:
+        return 403
+    return 422
+
 
 def is_external_execution_bundle(actions: Sequence[V2Action]) -> bool:
     """Return True iff the proposal executes via two-phase external Messaging/AI HTTP."""
     return any(a.type in EXTERNAL_EXECUTION_ACTION_TYPES for a in actions)
 
 
-def required_power_for_action(action: V2Action) -> str:
-    """Map any of the 27 typed V2/V3-M2 actions to its C6 power or governance sentinel."""
+def required_power_for_action(action: V2Action | SchedulableAction) -> str:
+    """Map any typed V2 / V3-M2 / V3-S1 action to its C6 power or governance sentinel."""
+    if isinstance(action, ScheduleActionAction):
+        return required_power_for_action(action.action)
+    if isinstance(
+        action,
+        (
+            RescheduleScheduledActionAction,
+            CancelScheduledActionAction,
+            ResumeScheduledActionAction,
+        ),
+    ):
+        return POWER_PERSONAL_ASSISTANT_USE
     if isinstance(action, CreateActivityBundleAction):
         return POWER_ACTIVITY_CREATE
     if isinstance(
@@ -187,7 +254,7 @@ def required_power_for_action(action: V2Action) -> str:
         return POWER_ATTENDANCE_MANAGE
     if isinstance(action, (AssignSessionVolunteersAction, RemoveSessionVolunteerAction)):
         return POWER_VOLUNTEER_MANAGE
-    if isinstance(action, PostGroupNoticeAction):
+    if isinstance(action, (PostGroupNoticeAction, SchedulablePostGroupNoticeAction)):
         return POWER_GROUP_NOTICE_SEND
     if isinstance(
         action,
@@ -223,7 +290,7 @@ async def check_action_authorization(
     session: AsyncSession,
     actor: User,
     org_id: int,
-    action: V2Action,
+    action: V2Action | SchedulableAction,
 ) -> Optional[str]:
     """Return missing power/governance sentinel if `actor` lacks authority, else None."""
     req = required_power_for_action(action)
@@ -267,7 +334,8 @@ def _build_org_notice_metadata(
     org_id: int,
     org_name: str,
     title: Optional[str],
-    proposal_id: uuid.UUID,
+    proposal_id: Optional[uuid.UUID] = None,
+    scheduled_action_id: Optional[uuid.UUID] = None,
 ) -> dict[str, Any]:
     """Build Schema-v6 compliant `org_notice` metadata (<= 4096 UTF-8 B, depth <= 6, no floats)."""
     clean_org = _truncate_utf8((org_name or "").strip(), 256)
@@ -277,8 +345,11 @@ def _build_org_notice_metadata(
         "skipKnowledgeExtraction": True,
         "orgId": int(org_id),
         "orgName": clean_org,
-        "proposalId": str(proposal_id),
     }
+    if proposal_id is not None:
+        meta["proposalId"] = str(proposal_id)
+    if scheduled_action_id is not None:
+        meta["scheduledActionId"] = str(scheduled_action_id)
     if title is not None and title.strip():
         meta["title"] = _truncate_utf8(title.strip(), 360)
 
@@ -313,7 +384,12 @@ def _build_group_reply_metadata(
 
 
 def _derive_notice_knowledge(
-    action: PostGroupNoticeAction | PostNoticeRequestPayload,
+    action: (
+        PostGroupNoticeAction
+        | PostNoticeRequestPayload
+        | SchedulablePostGroupNoticeAction
+        | SchedulablePostNoticeRequestPayload
+    ),
 ) -> tuple[str, str, bool]:
     """Return `(topic, statement, was_truncated)` for notice knowledge sync."""
     topic = (action.knowledge_topic or action.title or "Announcement").strip()[:120]
@@ -887,7 +963,10 @@ async def validate_proposal_phase_a_in_readonly_tx(
         )
 
     for action in request.actions:
-        if isinstance(action, PostGroupNoticeAction):
+        if isinstance(action, PostGroupNoticeAction) or (
+            isinstance(action, ScheduleActionAction)
+            and isinstance(action.action, SchedulablePostGroupNoticeAction)
+        ):
             # Missing `group_notice.send` returns structured `missing_power` error so AI Engine
             # can pivot to `submit_president_request`, while cross-org access stays 403.
             continue
@@ -904,12 +983,14 @@ async def validate_proposal_phase_a_in_readonly_tx(
     warnings: list[str] = []
     publish_blockers: list[str] = []
     expected_versions: dict[str, str] = {}
+    expected_facts_versions: dict[str, str] = {}
     hydrated_activities: dict[int, HydratedActivityOut] = {}
     hydrated_sessions: dict[int, HydratedSessionOut] = {}
     hydrated_students: dict[int, StudentSearchItemOut] = {}
     hydrated_groups: dict[str, HydratedGroupOut] = {}
     hydrated_org_members: dict[int, HydratedOrgMemberOut] = {}
     hydrated_presets: dict[str, HydratedPowerPresetOut] = {}
+    hydrated_scheduled_actions: dict[str, HydratedScheduledActionOut] = {}
 
     messaging_checks: list[_PhaseBMessagingCheck] = []
     ai_escalation_checks: list[_PhaseBAIEscalationCheck] = []
@@ -923,12 +1004,41 @@ async def validate_proposal_phase_a_in_readonly_tx(
     already_leader_group_cids: list[str] = []
     requester_already_notice_cids: list[str] = []
 
+    # Feature-flag gate for Slice 1 scheduler actions & member-requested schedules
+    uses_scheduler = any(
+        (a.type in SCHEDULER_ACTION_TYPES)
+        or (
+            isinstance(a, SubmitPresidentRequestAction)
+            and isinstance(a.requested_action, ScheduleActionRequestPayload)
+        )
+        for a in request.actions
+    )
+    if uses_scheduler and not settings.AI_SCHEDULER_SLICE1_ENABLED:
+        out_disabled = ValidateProposalOut(
+            valid=False,
+            allowed_variants=[],
+            errors=[
+                ProposalValidationErrorItem(
+                    action_index=0,
+                    field="type",
+                    code="feature_disabled",
+                    message="Scheduled actions are not enabled.",
+                )
+            ],
+        )
+        return DryRunPhaseAResult(
+            out=out_disabled,
+            is_create_bundle=False,
+            actor_id=actor.id,
+        )
+
     # In-memory virtual state for multi-action bundle simulation
     virtual_activities: dict[int, SimpleNamespace] = {}
     virtual_sessions_by_act: dict[int, list[SimpleNamespace]] = {}
     virtual_windows_by_session: dict[int, list[SimpleNamespace]] = {}
     virtual_volunteers_by_session: dict[int, set[int]] = {}
     initial_version_by_act: dict[int, str] = {}
+    initial_facts_version_by_act: dict[int, str] = {}
     virtual_org_members: dict[int, SimpleNamespace] = {}
     loaded_students_by_id: dict[int, Optional[Student]] = {}
 
@@ -1067,10 +1177,22 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 )
             )
             return
+        sess_rows = list(
+            (
+                await session.exec(
+                    select(ActivitySession)
+                    .where(ActivitySession.activity_id == activity_id)
+                    .order_by(ActivitySession.session_number.asc(), ActivitySession.id.asc())
+                )
+            ).all()
+        )
+        facts_ver = compute_activity_facts_version(act, sess_rows)
+        initial_facts_version_by_act[activity_id] = facts_ver
         hydrated_activities[activity_id] = HydratedActivityOut(
             id=activity_id,
             title=act.title,
             status=act.status.value,
+            facts_version=facts_ver,
         )
 
     async def _load_groups_by_cids(
@@ -1157,10 +1279,13 @@ async def validate_proposal_phase_a_in_readonly_tx(
         act_id: int,
         *,
         track_expected_version: bool = False,
+        track_expected_facts_version: bool = False,
     ) -> Optional[SimpleNamespace]:
         if act_id in virtual_activities:
             if track_expected_version:
                 expected_versions[str(act_id)] = initial_version_by_act[act_id]
+            if track_expected_facts_version and act_id in initial_facts_version_by_act:
+                expected_facts_versions[str(act_id)] = initial_facts_version_by_act[act_id]
             return virtual_activities[act_id]
         act = await session.get(Activity, act_id)
         if act is None:
@@ -1177,13 +1302,18 @@ async def validate_proposal_phase_a_in_readonly_tx(
             ).all()
         )
         ver = compute_activity_version(act, sess_rows)
+        facts_ver = compute_activity_facts_version(act, sess_rows)
         initial_version_by_act[act_id] = ver
+        initial_facts_version_by_act[act_id] = facts_ver
         if track_expected_version:
             expected_versions[str(act_id)] = ver
+        if track_expected_facts_version:
+            expected_facts_versions[str(act_id)] = facts_ver
         hydrated_activities[act_id] = HydratedActivityOut(
             id=act_id,
             title=act.title,
             status=act.status.value,
+            facts_version=facts_ver,
         )
         virtual_activities[act_id] = _clone_activity_in_memory(act)
         virtual_sessions_by_act[act_id] = [
@@ -1280,10 +1410,23 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         "Cannot clone an activity belonging to another organization"
                     )
                 else:
+                    src_sessions = list(
+                        (
+                            await session.exec(
+                                select(ActivitySession)
+                                .where(ActivitySession.activity_id == src.id)
+                                .order_by(
+                                    ActivitySession.session_number.asc(),
+                                    ActivitySession.id.asc(),
+                                )
+                            )
+                        ).all()
+                    )
                     hydrated_activities[action.cloned_from_activity_id] = HydratedActivityOut(
                         id=action.cloned_from_activity_id,
                         title=src.title,
                         status=src.status.value,
+                        facts_version=compute_activity_facts_version(src, src_sessions),
                     )
                     if src.registration_mode == "TEAM":
                         warnings.append(
@@ -2815,6 +2958,20 @@ async def validate_proposal_phase_a_in_readonly_tx(
                                 )
                             )
                             continue
+                    elif isinstance(inner_req, ScheduleActionRequestPayload):
+                        if inner_req.action.type == "publish_activity":
+                            if await PermissionService.can(
+                                session, actor, POWER_ACTIVITY_PUBLISH, org_id=request.org_id
+                            ):
+                                errors.append(
+                                    ProposalValidationErrorItem(
+                                        action_index=idx,
+                                        field="requested_action",
+                                        code="already_authorized",
+                                        message="You already hold activity.publish permission and can schedule publishing directly.",
+                                    )
+                                )
+                                continue
                     elif isinstance(inner_req, GrantPowerRequestPayload):
                         if not req_state.is_member:
                             errors.append(
@@ -2884,6 +3041,35 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     student_id=int(requester_student.id),
                     conversation_ids=list(inner_req.conversation_ids),
                 )
+            elif isinstance(inner_req, ScheduleActionRequestPayload):
+                if isinstance(inner_req.action, PublishActivityRequestPayload):
+                    sched_inner: SchedulableAction = PublishActivityAction(
+                        type="publish_activity",
+                        activity_id=inner_req.action.activity_id,
+                        expected_version=inner_req.action.expected_version,
+                        create_group=inner_req.action.create_group,
+                    )
+                else:
+                    assert isinstance(inner_req.action, SchedulablePostNoticeRequestPayload)
+                    sched_inner = SchedulablePostGroupNoticeAction(
+                        type="post_group_notice",
+                        conversation_ids=list(inner_req.action.conversation_ids),
+                        title=inner_req.action.title,
+                        text=inner_req.action.text,
+                        save_as_knowledge=inner_req.action.save_as_knowledge,
+                        knowledge_topic=inner_req.action.knowledge_topic,
+                        knowledge_statement=inner_req.action.knowledge_statement,
+                        knowledge_activity_id=inner_req.action.knowledge_activity_id,
+                        linked_activity_id=inner_req.action.linked_activity_id,
+                        expected_facts_version=inner_req.action.expected_facts_version,
+                        include_parent_created_group=False,
+                    )
+                translated = ScheduleActionAction(
+                    type="schedule_action",
+                    title=inner_req.title,
+                    trigger=inner_req.trigger,
+                    action=sched_inner,
+                )
             else:
                 assert isinstance(inner_req, PostNoticeRequestPayload)
                 translated = PostGroupNoticeAction(
@@ -2910,6 +3096,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
 
             # Merge hydrated entities & inner expected_versions (outer p1 keeps expected_versions={}).
             inner_expected_versions = dict(inner_phase_a.out.expected_versions)
+            expected_facts_versions.update(inner_phase_a.out.expected_facts_versions)
             inner_warnings = list(inner_phase_a.out.warnings)
             warnings.extend(inner_phase_a.out.warnings)
             for a_ent in inner_phase_a.out.hydrated_entities.activities:
@@ -2941,9 +3128,18 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 )
 
             # Remap Phase B checks for the inner action.
-            if isinstance(translated, PostGroupNoticeAction):
+            is_notice_handoff = isinstance(translated, PostGroupNoticeAction) or (
+                isinstance(translated, ScheduleActionAction)
+                and isinstance(translated.action, SchedulablePostGroupNoticeAction)
+            )
+            if is_notice_handoff:
                 requester_has_notice_power = await PermissionService.can(
                     session, actor, POWER_GROUP_NOTICE_SEND, org_id=request.org_id
+                )
+                notice_field_name = (
+                    "requested_action.action.conversation_ids"
+                    if isinstance(translated, ScheduleActionAction)
+                    else "requested_action.conversation_ids"
                 )
                 for chk in inner_phase_a.messaging_checks:
                     if chk.check_kind == "notice_manager":
@@ -2955,7 +3151,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
                                 conversation_id=chk.conversation_id,
                                 group_name=chk.group_name,
                                 check_kind="president_notice_manager",
-                                field_name="requested_action.conversation_ids",
+                                field_name=notice_field_name,
                             )
                         )
                         if requester_has_notice_power:
@@ -2968,7 +3164,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
                                     conversation_id=chk.conversation_id,
                                     group_name=chk.group_name,
                                     check_kind="requester_notice_already_leader_check",
-                                    field_name="requested_action.conversation_ids",
+                                    field_name=notice_field_name,
                                 )
                             )
             elif isinstance(translated, AddOrgGroupLeaderAction):
@@ -2994,6 +3190,762 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 )
             )
 
+        # --------------------------------------------------------------
+        # V3 Slice 1: Composable Scheduler Creation & Management Bundles
+        # --------------------------------------------------------------
+
+        elif isinstance(action, ScheduleActionAction):
+            from app.services.scheduled_action_service import (
+                ACTIVE_SCHEDULE_CAP,
+                ACTIVE_SCHEDULE_STATUSES,
+                RELATIVE_RESOLVE_TOLERANCE_SECONDS,
+                resolve_relative_anchor_timestamp,
+                validate_schedule_time_window,
+            )
+
+            # Check inclusive active-schedule cap once per creation bundle (on idx == 0)
+            if idx == 0:
+                existing_active = int(
+                    (
+                        await session.exec(
+                            select(func.count(ScheduledAction.id)).where(
+                                ScheduledAction.owner_user_id == actor.id,
+                                ScheduledAction.org_id == request.org_id,
+                                ScheduledAction.status.in_(ACTIVE_SCHEDULE_STATUSES),
+                            )
+                        )
+                    ).one()
+                )
+                if existing_active + len(request.actions) > ACTIVE_SCHEDULE_CAP:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=0,
+                            field="actions",
+                            code="schedule_limit_reached",
+                            message=(
+                                f"You already have {existing_active} active scheduled action(s) in "
+                                f"this organization; adding {len(request.actions)} exceeds the "
+                                f"limit of {ACTIVE_SCHEDULE_CAP}."
+                            ),
+                        )
+                    )
+
+            # Track resolved run_at per step_ref for depth-1 chained children
+            if idx == 0:
+                resolved_run_at_by_ref: dict[str, datetime] = {}
+
+            resolved_run_at: Optional[datetime] = None
+            trig = action.trigger
+            if isinstance(trig, AtTimeTrigger):
+                bounds_err = validate_schedule_time_window(trig.run_at, now_utc)
+                if bounds_err is not None:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="trigger.run_at",
+                            code=bounds_err[0],
+                            message=bounds_err[1],
+                        )
+                    )
+                else:
+                    resolved_run_at = trig.run_at
+            elif isinstance(trig, RelativeToEventTrigger):
+                trig_act = await _load_activity_state(
+                    trig.activity_id,
+                    track_expected_facts_version=isinstance(
+                        action.action, SchedulablePostGroupNoticeAction
+                    ),
+                )
+                if trig_act is None:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="trigger.activity_id",
+                            code="activity_not_found",
+                            message=f"Activity {trig.activity_id} not found.",
+                        )
+                    )
+                elif trig_act.registration_mode == "TEAM":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="trigger.activity_id",
+                            code="team_mode_unsupported",
+                            message="Scheduled actions are not supported for TEAM registration activities.",
+                        )
+                    )
+                elif trig_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="trigger.activity_id",
+                            code="activity_cancelled",
+                            message=f"Activity '{trig_act.title}' is {trig_act.status.value}.",
+                        )
+                    )
+                else:
+                    sess_map = {
+                        int(s.id): s
+                        for s in virtual_sessions_by_act.get(trig.activity_id, [])
+                        if s.id is not None
+                    }
+                    if trig.session_id is not None and trig.session_id in sess_map:
+                        s_obj = sess_map[trig.session_id]
+                        hydrated_sessions[int(s_obj.id)] = HydratedSessionOut(
+                            id=int(s_obj.id),
+                            activity_id=trig.activity_id,
+                            session_number=s_obj.session_number,
+                            session_date=s_obj.session_date,
+                            start_time=s_obj.start_time,
+                            end_time=s_obj.end_time,
+                            location=s_obj.location,
+                        )
+                    anchor_ts = resolve_relative_anchor_timestamp(
+                        trig_act,  # type: ignore[arg-type]
+                        sess_map,  # type: ignore[arg-type]
+                        anchor=trig.anchor,
+                        session_id=trig.session_id,
+                    )
+                    if anchor_ts is None:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="trigger.anchor",
+                                code="anchor_timestamp_unset",
+                                message=f"Anchor '{trig.anchor}' is not set or session was not found.",
+                            )
+                        )
+                    else:
+                        cand_run = anchor_ts + timedelta(minutes=trig.offset_minutes)
+                        bounds_err = validate_schedule_time_window(cand_run, now_utc)
+                        if bounds_err is not None:
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="trigger.offset_minutes",
+                                    code=bounds_err[0],
+                                    message=bounds_err[1],
+                                )
+                            )
+                        elif (
+                            abs((cand_run - trig.expected_resolved_run_at).total_seconds())
+                            > RELATIVE_RESOLVE_TOLERANCE_SECONDS
+                        ):
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="trigger.expected_resolved_run_at",
+                                    code="stale_schedule_time",
+                                    message="Resolved trigger time drifted from expected_resolved_run_at.",
+                                )
+                            )
+                        else:
+                            resolved_run_at = cand_run
+            else:
+                assert isinstance(trig, AfterScheduleTrigger)
+                parent_run = resolved_run_at_by_ref.get(trig.depends_on_ref)
+                if parent_run is not None:
+                    resolved_run_at = parent_run + timedelta(minutes=trig.delay_minutes)
+
+            if action.step_ref is not None and resolved_run_at is not None:
+                resolved_run_at_by_ref[action.step_ref] = resolved_run_at
+
+            # Validate inner action
+            inner_act = action.action
+            if isinstance(inner_act, SchedulablePostGroupNoticeAction):
+                has_notice_power = await PermissionService.can(
+                    session, actor, POWER_GROUP_NOTICE_SEND, org_id=request.org_id
+                )
+                if not has_notice_power:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="action.type",
+                            code="missing_power",
+                            message=(
+                                f"Missing required power '{POWER_GROUP_NOTICE_SEND}' "
+                                f"for organization {request.org_id}."
+                            ),
+                        )
+                    )
+                if inner_act.include_parent_created_group and not settings.MESSAGING_ENABLED:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="action.include_parent_created_group",
+                            code="messaging_disabled",
+                            message="Messaging must be enabled to target a parent-created activity group.",
+                        )
+                    )
+                if inner_act.linked_activity_id is not None:
+                    l_act = await _load_activity_state(
+                        inner_act.linked_activity_id,
+                        track_expected_facts_version=True,
+                    )
+                    if l_act is None:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="action.linked_activity_id",
+                                code="activity_not_found",
+                                message=f"Activity {inner_act.linked_activity_id} not found.",
+                            )
+                        )
+                    elif l_act.registration_mode == "TEAM":
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="action.linked_activity_id",
+                                code="team_mode_unsupported",
+                                message="Scheduled actions are not supported for TEAM registration activities.",
+                            )
+                        )
+                    elif l_act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="action.linked_activity_id",
+                                code="activity_cancelled",
+                                message=f"Activity '{l_act.title}' is {l_act.status.value}.",
+                            )
+                        )
+                    else:
+                        live_facts = initial_facts_version_by_act.get(inner_act.linked_activity_id)
+                        if (
+                            inner_act.expected_facts_version is not None
+                            and live_facts is not None
+                            and inner_act.expected_facts_version != live_facts
+                        ):
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="action.expected_facts_version",
+                                    code="stale_activity",
+                                    message=(
+                                        f"Activity '{l_act.title}' facts changed; refresh before scheduling."
+                                    ),
+                                )
+                            )
+
+                if inner_act.conversation_ids:
+                    by_cid, _ = await _load_groups_by_cids(inner_act.conversation_ids)
+                    missing_cids = [c for c in inner_act.conversation_ids if c not in by_cid]
+                    if missing_cids:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="action.conversation_ids",
+                                code="group_not_found",
+                                message=f"Active organization group(s) not found: {', '.join(missing_cids)}.",
+                            )
+                        )
+                    else:
+                        disabled_names: list[str] = []
+                        for cid in inner_act.conversation_ids:
+                            grp = by_cid[cid]
+                            if inner_act.save_as_knowledge and not grp.assistant_enabled:
+                                disabled_names.append(grp.name)
+                            if has_notice_power:
+                                messaging_checks.append(
+                                    _PhaseBMessagingCheck(
+                                        action_index=idx,
+                                        target_user_id=actor.id,
+                                        group_id=str(grp.id),
+                                        conversation_id=cid,
+                                        group_name=grp.name,
+                                        check_kind="notice_manager",
+                                        field_name="action.conversation_ids",
+                                    )
+                                )
+                        if disabled_names:
+                            warnings.append(
+                                f"Group assistant is disabled in {', '.join(disabled_names)}; "
+                                "notice will be posted without saving group knowledge there."
+                            )
+                if inner_act.save_as_knowledge:
+                    _, _, was_truncated = _derive_notice_knowledge(inner_act)
+                    if was_truncated:
+                        warnings.append(
+                            "Notice text exceeds 1000 characters; saved group knowledge will "
+                            "be shortened to 1000 characters unless knowledge_statement is provided."
+                        )
+                    if inner_act.knowledge_activity_id is not None:
+                        await _validate_linkable_activity(
+                            idx, "action.knowledge_activity_id", inner_act.knowledge_activity_id
+                        )
+            else:
+                # One of the other 13 SchedulableAction V2Actions
+                inner_aid = getattr(inner_act, "activity_id", None)
+                team_blocked = False
+                if isinstance(inner_aid, int):
+                    a_state = await _load_activity_state(
+                        inner_aid,
+                        track_expected_version=(inner_act.type in VERSIONED_SCHEDULE_ACTION_TYPES),
+                        track_expected_facts_version=True,
+                    )
+                    if a_state is not None and a_state.registration_mode == "TEAM":
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="action.activity_id",
+                                code="team_mode_unsupported",
+                                message="Scheduled actions are not supported for TEAM registration activities.",
+                            )
+                        )
+                        team_blocked = True
+
+                if not team_blocked:
+                    eval_now = resolved_run_at or now_utc
+                    inner_phase = await validate_proposal_phase_a_in_readonly_tx(
+                        session,
+                        actor=actor,
+                        request=ValidateProposalInput(
+                            org_id=request.org_id,
+                            actions=[inner_act],  # type: ignore[list-item]
+                        ),
+                        now_utc=eval_now,
+                    )
+                    expected_versions.update(inner_phase.out.expected_versions)
+                    expected_facts_versions.update(inner_phase.out.expected_facts_versions)
+                    warnings.extend(inner_phase.out.warnings)
+                    for a_ent in inner_phase.out.hydrated_entities.activities:
+                        hydrated_activities[a_ent.id] = a_ent
+                    for s_ent in inner_phase.out.hydrated_entities.sessions:
+                        hydrated_sessions[s_ent.id] = s_ent
+                    for stu_ent in inner_phase.out.hydrated_entities.students:
+                        hydrated_students[stu_ent.student_id] = stu_ent
+                    for g_ent in inner_phase.out.hydrated_entities.groups:
+                        hydrated_groups[g_ent.group_id] = g_ent
+                    for i_err in inner_phase.out.errors:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field=(
+                                    f"action.{i_err.field}" if i_err.field else "action"
+                                ),
+                                code=i_err.code,
+                                message=i_err.message,
+                            )
+                        )
+                    for m_chk in inner_phase.messaging_checks:
+                        messaging_checks.append(
+                            _PhaseBMessagingCheck(
+                                action_index=idx,
+                                target_user_id=m_chk.target_user_id,
+                                group_id=m_chk.group_id,
+                                conversation_id=m_chk.conversation_id,
+                                group_name=m_chk.group_name,
+                                check_kind=m_chk.check_kind,
+                                field_name=f"action.{m_chk.field_name}",
+                            )
+                        )
+                    for k_chk in inner_phase.ai_knowledge_checks:
+                        ai_knowledge_checks.append(
+                            _PhaseBAIKnowledgeCheck(
+                                action_index=idx,
+                                group_id=k_chk.group_id,
+                                conversation_id=k_chk.conversation_id,
+                                item_id=k_chk.item_id,
+                            )
+                        )
+
+        elif isinstance(
+            action,
+            (
+                RescheduleScheduledActionAction,
+                CancelScheduledActionAction,
+                ResumeScheduledActionAction,
+            ),
+        ):
+            from app.services.scheduled_action_service import (
+                MIN_SCHEDULE_LEAD_SECONDS,
+                RELATIVE_RESOLVE_TOLERANCE_SECONDS,
+                _has_started_delivery,
+                _parse_inner_schedulable_action,
+                resolve_relative_anchor_timestamp,
+                validate_schedule_time_window,
+            )
+
+            # Load all targeted scheduled actions once (on idx == 0) for conflict detection
+            if idx == 0:
+                mgmt_ids = [
+                    uuid.UUID(a.scheduled_action_id)
+                    for a in request.actions
+                    if isinstance(
+                        a,
+                        (
+                            RescheduleScheduledActionAction,
+                            CancelScheduledActionAction,
+                            ResumeScheduledActionAction,
+                        ),
+                    )
+                ]
+                loaded_mgmt_rows = {
+                    str(r.id): r
+                    for r in (
+                        await session.exec(
+                            select(ScheduledAction).where(
+                                ScheduledAction.id.in_(mgmt_ids),
+                                ScheduledAction.org_id == request.org_id,
+                                ScheduledAction.owner_user_id == actor.id,
+                            )
+                        )
+                    ).all()
+                }
+                cancelled_target_ids = {
+                    a.scheduled_action_id
+                    for a in request.actions
+                    if isinstance(a, CancelScheduledActionAction)
+                }
+
+            row = loaded_mgmt_rows.get(action.scheduled_action_id)
+            if row is None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="scheduled_action_id",
+                        code="scheduled_action_not_found",
+                        message=f"Scheduled action {action.scheduled_action_id} not found.",
+                    )
+                )
+                continue
+
+            hydrated_scheduled_actions[str(row.id)] = HydratedScheduledActionOut(
+                id=str(row.id),
+                title=row.title,
+                edit_rev=row.edit_rev,
+                action_type=row.action_type,
+                status=row.status,  # type: ignore[arg-type]
+                trigger_type=row.trigger_type,  # type: ignore[arg-type]
+                run_at=row.run_at,
+                run_at_local_label=format_campus_local_label(row.run_at, row.display_timezone),
+                linked_activity_id=row.linked_activity_id,
+                pause_reason=row.pause_reason,
+            )
+
+            if row.linked_activity_id is not None:
+                await _load_activity_state(
+                    row.linked_activity_id,
+                    track_expected_facts_version=(row.expected_facts_version is not None),
+                )
+
+            if isinstance(action, CancelScheduledActionAction):
+                if row.status == "running":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="scheduled_action_id",
+                            code="already_running",
+                            message="Scheduled action is currently executing.",
+                        )
+                    )
+                elif row.status in ("succeeded", "failed"):
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="scheduled_action_id",
+                            code="schedule_terminal",
+                            message=f"Scheduled action is already '{row.status}'.",
+                        )
+                    )
+                elif row.status != "cancelled" and row.edit_rev != action.expected_edit_rev:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="expected_edit_rev",
+                            code="stale_scheduled_action",
+                            message="Scheduled action was updated elsewhere; refresh and retry.",
+                        )
+                    )
+                continue
+
+            # Reschedule or Resume
+            if (
+                row.depends_on_schedule_id is not None
+                and str(row.depends_on_schedule_id) in cancelled_target_ids
+            ):
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="scheduled_action_id",
+                        code="conflicting_schedule_bundle",
+                        message="Cannot cancel parent scheduled action while modifying its child in the same bundle.",
+                    )
+                )
+                continue
+
+            inner_parsed = _parse_inner_schedulable_action(row)
+            missing_inner_auth = await check_action_authorization(
+                session, actor, request.org_id, inner_parsed
+            )
+            if missing_inner_auth is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="type",
+                        code="permission_denied",
+                        message=f"Missing required permission: {missing_inner_auth}.",
+                    )
+                )
+                continue
+
+            if row.edit_rev != action.expected_edit_rev:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="expected_edit_rev",
+                        code="stale_scheduled_action",
+                        message="Scheduled action was updated elsewhere; refresh and retry.",
+                    )
+                )
+                continue
+
+            if isinstance(action, RescheduleScheduledActionAction):
+                if row.status == "paused_stale":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="scheduled_action_id",
+                            code="schedule_paused_stale",
+                            message="Scheduled action is paused for review; use resume_scheduled_action instead.",
+                        )
+                    )
+                    continue
+                if row.status == "running":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="scheduled_action_id",
+                            code="already_running",
+                            message="Scheduled action is currently executing.",
+                        )
+                    )
+                    continue
+                if row.status not in ("waiting_parent", "pending"):
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="scheduled_action_id",
+                            code="schedule_terminal",
+                            message=f"Cannot modify scheduled action in status '{row.status}'.",
+                        )
+                    )
+                    continue
+            else:
+                assert isinstance(action, ResumeScheduledActionAction)
+                if row.status != "paused_stale":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="scheduled_action_id",
+                            code="schedule_not_paused",
+                            message=f"Only paused_stale actions can be resumed (current: {row.status}).",
+                        )
+                    )
+                    continue
+                needs_trig = (
+                    row.pause_reason in ("trigger_time_passed", "anchor_session_deleted")
+                    or row.run_at is None
+                    or ensure_timezone_aware(row.run_at) <= now_utc + timedelta(seconds=MIN_SCHEDULE_LEAD_SECONDS)  # type: ignore[operator]
+                )
+                if needs_trig and action.trigger is None:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="trigger",
+                            code="trigger_required_to_resume",
+                            message="A new future trigger time is required to resume this scheduled action.",
+                        )
+                    )
+                    continue
+
+            # Notice edit checks
+            notice_edit = bool(
+                action.model_fields_set & {"updated_notice_title", "updated_notice_text"}
+            )
+            if notice_edit:
+                if row.action_type != "post_group_notice":
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="updated_notice_text",
+                            code="invalid_patch_for_action",
+                            message="Notice title/text edits are only valid for post_group_notice.",
+                        )
+                    )
+                elif _has_started_delivery(row.delivery_progress):
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="updated_notice_text",
+                            code="delivery_already_started",
+                            message="Cannot edit notice text after delivery has started.",
+                        )
+                    )
+                else:
+                    eff_title = (
+                        action.updated_notice_title
+                        if "updated_notice_title" in action.model_fields_set
+                        else row.action_payload.get("title")
+                    )
+                    eff_text = (
+                        action.updated_notice_text
+                        if "updated_notice_text" in action.model_fields_set
+                        and action.updated_notice_text is not None
+                        else str(row.action_payload.get("text") or "")
+                    )
+                    if len(format_notice_wire_text(eff_title, eff_text).encode("utf-8")) > 7600:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="updated_notice_text",
+                                code="notice_too_long",
+                                message="Formatted notice text exceeds 7600 UTF-8 bytes.",
+                            )
+                        )
+
+            # Trigger / delay validation by chain_depth
+            req_delay = (
+                action.delay_minutes
+                if isinstance(action, RescheduleScheduledActionAction)
+                else None
+            )
+            if row.chain_depth == 1:
+                if row.status == "waiting_parent" and action.trigger is not None:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="trigger",
+                            code="invalid_trigger_for_chained_action",
+                            message="Waiting chained actions only support delay_minutes updates.",
+                        )
+                    )
+                elif row.status != "waiting_parent":
+                    if req_delay is not None:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="delay_minutes",
+                                code="invalid_delay_for_armed_action",
+                                message="Cannot update delay_minutes after parent completed.",
+                            )
+                        )
+                    if action.trigger is not None and not isinstance(action.trigger, AtTimeTrigger):
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="trigger",
+                                code="invalid_trigger_for_chained_action",
+                                message="Armed chained actions only accept at_time triggers.",
+                            )
+                        )
+            elif req_delay is not None:
+                errors.append(
+                    ProposalValidationErrorItem(
+                        action_index=idx,
+                        field="delay_minutes",
+                        code="invalid_delay_for_root_action",
+                        message="delay_minutes is only valid for chained after_schedule actions.",
+                    )
+                )
+
+            if action.trigger is not None:
+                if isinstance(action.trigger, AtTimeTrigger):
+                    b_err = validate_schedule_time_window(action.trigger.run_at, now_utc)
+                    if b_err is not None:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="trigger.run_at",
+                                code=b_err[0],
+                                message=b_err[1],
+                            )
+                        )
+                elif isinstance(action.trigger, RelativeToEventTrigger):
+                    if (
+                        row.linked_activity_id is not None
+                        and action.trigger.activity_id != row.linked_activity_id
+                    ):
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="trigger.activity_id",
+                                code="activity_mismatch",
+                                message="trigger.activity_id must match linked_activity_id.",
+                            )
+                        )
+                    else:
+                        t_act = await _load_activity_state(action.trigger.activity_id)
+                        if t_act is None:
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="trigger.activity_id",
+                                    code="activity_not_found",
+                                    message=f"Activity {action.trigger.activity_id} not found.",
+                                )
+                            )
+                        elif t_act.registration_mode == "TEAM":
+                            errors.append(
+                                ProposalValidationErrorItem(
+                                    action_index=idx,
+                                    field="trigger.activity_id",
+                                    code="team_mode_unsupported",
+                                    message="TEAM activities are not supported for scheduled actions.",
+                                )
+                            )
+                        else:
+                            s_map = {
+                                int(s.id): s
+                                for s in virtual_sessions_by_act.get(
+                                    action.trigger.activity_id, []
+                                )
+                                if s.id is not None
+                            }
+                            a_ts = resolve_relative_anchor_timestamp(
+                                t_act,  # type: ignore[arg-type]
+                                s_map,  # type: ignore[arg-type]
+                                anchor=action.trigger.anchor,
+                                session_id=action.trigger.session_id,
+                            )
+                            if a_ts is None:
+                                errors.append(
+                                    ProposalValidationErrorItem(
+                                        action_index=idx,
+                                        field="trigger.anchor",
+                                        code="anchor_timestamp_unset",
+                                        message=f"Anchor '{action.trigger.anchor}' is not set.",
+                                    )
+                                )
+                            else:
+                                c_run = a_ts + timedelta(minutes=action.trigger.offset_minutes)
+                                b_err = validate_schedule_time_window(c_run, now_utc)
+                                if b_err is not None:
+                                    errors.append(
+                                        ProposalValidationErrorItem(
+                                            action_index=idx,
+                                            field="trigger.offset_minutes",
+                                            code=b_err[0],
+                                            message=b_err[1],
+                                        )
+                                    )
+                                elif (
+                                    abs(
+                                        (
+                                            c_run - action.trigger.expected_resolved_run_at
+                                        ).total_seconds()
+                                    )
+                                    > RELATIVE_RESOLVE_TOLERANCE_SECONDS
+                                ):
+                                    errors.append(
+                                        ProposalValidationErrorItem(
+                                            action_index=idx,
+                                            field="trigger.expected_resolved_run_at",
+                                            code="stale_schedule_time",
+                                            message="Resolved schedule time drifted from expected_resolved_run_at.",
+                                        )
+                                    )
+
     valid = len(errors) == 0
     allowed_variants: list[ProposalVariant]
     if not valid:
@@ -3010,6 +3962,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
         errors=errors,
         warnings=warnings,
         expected_versions=expected_versions,
+        expected_facts_versions=expected_facts_versions,
         hydrated_entities=HydratedEntitiesOut(
             activities=list(hydrated_activities.values()),
             sessions=list(hydrated_sessions.values()),
@@ -3017,6 +3970,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
             groups=list(hydrated_groups.values()),
             org_members=list(hydrated_org_members.values()),
             presets=list(hydrated_presets.values()),
+            scheduled_actions=list(hydrated_scheduled_actions.values()),
         ),
     )
     return DryRunPhaseAResult(
@@ -3529,6 +4483,7 @@ async def run_validate_proposal_phase_b(
         errors=errors,
         warnings=warnings,
         expected_versions=dict(phase_a.out.expected_versions),
+        expected_facts_versions=dict(phase_a.out.expected_facts_versions),
         hydrated_entities=HydratedEntitiesOut(
             activities=list(phase_a.out.hydrated_entities.activities),
             sessions=list(phase_a.out.hydrated_entities.sessions),
@@ -3538,6 +4493,7 @@ async def run_validate_proposal_phase_b(
             knowledge_items=list(hydrated_knowledge.values()),
             org_members=list(phase_a.out.hydrated_entities.org_members),
             presets=list(phase_a.out.hydrated_entities.presets),
+            scheduled_actions=list(phase_a.out.hydrated_entities.scheduled_actions),
         ),
     )
 
@@ -3600,6 +4556,1070 @@ async def _record_failed_receipt(
         ).first()
 
 
+# ------------------------------------------------------------------
+# Single-Action Core-DB Flush-Only Executor (Shared by Immediate & Scheduled)
+# ------------------------------------------------------------------
+
+
+async def execute_single_core_db_action_in_tx(
+    session: AsyncSession,
+    *,
+    caller: User,
+    org_id: int,
+    action: V2Action | SchedulableAction,
+    locked_activities: Mapping[int, Activity],
+    db_now: datetime,
+    exclude_schedule_id: Optional[uuid.UUID] = None,
+) -> tuple[ProposalExecutionResultOut, list[PostCommitActivityEffect]]:
+    """Execute ONE flush-only Core-DB action inside an already-locked TX (ZERO commits/HTTP).
+
+    Shared verbatim by immediate `execute_approved_proposal` bundles and scheduled
+    `sweep_due_scheduled_actions` TX 2 execution to guarantee 100% parity.
+    """
+    from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activity_tx,
+    )
+
+    primary_activity_id: Optional[int] = None
+    primary_activity_status: Optional[str] = None
+    created_session_ids: list[int] = []
+    created_window_ids: list[int] = []
+    assigned_volunteer_student_ids: list[int] = []
+    post_commit_effects: list[PostCommitActivityEffect] = []
+    summary = "Changes applied."
+
+    if isinstance(action, UpdateActivityAction):
+        act = locked_activities[action.activity_id]
+        try:
+            (
+                _,
+                is_live,
+                reg_close_changed,
+                priority_changed,
+                old_is_priority,
+            ) = await ActivityService.apply_activity_update_in_tx(
+                session,
+                activity=act,
+                request=action.patch,
+                now=db_now,
+                exclude_schedule_id=exclude_schedule_id,
+            )
+        except ValidationError as exc:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=exc.message,
+                record_failed_receipt=True,
+            ) from None
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        if is_live:
+            post_commit_effects.append(
+                PostCommitActivityEffect(
+                    activity_id=act.id,  # type: ignore[arg-type]
+                    kind="live_updated",
+                    reason="activity_updated",
+                    reschedule_priority=(
+                        act.is_priority_activity
+                        and (reg_close_changed or priority_changed)
+                        and act.registration_close is not None
+                        and act.priority_finalized_at is None
+                    ),
+                    cancel_priority=(
+                        old_is_priority
+                        and (
+                            not act.is_priority_activity
+                            or act.registration_close is None
+                        )
+                    ),
+                    reschedule_block_consumption=(
+                        reg_close_changed
+                        and act.registration_close is not None
+                        and act.entry_mode != ActivityEntryMode.WALK_IN
+                    ),
+                    registration_close=act.registration_close,
+                    is_priority_activity=act.is_priority_activity,
+                )
+            )
+        summary = f"Updated {act.title}."
+
+    elif isinstance(action, PublishActivityAction):
+        act = locked_activities[action.activity_id]
+        if act.registration_mode == "TEAM":
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message="Team registration activities are not supported in V2.",
+                record_failed_receipt=True,
+            )
+        if act.status != ActivityStatus.DRAFT:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Only DRAFT activities can be published (current: {act.status.value}).",
+                record_failed_receipt=True,
+            )
+        sess_rows = list(
+            (
+                await session.exec(
+                    select(ActivitySession).where(
+                        ActivitySession.activity_id == act.id,
+                        ActivitySession.status != SessionStatus.CANCELLED,
+                    )
+                )
+            ).all()
+        )
+        if not sess_rows:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message="Cannot publish activity without any sessions.",
+                record_failed_receipt=True,
+            )
+        earliest = min(ensure_timezone_aware(s.start_time) for s in sess_rows)
+        try:
+            ActivityService.validate_v2_activity_invariants(
+                act,
+                earliest_session_start=earliest,
+                validate_questionnaire=False,
+            )
+        except ValidationError as exc:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=exc.message,
+                record_failed_receipt=True,
+            ) from None
+        act.status = ActivityStatus.PUBLISHED
+        act.published_at = db_now
+        act.updated_at = db_now
+        session.add(act)
+        await session.flush()
+        assert act.id is not None
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            act.id,
+            event_kind="activity_published",
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=db_now,
+        )
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        post_commit_effects.append(
+            PostCommitActivityEffect(
+                activity_id=act.id,
+                kind="published",
+                reason="activity_published",
+                create_group=action.create_group,
+                title=act.title,
+                description=act.description,
+                org_id=act.org_id,
+                entry_mode=(
+                    act.entry_mode.value
+                    if hasattr(act.entry_mode, "value")
+                    else str(act.entry_mode)
+                ),
+                start_date=act.start_date,
+                registration_close=act.registration_close,
+                is_priority_activity=act.is_priority_activity,
+            )
+        )
+        summary = f"Published {act.title}."
+
+    elif isinstance(action, AddSessionAction):
+        act = locked_activities[action.activity_id]
+        if act.registration_mode == "TEAM":
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message="Team registration activities are not supported in V2.",
+                record_failed_receipt=True,
+            )
+        if act.status in (
+            ActivityStatus.COMPLETED,
+            ActivityStatus.CANCELLED,
+            ActivityStatus.ARCHIVED,
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot add session to {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        dup = (
+            await session.exec(
+                select(ActivitySession.id).where(
+                    ActivitySession.activity_id == action.activity_id,
+                    ActivitySession.session_date == action.session.session_date,
+                )
+            )
+        ).first()
+        if dup is not None:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"A session already exists on {action.session.session_date.isoformat()}.",
+                record_failed_receipt=True,
+            )
+        existing_min = (
+            await session.exec(
+                select(func.min(ActivitySession.start_time)).where(
+                    ActivitySession.activity_id == action.activity_id,
+                    ActivitySession.status != SessionStatus.CANCELLED,
+                )
+            )
+        ).one()
+        earliest = action.session.start_time
+        if existing_min is not None:
+            em = ensure_timezone_aware(existing_min)
+            assert em is not None
+            earliest = min(earliest, em)
+        try:
+            ActivityService.validate_v2_activity_invariants(
+                act,
+                earliest_session_start=earliest,
+                validate_questionnaire=False,
+            )
+        except ValidationError as exc:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=exc.message,
+                record_failed_receipt=True,
+            ) from None
+        last_sess = (
+            await session.exec(
+                select(ActivitySession)
+                .where(ActivitySession.activity_id == action.activity_id)
+                .order_by(col(ActivitySession.session_number).desc())
+            )
+        ).first()
+        next_num = 1 if last_sess is None else last_sess.session_number + 1
+        new_sess = ActivitySession(
+            activity_id=action.activity_id,
+            session_number=next_num,
+            session_date=action.session.session_date,
+            location=action.session.location,
+            start_time=action.session.start_time,
+            end_time=action.session.end_time,
+            status=SessionStatus.SCHEDULED,
+            created_at=db_now,
+        )
+        session.add(new_sess)
+        await session.flush()
+        assert new_sess.id is not None
+        created_session_ids.append(new_sess.id)
+        await ActivityService._assign_creator_as_volunteer(
+            session=session,
+            activity=act,
+            activity_session=new_sess,
+        )
+        await ActivityService._sync_activity_dates(session, action.activity_id)
+        act.updated_at = db_now
+        session.add(act)
+        await session.flush()
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            action.activity_id,
+            event_kind="session_added",
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=db_now,
+        )
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
+            post_commit_effects.append(
+                PostCommitActivityEffect(
+                    activity_id=action.activity_id,
+                    kind="live_updated",
+                    reason="session_added",
+                )
+            )
+        summary = f"Added Session {next_num} to {act.title}."
+
+    elif isinstance(action, UpdateSessionAction):
+        act = locked_activities[action.activity_id]
+        if act.registration_mode == "TEAM":
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message="Team registration activities are not supported in V2.",
+                record_failed_receipt=True,
+            )
+        if act.status in (
+            ActivityStatus.COMPLETED,
+            ActivityStatus.CANCELLED,
+            ActivityStatus.ARCHIVED,
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot modify sessions on {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        act_sess = await session.get(ActivitySession, action.session_id)
+        if act_sess is None or act_sess.activity_id != action.activity_id:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Session {action.session_id} not found on activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        sess_start = ensure_timezone_aware(act_sess.start_time)
+        assert sess_start is not None
+        if act_sess.status == SessionStatus.CANCELLED or sess_start <= db_now:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message="Cannot modify a cancelled, live, or past session.",
+                record_failed_receipt=True,
+            )
+        dup = (
+            await session.exec(
+                select(ActivitySession.id).where(
+                    ActivitySession.activity_id == action.activity_id,
+                    ActivitySession.session_date == action.session.session_date,
+                    ActivitySession.id != action.session_id,
+                )
+            )
+        ).first()
+        if dup is not None:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"A session already exists on {action.session.session_date.isoformat()}.",
+                record_failed_receipt=True,
+            )
+        other_min = (
+            await session.exec(
+                select(func.min(ActivitySession.start_time)).where(
+                    ActivitySession.activity_id == action.activity_id,
+                    ActivitySession.id != action.session_id,
+                    ActivitySession.status != SessionStatus.CANCELLED,
+                )
+            )
+        ).one()
+        earliest = action.session.start_time
+        if other_min is not None:
+            om = ensure_timezone_aware(other_min)
+            assert om is not None
+            earliest = min(earliest, om)
+        existing_sess_windows = list(
+            (
+                await session.exec(
+                    select(AttendanceWindow).where(
+                        AttendanceWindow.session_id == action.session_id
+                    )
+                )
+            ).all()
+        )
+        try:
+            ActivityService.validate_v2_activity_invariants(
+                act,
+                earliest_session_start=earliest,
+                validate_questionnaire=False,
+            )
+            _validate_existing_windows_fit_session(
+                existing_sess_windows,
+                session_date=action.session.session_date,
+                session_start=action.session.start_time,
+                session_end=action.session.end_time,
+            )
+        except ValidationError as exc:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=exc.message,
+                record_failed_receipt=True,
+            ) from None
+        act_sess.session_date = action.session.session_date
+        act_sess.start_time = action.session.start_time
+        act_sess.end_time = action.session.end_time
+        act_sess.location = action.session.location
+        session.add(act_sess)
+        await session.flush()
+        await ActivityService._sync_activity_dates(session, action.activity_id)
+        act.updated_at = db_now
+        session.add(act)
+        await session.flush()
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            action.activity_id,
+            event_kind="session_updated",
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=db_now,
+        )
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
+            post_commit_effects.append(
+                PostCommitActivityEffect(
+                    activity_id=action.activity_id,
+                    kind="live_updated",
+                    reason="session_updated",
+                )
+            )
+        summary = f"Updated Session {act_sess.session_number} of {act.title}."
+
+    elif isinstance(action, DeleteSessionAction):
+        act = locked_activities[action.activity_id]
+        if act.registration_mode == "TEAM":
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message="Team registration activities are not supported in V2.",
+                record_failed_receipt=True,
+            )
+        if act.status in (
+            ActivityStatus.COMPLETED,
+            ActivityStatus.CANCELLED,
+            ActivityStatus.ARCHIVED,
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot delete sessions from {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        act_sess = await session.get(ActivitySession, action.session_id)
+        if act_sess is None or act_sess.activity_id != action.activity_id:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Session {action.session_id} not found on activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        sess_start = ensure_timezone_aware(act_sess.start_time)
+        assert sess_start is not None
+        if act_sess.status == SessionStatus.CANCELLED or sess_start <= db_now:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message="Cannot delete a cancelled, live, or past session.",
+                record_failed_receipt=True,
+            )
+        if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
+            rem_count = int(
+                (
+                    await session.exec(
+                        select(func.count(ActivitySession.id)).where(
+                            ActivitySession.activity_id == action.activity_id,
+                            ActivitySession.id != action.session_id,
+                            ActivitySession.status != SessionStatus.CANCELLED,
+                        )
+                    )
+                ).one()
+            )
+            if rem_count < 1:
+                raise ProposalExecutionError(
+                    status_code=422,
+                    code="validation_failed",
+                    message="Cannot delete the last remaining session of a published or active activity.",
+                    record_failed_receipt=True,
+                )
+        sess_num = act_sess.session_number
+        await session.delete(act_sess)
+        await session.flush()
+        await ActivityService._sync_activity_dates(session, action.activity_id)
+        act.updated_at = db_now
+        session.add(act)
+        await session.flush()
+        await reconcile_scheduled_actions_for_activity_tx(
+            session,
+            action.activity_id,
+            event_kind="session_deleted",
+            deleted_session_id=action.session_id,
+            exclude_schedule_id=exclude_schedule_id,
+            now_utc=db_now,
+        )
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
+            post_commit_effects.append(
+                PostCommitActivityEffect(
+                    activity_id=action.activity_id,
+                    kind="live_updated",
+                    reason="session_deleted",
+                )
+            )
+        summary = f"Deleted Session {sess_num} from {act.title}."
+
+    elif isinstance(action, CreateAttendanceWindowAction):
+        act = locked_activities[action.activity_id]
+        if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot create attendance window on {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        act_sess = await session.get(ActivitySession, action.session_id)
+        if (
+            act_sess is None
+            or act_sess.activity_id != action.activity_id
+            or act_sess.status == SessionStatus.CANCELLED
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Session {action.session_id} not found on activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        try:
+            eff_open, eff_close = _validate_window_times(
+                activity_entry_mode=act.entry_mode,
+                session_date=act_sess.session_date,
+                session_start=act_sess.start_time,
+                session_end=act_sess.end_time,
+                attendance_mode=action.attendance_mode,
+                is_live=action.is_live,
+                duration_minutes=action.duration_minutes,
+                opens_at=action.opens_at,
+                closes_at=action.closes_at,
+                now_utc=db_now,
+            )
+        except ValidationError as exc:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=exc.message,
+                record_failed_receipt=True,
+            ) from None
+
+        existing_windows = list(
+            (
+                await session.exec(
+                    select(AttendanceWindow)
+                    .where(AttendanceWindow.session_id == action.session_id)
+                    .order_by(AttendanceWindow.window_number.asc())
+                )
+            ).all()
+        )
+        overlap = _check_window_overlap(
+            existing_windows, opens_at=eff_open, closes_at=eff_close
+        )
+        if overlap is not None:
+            raise ProposalExecutionError(
+                status_code=409,
+                code="window_overlap",
+                message=(
+                    f"Cannot create window: overlaps with Window {overlap.window_number}."
+                ),
+                record_failed_receipt=True,
+            )
+        next_win_num = max((w.window_number for w in existing_windows), default=0) + 1
+        new_win = AttendanceWindow(
+            session_id=action.session_id,
+            window_number=next_win_num,
+            qr_token=AttendanceService.generate_qr_token(),
+            opens_at=eff_open,
+            closes_at=eff_close,
+            is_active=True,
+            attendance_mode=action.attendance_mode,
+        )
+        session.add(new_win)
+        await session.flush()
+        assert new_win.id is not None
+        created_window_ids.append(new_win.id)
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        summary = f"Created {action.attendance_mode.value} attendance window #{next_win_num}."
+
+    elif isinstance(action, ExtendAttendanceWindowAction):
+        act = locked_activities[action.activity_id]
+        if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot extend attendance window on {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        win = (
+            await session.exec(
+                select(AttendanceWindow)
+                .options(selectinload(AttendanceWindow.session))
+                .where(AttendanceWindow.id == action.window_id)
+                .with_for_update()
+            )
+        ).first()
+        if (
+            win is None
+            or win.session is None
+            or win.session.activity_id != action.activity_id
+            or win.session.status == SessionStatus.CANCELLED
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        win_open = ensure_timezone_aware(win.opens_at)
+        win_close = ensure_timezone_aware(win.closes_at)
+        assert win_open is not None and win_close is not None
+        new_close = win_close + timedelta(minutes=action.additional_minutes)
+        try:
+            _validate_extended_window_bounds(
+                session_end=win.session.end_time,
+                window_open=win_open,
+                new_close=new_close,
+            )
+        except ValidationError as exc:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=exc.message,
+                record_failed_receipt=True,
+            ) from None
+        sibling_windows = list(
+            (
+                await session.exec(
+                    select(AttendanceWindow).where(
+                        AttendanceWindow.session_id == win.session_id
+                    )
+                )
+            ).all()
+        )
+        overlap = _check_window_overlap(
+            sibling_windows,
+            opens_at=win_open,
+            closes_at=new_close,
+            exclude_window_id=action.window_id,
+        )
+        if overlap is not None:
+            raise ProposalExecutionError(
+                status_code=409,
+                code="window_overlap",
+                message=f"Extending overlaps with Window {overlap.window_number}.",
+                record_failed_receipt=True,
+            )
+        win.closes_at = new_close
+        session.add(win)
+        await session.flush()
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        summary = f"Extended Window #{win.window_number} by {action.additional_minutes} minutes."
+
+    elif isinstance(action, ActivateAttendanceWindowAction):
+        act = locked_activities[action.activity_id]
+        if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot activate attendance window on {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        win = (
+            await session.exec(
+                select(AttendanceWindow)
+                .options(selectinload(AttendanceWindow.session))
+                .where(AttendanceWindow.id == action.window_id)
+                .with_for_update()
+            )
+        ).first()
+        if (
+            win is None
+            or win.session is None
+            or win.session.activity_id != action.activity_id
+            or win.session.status == SessionStatus.CANCELLED
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        win.is_active = True
+        session.add(win)
+        await session.flush()
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        summary = f"Activated Window #{win.window_number}."
+
+    elif isinstance(action, DeactivateAttendanceWindowAction):
+        act = locked_activities[action.activity_id]
+        if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot deactivate attendance window on {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        win = (
+            await session.exec(
+                select(AttendanceWindow)
+                .options(selectinload(AttendanceWindow.session))
+                .where(AttendanceWindow.id == action.window_id)
+                .with_for_update()
+            )
+        ).first()
+        if (
+            win is None
+            or win.session is None
+            or win.session.activity_id != action.activity_id
+            or win.session.status == SessionStatus.CANCELLED
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        win.is_active = False
+        session.add(win)
+        await session.flush()
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        summary = f"Deactivated Window #{win.window_number}."
+
+    elif isinstance(action, AssignSessionVolunteersAction):
+        act = locked_activities[action.activity_id]
+        if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot assign volunteers on {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        act_sess = await session.get(ActivitySession, action.session_id)
+        if (
+            act_sess is None
+            or act_sess.activity_id != action.activity_id
+            or act_sess.status == SessionStatus.CANCELLED
+        ):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Session {action.session_id} not found on activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        student_rows = list(
+            (
+                await session.exec(
+                    select(Student)
+                    .join(User, User.id == Student.user_id)
+                    .where(
+                        Student.id.in_(action.student_ids),
+                        User.is_active == True,  # noqa: E712
+                    )
+                )
+            ).all()
+        )
+        found_ids = {int(s.id) for s in student_rows if s.id is not None}
+        missing = [sid for sid in action.student_ids if sid not in found_ids]
+        if missing:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Student(s) not found or inactive: {missing}.",
+                record_failed_receipt=True,
+            )
+        existing_vols = {
+            v.student_id: v
+            for v in (
+                await session.exec(
+                    select(SessionVolunteer).where(
+                        SessionVolunteer.session_id == action.session_id,
+                        SessionVolunteer.student_id.in_(action.student_ids),
+                    )
+                )
+            ).all()
+        }
+        newly_added = 0
+        for sid in action.student_ids:
+            existing_vol = existing_vols.get(sid)
+            if existing_vol is None:
+                session.add(
+                    SessionVolunteer(
+                        session_id=action.session_id,
+                        student_id=sid,
+                        assigned_by_user_id=caller.id,
+                        is_active=True,
+                    )
+                )
+                newly_added += 1
+            elif not existing_vol.is_active:
+                existing_vol.is_active = True
+                existing_vol.assigned_by_user_id = caller.id
+                session.add(existing_vol)
+                newly_added += 1
+            if sid not in assigned_volunteer_student_ids:
+                assigned_volunteer_student_ids.append(sid)
+        await session.flush()
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        summary = (
+            f"Assigned {len(action.student_ids)} volunteer(s) to Session {act_sess.session_number}"
+            + (
+                f" ({newly_added} new)."
+                if newly_added != len(action.student_ids)
+                else "."
+            )
+        )
+
+    elif isinstance(action, RemoveSessionVolunteerAction):
+        act = locked_activities[action.activity_id]
+        if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Cannot remove volunteers on {act.status.value} activity.",
+                record_failed_receipt=True,
+            )
+        act_sess = await session.get(ActivitySession, action.session_id)
+        if act_sess is None or act_sess.activity_id != action.activity_id:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Session {action.session_id} not found on activity {action.activity_id}.",
+                record_failed_receipt=True,
+            )
+        vol = (
+            await session.exec(
+                select(SessionVolunteer).where(
+                    SessionVolunteer.session_id == action.session_id,
+                    SessionVolunteer.student_id == action.student_id,
+                )
+            )
+        ).first()
+        if vol is None:
+            raise ProposalExecutionError(
+                status_code=422,
+                code="validation_failed",
+                message=f"Student {action.student_id} is not assigned as a volunteer for Session {act_sess.session_number}.",
+                record_failed_receipt=True,
+            )
+        await session.delete(vol)
+        await session.flush()
+        primary_activity_id = act.id
+        primary_activity_status = act.status.value
+        summary = f"Removed volunteer from Session {act_sess.session_number}."
+
+    else:
+        raise ValueError(f"Unsupported single Core-DB action: {type(action).__name__}")
+
+    result_out = ProposalExecutionResultOut(
+        summary=summary,
+        activity_id=primary_activity_id,
+        activity_status=primary_activity_status,
+        created_session_ids=created_session_ids,
+        created_window_ids=created_window_ids,
+        assigned_volunteer_student_ids=assigned_volunteer_student_ids,
+    )
+    return result_out, post_commit_effects
+
+
+async def _run_schedule_creation_preflight_outside_tx(
+    *,
+    session_maker: Callable[[], AsyncSession],
+    engine_client: Optional[MessagingEngineClient],
+    ai_client: Optional[AIEngineClient],
+    caller: User,
+    org_id: int,
+    actions: Sequence[ScheduleActionAction],
+) -> None:
+    """Step 1.5: Live Messaging/AI pre-flight OUTSIDE DB TX for schedule creation bundles."""
+    notice_cids: list[str] = []
+    member_gids: list[str] = []
+    kb_item_checks: list[tuple[str, int]] = []
+    for item in actions:
+        inner = item.action
+        if isinstance(inner, SchedulablePostGroupNoticeAction):
+            notice_cids.extend(inner.conversation_ids)
+        elif isinstance(inner, AddGroupKnowledgeAction):
+            member_gids.extend(inner.group_ids)
+        elif isinstance(inner, (UpdateGroupKnowledgeAction, RemoveGroupKnowledgeAction)):
+            member_gids.append(inner.group_id)
+            kb_item_checks.append((inner.group_id, inner.item_id))
+
+    if not notice_cids and not member_gids:
+        return
+
+    groups_by_cid: dict[str, SimpleNamespace] = {}
+    groups_by_gid: dict[str, SimpleNamespace] = {}
+    async with session_maker() as read_session:
+        if notice_cids:
+            cid_uuids = [uuid.UUID(c) for c in dict.fromkeys(notice_cids)]
+            rows = list(
+                (
+                    await read_session.exec(
+                        select(MessagingGroup).where(
+                            MessagingGroup.org_id == org_id,
+                            MessagingGroup.status == "active",
+                            MessagingGroup.conversation_id.in_(cid_uuids),
+                        )
+                    )
+                ).all()
+            )
+            for g in rows:
+                assert g.conversation_id is not None
+                groups_by_cid[str(g.conversation_id)] = SimpleNamespace(
+                    id=str(g.id),
+                    conversation_id=str(g.conversation_id),
+                    name=g.name,
+                    assistant_enabled=bool(g.assistant_enabled),
+                )
+            missing_cids = [c for c in dict.fromkeys(notice_cids) if c not in groups_by_cid]
+            if missing_cids:
+                raise ProposalExecutionError(
+                    status_code=422,
+                    code="group_not_found",
+                    message=f"Active organization group(s) not found: {', '.join(missing_cids)}.",
+                    record_failed_receipt=True,
+                )
+        if member_gids:
+            gid_uuids = [uuid.UUID(g) for g in dict.fromkeys(member_gids)]
+            rows = list(
+                (
+                    await read_session.exec(
+                        select(MessagingGroup).where(
+                            MessagingGroup.org_id == org_id,
+                            MessagingGroup.status == "active",
+                            MessagingGroup.conversation_id.is_not(None),
+                            MessagingGroup.id.in_(gid_uuids),
+                        )
+                    )
+                ).all()
+            )
+            for g in rows:
+                assert g.conversation_id is not None
+                groups_by_gid[str(g.id)] = SimpleNamespace(
+                    id=str(g.id),
+                    conversation_id=str(g.conversation_id),
+                    name=g.name,
+                    assistant_enabled=bool(g.assistant_enabled),
+                )
+            for gid in dict.fromkeys(member_gids):
+                grp = groups_by_gid.get(gid)
+                if grp is None:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="group_not_found",
+                        message=f"Active organization group {gid} not found.",
+                        record_failed_receipt=True,
+                    )
+                if not grp.assistant_enabled:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="assistant_disabled",
+                        message=f"Group assistant is disabled in {grp.name}.",
+                        record_failed_receipt=True,
+                    )
+
+    if engine_client is None:
+        raise ProposalExecutionError(
+            status_code=503,
+            code="transient_upstream_unavailable",
+            message="Messaging service temporarily unavailable; please retry.",
+            record_failed_receipt=False,
+        )
+
+    all_cids = list(
+        dict.fromkeys(
+            notice_cids + [groups_by_gid[g].conversation_id for g in member_gids]
+        )
+    )
+    member_map = await _fetch_conversation_members_bounded(engine_client, all_cids)
+    for cid in all_cids:
+        members, err_kind = member_map.get(cid, (None, "unavailable"))
+        if err_kind == "not_found":
+            raise ProposalExecutionError(
+                status_code=422,
+                code="group_not_found",
+                message=f"Group {cid} was not found in Messaging.",
+                record_failed_receipt=True,
+            )
+        if err_kind is not None or members is None:
+            raise ProposalExecutionError(
+                status_code=503,
+                code="transient_upstream_unavailable",
+                message="Messaging service temporarily unavailable; please retry.",
+                record_failed_receipt=False,
+            )
+
+    not_leader: list[str] = []
+    for cid in dict.fromkeys(notice_cids):
+        members = member_map[cid][0]
+        assert members is not None
+        mem = next((m for m in members if m.kind == "human" and m.sub == caller.id), None)
+        if mem is None or mem.role != "manager":
+            not_leader.append(f"{groups_by_cid[cid].name} ({cid})")
+    if not_leader:
+        raise ProposalExecutionError(
+            status_code=403,
+            code="not_group_leader",
+            message=f"You are no longer a group leader (manager) of: {', '.join(not_leader)}.",
+            record_failed_receipt=False,
+        )
+
+    not_member: list[str] = []
+    for gid in dict.fromkeys(member_gids):
+        cid = groups_by_gid[gid].conversation_id
+        members = member_map[cid][0]
+        assert members is not None
+        mem = next((m for m in members if m.kind == "human" and m.sub == caller.id), None)
+        if mem is None:
+            not_member.append(f"{groups_by_gid[gid].name} ({gid})")
+    if not_member:
+        raise ProposalExecutionError(
+            status_code=403,
+            code="not_group_member",
+            message=f"You are no longer a member of the group(s): {', '.join(not_member)}.",
+            record_failed_receipt=False,
+        )
+
+    if kb_item_checks:
+        if ai_client is None:
+            raise ProposalExecutionError(
+                status_code=503,
+                code="transient_upstream_unavailable",
+                message="Assistant service temporarily unavailable; please retry.",
+                record_failed_receipt=False,
+            )
+        items_by_group: dict[str, set[int]] = {}
+        for gid in dict.fromkeys(g for g, _ in kb_item_checks):
+            found: set[int] = set()
+            cursor: Optional[int] = None
+            for _ in range(10):
+                try:
+                    res = await ai_client.list_group_knowledge(
+                        group_id=gid, actor_id=caller.id, limit=200, cursor=cursor
+                    )
+                except AIEngineUnavailableError:
+                    raise ProposalExecutionError(
+                        status_code=503,
+                        code="transient_upstream_unavailable",
+                        message="Assistant service temporarily unavailable; please retry.",
+                        record_failed_receipt=False,
+                    ) from None
+                if res.status_code == 404:
+                    break
+                if res.status_code != 200:
+                    raise ProposalExecutionError(
+                        status_code=503,
+                        code="transient_upstream_unavailable",
+                        message="Assistant service temporarily unavailable; please retry.",
+                        record_failed_receipt=False,
+                    )
+                payload = json.loads(res.body.decode("utf-8"))
+                for it in payload.get("items") or []:
+                    if isinstance(it, dict) and isinstance(it.get("id"), int):
+                        found.add(int(it["id"]))
+                nxt = payload.get("next_cursor")
+                if not isinstance(nxt, int):
+                    break
+                cursor = nxt
+            items_by_group[gid] = found
+        for gid, item_id in kb_item_checks:
+            if item_id not in items_by_group.get(gid, set()):
+                raise ProposalExecutionError(
+                    status_code=422,
+                    code="knowledge_not_found",
+                    message=f"Active knowledge item {item_id} was not found in group {gid}.",
+                    record_failed_receipt=True,
+                )
+
+
 async def execute_approved_proposal(
     *,
     session_maker: Callable[[], AsyncSession],
@@ -3611,6 +5631,9 @@ async def execute_approved_proposal(
     expected_content_hash: str,
     raw_actions: list[dict[str, Any]],
     expected_versions_map: Optional[dict[str, str]] = None,
+    requested_by_user_id: Optional[str] = None,
+    engine_client: Optional[MessagingEngineClient] = None,
+    ai_client: Optional[AIEngineClient] = None,
 ) -> ProposalExecutionOutcome:
     """Verify C7 hash & C6 permissions, and atomically execute 1..10 actions with C10 receipt.
 
@@ -3710,6 +5733,22 @@ async def execute_approved_proposal(
         raise ValueError(
             "External execution bundles must run via execute_external_proposal, not execute_approved_proposal"
         )
+    is_schedule_creation_bundle = all(
+        a.type in SCHEDULE_CREATION_ACTION_TYPES for a in actions
+    )
+    is_schedule_management_bundle = all(
+        a.type in SCHEDULE_MANAGEMENT_ACTION_TYPES for a in actions
+    )
+    if (is_schedule_creation_bundle or is_schedule_management_bundle) and (
+        not settings.AI_SCHEDULER_SLICE1_ENABLED
+    ):
+        raise ProposalExecutionError(
+            status_code=409,
+            code="feature_disabled",
+            message="Scheduled actions are not enabled.",
+            record_failed_receipt=False,
+        )
+
     is_create_bundle = isinstance(actions[0], CreateActivityBundleAction)
     if is_create_bundle and variant not in ("draft", "publish"):
         raise ProposalExecutionError(
@@ -3725,6 +5764,34 @@ async def execute_approved_proposal(
             message="Non-creation proposals require variant 'execute'.",
             record_failed_receipt=False,
         )
+
+    # Step 1.5 (Schedule Creation Bundle): live Messaging/AI pre-flight OUTSIDE any DB TX!
+    if is_schedule_creation_bundle:
+        sched_items_pre = [a for a in actions if isinstance(a, ScheduleActionAction)]
+        try:
+            await _run_schedule_creation_preflight_outside_tx(
+                session_maker=session_maker,
+                engine_client=engine_client,
+                ai_client=ai_client,
+                caller=caller,
+                org_id=org_id,
+                actions=sched_items_pre,
+            )
+        except ProposalExecutionError as pre_exc:
+            if pre_exc.record_failed_receipt and pre_exc.receipt is None:
+                pre_exc.receipt = await _record_failed_receipt(
+                    session_maker,
+                    proposal_id=proposal_id,
+                    revision=revision,
+                    user_id=caller.id,
+                    org_id=org_id,
+                    variant=variant,
+                    content_hash=recomputed_hash,
+                    idempotency_key=idempotency_key,
+                    error_code=pre_exc.code,
+                    error_message=pre_exc.message,
+                )
+            raise pre_exc
 
     async def _run_in_tx(session: AsyncSession) -> ProposalExecutionOutcome:
             db_now: datetime = (
@@ -3831,13 +5898,7 @@ async def execute_approved_proposal(
                         )
                     if existing.execution_status == "failed":
                         err_code = existing.error_code or "validation_failed"
-                        status_code = (
-                            409
-                            if err_code in ("stale_activity", "window_overlap", "content_hash_mismatch")
-                            else 403
-                            if err_code == "permission_denied"
-                            else 422
-                        )
+                        status_code = proposal_error_status_code(err_code)
                         raise ProposalExecutionError(
                             status_code=status_code,
                             code=err_code,
@@ -3851,6 +5912,491 @@ async def execute_approved_proposal(
                     message="Proposal revision was already decided with a different action or variant.",
                     record_failed_receipt=False,
                     receipt=existing,
+                )
+
+            # --------------------------------------------------------------
+            # V3 Slice 1 Branch A: Atomic Schedule Creation Bundle TX
+            # --------------------------------------------------------------
+            if is_schedule_creation_bundle:
+                from app.services.scheduled_action_service import (
+                    ACTIVE_SCHEDULE_CAP,
+                    ACTIVE_SCHEDULE_STATUSES,
+                    RELATIVE_RESOLVE_TOLERANCE_SECONDS,
+                    _append_lifecycle_events,
+                    extract_linked_ids,
+                    lock_activities_asc,
+                    resolve_relative_anchor_timestamp,
+                    validate_schedule_time_window,
+                )
+
+                await session.execute(
+                    sa.text("SELECT pg_advisory_xact_lock(hashtext(:cap_key))"),
+                    {"cap_key": f"sched:{org_id}:{caller.id}"},
+                )
+
+                sched_items = [a for a in actions if isinstance(a, ScheduleActionAction)]
+                ref_aids: set[int] = set()
+                for s_item in sched_items:
+                    if isinstance(s_item.trigger, RelativeToEventTrigger):
+                        ref_aids.add(s_item.trigger.activity_id)
+                    if isinstance(s_item.action, SchedulablePostGroupNoticeAction):
+                        if s_item.action.linked_activity_id is not None:
+                            ref_aids.add(s_item.action.linked_activity_id)
+                    else:
+                        i_aid = getattr(s_item.action, "activity_id", None)
+                        if isinstance(i_aid, int):
+                            ref_aids.add(i_aid)
+
+                locked_acts = await lock_activities_asc(
+                    session, sorted(ref_aids), org_id=org_id
+                )
+                sessions_by_act: dict[int, list[ActivitySession]] = {}
+                act_versions_live: dict[int, str] = {}
+                facts_versions_live: dict[int, str] = {}
+                for aid in sorted(ref_aids):
+                    act = locked_acts.get(aid)
+                    if act is None:
+                        other_org_id = (
+                            await session.exec(
+                                select(Activity.org_id).where(Activity.id == aid)
+                            )
+                        ).first()
+                        if other_org_id is not None:
+                            raise ProposalExecutionError(
+                                status_code=403,
+                                code="permission_denied",
+                                message="Activity does not belong to this organization.",
+                                record_failed_receipt=False,
+                            )
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="activity_not_found",
+                            message=f"Activity {aid} not found.",
+                            record_failed_receipt=True,
+                        )
+                    if act.registration_mode == "TEAM":
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="team_mode_unsupported",
+                            message="Scheduled actions are not supported for TEAM registration activities.",
+                            record_failed_receipt=True,
+                        )
+                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
+                        raise ProposalExecutionError(
+                            status_code=409,
+                            code="activity_cancelled",
+                            message=f"Activity '{act.title}' is {act.status.value} and cannot be scheduled.",
+                            record_failed_receipt=True,
+                        )
+                    s_rows = list(
+                        (
+                            await session.exec(
+                                select(ActivitySession)
+                                .where(ActivitySession.activity_id == aid)
+                                .order_by(
+                                    ActivitySession.session_number.asc(),
+                                    ActivitySession.id.asc(),
+                                )
+                            )
+                        ).all()
+                    )
+                    sessions_by_act[aid] = s_rows
+                    act_versions_live[aid] = compute_activity_version(act, s_rows)
+                    facts_versions_live[aid] = compute_activity_facts_version(act, s_rows)
+
+                existing_active = int(
+                    (
+                        await session.exec(
+                            select(func.count(ScheduledAction.id)).where(
+                                ScheduledAction.owner_user_id == caller.id,
+                                ScheduledAction.org_id == org_id,
+                                ScheduledAction.status.in_(ACTIVE_SCHEDULE_STATUSES),
+                            )
+                        )
+                    ).one()
+                )
+                if existing_active + len(sched_items) > ACTIVE_SCHEDULE_CAP:
+                    raise ProposalExecutionError(
+                        status_code=409,
+                        code="schedule_limit_reached",
+                        message=(
+                            f"Active scheduled action limit ({ACTIVE_SCHEDULE_CAP}) reached for this organization."
+                        ),
+                        record_failed_receipt=True,
+                    )
+
+                batch_id = uuid.uuid4()
+                created_by_ref: dict[str, ScheduledAction] = {}
+                created_rows: list[ScheduledAction] = []
+
+                for step_idx, s_item in enumerate(sched_items):
+                    raw_step = raw_actions[step_idx]
+                    raw_inner = json.loads(json.dumps(raw_step["action"]))
+                    payload_hash = compute_scheduled_payload_hash(raw_inner)
+                    inner_act = s_item.action
+                    trig = s_item.trigger
+
+                    exp_act_ver: Optional[str] = None
+                    exp_facts_ver: Optional[str] = None
+                    if inner_act.type in VERSIONED_SCHEDULE_ACTION_TYPES:
+                        aid_v = int(getattr(inner_act, "activity_id"))
+                        exp_act_ver = str(getattr(inner_act, "expected_version"))
+                        if act_versions_live.get(aid_v) != exp_act_ver:
+                            raise ProposalExecutionError(
+                                status_code=409,
+                                code="stale_activity",
+                                message=f"Activity '{locked_acts[aid_v].title}' was modified after this proposal was drafted.",
+                                record_failed_receipt=True,
+                            )
+                    elif isinstance(inner_act, SchedulablePostGroupNoticeAction):
+                        if inner_act.include_parent_created_group and not settings.MESSAGING_ENABLED:
+                            raise ProposalExecutionError(
+                                status_code=422,
+                                code="messaging_disabled",
+                                message="Messaging must be enabled to target a parent-created activity group.",
+                                record_failed_receipt=True,
+                            )
+                        if inner_act.linked_activity_id is not None:
+                            exp_facts_ver = inner_act.expected_facts_version
+                            if facts_versions_live.get(inner_act.linked_activity_id) != exp_facts_ver:
+                                raise ProposalExecutionError(
+                                    status_code=409,
+                                    code="stale_activity",
+                                    message=f"Activity '{locked_acts[inner_act.linked_activity_id].title}' facts changed after drafting.",
+                                    record_failed_receipt=True,
+                                )
+
+                    linked_aid, linked_sid = await extract_linked_ids(
+                        session, trigger=trig, action=inner_act
+                    )
+
+                    run_at_val: Optional[datetime] = None
+                    rel_anchor: Optional[str] = None
+                    rel_offset: Optional[int] = None
+                    dep_id: Optional[uuid.UUID] = None
+                    delay_mins = 0
+                    depth_val = 0
+                    init_status = "pending"
+
+                    if isinstance(trig, AtTimeTrigger):
+                        b_err = validate_schedule_time_window(trig.run_at, db_now)
+                        if b_err is not None:
+                            raise ProposalExecutionError(
+                                status_code=409 if b_err[0] == "schedule_time_passed" else 422,
+                                code=b_err[0],
+                                message=b_err[1],
+                                record_failed_receipt=True,
+                            )
+                        run_at_val = trig.run_at
+                    elif isinstance(trig, RelativeToEventTrigger):
+                        act_t = locked_acts[trig.activity_id]
+                        s_map = {
+                            int(s.id): s
+                            for s in sessions_by_act.get(trig.activity_id, [])
+                            if s.id is not None
+                        }
+                        a_ts = resolve_relative_anchor_timestamp(
+                            act_t,
+                            s_map,
+                            anchor=trig.anchor,
+                            session_id=trig.session_id,
+                        )
+                        if a_ts is None:
+                            raise ProposalExecutionError(
+                                status_code=422,
+                                code="anchor_timestamp_unset",
+                                message=f"Anchor '{trig.anchor}' is not set or session was not found.",
+                                record_failed_receipt=True,
+                            )
+                        cand_run = a_ts + timedelta(minutes=trig.offset_minutes)
+                        b_err = validate_schedule_time_window(cand_run, db_now)
+                        if b_err is not None:
+                            raise ProposalExecutionError(
+                                status_code=409 if b_err[0] == "schedule_time_passed" else 422,
+                                code=b_err[0],
+                                message=b_err[1],
+                                record_failed_receipt=True,
+                            )
+                        if (
+                            abs((cand_run - trig.expected_resolved_run_at).total_seconds())
+                            > RELATIVE_RESOLVE_TOLERANCE_SECONDS
+                        ):
+                            raise ProposalExecutionError(
+                                status_code=409,
+                                code="stale_schedule_time",
+                                message="Activity schedule shifted before approval; please re-confirm.",
+                                record_failed_receipt=True,
+                            )
+                        run_at_val = cand_run
+                        rel_anchor = trig.anchor
+                        rel_offset = trig.offset_minutes
+                    else:
+                        assert isinstance(trig, AfterScheduleTrigger)
+                        parent_row = created_by_ref.get(trig.depends_on_ref)
+                        if parent_row is None:
+                            raise ProposalExecutionError(
+                                status_code=422,
+                                code="invalid_depends_on_ref",
+                                message=f"Parent step '{trig.depends_on_ref}' not found.",
+                                record_failed_receipt=True,
+                            )
+                        dep_id = parent_row.id
+                        delay_mins = trig.delay_minutes
+                        depth_val = 1
+                        init_status = "waiting_parent"
+                        run_at_val = None
+
+                    sched_row = ScheduledAction(
+                        id=uuid.uuid4(),
+                        org_id=org_id,
+                        owner_user_id=caller.id,
+                        requested_by_user_id=requested_by_user_id,
+                        source_proposal_id=proposal_id,
+                        source_revision=revision,
+                        approval_receipt_id=claimed_id,
+                        batch_id=batch_id,
+                        step_index=step_idx,
+                        edit_rev=1,
+                        action_type=inner_act.type,
+                        action_payload=raw_inner,
+                        payload_sha256=payload_hash,
+                        title=s_item.title,
+                        trigger_type=trig.type,
+                        run_at=run_at_val,
+                        next_attempt_at=None,
+                        display_timezone=settings.AI_DEFAULT_TIMEZONE,
+                        linked_activity_id=linked_aid,
+                        linked_session_id=linked_sid,
+                        relative_anchor=rel_anchor,
+                        offset_minutes=rel_offset,
+                        depends_on_schedule_id=dep_id,
+                        delay_minutes=delay_mins,
+                        chain_depth=depth_val,
+                        expected_activity_version=exp_act_ver,
+                        expected_facts_version=exp_facts_ver,
+                        stale_policy=s_item.stale_policy or "pause_on_change",
+                        status=init_status,
+                        pause_reason=None,
+                        attempts=0,
+                        max_attempts=4,
+                        delivery_progress={},
+                        created_at=db_now,
+                        updated_at=db_now,
+                    )
+                    session.add(sched_row)
+                    await session.flush()
+
+                    lbl = format_campus_local_label(sched_row.run_at, sched_row.display_timezone)
+                    _append_lifecycle_events(
+                        session,
+                        row=sched_row,
+                        event_type="created",
+                        from_status=None,
+                        to_status=init_status,
+                        actor_user_id=caller.id,
+                        now_utc=db_now,
+                        notify_dm=False,
+                        headline=f"Scheduled: {sched_row.title}",
+                        body=(
+                            f"Scheduled '{sched_row.title}' for {lbl}."
+                            if lbl
+                            else f"Scheduled '{sched_row.title}' (waiting for previous step)."
+                        ),
+                        severity="info",
+                    )
+                    if s_item.step_ref is not None:
+                        created_by_ref[s_item.step_ref] = sched_row
+                    created_rows.append(sched_row)
+
+                n_sched = len(created_rows)
+                summary_str = (
+                    f"Scheduled '{created_rows[0].title}'."
+                    if n_sched == 1
+                    else f"Scheduled {n_sched} actions."
+                )
+                result_out = ProposalExecutionResultOut(
+                    summary=summary_str,
+                    scheduled_action_ids=[str(r.id) for r in created_rows],
+                )
+                receipt_row = await session.get(AIApprovalReceipt, claimed_id)
+                assert receipt_row is not None
+                receipt_row.execution_result = result_out.model_dump(mode="json")
+                session.add(receipt_row)
+                await session.commit()
+                await session.refresh(receipt_row)
+                return ProposalExecutionOutcome(
+                    receipt=receipt_row,
+                    execution_result=result_out,
+                    idempotent_replay=False,
+                    post_commit_effects=[],
+                )
+
+            # --------------------------------------------------------------
+            # V3 Slice 1 Branch B: Atomic Schedule Management Bundle TX
+            # --------------------------------------------------------------
+            if is_schedule_management_bundle:
+                from app.services.ai_assistant_service import AssistantProxyHTTPError
+                from app.services.scheduled_action_service import (
+                    apply_schedule_mutation_in_tx,
+                    cancel_scheduled_action_in_tx,
+                    lock_activities_asc,
+                    lock_scheduled_actions_and_waiting_children,
+                )
+
+                mgmt_items = [
+                    a
+                    for a in actions
+                    if isinstance(
+                        a,
+                        (
+                            RescheduleScheduledActionAction,
+                            CancelScheduledActionAction,
+                            ResumeScheduledActionAction,
+                        ),
+                    )
+                ]
+                target_uuids = [uuid.UUID(m.scheduled_action_id) for m in mgmt_items]
+
+                peek_rows = (
+                    await session.exec(
+                        select(
+                            ScheduledAction.id,
+                            ScheduledAction.linked_activity_id,
+                            ScheduledAction.depends_on_schedule_id,
+                        ).where(ScheduledAction.id.in_(target_uuids))
+                    )
+                ).all()
+                mgmt_aids: set[int] = {
+                    int(aid) for _, aid, _ in peek_rows if aid is not None
+                }
+                for m in mgmt_items:
+                    if isinstance(
+                        m, (RescheduleScheduledActionAction, ResumeScheduledActionAction)
+                    ) and isinstance(m.trigger, RelativeToEventTrigger):
+                        mgmt_aids.add(m.trigger.activity_id)
+
+                locked_acts = await lock_activities_asc(
+                    session, sorted(mgmt_aids), org_id=org_id
+                )
+                locked_sched_list = await lock_scheduled_actions_and_waiting_children(
+                    session, target_uuids
+                )
+                locked_by_id = {str(r.id): r for r in locked_sched_list}
+
+                cancelled_ids_in_bundle = {
+                    m.scheduled_action_id
+                    for m in mgmt_items
+                    if isinstance(m, CancelScheduledActionAction)
+                }
+                for m in mgmt_items:
+                    if isinstance(
+                        m, (RescheduleScheduledActionAction, ResumeScheduledActionAction)
+                    ):
+                        r_obj = locked_by_id.get(m.scheduled_action_id)
+                        if (
+                            r_obj is not None
+                            and r_obj.depends_on_schedule_id is not None
+                            and str(r_obj.depends_on_schedule_id) in cancelled_ids_in_bundle
+                        ):
+                            raise ProposalExecutionError(
+                                status_code=422,
+                                code="conflicting_schedule_bundle",
+                                message="Cannot cancel parent scheduled action while modifying its child in the same bundle.",
+                                record_failed_receipt=True,
+                            )
+
+                resched_ids: list[str] = []
+                cancelled_ids_out: list[str] = []
+                resumed_ids_out: list[str] = []
+                mgmt_summaries: list[str] = []
+
+                for m in mgmt_items:
+                    r_obj = locked_by_id.get(m.scheduled_action_id)
+                    if r_obj is None or r_obj.org_id != org_id or r_obj.owner_user_id != caller.id:
+                        raise ProposalExecutionError(
+                            status_code=422,
+                            code="scheduled_action_not_found",
+                            message=f"Scheduled action {m.scheduled_action_id} not found.",
+                            record_failed_receipt=True,
+                        )
+                    try:
+                        if isinstance(m, CancelScheduledActionAction):
+                            children_for_r = [
+                                c
+                                for c in locked_sched_list
+                                if c.depends_on_schedule_id == r_obj.id
+                            ]
+                            _, casc_children = await cancel_scheduled_action_in_tx(
+                                session,
+                                row=r_obj,
+                                waiting_children=children_for_r,
+                                actor=caller,
+                                expected_edit_rev=m.expected_edit_rev,
+                                db_now=db_now,
+                            )
+                            cancelled_ids_out.append(str(r_obj.id))
+                            for c_ch in casc_children:
+                                cancelled_ids_out.append(str(c_ch.id))
+                            mgmt_summaries.append(f"Cancelled '{r_obj.title}'.")
+                        elif isinstance(m, RescheduleScheduledActionAction):
+                            await apply_schedule_mutation_in_tx(
+                                session,
+                                row=r_obj,
+                                actor=caller,
+                                mode="patch",
+                                expected_edit_rev=m.expected_edit_rev,
+                                trigger=m.trigger,
+                                delay_minutes=m.delay_minutes,
+                                updated_notice_title=m.updated_notice_title,
+                                updated_notice_text=m.updated_notice_text,
+                                fields_set=frozenset(m.model_fields_set),
+                                locked_activities=locked_acts,
+                                db_now=db_now,
+                            )
+                            resched_ids.append(str(r_obj.id))
+                            mgmt_summaries.append(f"Updated '{r_obj.title}'.")
+                        else:
+                            assert isinstance(m, ResumeScheduledActionAction)
+                            await apply_schedule_mutation_in_tx(
+                                session,
+                                row=r_obj,
+                                actor=caller,
+                                mode="resume",
+                                expected_edit_rev=m.expected_edit_rev,
+                                trigger=m.trigger,
+                                updated_notice_title=m.updated_notice_title,
+                                updated_notice_text=m.updated_notice_text,
+                                fields_set=frozenset(m.model_fields_set),
+                                locked_activities=locked_acts,
+                                db_now=db_now,
+                            )
+                            resumed_ids_out.append(str(r_obj.id))
+                            mgmt_summaries.append(f"Resumed '{r_obj.title}'.")
+                    except AssistantProxyHTTPError as exc:
+                        raise ProposalExecutionError(
+                            status_code=exc.status_code,
+                            code=exc.code,
+                            message=exc.message,
+                            record_failed_receipt=(exc.status_code != 403),
+                        ) from None
+
+                result_out = ProposalExecutionResultOut(
+                    summary=" ".join(mgmt_summaries) or "Scheduled actions updated.",
+                    scheduled_action_ids=resched_ids,
+                    cancelled_scheduled_action_ids=cancelled_ids_out,
+                    resumed_scheduled_action_ids=resumed_ids_out,
+                )
+                receipt_row = await session.get(AIApprovalReceipt, claimed_id)
+                assert receipt_row is not None
+                receipt_row.execution_result = result_out.model_dump(mode="json")
+                session.add(receipt_row)
+                await session.commit()
+                await session.refresh(receipt_row)
+                return ProposalExecutionOutcome(
+                    receipt=receipt_row,
+                    execution_result=result_out,
+                    idempotent_replay=False,
+                    post_commit_effects=[],
                 )
 
             # 3. Lock referenced activities in ascending ID order to avoid deadlocks and check versions.
@@ -4093,790 +6639,41 @@ async def execute_approved_proposal(
                     )
                     summary_parts.append(f"{verb} {new_act.title} ({sess_label}).")
 
-                elif isinstance(action, UpdateActivityAction):
-                    act = locked_activities[action.activity_id]
-                    try:
-                        (
-                            _,
-                            is_live,
-                            reg_close_changed,
-                            priority_changed,
-                            old_is_priority,
-                        ) = await ActivityService.apply_activity_update_in_tx(
-                            session,
-                            activity=act,
-                            request=action.patch,
-                            now=db_now,
-                        )
-                    except ValidationError as exc:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=exc.message,
-                            record_failed_receipt=True,
-                        ) from None
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    if is_live:
-                        post_commit_effects.append(
-                            PostCommitActivityEffect(
-                                activity_id=act.id,  # type: ignore[arg-type]
-                                kind="live_updated",
-                                reason="activity_updated",
-                                reschedule_priority=(
-                                    act.is_priority_activity
-                                    and (reg_close_changed or priority_changed)
-                                    and act.registration_close is not None
-                                    and act.priority_finalized_at is None
-                                ),
-                                cancel_priority=(
-                                    old_is_priority
-                                    and (
-                                        not act.is_priority_activity
-                                        or act.registration_close is None
-                                    )
-                                ),
-                                reschedule_block_consumption=(
-                                    reg_close_changed
-                                    and act.registration_close is not None
-                                    and act.entry_mode != ActivityEntryMode.WALK_IN
-                                ),
-                                registration_close=act.registration_close,
-                                is_priority_activity=act.is_priority_activity,
-                            )
-                        )
-                    summary_parts.append(f"Updated {act.title}.")
-
-                elif isinstance(action, PublishActivityAction):
-                    act = locked_activities[action.activity_id]
-                    if act.registration_mode == "TEAM":
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message="Team registration activities are not supported in V2.",
-                            record_failed_receipt=True,
-                        )
-                    if act.status != ActivityStatus.DRAFT:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Only DRAFT activities can be published (current: {act.status.value}).",
-                            record_failed_receipt=True,
-                        )
-                    sess_rows = list(
-                        (
-                            await session.exec(
-                                select(ActivitySession).where(
-                                    ActivitySession.activity_id == act.id,
-                                    ActivitySession.status != SessionStatus.CANCELLED,
-                                )
-                            )
-                        ).all()
+                elif isinstance(
+                    action,
+                    (
+                        UpdateActivityAction,
+                        PublishActivityAction,
+                        AddSessionAction,
+                        UpdateSessionAction,
+                        DeleteSessionAction,
+                        CreateAttendanceWindowAction,
+                        ExtendAttendanceWindowAction,
+                        ActivateAttendanceWindowAction,
+                        DeactivateAttendanceWindowAction,
+                        AssignSessionVolunteersAction,
+                        RemoveSessionVolunteerAction,
+                    ),
+                ):
+                    step_res, step_effects = await execute_single_core_db_action_in_tx(
+                        session,
+                        caller=caller,
+                        org_id=org_id,
+                        action=action,
+                        locked_activities=locked_activities,
+                        db_now=db_now,
                     )
-                    if not sess_rows:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message="Cannot publish activity without any sessions.",
-                            record_failed_receipt=True,
-                        )
-                    earliest = min(ensure_timezone_aware(s.start_time) for s in sess_rows)
-                    try:
-                        ActivityService.validate_v2_activity_invariants(
-                            act,
-                            earliest_session_start=earliest,
-                            validate_questionnaire=False,
-                        )
-                    except ValidationError as exc:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=exc.message,
-                            record_failed_receipt=True,
-                        ) from None
-                    act.status = ActivityStatus.PUBLISHED
-                    act.published_at = db_now
-                    act.updated_at = db_now
-                    session.add(act)
-                    await session.flush()
-                    assert act.id is not None
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    post_commit_effects.append(
-                        PostCommitActivityEffect(
-                            activity_id=act.id,
-                            kind="published",
-                            reason="activity_published",
-                            create_group=action.create_group,
-                            title=act.title,
-                            description=act.description,
-                            org_id=act.org_id,
-                            entry_mode=(
-                                act.entry_mode.value
-                                if hasattr(act.entry_mode, "value")
-                                else str(act.entry_mode)
-                            ),
-                            start_date=act.start_date,
-                            registration_close=act.registration_close,
-                            is_priority_activity=act.is_priority_activity,
-                        )
-                    )
-                    summary_parts.append(f"Published {act.title}.")
-
-                elif isinstance(action, AddSessionAction):
-                    act = locked_activities[action.activity_id]
-                    if act.registration_mode == "TEAM":
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message="Team registration activities are not supported in V2.",
-                            record_failed_receipt=True,
-                        )
-                    if act.status in (
-                        ActivityStatus.COMPLETED,
-                        ActivityStatus.CANCELLED,
-                        ActivityStatus.ARCHIVED,
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot add session to {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    dup = (
-                        await session.exec(
-                            select(ActivitySession.id).where(
-                                ActivitySession.activity_id == action.activity_id,
-                                ActivitySession.session_date == action.session.session_date,
-                            )
-                        )
-                    ).first()
-                    if dup is not None:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"A session already exists on {action.session.session_date.isoformat()}.",
-                            record_failed_receipt=True,
-                        )
-                    existing_min = (
-                        await session.exec(
-                            select(func.min(ActivitySession.start_time)).where(
-                                ActivitySession.activity_id == action.activity_id,
-                                ActivitySession.status != SessionStatus.CANCELLED,
-                            )
-                        )
-                    ).one()
-                    earliest = action.session.start_time
-                    if existing_min is not None:
-                        em = ensure_timezone_aware(existing_min)
-                        assert em is not None
-                        earliest = min(earliest, em)
-                    try:
-                        ActivityService.validate_v2_activity_invariants(
-                            act,
-                            earliest_session_start=earliest,
-                            validate_questionnaire=False,
-                        )
-                    except ValidationError as exc:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=exc.message,
-                            record_failed_receipt=True,
-                        ) from None
-                    last_sess = (
-                        await session.exec(
-                            select(ActivitySession)
-                            .where(ActivitySession.activity_id == action.activity_id)
-                            .order_by(col(ActivitySession.session_number).desc())
-                        )
-                    ).first()
-                    next_num = 1 if last_sess is None else last_sess.session_number + 1
-                    new_sess = ActivitySession(
-                        activity_id=action.activity_id,
-                        session_number=next_num,
-                        session_date=action.session.session_date,
-                        location=action.session.location,
-                        start_time=action.session.start_time,
-                        end_time=action.session.end_time,
-                        status=SessionStatus.SCHEDULED,
-                        created_at=db_now,
-                    )
-                    session.add(new_sess)
-                    await session.flush()
-                    assert new_sess.id is not None
-                    created_session_ids.append(new_sess.id)
-                    await ActivityService._assign_creator_as_volunteer(
-                        session=session,
-                        activity=act,
-                        activity_session=new_sess,
-                    )
-                    await ActivityService._sync_activity_dates(session, action.activity_id)
-                    act.updated_at = db_now
-                    session.add(act)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
-                        post_commit_effects.append(
-                            PostCommitActivityEffect(
-                                activity_id=action.activity_id,
-                                kind="live_updated",
-                                reason="session_added",
-                            )
-                        )
-                    summary_parts.append(f"Added Session {next_num} to {act.title}.")
-
-                elif isinstance(action, UpdateSessionAction):
-                    act = locked_activities[action.activity_id]
-                    if act.registration_mode == "TEAM":
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message="Team registration activities are not supported in V2.",
-                            record_failed_receipt=True,
-                        )
-                    if act.status in (
-                        ActivityStatus.COMPLETED,
-                        ActivityStatus.CANCELLED,
-                        ActivityStatus.ARCHIVED,
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot modify sessions on {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    act_sess = await session.get(ActivitySession, action.session_id)
-                    if act_sess is None or act_sess.activity_id != action.activity_id:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Session {action.session_id} not found on activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    sess_start = ensure_timezone_aware(act_sess.start_time)
-                    assert sess_start is not None
-                    if act_sess.status == SessionStatus.CANCELLED or sess_start <= db_now:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message="Cannot modify a cancelled, live, or past session.",
-                            record_failed_receipt=True,
-                        )
-                    dup = (
-                        await session.exec(
-                            select(ActivitySession.id).where(
-                                ActivitySession.activity_id == action.activity_id,
-                                ActivitySession.session_date == action.session.session_date,
-                                ActivitySession.id != action.session_id,
-                            )
-                        )
-                    ).first()
-                    if dup is not None:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"A session already exists on {action.session.session_date.isoformat()}.",
-                            record_failed_receipt=True,
-                        )
-                    other_min = (
-                        await session.exec(
-                            select(func.min(ActivitySession.start_time)).where(
-                                ActivitySession.activity_id == action.activity_id,
-                                ActivitySession.id != action.session_id,
-                                ActivitySession.status != SessionStatus.CANCELLED,
-                            )
-                        )
-                    ).one()
-                    earliest = action.session.start_time
-                    if other_min is not None:
-                        om = ensure_timezone_aware(other_min)
-                        assert om is not None
-                        earliest = min(earliest, om)
-                    existing_sess_windows = list(
-                        (
-                            await session.exec(
-                                select(AttendanceWindow).where(
-                                    AttendanceWindow.session_id == action.session_id
-                                )
-                            )
-                        ).all()
-                    )
-                    try:
-                        ActivityService.validate_v2_activity_invariants(
-                            act,
-                            earliest_session_start=earliest,
-                            validate_questionnaire=False,
-                        )
-                        _validate_existing_windows_fit_session(
-                            existing_sess_windows,
-                            session_date=action.session.session_date,
-                            session_start=action.session.start_time,
-                            session_end=action.session.end_time,
-                        )
-                    except ValidationError as exc:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=exc.message,
-                            record_failed_receipt=True,
-                        ) from None
-                    act_sess.session_date = action.session.session_date
-                    act_sess.start_time = action.session.start_time
-                    act_sess.end_time = action.session.end_time
-                    act_sess.location = action.session.location
-                    session.add(act_sess)
-                    await session.flush()
-                    await ActivityService._sync_activity_dates(session, action.activity_id)
-                    act.updated_at = db_now
-                    session.add(act)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
-                        post_commit_effects.append(
-                            PostCommitActivityEffect(
-                                activity_id=action.activity_id,
-                                kind="live_updated",
-                                reason="session_updated",
-                            )
-                        )
-                    summary_parts.append(f"Updated Session {act_sess.session_number} of {act.title}.")
-
-                elif isinstance(action, DeleteSessionAction):
-                    act = locked_activities[action.activity_id]
-                    if act.registration_mode == "TEAM":
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message="Team registration activities are not supported in V2.",
-                            record_failed_receipt=True,
-                        )
-                    if act.status in (
-                        ActivityStatus.COMPLETED,
-                        ActivityStatus.CANCELLED,
-                        ActivityStatus.ARCHIVED,
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot delete sessions from {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    act_sess = await session.get(ActivitySession, action.session_id)
-                    if act_sess is None or act_sess.activity_id != action.activity_id:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Session {action.session_id} not found on activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    sess_start = ensure_timezone_aware(act_sess.start_time)
-                    assert sess_start is not None
-                    if act_sess.status == SessionStatus.CANCELLED or sess_start <= db_now:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message="Cannot delete a cancelled, live, or past session.",
-                            record_failed_receipt=True,
-                        )
-                    if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
-                        rem_count = int(
-                            (
-                                await session.exec(
-                                    select(func.count(ActivitySession.id)).where(
-                                        ActivitySession.activity_id == action.activity_id,
-                                        ActivitySession.id != action.session_id,
-                                        ActivitySession.status != SessionStatus.CANCELLED,
-                                    )
-                                )
-                            ).one()
-                        )
-                        if rem_count < 1:
-                            raise ProposalExecutionError(
-                                status_code=422,
-                                code="validation_failed",
-                                message="Cannot delete the last remaining session of a published or active activity.",
-                                record_failed_receipt=True,
-                            )
-                    sess_num = act_sess.session_number
-                    await session.delete(act_sess)
-                    await session.flush()
-                    await ActivityService._sync_activity_dates(session, action.activity_id)
-                    act.updated_at = db_now
-                    session.add(act)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    if act.status in (ActivityStatus.PUBLISHED, ActivityStatus.ACTIVE):
-                        post_commit_effects.append(
-                            PostCommitActivityEffect(
-                                activity_id=action.activity_id,
-                                kind="live_updated",
-                                reason="session_deleted",
-                            )
-                        )
-                    summary_parts.append(f"Deleted Session {sess_num} from {act.title}.")
-
-                elif isinstance(action, CreateAttendanceWindowAction):
-                    act = locked_activities[action.activity_id]
-                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot create attendance window on {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    act_sess = await session.get(ActivitySession, action.session_id)
-                    if (
-                        act_sess is None
-                        or act_sess.activity_id != action.activity_id
-                        or act_sess.status == SessionStatus.CANCELLED
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Session {action.session_id} not found on activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    try:
-                        eff_open, eff_close = _validate_window_times(
-                            activity_entry_mode=act.entry_mode,
-                            session_date=act_sess.session_date,
-                            session_start=act_sess.start_time,
-                            session_end=act_sess.end_time,
-                            attendance_mode=action.attendance_mode,
-                            is_live=action.is_live,
-                            duration_minutes=action.duration_minutes,
-                            opens_at=action.opens_at,
-                            closes_at=action.closes_at,
-                            now_utc=db_now,
-                        )
-                    except ValidationError as exc:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=exc.message,
-                            record_failed_receipt=True,
-                        ) from None
-
-                    existing_windows = list(
-                        (
-                            await session.exec(
-                                select(AttendanceWindow)
-                                .where(AttendanceWindow.session_id == action.session_id)
-                                .order_by(AttendanceWindow.window_number.asc())
-                            )
-                        ).all()
-                    )
-                    overlap = _check_window_overlap(
-                        existing_windows, opens_at=eff_open, closes_at=eff_close
-                    )
-                    if overlap is not None:
-                        raise ProposalExecutionError(
-                            status_code=409,
-                            code="window_overlap",
-                            message=(
-                                f"Cannot create window: overlaps with Window {overlap.window_number}."
-                            ),
-                            record_failed_receipt=True,
-                        )
-                    next_win_num = (
-                        max((w.window_number for w in existing_windows), default=0) + 1
-                    )
-                    new_win = AttendanceWindow(
-                        session_id=action.session_id,
-                        window_number=next_win_num,
-                        qr_token=AttendanceService.generate_qr_token(),
-                        opens_at=eff_open,
-                        closes_at=eff_close,
-                        is_active=True,
-                        attendance_mode=action.attendance_mode,
-                    )
-                    session.add(new_win)
-                    await session.flush()
-                    assert new_win.id is not None
-                    created_window_ids.append(new_win.id)
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    summary_parts.append(
-                        f"Created {action.attendance_mode.value} attendance window #{next_win_num}."
-                    )
-
-                elif isinstance(action, ExtendAttendanceWindowAction):
-                    act = locked_activities[action.activity_id]
-                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot extend attendance window on {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    win = (
-                        await session.exec(
-                            select(AttendanceWindow)
-                            .options(selectinload(AttendanceWindow.session))
-                            .where(AttendanceWindow.id == action.window_id)
-                            .with_for_update()
-                        )
-                    ).first()
-                    if (
-                        win is None
-                        or win.session is None
-                        or win.session.activity_id != action.activity_id
-                        or win.session.status == SessionStatus.CANCELLED
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    win_open = ensure_timezone_aware(win.opens_at)
-                    win_close = ensure_timezone_aware(win.closes_at)
-                    assert win_open is not None and win_close is not None
-                    new_close = win_close + timedelta(minutes=action.additional_minutes)
-                    try:
-                        _validate_extended_window_bounds(
-                            session_end=win.session.end_time,
-                            window_open=win_open,
-                            new_close=new_close,
-                        )
-                    except ValidationError as exc:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=exc.message,
-                            record_failed_receipt=True,
-                        ) from None
-                    sibling_windows = list(
-                        (
-                            await session.exec(
-                                select(AttendanceWindow).where(
-                                    AttendanceWindow.session_id == win.session_id
-                                )
-                            )
-                        ).all()
-                    )
-                    overlap = _check_window_overlap(
-                        sibling_windows,
-                        opens_at=win_open,
-                        closes_at=new_close,
-                        exclude_window_id=action.window_id,
-                    )
-                    if overlap is not None:
-                        raise ProposalExecutionError(
-                            status_code=409,
-                            code="window_overlap",
-                            message=f"Extending overlaps with Window {overlap.window_number}.",
-                            record_failed_receipt=True,
-                        )
-                    win.closes_at = new_close
-                    session.add(win)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    summary_parts.append(
-                        f"Extended Window #{win.window_number} by {action.additional_minutes} minutes."
-                    )
-
-                elif isinstance(action, ActivateAttendanceWindowAction):
-                    act = locked_activities[action.activity_id]
-                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot activate attendance window on {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    win = (
-                        await session.exec(
-                            select(AttendanceWindow)
-                            .options(selectinload(AttendanceWindow.session))
-                            .where(AttendanceWindow.id == action.window_id)
-                            .with_for_update()
-                        )
-                    ).first()
-                    if (
-                        win is None
-                        or win.session is None
-                        or win.session.activity_id != action.activity_id
-                        or win.session.status == SessionStatus.CANCELLED
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    win.is_active = True
-                    session.add(win)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    summary_parts.append(f"Activated Window #{win.window_number}.")
-
-                elif isinstance(action, DeactivateAttendanceWindowAction):
-                    act = locked_activities[action.activity_id]
-                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot deactivate attendance window on {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    win = (
-                        await session.exec(
-                            select(AttendanceWindow)
-                            .options(selectinload(AttendanceWindow.session))
-                            .where(AttendanceWindow.id == action.window_id)
-                            .with_for_update()
-                        )
-                    ).first()
-                    if (
-                        win is None
-                        or win.session is None
-                        or win.session.activity_id != action.activity_id
-                        or win.session.status == SessionStatus.CANCELLED
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Attendance window {action.window_id} not found on an active session of activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    win.is_active = False
-                    session.add(win)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    summary_parts.append(f"Deactivated Window #{win.window_number}.")
-
-                elif isinstance(action, AssignSessionVolunteersAction):
-                    act = locked_activities[action.activity_id]
-                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot assign volunteers on {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    act_sess = await session.get(ActivitySession, action.session_id)
-                    if (
-                        act_sess is None
-                        or act_sess.activity_id != action.activity_id
-                        or act_sess.status == SessionStatus.CANCELLED
-                    ):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Session {action.session_id} not found on activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    student_rows = list(
-                        (
-                            await session.exec(
-                                select(Student)
-                                .join(User, User.id == Student.user_id)
-                                .where(
-                                    Student.id.in_(action.student_ids),
-                                    User.is_active == True,  # noqa: E712
-                                )
-                            )
-                        ).all()
-                    )
-                    found_ids = {int(s.id) for s in student_rows if s.id is not None}
-                    missing = [sid for sid in action.student_ids if sid not in found_ids]
-                    if missing:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Student(s) not found or inactive: {missing}.",
-                            record_failed_receipt=True,
-                        )
-                    existing_vols = {
-                        v.student_id: v
-                        for v in (
-                            await session.exec(
-                                select(SessionVolunteer).where(
-                                    SessionVolunteer.session_id == action.session_id,
-                                    SessionVolunteer.student_id.in_(action.student_ids),
-                                )
-                            )
-                        ).all()
-                    }
-                    newly_added = 0
-                    for sid in action.student_ids:
-                        existing_vol = existing_vols.get(sid)
-                        if existing_vol is None:
-                            session.add(
-                                SessionVolunteer(
-                                    session_id=action.session_id,
-                                    student_id=sid,
-                                    assigned_by_user_id=caller.id,
-                                    is_active=True,
-                                )
-                            )
-                            newly_added += 1
-                        elif not existing_vol.is_active:
-                            existing_vol.is_active = True
-                            existing_vol.assigned_by_user_id = caller.id
-                            session.add(existing_vol)
-                            newly_added += 1
-                        if sid not in assigned_volunteer_student_ids:
-                            assigned_volunteer_student_ids.append(sid)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    summary_parts.append(
-                        f"Assigned {len(action.student_ids)} volunteer(s) to Session {act_sess.session_number}"
-                        + (
-                            f" ({newly_added} new)."
-                            if newly_added != len(action.student_ids)
-                            else "."
-                        )
-                    )
-
-                elif isinstance(action, RemoveSessionVolunteerAction):
-                    act = locked_activities[action.activity_id]
-                    if act.status in (ActivityStatus.CANCELLED, ActivityStatus.ARCHIVED):
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Cannot remove volunteers on {act.status.value} activity.",
-                            record_failed_receipt=True,
-                        )
-                    act_sess = await session.get(ActivitySession, action.session_id)
-                    if act_sess is None or act_sess.activity_id != action.activity_id:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Session {action.session_id} not found on activity {action.activity_id}.",
-                            record_failed_receipt=True,
-                        )
-                    vol = (
-                        await session.exec(
-                            select(SessionVolunteer).where(
-                                SessionVolunteer.session_id == action.session_id,
-                                SessionVolunteer.student_id == action.student_id,
-                            )
-                        )
-                    ).first()
-                    if vol is None:
-                        raise ProposalExecutionError(
-                            status_code=422,
-                            code="validation_failed",
-                            message=f"Student {action.student_id} is not assigned as a volunteer for Session {act_sess.session_number}.",
-                            record_failed_receipt=True,
-                        )
-                    await session.delete(vol)
-                    await session.flush()
-                    primary_activity_id = primary_activity_id or act.id
-                    primary_activity_status = act.status.value
-                    summary_parts.append(
-                        f"Removed volunteer from Session {act_sess.session_number}."
-                    )
+                    if primary_activity_id is None:
+                        primary_activity_id = step_res.activity_id
+                    if step_res.activity_status is not None:
+                        primary_activity_status = step_res.activity_status
+                    created_session_ids.extend(step_res.created_session_ids)
+                    created_window_ids.extend(step_res.created_window_ids)
+                    for vsid in step_res.assigned_volunteer_student_ids:
+                        if vsid not in assigned_volunteer_student_ids:
+                            assigned_volunteer_student_ids.append(vsid)
+                    post_commit_effects.extend(step_effects)
+                    summary_parts.append(step_res.summary)
 
                 # ----------------------------------------------------------
                 # V3-M2 Pillar 3: Atomic Core-DB Org Delegation Actions
@@ -5232,6 +7029,11 @@ def _build_member_request_p2_title_and_summary(
         title = f"Notice request: {notice_label}"[:120]
         summary = f"{req} requested posting '{notice_label}' to {grp_count} group(s)."[:240]
         return title, summary
+    if isinstance(inner_action, ScheduleActionAction):
+        sched_label = inner_action.title
+        title = f"Scheduled request: {sched_label}"[:120]
+        summary = f"{req} requested scheduling '{sched_label}'."[:240]
+        return title, summary
     return f"Approval request from {req}"[:120], f"{req} submitted an approval request."[:240]
 
 
@@ -5251,20 +7053,7 @@ def _replay_existing_receipt_or_raise(
             )
         if existing.execution_status == "failed":
             err_code = existing.error_code or "validation_failed"
-            status_code = (
-                409
-                if err_code
-                in (
-                    "stale_activity",
-                    "window_overlap",
-                    "content_hash_mismatch",
-                    "request_limit_reached",
-                    "acting_president_active",
-                )
-                else 403
-                if err_code in ("permission_denied", "not_group_leader", "not_group_member")
-                else 422
-            )
+            status_code = proposal_error_status_code(err_code)
             raise ProposalExecutionError(
                 status_code=status_code,
                 code=err_code,
@@ -5639,12 +7428,12 @@ async def execute_external_proposal(
 
                 if handoff_phase_a.out.errors:
                     first_e = handoff_phase_a.out.errors[0]
-                    err_status = 409 if first_e.code == "stale_activity" else 422
+                    err_status = proposal_error_status_code(first_e.code)
                     raise ProposalExecutionError(
                         status_code=err_status,
                         code=first_e.code,
                         message=first_e.message,
-                        record_failed_receipt=True,
+                        record_failed_receipt=(first_e.code != "feature_disabled"),
                     )
 
                 real_pres = await _resolve_real_president(session, org_id)
@@ -5801,24 +7590,27 @@ async def execute_external_proposal(
 
         if not handoff_val_out.valid:
             first_e = handoff_val_out.errors[0]
+            err_status = proposal_error_status_code(first_e.code)
+            should_record = first_e.code != "feature_disabled"
             err = ProposalExecutionError(
-                status_code=422,
+                status_code=err_status,
                 code=first_e.code,
                 message=first_e.message,
-                record_failed_receipt=True,
+                record_failed_receipt=should_record,
             )
-            err.receipt = await _record_failed_receipt(
-                session_maker,
-                proposal_id=proposal_id,
-                revision=revision,
-                user_id=caller.id,
-                org_id=org_id,
-                variant=variant,
-                content_hash=recomputed_hash,
-                idempotency_key=idempotency_key,
-                error_code=err.code,
-                error_message=err.message,
-            )
+            if should_record:
+                err.receipt = await _record_failed_receipt(
+                    session_maker,
+                    proposal_id=proposal_id,
+                    revision=revision,
+                    user_id=caller.id,
+                    org_id=org_id,
+                    variant=variant,
+                    content_hash=recomputed_hash,
+                    idempotency_key=idempotency_key,
+                    error_code=err.code,
+                    error_message=err.message,
+                )
             raise err
         handoff_hydrated = handoff_val_out.hydrated_entities
 
@@ -6603,7 +8395,7 @@ async def execute_external_proposal(
                 "kind": inner_act.type,
                 "title": p2_title,
                 "summary": p2_summary,
-                "actions": [inner_act.model_dump(mode="json")],
+                "actions": [serialize_v2_action(inner_act)],
                 "allowed_variants": ["execute"],
                 "preferred_variant": "execute",
                 "expected_versions": dict(handoff_phase_a.inner_expected_versions),

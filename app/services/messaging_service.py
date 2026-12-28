@@ -840,6 +840,10 @@ class MessagingService:
                 raise NotFoundError("Group no longer exists") from None
             if exc.status_code == 409:
                 raise ConflictError("Group provisioning key conflict") from None
+            if exc.status_code in (400, 422):
+                raise ValidationError(
+                    f"Messaging group creation rejected ({exc.error_code or exc.status_code})"
+                ) from None
             raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
         except EngineError:
             raise ServiceUnavailableError("Messaging service temporarily unavailable") from None
