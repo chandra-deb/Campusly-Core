@@ -269,14 +269,13 @@ class ActivityService:
         await sync_cluster_dates_in_tx(session, activity_id)
         await session.flush()
         from app.services.scheduled_action_service import (
-            reconcile_scheduled_actions_for_activity_tx,
+            reconcile_scheduled_actions_for_activities_tx,
         )
-        for member_id in (activity_id, *(c.id for c in _children if c.id is not None)):
-            await reconcile_scheduled_actions_for_activity_tx(
-                session,
-                member_id,
-                event_kind="session_added",
-            )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            [activity_id, *(c.id for c in _children if c.id is not None)],
+            event_kind="session_added",
+        )
         await session.commit()
         await session.refresh(activity_session)
         await reschedule_cluster_member_jobs(session, activity_id)
@@ -454,14 +453,13 @@ class ActivityService:
         await sync_cluster_dates_in_tx(session, activity_id)
         await session.flush()
         from app.services.scheduled_action_service import (
-            reconcile_scheduled_actions_for_activity_tx,
+            reconcile_scheduled_actions_for_activities_tx,
         )
-        for member_id in (activity_id, *(c.id for c in _children if c.id is not None)):
-            await reconcile_scheduled_actions_for_activity_tx(
-                session,
-                member_id,
-                event_kind="session_updated",
-            )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            [activity_id, *(c.id for c in _children if c.id is not None)],
+            event_kind="session_updated",
+        )
         await session.commit()
         await session.refresh(activity_session)
         await reschedule_cluster_member_jobs(session, activity_id)
@@ -539,15 +537,14 @@ class ActivityService:
         await sync_cluster_dates_in_tx(session, activity_id)
         await session.flush()
         from app.services.scheduled_action_service import (
-            reconcile_scheduled_actions_for_activity_tx,
+            reconcile_scheduled_actions_for_activities_tx,
         )
-        for member_id in (activity_id, *(c.id for c in children if c.id is not None)):
-            await reconcile_scheduled_actions_for_activity_tx(
-                session,
-                member_id,
-                event_kind="session_deleted",
-                deleted_session_id=session_id,
-            )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            [activity_id, *(c.id for c in children if c.id is not None)],
+            event_kind="session_deleted",
+            deleted_session_id=session_id,
+        )
         await session.commit()
         
         await reschedule_cluster_member_jobs(session, activity_id)
@@ -956,15 +953,13 @@ class ActivityService:
 
         await session.flush()
         from app.services.scheduled_action_service import (
-            reconcile_scheduled_actions_for_activity_tx,
+            reconcile_scheduled_actions_for_activities_tx,
         )
-        for act in published_list:
-            if act.id is not None:
-                await reconcile_scheduled_actions_for_activity_tx(
-                    session,
-                    act.id,
-                    event_kind="activity_published",
-                )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            [act.id for act in published_list if act.id is not None],
+            event_kind="activity_published",
+        )
         await session.commit()
         for act in published_list:
             await session.refresh(act)
@@ -1110,15 +1105,14 @@ class ActivityService:
 
         await session.flush()
         from app.services.scheduled_action_service import (
-            reconcile_scheduled_actions_for_activity_tx,
+            reconcile_scheduled_actions_for_activities_tx,
         )
-        for cid in cancelled_ids:
-            await reconcile_scheduled_actions_for_activity_tx(
-                session,
-                cid,
-                event_kind="activity_cancelled",
-                now_utc=now_utc,
-            )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            cancelled_ids,
+            event_kind="activity_cancelled",
+            now_utc=now_utc,
+        )
 
         await session.commit()
         await session.refresh(target)
@@ -1163,15 +1157,14 @@ class ActivityService:
             affected_ids.extend(cascaded)
         await session.flush()
         from app.services.scheduled_action_service import (
-            reconcile_scheduled_actions_for_activity_tx,
+            reconcile_scheduled_actions_for_activities_tx,
         )
-        for aid in affected_ids:
-            await reconcile_scheduled_actions_for_activity_tx(
-                session,
-                aid,
-                event_kind="activity_status_changed",
-                now_utc=now_utc,
-            )
+        await reconcile_scheduled_actions_for_activities_tx(
+            session,
+            affected_ids,
+            event_kind="activity_status_changed",
+            now_utc=now_utc,
+        )
         await session.commit()
         await session.refresh(target)
         if new_status in (ActivityStatus.COMPLETED, ActivityStatus.ARCHIVED):

@@ -195,6 +195,18 @@ async def database_error_handler(request: Request, exc: sqlalchemy.exc.DBAPIErro
         constraint_name == "ck_attendance_check_matched_activity"
         or "ck_attendance_check_matched_activity" in error_msg
     ):
+        if "Cannot unlink child role" in error_msg:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={
+                    "error": "Validation Error",
+                    "message": "Cannot unlink child role with existing attendance checks on Host sessions.",
+                    "details": {
+                        "error_code": "CANNOT_UNLINK_ROLE_WITH_ATTENDANCE",
+                        "code": "CANNOT_UNLINK_ROLE_WITH_ATTENDANCE",
+                    },
+                },
+            )
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
             content={

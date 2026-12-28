@@ -179,7 +179,7 @@ class TeamActivityCommandService(TeamRegistrationService):
         await self.session.flush()
 
         from app.services.scheduled_action_service import (
-            reconcile_scheduled_actions_for_activity_tx,
+            reconcile_scheduled_actions_for_activities_tx,
         )
         deleted_sid = (
             body.session_id
@@ -189,14 +189,13 @@ class TeamActivityCommandService(TeamRegistrationService):
         reconcile_ids = [self.activity.id]
         if self.activity.parent_activity_id is None:
             reconcile_ids.extend(c.id for c in children if c.id is not None)
-        for member_id in reconcile_ids:
-            await reconcile_scheduled_actions_for_activity_tx(
-                self.session,
-                member_id,
-                event_kind=f"team_{action}",
-                deleted_session_id=deleted_sid,
-                now_utc=self.now,
-            )
+        await reconcile_scheduled_actions_for_activities_tx(
+            self.session,
+            reconcile_ids,
+            event_kind=f"team_{action}",
+            deleted_session_id=deleted_sid,
+            now_utc=self.now,
+        )
         after = {'status': self.activity.status, 'start_date': self.activity.start_date.isoformat(),
             'end_date': self.activity.end_date.isoformat() if self.activity.end_date else None,
             'boundary_effective_at': self.activity.team_boundary_effective_at.isoformat() if self.activity.team_boundary_effective_at else None}

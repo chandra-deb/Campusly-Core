@@ -1216,8 +1216,11 @@ class AttendanceService:
             await session.refresh(attendance_check)
         except IntegrityError as exc:
             await session.rollback()
+            from app.api.exception_handlers import _extract_pg_constraint_name
+
+            constraint = _extract_pg_constraint_name(exc) or ""
             orig_text = str(getattr(exc, "orig", exc))
-            if "ck_cluster_single_active_role" in orig_text:
+            if constraint == "ck_cluster_single_active_role" or "ck_cluster_single_active_role" in orig_text:
                 raise ConflictError(
                     "You already hold an active role in this event.",
                     details={
@@ -1225,7 +1228,10 @@ class AttendanceService:
                         "code": "ALREADY_IN_OTHER_ROLE",
                     },
                 )
-            if "ck_attendance_check_matched_activity" in orig_text:
+            if (
+                constraint == "ck_attendance_check_matched_activity"
+                or "ck_attendance_check_matched_activity" in orig_text
+            ):
                 raise AuthorizationError(
                     "Your role is not eligible for this session.",
                     details={
@@ -1233,7 +1239,10 @@ class AttendanceService:
                         "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
                     },
                 )
-            if "uq_student_window_attendance" in orig_text or "unique" in orig_text.lower() or "duplicate key" in orig_text.lower():
+            if (
+                constraint == "idx_attendance_checks_unique_window_student"
+                or "idx_attendance_checks_unique_window_student" in orig_text
+            ):
                 raise ConflictError("You have already marked attendance for this window.")
             raise
         
@@ -1458,8 +1467,11 @@ class AttendanceService:
             await session.refresh(attendance_check)
         except IntegrityError as exc:
             await session.rollback()
+            from app.api.exception_handlers import _extract_pg_constraint_name
+
+            constraint = _extract_pg_constraint_name(exc) or ""
             orig_text = str(getattr(exc, "orig", exc))
-            if "ck_cluster_single_active_role" in orig_text:
+            if constraint == "ck_cluster_single_active_role" or "ck_cluster_single_active_role" in orig_text:
                 raise ConflictError(
                     "This student already holds an active role in this event.",
                     details={
@@ -1467,7 +1479,10 @@ class AttendanceService:
                         "code": "ALREADY_IN_OTHER_ROLE",
                     },
                 )
-            if "ck_attendance_check_matched_activity" in orig_text:
+            if (
+                constraint == "ck_attendance_check_matched_activity"
+                or "ck_attendance_check_matched_activity" in orig_text
+            ):
                 raise AuthorizationError(
                     "This student's role is not eligible for this session.",
                     details={
@@ -1475,7 +1490,10 @@ class AttendanceService:
                         "code": "ROLE_NOT_ELIGIBLE_FOR_SESSION",
                     },
                 )
-            if "uq_student_window_attendance" in orig_text or "unique" in orig_text.lower() or "duplicate key" in orig_text.lower():
+            if (
+                constraint == "idx_attendance_checks_unique_window_student"
+                or "idx_attendance_checks_unique_window_student" in orig_text
+            ):
                 raise ConflictError("This student has already been marked for this window.")
             raise
 
@@ -2480,10 +2498,10 @@ class AttendanceService:
             checks_by_student[check.student_id].append(check)
         
         # Load eligible sessions (Host sessions eligible for this activity/role)
-        eligible_sessions = await get_eligible_sessions(
+        eligible_session_rows = await get_eligible_sessions(
             session, activity_id, include_cancelled=False, with_windows=False
         )
-        session_ids = [s.id for s in eligible_sessions if s.id is not None]
+        session_ids = [s.id for s in eligible_session_rows if s.id is not None]
         windows_by_session: dict[int, list[AttendanceWindow]] = {}
         
         if session_ids:
@@ -2501,7 +2519,7 @@ class AttendanceService:
                 windows_by_session[window.session_id].append(window)
         
         # Create session number lookup
-        session_by_id = {s.id: s for s in eligible_sessions if s.id is not None}
+        session_by_id = {s.id: s for s in eligible_session_rows if s.id is not None}
         
         # Sort stamp rules by created_at (for deduplication priority)
         stamp_rules = [] if activity.parent_activity_id is not None else sorted(activity.stamp_rules, key=lambda r: r.created_at)
@@ -2551,12 +2569,12 @@ class AttendanceService:
                 is_eligible, reason = AttendanceService._evaluate_stamp_rule(
                     rule=rule,
                     attended_session_numbers=attended_session_numbers,
-                    total_sessions=len(eligible_sessions)
+                    total_sessions=len(eligible_session_rows)
                 )
                 
-                eligible_sessions = None
+                rule_eligible_sessions = None
                 if rule.rule_type == StampRuleType.PER_SESSION and is_eligible:
-                    eligible_sessions = attended_session_numbers
+                    rule_eligible_sessions = attended_session_numbers
                 
                 all_rule_evaluations.append(
                     StampRuleEligibility(
@@ -2566,7 +2584,7 @@ class AttendanceService:
                         rule_description=rule.description,
                         is_eligible=is_eligible,
                         reason=reason,
-                        eligible_session_numbers=eligible_sessions
+                        eligible_session_numbers=rule_eligible_sessions
                     )
                 )
                 
@@ -2650,7 +2668,7 @@ class AttendanceService:
                     rule_type=rule.rule_type.value,
                     rule_description=rule.description,
                     is_eligible=False,  # Not student-specific
-                    reason=AttendanceService._get_rule_description(rule, len(activity.sessions))
+                    reason=AttendanceService._get_rule_description(rule, len(eligible_session_rows))
                 )
             )
         
