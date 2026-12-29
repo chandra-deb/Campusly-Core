@@ -7,7 +7,7 @@ Conforms strictly to:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -207,6 +207,41 @@ def _reject_bool_int(value: Any, field_name: str) -> Any:
     return value
 
 
+_LIVE_OR_UPCOMING_ACTIVITY_STATUSES: frozenset[str] = frozenset(
+    {"DRAFT", "PUBLISHED", "ACTIVE"}
+)
+_RECENT_COMPLETED_ACTIVITY_WINDOW = timedelta(days=30)
+
+
+def is_activity_recent_for_group(
+    *,
+    status: Any,
+    end_date: Optional[datetime],
+    updated_at: Optional[datetime],
+    now_utc: datetime,
+) -> bool:
+    """Return True if a linked activity is live/upcoming or recently completed (<=30d)."""
+    status_val = status.value if hasattr(status, "value") else str(status)
+    if status_val in _LIVE_OR_UPCOMING_ACTIVITY_STATUSES:
+        return True
+    if status_val == "COMPLETED":
+        ref_dt = end_date or updated_at
+        if ref_dt is None:
+            return False
+        ref_aware = (
+            ref_dt.replace(tzinfo=timezone.utc)
+            if ref_dt.tzinfo is None
+            else ref_dt.astimezone(timezone.utc)
+        )
+        now_aware = (
+            now_utc.replace(tzinfo=timezone.utc)
+            if now_utc.tzinfo is None
+            else now_utc.astimezone(timezone.utc)
+        )
+        return ref_aware >= (now_aware - _RECENT_COMPLETED_ACTIVITY_WINDOW)
+    return False
+
+
 def format_campus_local_label(
     dt: Optional[datetime],
     tz_name: str = "Asia/Shanghai",
@@ -340,6 +375,13 @@ def compute_activity_version(activity: Any, sessions: Sequence[Any]) -> str:
         "type": _enum_val(activity.type),
         "entry_mode": _enum_val(activity.entry_mode),
         "registration_mode": activity.registration_mode,
+        "parent_activity_id": getattr(activity, "parent_activity_id", None),
+        "role_label": getattr(activity, "role_label", None),
+        "team_size_min": getattr(activity, "team_size_min", None),
+        "team_size_max": getattr(activity, "team_size_max", None),
+        "max_teams": getattr(activity, "max_teams", None),
+        "max_waitlisted_teams": getattr(activity, "max_waitlisted_teams", None),
+        "team_grace_seconds": getattr(activity, "team_grace_seconds", None),
         "max_participants": activity.max_participants,
         "has_waitlist": bool(activity.has_waitlist),
         "waitlist_max": activity.waitlist_max,
@@ -683,6 +725,252 @@ class ActivityUpdateRequest(BaseModel):
 # ------------------------------------------------------------------
 
 
+def _validate_registration_mode_fields(
+    *,
+    entry_mode: ActivityEntryMode,
+    registration_mode: Literal["INDIVIDUAL", "TEAM"],
+    max_participants: Optional[int],
+    has_waitlist: bool,
+    waitlist_max: Optional[int],
+    team_size_min: Optional[int],
+    team_size_max: Optional[int],
+    max_teams: Optional[int],
+    max_waitlisted_teams: Optional[int],
+    team_grace_seconds: Optional[int],
+    registration_open: Optional[datetime],
+    registration_close: Optional[datetime],
+    requires_approval: bool,
+    questionnaire_schema: dict[str, Any],
+    priority_departments: Sequence[str],
+    priority_academic_levels: Sequence[Any],
+) -> None:
+    team_fields = (
+        team_size_min,
+        team_size_max,
+        max_teams,
+        max_waitlisted_teams,
+        team_grace_seconds,
+    )
+    if registration_mode == "INDIVIDUAL":
+        if any(v is not None for v in team_fields):
+            raise ValueError("Individual activities cannot set team registration fields")
+        if not has_waitlist and waitlist_max is not None:
+            raise ValueError("Enable waitlist before setting waitlist_max")
+    else:
+        if entry_mode != ActivityEntryMode.REGISTERED:
+            raise ValueError("TEAM registration_mode requires entry_mode='REGISTERED'")
+        if team_size_min is None or team_size_max is None:
+            raise ValueError("TEAM registration_mode requires team_size_min and team_size_max")
+        if team_size_min > team_size_max:
+            raise ValueError("team_size_min cannot exceed team_size_max")
+        if max_participants is not None or waitlist_max is not None:
+            raise ValueError(
+                "TEAM registration_mode uses max_teams/max_waitlisted_teams; "
+                "max_participants and waitlist_max must be null"
+            )
+        if not has_waitlist and max_waitlisted_teams is not None:
+            raise ValueError("Enable waitlist before setting max_waitlisted_teams")
+        if (
+            requires_approval
+            or bool(questionnaire_schema)
+            or bool(priority_departments)
+            or bool(priority_academic_levels)
+        ):
+            raise ValueError(
+                "TEAM registration_mode cannot combine requires_approval, questionnaire, "
+                "or priority allocation"
+            )
+    if (
+        registration_open is not None
+        and registration_close is not None
+        and registration_open >= registration_close
+    ):
+        raise ValueError("registration_open must be before registration_close")
+
+
+class LaunchNoticeSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_ids: list[str] = Field(..., min_length=1, max_length=25)
+    title: Optional[str] = Field(default=None, max_length=120)
+    text: str = Field(..., min_length=1, max_length=2000)
+    save_as_knowledge: bool = False
+    knowledge_topic: Optional[str] = Field(default=None, max_length=120)
+    knowledge_statement: Optional[str] = Field(default=None, max_length=1000)
+    include_created_group: bool = False
+
+    @field_validator("conversation_ids")
+    @classmethod
+    def _val_cids(cls, v: list[str]) -> list[str]:
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=25)
+
+    @model_validator(mode="after")
+    def _validate_notice(self) -> "LaunchNoticeSpec":
+        if self.title is not None:
+            trimmed_title = self.title.strip()
+            if not trimmed_title:
+                self.title = None
+            else:
+                self.title = _clean_non_blank(
+                    trimmed_title, "title", min_len=1, max_len=120, max_bytes=_MAX_NOTICE_TITLE_BYTES
+                )
+        self.text = _clean_non_blank(self.text, "text", min_len=1, max_len=2000)
+        wire = format_notice_wire_text(self.title, self.text)
+        if len(wire.encode("utf-8")) > _MAX_WIRE_TEXT_BYTES:
+            raise ValueError(
+                f"Formatted notice text exceeds {_MAX_WIRE_TEXT_BYTES} UTF-8 bytes"
+            )
+        self.knowledge_topic = _clean_optional_non_blank(
+            self.knowledge_topic, "knowledge_topic", max_len=120
+        )
+        self.knowledge_statement = _clean_optional_non_blank(
+            self.knowledge_statement, "knowledge_statement", max_len=1000
+        )
+        if not self.save_as_knowledge and (
+            self.knowledge_topic is not None or self.knowledge_statement is not None
+        ):
+            raise ValueError(
+                "knowledge_topic and knowledge_statement must be omitted or null "
+                "when save_as_knowledge is false"
+            )
+        return self
+
+
+class RelatedRoleSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role_label: str = Field(..., min_length=1, max_length=60)
+    title: Optional[str] = Field(default=None, min_length=3, max_length=255)
+    description: Optional[str] = None
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
+    registration_mode: Literal["INDIVIDUAL", "TEAM"] = "INDIVIDUAL"
+    max_participants: Optional[int] = Field(default=None, gt=0)
+    has_waitlist: bool = False
+    waitlist_max: Optional[int] = Field(default=None, gt=0)
+    team_size_min: Optional[int] = Field(default=None, ge=1)
+    team_size_max: Optional[int] = Field(default=None, ge=1)
+    max_teams: Optional[int] = Field(default=None, gt=0)
+    max_waitlisted_teams: Optional[int] = Field(default=None, gt=0)
+    team_grace_seconds: Optional[int] = Field(default=None, gt=0)
+    registration_open: Optional[datetime] = None
+    registration_close: Optional[datetime] = None
+    priority_departments: list[str] = Field(default_factory=list)
+    priority_academic_levels: list[AcademicLevel] = Field(default_factory=list)
+    required_platform_for_competition: Optional[PlatformType] = None
+    requires_approval: bool = False
+    questionnaire_schema: dict[str, Any] = Field(default_factory=dict)
+    questionnaire_questions: Optional[list[QuestionnaireQuestion]] = None
+    reviewer_emails: list[str] = Field(default_factory=list)
+    eligible_session_numbers: Optional[list[int]] = None
+
+    @field_validator(
+        "max_participants",
+        "waitlist_max",
+        "team_size_min",
+        "team_size_max",
+        "max_teams",
+        "max_waitlisted_teams",
+        "team_grace_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool_ints(cls, v: Any, info: Any) -> Any:
+        return _reject_bool_int(v, str(info.field_name))
+
+    @field_validator("role_label")
+    @classmethod
+    def _clean_role_label(cls, v: str) -> str:
+        return _clean_non_blank(v, "role_label", min_len=1, max_len=60)
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        t = v.strip()
+        if len(t) < 3:
+            raise ValueError("title must be at least 3 non-whitespace characters")
+        return t
+
+    @field_validator("registration_open")
+    @classmethod
+    def _val_open(cls, v: Optional[datetime]) -> Optional[datetime]:
+        return _ensure_utc(v, "registration_open") if v is not None else None
+
+    @field_validator("registration_close")
+    @classmethod
+    def _val_close(cls, v: Optional[datetime]) -> Optional[datetime]:
+        return _ensure_utc(v, "registration_close") if v is not None else None
+
+    @field_validator("priority_departments")
+    @classmethod
+    def _val_depts(cls, v: list[str]) -> list[str]:
+        return _normalize_departments(v)
+
+    @field_validator("priority_academic_levels")
+    @classmethod
+    def _val_levels(cls, v: list[AcademicLevel]) -> list[AcademicLevel]:
+        return list(dict.fromkeys(v))
+
+    @field_validator("reviewer_emails")
+    @classmethod
+    def _val_reviewers(cls, v: list[str]) -> list[str]:
+        return _normalize_reviewer_emails(v)
+
+    @field_validator("eligible_session_numbers")
+    @classmethod
+    def _val_eligible_sessions(cls, v: Optional[list[int]]) -> Optional[list[int]]:
+        if v is None:
+            return None
+        if len(v) == 0:
+            raise ValueError("eligible_session_numbers must be non-empty when specified")
+        seen: set[int] = set()
+        out: list[int] = []
+        for raw in v:
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+                raise ValueError("eligible_session_numbers must contain positive 1-based integers")
+            if raw in seen:
+                raise ValueError(f"Duplicate session number {raw} in eligible_session_numbers")
+            seen.add(raw)
+            out.append(raw)
+        return out
+
+    @model_validator(mode="after")
+    def _validate_role(self) -> "RelatedRoleSpec":
+        normalized_schema = validate_questionnaire_schema(self.questionnaire_schema)
+        if self.questionnaire_questions is not None:
+            q_from_list = validate_questionnaire_schema(
+                {"questions": [q.model_dump(mode="json") for q in self.questionnaire_questions]}
+            )
+            if normalized_schema and q_from_list and normalized_schema != q_from_list:
+                raise ValueError(
+                    "questionnaire_schema and questionnaire_questions conflict"
+                )
+            normalized_schema = q_from_list or normalized_schema
+        self.questionnaire_schema = normalized_schema
+        raw_qs = normalized_schema.get("questions", [])
+        self.questionnaire_questions = [QuestionnaireQuestion.model_validate(q) for q in raw_qs]
+        _validate_registration_mode_fields(
+            entry_mode=self.entry_mode,
+            registration_mode=self.registration_mode,
+            max_participants=self.max_participants,
+            has_waitlist=self.has_waitlist,
+            waitlist_max=self.waitlist_max,
+            team_size_min=self.team_size_min,
+            team_size_max=self.team_size_max,
+            max_teams=self.max_teams,
+            max_waitlisted_teams=self.max_waitlisted_teams,
+            team_grace_seconds=self.team_grace_seconds,
+            registration_open=self.registration_open,
+            registration_close=self.registration_close,
+            requires_approval=self.requires_approval,
+            questionnaire_schema=self.questionnaire_schema,
+            priority_departments=self.priority_departments,
+            priority_academic_levels=self.priority_academic_levels,
+        )
+        return self
+
+
 class CreateActivityBundleAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -692,9 +980,15 @@ class CreateActivityBundleAction(BaseModel):
     description: Optional[str] = None
     category: Optional[str] = Field(default=None, max_length=100)
     entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED
+    registration_mode: Literal["INDIVIDUAL", "TEAM"] = "INDIVIDUAL"
     max_participants: Optional[int] = Field(default=None, gt=0)
     has_waitlist: bool = False
     waitlist_max: Optional[int] = Field(default=None, gt=0)
+    team_size_min: Optional[int] = Field(default=None, ge=1)
+    team_size_max: Optional[int] = Field(default=None, ge=1)
+    max_teams: Optional[int] = Field(default=None, gt=0)
+    max_waitlisted_teams: Optional[int] = Field(default=None, gt=0)
+    team_grace_seconds: Optional[int] = Field(default=None, gt=0)
     registration_open: Optional[datetime] = None
     registration_close: Optional[datetime] = None
     priority_departments: list[str] = Field(default_factory=list)
@@ -707,6 +1001,24 @@ class CreateActivityBundleAction(BaseModel):
     sessions: list[SessionSpec] = Field(default_factory=list, max_length=20)
     create_group: bool = True
     cloned_from_activity_id: Optional[int] = Field(default=None, ge=1)
+    role_label: Optional[str] = Field(default=None, max_length=60)
+    publish_children: bool = True
+    related_roles: list[RelatedRoleSpec] = Field(default_factory=list, max_length=8)
+    post_publish_notice: Optional[LaunchNoticeSpec] = None
+
+    @field_validator(
+        "max_participants",
+        "waitlist_max",
+        "team_size_min",
+        "team_size_max",
+        "max_teams",
+        "max_waitlisted_teams",
+        "team_grace_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _no_bool_ints(cls, v: Any, info: Any) -> Any:
+        return _reject_bool_int(v, str(info.field_name))
 
     @field_validator("title")
     @classmethod
@@ -722,6 +1034,18 @@ class CreateActivityBundleAction(BaseModel):
         if v is None:
             return None
         return v.strip() or None
+
+    @field_validator("role_label")
+    @classmethod
+    def _clean_role_label(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        trimmed = v.strip()
+        if not trimmed:
+            return None
+        if len(trimmed) > 60:
+            raise ValueError("'role_label' must be at most 60 characters")
+        return trimmed
 
     @field_validator("registration_open")
     @classmethod
@@ -761,6 +1085,65 @@ class CreateActivityBundleAction(BaseModel):
                 )
             normalized_schema = q_from_list or normalized_schema
         self.questionnaire_schema = normalized_schema
+        raw_qs = normalized_schema.get("questions", [])
+        self.questionnaire_questions = [QuestionnaireQuestion.model_validate(q) for q in raw_qs]
+
+        _validate_registration_mode_fields(
+            entry_mode=self.entry_mode,
+            registration_mode=self.registration_mode,
+            max_participants=self.max_participants,
+            has_waitlist=self.has_waitlist,
+            waitlist_max=self.waitlist_max,
+            team_size_min=self.team_size_min,
+            team_size_max=self.team_size_max,
+            max_teams=self.max_teams,
+            max_waitlisted_teams=self.max_waitlisted_teams,
+            team_grace_seconds=self.team_grace_seconds,
+            registration_open=self.registration_open,
+            registration_close=self.registration_close,
+            requires_approval=self.requires_approval,
+            questionnaire_schema=self.questionnaire_schema,
+            priority_departments=self.priority_departments,
+            priority_academic_levels=self.priority_academic_levels,
+        )
+
+        if self.related_roles:
+            if self.role_label is None:
+                self.role_label = "Participant"
+            seen_labels: set[str] = {self.role_label.lower()}
+            walk_in_count = 1 if self.entry_mode == ActivityEntryMode.WALK_IN else 0
+            session_count = len(self.sessions)
+            for r_idx, role in enumerate(self.related_roles):
+                low = role.role_label.lower()
+                if low in seen_labels:
+                    raise ValueError(
+                        f"Duplicate role_label {role.role_label!r} across host and related_roles"
+                    )
+                seen_labels.add(low)
+                if role.entry_mode == ActivityEntryMode.WALK_IN:
+                    walk_in_count += 1
+                    if walk_in_count > 1:
+                        raise ValueError(
+                            "At most one WALK_IN role is allowed across host and related_roles"
+                        )
+                if role.eligible_session_numbers is not None:
+                    invalid_nums = [
+                        n for n in role.eligible_session_numbers if n < 1 or n > session_count
+                    ]
+                    if invalid_nums:
+                        raise ValueError(
+                            f"related_roles[{r_idx}].eligible_session_numbers {invalid_nums} "
+                            f"must be within 1..{session_count}"
+                        )
+
+        if (
+            self.post_publish_notice is not None
+            and self.post_publish_notice.include_created_group
+            and not self.create_group
+        ):
+            raise ValueError(
+                "post_publish_notice.include_created_group requires create_group=true"
+            )
         return self
 
 
@@ -780,6 +1163,20 @@ class PublishActivityAction(BaseModel):
     activity_id: int = Field(..., ge=1)
     expected_version: str = Field(..., min_length=1, max_length=64)
     create_group: bool = True
+    publish_children: bool = False
+    post_publish_notice: Optional[LaunchNoticeSpec] = None
+
+    @model_validator(mode="after")
+    def _validate_publish_notice(self) -> "PublishActivityAction":
+        if (
+            self.post_publish_notice is not None
+            and self.post_publish_notice.include_created_group
+            and not self.create_group
+        ):
+            raise ValueError(
+                "post_publish_notice.include_created_group requires create_group=true"
+            )
+        return self
 
 
 class AddSessionAction(BaseModel):
@@ -913,7 +1310,7 @@ class PostGroupNoticeAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["post_group_notice"]
-    conversation_ids: list[str] = Field(..., min_length=1, max_length=10)
+    conversation_ids: list[str] = Field(..., min_length=1, max_length=25)
     title: Optional[str] = Field(default=None, max_length=120)
     text: str = Field(..., min_length=1, max_length=2000)
     save_as_knowledge: bool = False
@@ -924,7 +1321,7 @@ class PostGroupNoticeAction(BaseModel):
     @field_validator("conversation_ids")
     @classmethod
     def _val_cids(cls, v: list[str]) -> list[str]:
-        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=10)
+        return _validate_distinct_uuids(v, "conversation_ids", min_len=1, max_len=25)
 
     @model_validator(mode="after")
     def _validate_notice(self) -> "PostGroupNoticeAction":
@@ -1672,6 +2069,19 @@ class ScheduleActionAction(BaseModel):
             self.stale_policy = "pause_on_change" if requires_pause else "auto_shift_only"
 
         if (
+            isinstance(self.action, PublishActivityAction)
+            and self.action.post_publish_notice is not None
+        ):
+            raise ValueError(
+                "Scheduled publish_activity cannot set post_publish_notice; "
+                "chain a scheduled post_group_notice with after_schedule instead"
+            )
+        if isinstance(self.action, PublishActivityAction) and self.action.publish_children:
+            raise ValueError(
+                "Scheduled publish_activity does not support publish_children=true"
+            )
+
+        if (
             isinstance(self.trigger, RelativeToEventTrigger)
             and isinstance(self.action, CreateAttendanceWindowAction)
             and not self.action.is_live
@@ -2180,6 +2590,10 @@ class OrgGroupSummaryOut(BaseModel):
     can_post_notice: bool
     can_manage_assistant: bool
     membership_lookup_failed: bool = False
+    group_kind: Literal["org", "activity"] = "org"
+    activity_title: Optional[str] = None
+    is_recent_activity_group: bool = False
+    created_at: Optional[datetime] = None
 
 
 class OrgGroupsListOut(BaseModel):
@@ -2218,6 +2632,12 @@ class OrgActivityListItemOut(BaseModel):
     session_count: int
     next_session_at: Optional[datetime] = None
     updated_at: datetime
+    parent_activity_id: Optional[int] = None
+    role_label: Optional[str] = None
+    related_role_count: int = 0
+    team_size_min: Optional[int] = None
+    team_size_max: Optional[int] = None
+    max_teams: Optional[int] = None
 
 
 class OrgActivitiesListOut(BaseModel):
@@ -2241,6 +2661,28 @@ class OrganizerSessionOut(BaseModel):
     volunteer_count: int
 
 
+class OrganizerRelatedRoleOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    activity_id: int
+    role_label: str
+    title: str
+    status: str
+    entry_mode: str
+    registration_mode: str
+    max_participants: Optional[int] = None
+    has_waitlist: bool = False
+    waitlist_max: Optional[int] = None
+    team_size_min: Optional[int] = None
+    team_size_max: Optional[int] = None
+    max_teams: Optional[int] = None
+    max_waitlisted_teams: Optional[int] = None
+    team_grace_seconds: Optional[int] = None
+    registered_count: int = 0
+    waitlist_count: int = 0
+    eligible_session_numbers: list[int] = Field(default_factory=list)
+
+
 class OrganizerActivityDetailOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2254,6 +2696,14 @@ class OrganizerActivityDetailOut(BaseModel):
     status: str
     entry_mode: str
     registration_mode: str
+    parent_activity_id: Optional[int] = None
+    role_label: Optional[str] = None
+    related_roles: list[OrganizerRelatedRoleOut] = Field(default_factory=list)
+    team_size_min: Optional[int] = None
+    team_size_max: Optional[int] = None
+    max_teams: Optional[int] = None
+    max_waitlisted_teams: Optional[int] = None
+    team_grace_seconds: Optional[int] = None
     max_participants: Optional[int] = None
     has_waitlist: bool
     waitlist_max: Optional[int] = None
@@ -2431,6 +2881,16 @@ class ValidateProposalInput(BaseModel):
                 )
             ]
             _validate_schedule_management_bundle(mgmt_items)
+        launch_notice_count = sum(
+            1
+            for a in self.actions
+            if isinstance(a, (CreateActivityBundleAction, PublishActivityAction))
+            and a.post_publish_notice is not None
+        )
+        if launch_notice_count > 1:
+            raise ValueError(
+                "At most one action in a proposal may specify post_publish_notice"
+            )
         return self
 
 
@@ -2473,6 +2933,10 @@ class HydratedGroupOut(BaseModel):
     activity_id: Optional[int] = None
     assistant_enabled: bool
     member_count: Optional[int] = None
+    group_kind: Literal["org", "activity"] = "org"
+    activity_title: Optional[str] = None
+    is_recent_activity_group: bool = False
+    created_at: Optional[datetime] = None
 
 
 class HydratedEscalationOut(BaseModel):
@@ -2631,12 +3095,72 @@ class GroupDeliveryErrorOut(BaseModel):
     error: str
 
 
+class CreatedRoleActivityOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    activity_id: int
+    role_label: str
+    status: str
+
+
+class ProposalDecisionOverrides(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    send_notice: Optional[bool] = None
+    selected_notice_conversation_ids: Optional[list[str]] = None
+    save_as_knowledge: Optional[bool] = None
+    create_group: Optional[bool] = None
+    publish_children: Optional[bool] = None
+
+    @field_validator(
+        "send_notice",
+        "save_as_knowledge",
+        "create_group",
+        "publish_children",
+        mode="before",
+    )
+    @classmethod
+    def _strict_optional_bool(cls, v: Any, info: Any) -> Any:
+        if v is None:
+            return None
+        if not isinstance(v, bool):
+            raise ValueError(f"'{info.field_name}' must be a boolean")
+        return v
+
+    @field_validator("selected_notice_conversation_ids")
+    @classmethod
+    def _val_selected_cids(cls, v: Optional[list[str]]) -> Optional[list[str]]:
+        if v is None:
+            return None
+        return _validate_distinct_uuids(
+            v, "selected_notice_conversation_ids", min_len=0, max_len=25
+        )
+
+
+def normalize_decision_overrides(
+    overrides: Optional[ProposalDecisionOverrides],
+) -> Optional[ProposalDecisionOverrides]:
+    """Return None when all override fields are unset/None, else a normalized copy."""
+    if overrides is None:
+        return None
+    if (
+        overrides.send_notice is None
+        and overrides.selected_notice_conversation_ids is None
+        and overrides.save_as_knowledge is None
+        and overrides.create_group is None
+        and overrides.publish_children is None
+    ):
+        return None
+    return overrides
+
+
 class ProposalExecutionResultOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     summary: str
     activity_id: Optional[int] = None
     activity_status: Optional[str] = None
+    created_role_activity_ids: list[CreatedRoleActivityOut] = Field(default_factory=list)
     created_session_ids: list[int] = Field(default_factory=list)
     created_window_ids: list[int] = Field(default_factory=list)
     assigned_volunteer_student_ids: list[int] = Field(default_factory=list)
@@ -2652,6 +3176,7 @@ class ProposalExecutionResultOut(BaseModel):
     scheduled_action_ids: list[str] = Field(default_factory=list)
     cancelled_scheduled_action_ids: list[str] = Field(default_factory=list)
     resumed_scheduled_action_ids: list[str] = Field(default_factory=list)
+    applied_overrides: Optional[ProposalDecisionOverrides] = None
 
 
 # ------------------------------------------------------------------
@@ -2893,6 +3418,7 @@ class ProposalDecisionRequest(BaseModel):
     revision: int = Field(..., ge=1)
     decision: Literal["approve", "cancel"]
     variant: Optional[ProposalVariant] = None
+    overrides: Optional[ProposalDecisionOverrides] = None
 
     @model_validator(mode="after")
     def _validate_decision_variant(self) -> "ProposalDecisionRequest":
@@ -2900,6 +3426,9 @@ class ProposalDecisionRequest(BaseModel):
             raise ValueError("'variant' is required when decision is 'approve'")
         if self.decision == "cancel" and self.variant is not None:
             raise ValueError("'variant' must be omitted or null when decision is 'cancel'")
+        if self.decision == "cancel" and self.overrides is not None:
+            raise ValueError("'overrides' is only allowed when decision is 'approve'")
+        self.overrides = normalize_decision_overrides(self.overrides)
         return self
 
 
