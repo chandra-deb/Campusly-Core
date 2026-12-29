@@ -166,6 +166,9 @@ class GroupCreateOutcome:
 
     status: Literal["created", "disabled", "transient_error", "permanent_error"]
     conversation_id: Optional[str] = None
+    group_id: Optional[str] = None
+    group_name: Optional[str] = None
+    assistant_enabled: bool = False
     error: Optional[str] = None
 
 
@@ -255,12 +258,21 @@ async def run_publish_non_group_effects(
         if effect.entry_mode != "WALK_IN":
             if effect.start_date is not None:
                 schedule_attendance_reminder(effect.activity_id, effect.start_date)
-                schedule_waitlist_expiration(effect.activity_id, effect.start_date)
-            if effect.is_priority_activity and effect.registration_close is not None:
-                schedule_priority_finalization(effect.activity_id, effect.registration_close)
             if effect.registration_close is not None:
                 schedule_block_consumption(effect.activity_id, effect.registration_close)
-        notify_activity_published_background(effect.activity_id, effect.title)
+            if getattr(effect, "registration_mode", "INDIVIDUAL") == "TEAM":
+                from app.services.team_scheduler import schedule_team_activity
+
+                await schedule_team_activity(effect.activity_id)
+            else:
+                if effect.start_date is not None:
+                    schedule_waitlist_expiration(effect.activity_id, effect.start_date)
+                if effect.is_priority_activity and effect.registration_close is not None:
+                    schedule_priority_finalization(
+                        effect.activity_id, effect.registration_close
+                    )
+        if getattr(effect, "notify_students", True):
+            notify_activity_published_background(effect.activity_id, effect.title)
     except Exception as exc:
         logger.warning(
             "Non-blocking post-publish scheduling failed: activity_id=%s error=%s",
@@ -324,9 +336,27 @@ async def ensure_activity_group_created(
             enable_assistant=(ai_client is not None),
             assistant_mode="auto",
         )
+        grp_id_str: Optional[str] = None
+        try:
+            conv_uuid = uuid.UUID(grp_resp.conversation_id)
+            async with session_maker() as session:
+                gid_row = (
+                    await session.exec(
+                        select(MessagingGroup.id).where(
+                            MessagingGroup.conversation_id == conv_uuid
+                        )
+                    )
+                ).first()
+                if gid_row is not None:
+                    grp_id_str = str(gid_row)
+        except Exception:
+            grp_id_str = None
         return GroupCreateOutcome(
             status="created",
             conversation_id=grp_resp.conversation_id,
+            group_id=grp_id_str,
+            group_name=grp_resp.name,
+            assistant_enabled=bool(grp_resp.assistant_enabled),
         )
     except (ServiceUnavailableError, EngineError) as exc:
         if isinstance(exc, EngineHTTPStatusError) and 400 <= exc.status_code < 500:
@@ -375,6 +405,8 @@ def _serialize_published_effect(effect: Any) -> dict[str, Any]:
         "description": effect.description,
         "org_id": int(effect.org_id),
         "entry_mode": str(effect.entry_mode),
+        "registration_mode": str(getattr(effect, "registration_mode", "INDIVIDUAL")),
+        "notify_students": bool(getattr(effect, "notify_students", True)),
         "start_date": effect.start_date.isoformat() if effect.start_date is not None else None,
         "registration_close": (
             effect.registration_close.isoformat()
@@ -400,6 +432,8 @@ def _deserialize_published_effect(data: Mapping[str, Any]) -> SimpleNamespace:
         description=data.get("description"),
         org_id=int(data.get("org_id") or 0),
         entry_mode=str(data.get("entry_mode") or "REGISTERED"),
+        registration_mode=str(data.get("registration_mode") or "INDIVIDUAL"),
+        notify_students=bool(data.get("notify_students", True)),
         start_date=_parse_dt(data.get("start_date")),
         registration_close=_parse_dt(data.get("registration_close")),
         is_priority_activity=bool(data.get("is_priority_activity", False)),

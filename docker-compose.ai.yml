@@ -14,6 +14,9 @@ services:
       - AI_CORE_TOKEN_TTL_SECONDS=${AI_CORE_TOKEN_TTL_SECONDS:-120}
       - AI_TOOLS_JWT_ISSUER=${AI_TOOLS_JWT_ISSUER:-campusly-ai}
       - AI_TOOLS_PUBLIC_KEYS_DIR=/run/secrets/ai-tools-pub
+      - AI_SCHEDULER_SLICE1_ENABLED=${AI_SCHEDULER_SLICE1_ENABLED:-false}
+      - TEAM_REGISTRATION_ENABLED=${TEAM_REGISTRATION_ENABLED:-false}
+      - TEAM_MEMBERSHIP_GRACE_MINUTES=${TEAM_MEMBERSHIP_GRACE_MINUTES:-30}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

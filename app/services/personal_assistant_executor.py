@@ -21,7 +21,7 @@ import hmac
 import json
 import logging
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Literal, Optional, Sequence
+from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence
 import uuid
 
 from pydantic import ValidationError as PydanticValidationError
@@ -92,6 +92,7 @@ from app.schemas.ai_tools_v2 import (
     CancelScheduledActionAction,
     CreateActivityBundleAction,
     CreateAttendanceWindowAction,
+    CreatedRoleActivityOut,
     DeactivateAttendanceWindowAction,
     DeleteSessionAction,
     DismissGroupEscalationAction,
@@ -109,13 +110,16 @@ from app.schemas.ai_tools_v2 import (
     HydratedPowerPresetOut,
     HydratedScheduledActionOut,
     HydratedSessionOut,
+    LaunchNoticeSpec,
     PostGroupNoticeAction,
     PostNoticeRequestPayload,
+    ProposalDecisionOverrides,
     ProposalExecutionResultOut,
     ProposalValidationErrorItem,
     ProposalVariant,
     PublishActivityAction,
     PublishActivityRequestPayload,
+    RelatedRoleSpec,
     RelativeToEventTrigger,
     RemoveGroupKnowledgeAction,
     RemoveOrgMemberAction,
@@ -146,11 +150,14 @@ from app.schemas.ai_tools_v2 import (
     compute_scheduled_payload_hash,
     format_campus_local_label,
     format_notice_wire_text,
+    is_activity_recent_for_group,
+    normalize_decision_overrides,
     serialize_v2_action,
     validate_questionnaire_schema,
 )
 from app.services.activity_service import ActivityService
 from app.services.activity_cluster_service import (
+    create_role_in_tx,
     get_cluster_members,
     get_eligible_sessions,
     lock_cluster_activities_root_first,
@@ -398,10 +405,13 @@ def _derive_notice_knowledge(
         | PostNoticeRequestPayload
         | SchedulablePostGroupNoticeAction
         | SchedulablePostNoticeRequestPayload
+        | LaunchNoticeSpec
     ),
+    *,
+    default_topic: Optional[str] = None,
 ) -> tuple[str, str, bool]:
     """Return `(topic, statement, was_truncated)` for notice knowledge sync."""
-    topic = (action.knowledge_topic or action.title or "Announcement").strip()[:120]
+    topic = (action.knowledge_topic or action.title or default_topic or "Announcement").strip()[:120]
     if action.knowledge_statement is not None:
         return topic, action.knowledge_statement.strip(), False
     raw = action.text.strip()
@@ -536,6 +546,33 @@ class DryRunPhaseAResult:
 
 
 @dataclass(frozen=True)
+class PostCommitNoticeGroupSnap:
+    group_id: str
+    conversation_id: str
+    name: str
+    assistant_enabled: bool
+
+
+@dataclass(frozen=True)
+class PostCommitNoticeEffect:
+    """Deferred Phase 2 Official Notice delivery after a committed launch/publish TX."""
+
+    proposal_id: uuid.UUID
+    revision: int
+    org_id: int
+    org_name: str
+    activity_id: Optional[int]
+    activity_title: str
+    title: Optional[str]
+    text: str
+    save_as_knowledge: bool
+    knowledge_topic: Optional[str]
+    knowledge_statement: Optional[str]
+    include_created_group: bool
+    target_groups: tuple[PostCommitNoticeGroupSnap, ...]
+
+
+@dataclass(frozen=True)
 class PostCommitActivityEffect:
     """Deferred Redis / APScheduler / Messaging / AI conflict-recheck side effect."""
 
@@ -550,6 +587,8 @@ class PostCommitActivityEffect:
     description: Optional[str] = None
     org_id: int = 0
     entry_mode: str = "REGISTERED"
+    registration_mode: str = "INDIVIDUAL"
+    notify_students: bool = True
     start_date: Optional[datetime] = None
     registration_close: Optional[datetime] = None
     is_priority_activity: bool = False
@@ -563,6 +602,204 @@ class ProposalExecutionOutcome:
     execution_result: ProposalExecutionResultOut
     idempotent_replay: bool = False
     post_commit_effects: list[PostCommitActivityEffect] = field(default_factory=list)
+    post_commit_notice: Optional[PostCommitNoticeEffect] = None
+
+
+def _normalize_override_comparable(
+    ov: Optional[ProposalDecisionOverrides],
+) -> Optional[
+    tuple[
+        Optional[bool],
+        Optional[frozenset[str]],
+        Optional[bool],
+        Optional[bool],
+        Optional[bool],
+    ]
+]:
+    norm = normalize_decision_overrides(ov)
+    if norm is None:
+        return None
+    cids = (
+        frozenset(norm.selected_notice_conversation_ids)
+        if norm.selected_notice_conversation_ids is not None
+        else None
+    )
+    return (
+        norm.send_notice,
+        cids,
+        norm.save_as_knowledge,
+        norm.create_group,
+        norm.publish_children,
+    )
+
+
+def decision_overrides_match(
+    existing_execution_result: Optional[Mapping[str, Any]],
+    requested_overrides: Optional[ProposalDecisionOverrides],
+) -> bool:
+    """Return True iff `requested_overrides` matches the receipt's persisted `applied_overrides`."""
+    existing_ov: Optional[ProposalDecisionOverrides] = None
+    if isinstance(existing_execution_result, Mapping):
+        raw_ov = existing_execution_result.get("applied_overrides")
+        if raw_ov is not None:
+            existing_ov = ProposalDecisionOverrides.model_validate(raw_ov)
+    return _normalize_override_comparable(existing_ov) == _normalize_override_comparable(
+        requested_overrides
+    )
+
+
+@dataclass(frozen=True)
+class _ResolvedDecisionOverrides:
+    applied_overrides: Optional[ProposalDecisionOverrides] = None
+    send_notice: Optional[bool] = None
+    selected_notice_cids: Optional[list[str]] = None
+    save_as_knowledge: Optional[bool] = None
+    create_group: Optional[bool] = None
+    publish_children: Optional[bool] = None
+
+
+def _resolve_and_validate_decision_overrides(
+    *,
+    actions: Sequence[V2Action],
+    variant: ProposalVariant,
+    overrides: Optional[ProposalDecisionOverrides],
+) -> _ResolvedDecisionOverrides:
+    """Strictly validate contextual narrowing `ProposalDecisionOverrides` before execution."""
+    norm = normalize_decision_overrides(overrides)
+    if norm is None:
+        return _ResolvedDecisionOverrides()
+
+    def _bad(msg: str) -> ProposalExecutionError:
+        return ProposalExecutionError(
+            status_code=422,
+            code="invalid_override",
+            message=msg,
+            record_failed_receipt=False,
+        )
+
+    launch_actions = [
+        a
+        for a in actions
+        if isinstance(a, (CreateActivityBundleAction, PublishActivityAction))
+    ]
+    notice_launch_actions = [
+        a for a in launch_actions if a.post_publish_notice is not None
+    ]
+    standalone_notice = (
+        actions[0]
+        if len(actions) == 1 and isinstance(actions[0], PostGroupNoticeAction)
+        else None
+    )
+
+    if norm.create_group is not None:
+        if not launch_actions:
+            raise _bad("'create_group' override is only supported for activity creation or publish proposals.")
+        if variant == "draft" and norm.create_group is True:
+            raise _bad("Cannot enable 'create_group' when saving an activity as draft.")
+
+    if norm.publish_children is not None:
+        if not launch_actions:
+            raise _bad("'publish_children' override is only supported for activity creation or publish proposals.")
+        if variant == "draft" and norm.publish_children is True:
+            raise _bad("Cannot enable 'publish_children' when saving an activity as draft.")
+
+    canonical_selected_cids: Optional[list[str]] = None
+
+    if standalone_notice is not None:
+        if norm.send_notice is False:
+            raise _bad("Use decision='cancel' instead of send_notice=false on a standalone notice proposal.")
+        if norm.selected_notice_conversation_ids is not None:
+            proposed_set = set(standalone_notice.conversation_ids)
+            unknown = [
+                c for c in norm.selected_notice_conversation_ids if c not in proposed_set
+            ]
+            if unknown:
+                raise _bad(
+                    "selected_notice_conversation_ids contains group(s) not present in the proposed notice."
+                )
+            selected_set = set(norm.selected_notice_conversation_ids)
+            canonical_selected_cids = [
+                c for c in standalone_notice.conversation_ids if c in selected_set
+            ]
+            if not canonical_selected_cids:
+                raise _bad("At least one recipient group must remain selected for a group notice.")
+    elif notice_launch_actions:
+        launch_act = notice_launch_actions[0]
+        assert launch_act.post_publish_notice is not None
+        notice = launch_act.post_publish_notice
+        proposed_set = set(notice.conversation_ids)
+
+        if norm.selected_notice_conversation_ids is not None:
+            unknown = [
+                c for c in norm.selected_notice_conversation_ids if c not in proposed_set
+            ]
+            if unknown:
+                raise _bad(
+                    "selected_notice_conversation_ids contains group(s) not present in the proposed notice."
+                )
+            selected_set = set(norm.selected_notice_conversation_ids)
+            canonical_selected_cids = [
+                c for c in notice.conversation_ids if c in selected_set
+            ]
+
+        if variant == "draft":
+            if norm.send_notice is True:
+                raise _bad("Cannot enable 'send_notice' when saving an activity as draft.")
+            if norm.save_as_knowledge is True:
+                raise _bad("Cannot enable 'save_as_knowledge' when saving an activity as draft.")
+            if norm.selected_notice_conversation_ids is not None:
+                raise _bad("Cannot set 'selected_notice_conversation_ids' when saving an activity as draft.")
+        else:
+            effective_send = True if norm.send_notice is None else norm.send_notice
+            effective_create_grp = (
+                launch_act.create_group if norm.create_group is None else norm.create_group
+            )
+            if (
+                effective_send
+                and canonical_selected_cids is not None
+                and len(canonical_selected_cids) == 0
+                and not (effective_create_grp and notice.include_created_group)
+            ):
+                raise _bad(
+                    "Select at least one notice recipient group or set send_notice=false to skip announcing."
+                )
+            if norm.save_as_knowledge is True and not effective_send:
+                raise _bad("Cannot enable 'save_as_knowledge' when 'send_notice' is false.")
+    else:
+        if norm.send_notice is True:
+            raise _bad("Cannot enable 'send_notice' when no post_publish_notice was proposed.")
+        if norm.selected_notice_conversation_ids is not None:
+            raise _bad("Cannot set 'selected_notice_conversation_ids' when no notice was proposed.")
+        if norm.save_as_knowledge is True:
+            raise _bad("Cannot enable 'save_as_knowledge' when no notice was proposed.")
+
+    canonical_ov = ProposalDecisionOverrides(
+        send_notice=norm.send_notice,
+        selected_notice_conversation_ids=canonical_selected_cids,
+        save_as_knowledge=norm.save_as_knowledge,
+        create_group=norm.create_group,
+        publish_children=norm.publish_children,
+    )
+    return _ResolvedDecisionOverrides(
+        applied_overrides=normalize_decision_overrides(canonical_ov),
+        send_notice=canonical_ov.send_notice,
+        selected_notice_cids=canonical_selected_cids,
+        save_as_knowledge=canonical_ov.save_as_knowledge,
+        create_group=canonical_ov.create_group,
+        publish_children=canonical_ov.publish_children,
+    )
+
+
+def _resolve_team_grace_seconds(
+    registration_mode: str, explicit_grace: Optional[int]
+) -> Optional[int]:
+    if registration_mode != "TEAM":
+        return explicit_grace
+    if explicit_grace is not None:
+        return explicit_grace
+    if settings.TEAM_MEMBERSHIP_GRACE_MINUTES:
+        return settings.TEAM_MEMBERSHIP_GRACE_MINUTES * 60
+    return None
 
 
 class ProposalExecutionError(Exception):
@@ -1200,6 +1437,69 @@ async def validate_proposal_phase_a_in_readonly_tx(
             facts_version=facts_ver,
         )
 
+    async def _hydrate_group_entries(
+        groups: Sequence[MessagingGroup],
+        linked: Mapping[uuid.UUID, list[int]],
+    ) -> None:
+        all_aids: set[int] = set()
+        for g in groups:
+            all_aids.update(linked.get(g.id, []))
+        act_meta: dict[int, tuple[str, Any, Optional[datetime], Optional[datetime]]] = {}
+        if all_aids:
+            meta_rows = (
+                await session.exec(
+                    select(
+                        Activity.id,
+                        Activity.title,
+                        Activity.status,
+                        Activity.end_date,
+                        Activity.updated_at,
+                    ).where(Activity.id.in_(list(all_aids)))
+                )
+            ).all()
+            for a_id, a_title, a_status, a_end, a_upd in meta_rows:
+                if a_id is not None:
+                    act_meta[int(a_id)] = (a_title, a_status, a_end, a_upd)
+
+        for g in groups:
+            gid_str = str(g.id)
+            assert g.conversation_id is not None
+            act_ids = linked.get(g.id, [])
+            primary_aid = act_ids[0] if act_ids else None
+            group_kind: Literal["org", "activity"] = (
+                "activity" if primary_aid is not None else "org"
+            )
+            act_title = (
+                act_meta[primary_aid][0]
+                if primary_aid is not None and primary_aid in act_meta
+                else None
+            )
+            is_recent = False
+            if group_kind == "activity":
+                for aid_item in act_ids:
+                    meta = act_meta.get(aid_item)
+                    if meta is not None and is_activity_recent_for_group(
+                        status=meta[1],
+                        end_date=meta[2],
+                        updated_at=meta[3],
+                        now_utc=now_utc,
+                    ):
+                        is_recent = True
+                        break
+            if gid_str not in hydrated_groups:
+                hydrated_groups[gid_str] = HydratedGroupOut(
+                    group_id=gid_str,
+                    conversation_id=str(g.conversation_id),
+                    name=g.name,
+                    activity_id=primary_aid,
+                    assistant_enabled=g.assistant_enabled,
+                    member_count=None,
+                    group_kind=group_kind,
+                    activity_title=act_title,
+                    is_recent_activity_group=is_recent,
+                    created_at=ensure_timezone_aware(g.created_at),
+                )
+
     async def _load_groups_by_cids(
         cids: Sequence[str],
     ) -> tuple[dict[str, MessagingGroup], dict[uuid.UUID, list[int]]]:
@@ -1225,19 +1525,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
         linked = await _load_group_primary_activity_ids(
             session, [g.id for g in by_cid.values()]
         )
-        for g in by_cid.values():
-            gid_str = str(g.id)
-            assert g.conversation_id is not None
-            act_ids = linked.get(g.id, [])
-            if gid_str not in hydrated_groups:
-                hydrated_groups[gid_str] = HydratedGroupOut(
-                    group_id=gid_str,
-                    conversation_id=str(g.conversation_id),
-                    name=g.name,
-                    activity_id=act_ids[0] if act_ids else None,
-                    assistant_enabled=g.assistant_enabled,
-                    member_count=None,
-                )
+        await _hydrate_group_entries(list(by_cid.values()), linked)
         return by_cid, linked
 
     async def _load_groups_by_gids(
@@ -1265,19 +1553,7 @@ async def validate_proposal_phase_a_in_readonly_tx(
         linked = await _load_group_primary_activity_ids(
             session, [g.id for g in by_gid.values()]
         )
-        for g in by_gid.values():
-            gid_str = str(g.id)
-            assert g.conversation_id is not None
-            act_ids = linked.get(g.id, [])
-            if gid_str not in hydrated_groups:
-                hydrated_groups[gid_str] = HydratedGroupOut(
-                    group_id=gid_str,
-                    conversation_id=str(g.conversation_id),
-                    name=g.name,
-                    activity_id=act_ids[0] if act_ids else None,
-                    assistant_enabled=g.assistant_enabled,
-                    member_count=None,
-                )
+        await _hydrate_group_entries(list(by_gid.values()), linked)
         return by_gid, linked
 
     async def _load_activity_state(
@@ -1389,6 +1665,71 @@ async def validate_proposal_phase_a_in_readonly_tx(
             )
         )
 
+    async def _validate_launch_notice_phase_a(
+        action_idx: int,
+        notice: LaunchNoticeSpec,
+        *,
+        default_topic: Optional[str],
+    ) -> None:
+        has_notice_power = await PermissionService.can(
+            session, actor, POWER_GROUP_NOTICE_SEND, org_id=request.org_id
+        )
+        if not has_notice_power:
+            errors.append(
+                ProposalValidationErrorItem(
+                    action_index=action_idx,
+                    field="post_publish_notice",
+                    code="missing_power",
+                    message=(
+                        f"Missing required power '{POWER_GROUP_NOTICE_SEND}' "
+                        f"for organization {request.org_id}."
+                    ),
+                )
+            )
+        by_cid, _ = await _load_groups_by_cids(notice.conversation_ids)
+        missing_cids = [c for c in notice.conversation_ids if c not in by_cid]
+        if missing_cids:
+            errors.append(
+                ProposalValidationErrorItem(
+                    action_index=action_idx,
+                    field="post_publish_notice.conversation_ids",
+                    code="group_not_found",
+                    message=f"Active organization group(s) not found: {', '.join(missing_cids)}.",
+                )
+            )
+        else:
+            disabled_names: list[str] = []
+            for cid in notice.conversation_ids:
+                grp = by_cid[cid]
+                if notice.save_as_knowledge and not grp.assistant_enabled:
+                    disabled_names.append(grp.name)
+                if has_notice_power:
+                    messaging_checks.append(
+                        _PhaseBMessagingCheck(
+                            action_index=action_idx,
+                            target_user_id=actor.id,
+                            group_id=str(grp.id),
+                            conversation_id=cid,
+                            group_name=grp.name,
+                            check_kind="notice_manager",
+                            field_name="post_publish_notice.conversation_ids",
+                        )
+                    )
+            if disabled_names:
+                warnings.append(
+                    f"Group assistant is disabled in {', '.join(disabled_names)}; "
+                    "launch notice will be posted without saving group knowledge there."
+                )
+        if notice.save_as_knowledge:
+            _, _, was_truncated = _derive_notice_knowledge(
+                notice, default_topic=default_topic
+            )
+            if was_truncated:
+                warnings.append(
+                    "Launch notice text exceeds 1000 characters; saved group knowledge will "
+                    "be shortened to 1000 characters unless knowledge_statement is provided."
+                )
+
     is_create_bundle = isinstance(request.actions[0], CreateActivityBundleAction)
 
     for idx, action in enumerate(request.actions):
@@ -1419,9 +1760,9 @@ async def validate_proposal_phase_a_in_readonly_tx(
                         status=src.status.value,
                         facts_version=compute_activity_facts_version(src, src_sessions),
                     )
-                    if src.registration_mode == "TEAM":
+                    if src.registration_mode == "TEAM" and action.registration_mode != "TEAM":
                         warnings.append(
-                            f"Source activity '{src.title}' used TEAM mode; V2 creates an INDIVIDUAL activity."
+                            f"Source activity '{src.title}' used TEAM mode; this draft uses INDIVIDUAL mode."
                         )
 
             seen_dates: set[date] = set()
@@ -1439,6 +1780,9 @@ async def validate_proposal_phase_a_in_readonly_tx(
 
             earliest_start = min((s.start_time for s in action.sessions), default=None)
             latest_end = max((s.end_time for s in action.sessions), default=None)
+            host_grace = _resolve_team_grace_seconds(
+                action.registration_mode, action.team_grace_seconds
+            )
             temp_act = Activity(
                 org_id=request.org_id,
                 created_by=actor.id,
@@ -1447,7 +1791,13 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 category=action.category,
                 type=action.activity_type,
                 entry_mode=action.entry_mode,
-                registration_mode="INDIVIDUAL",
+                registration_mode=action.registration_mode,
+                role_label=action.role_label,
+                team_size_min=action.team_size_min,
+                team_size_max=action.team_size_max,
+                max_teams=action.max_teams,
+                max_waitlisted_teams=action.max_waitlisted_teams,
+                team_grace_seconds=host_grace,
                 max_participants=action.max_participants,
                 has_waitlist=action.has_waitlist,
                 waitlist_max=action.waitlist_max,
@@ -1463,16 +1813,38 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 reviewer_emails=list(action.reviewer_emails),
                 status=ActivityStatus.DRAFT,
             )
+            host_draft_ok = True
             try:
-                ActivityService.validate_v2_activity_invariants(
-                    temp_act,
-                    earliest_session_start=earliest_start,
-                )
+                if action.registration_mode == "TEAM":
+                    ActivityService.validate_walk_in_settings(temp_act)
+                    ActivityService.validate_team_settings(
+                        temp_act,
+                        first_session_start=earliest_start,
+                        publishing=False,
+                        enabling=True,
+                    )
+                else:
+                    ActivityService.validate_v2_activity_invariants(
+                        temp_act,
+                        earliest_session_start=earliest_start,
+                    )
             except ValidationError as exc:
+                host_draft_ok = False
                 _add_val_err(idx, exc)
 
             if len(action.sessions) == 0:
                 publish_blockers.append("Add at least one session to publish.")
+            elif host_draft_ok and action.registration_mode == "TEAM":
+                try:
+                    ActivityService.validate_team_settings(
+                        temp_act,
+                        first_session_start=earliest_start,
+                        publishing=True,
+                        enabling=True,
+                    )
+                except ValidationError as exc:
+                    publish_blockers.append(exc.message)
+
             if not await PermissionService.can(
                 session, actor, POWER_ACTIVITY_PUBLISH, org_id=request.org_id
             ):
@@ -1482,6 +1854,106 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 and action.registration_close <= now_utc
             ):
                 warnings.append("Registration close time is in the past.")
+
+            # Validate every linked child role in `related_roles`
+            for r_idx, role_spec in enumerate(action.related_roles):
+                role_sessions = (
+                    list(action.sessions)
+                    if role_spec.eligible_session_numbers is None
+                    else [action.sessions[n - 1] for n in role_spec.eligible_session_numbers]
+                )
+                role_earliest = min((s.start_time for s in role_sessions), default=None)
+                role_latest = max((s.end_time for s in role_sessions), default=None)
+                child_grace = _resolve_team_grace_seconds(
+                    role_spec.registration_mode, role_spec.team_grace_seconds
+                )
+                temp_child = Activity(
+                    org_id=request.org_id,
+                    created_by=actor.id,
+                    role_label=role_spec.role_label,
+                    title=role_spec.title or action.title,
+                    description=role_spec.description,
+                    category=action.category,
+                    type=action.activity_type,
+                    entry_mode=role_spec.entry_mode,
+                    registration_mode=role_spec.registration_mode,
+                    team_size_min=role_spec.team_size_min,
+                    team_size_max=role_spec.team_size_max,
+                    max_teams=role_spec.max_teams,
+                    max_waitlisted_teams=role_spec.max_waitlisted_teams,
+                    team_grace_seconds=child_grace,
+                    max_participants=role_spec.max_participants,
+                    has_waitlist=role_spec.has_waitlist,
+                    waitlist_max=role_spec.waitlist_max,
+                    registration_open=role_spec.registration_open,
+                    registration_close=role_spec.registration_close,
+                    start_date=role_earliest,
+                    end_date=role_latest,
+                    priority_departments=list(role_spec.priority_departments),
+                    priority_academic_levels=[
+                        lv.value for lv in role_spec.priority_academic_levels
+                    ],
+                    required_platform_for_competition=role_spec.required_platform_for_competition,
+                    requires_approval=role_spec.requires_approval,
+                    questionnaire_schema=dict(role_spec.questionnaire_schema),
+                    reviewer_emails=list(role_spec.reviewer_emails),
+                    status=ActivityStatus.DRAFT,
+                )
+                child_draft_ok = True
+                try:
+                    if role_spec.registration_mode == "TEAM":
+                        ActivityService.validate_walk_in_settings(temp_child)
+                        ActivityService.validate_team_settings(
+                            temp_child,
+                            first_session_start=role_earliest,
+                            publishing=False,
+                            enabling=True,
+                        )
+                    else:
+                        ActivityService.validate_v2_activity_invariants(
+                            temp_child,
+                            earliest_session_start=role_earliest,
+                        )
+                except ValidationError as exc:
+                    child_draft_ok = False
+                    code = str((exc.details or {}).get("code") or "validation_failed")
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field=f"related_roles[{r_idx}]",
+                            code=code,
+                            message=f"Role '{role_spec.role_label}': {exc.message}",
+                        )
+                    )
+                if action.publish_children and child_draft_ok:
+                    if not role_sessions:
+                        publish_blockers.append(
+                            f"Role '{role_spec.role_label}' needs at least one eligible session to publish."
+                        )
+                    elif role_spec.registration_mode == "TEAM":
+                        try:
+                            ActivityService.validate_team_settings(
+                                temp_child,
+                                first_session_start=role_earliest,
+                                publishing=True,
+                                enabling=True,
+                            )
+                        except ValidationError as exc:
+                            publish_blockers.append(
+                                f"Role '{role_spec.role_label}': {exc.message}"
+                            )
+                if (
+                    role_spec.registration_close is not None
+                    and role_spec.registration_close <= now_utc
+                ):
+                    warnings.append(
+                        f"Role '{role_spec.role_label}' registration close time is in the past."
+                    )
+
+            if action.post_publish_notice is not None:
+                await _validate_launch_notice_phase_a(
+                    idx, action.post_publish_notice, default_topic=action.title
+                )
 
         elif isinstance(action, UpdateActivityAction):
             v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
@@ -1545,6 +2017,12 @@ async def validate_proposal_phase_a_in_readonly_tx(
 
         elif isinstance(action, PublishActivityAction):
             v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
+            if action.post_publish_notice is not None:
+                await _validate_launch_notice_phase_a(
+                    idx,
+                    action.post_publish_notice,
+                    default_topic=(v_act.title if v_act is not None else None),
+                )
             if v_act is None:
                 errors.append(
                     ProposalValidationErrorItem(
@@ -1565,16 +2043,6 @@ async def validate_proposal_phase_a_in_readonly_tx(
                     )
                 )
                 continue
-            if v_act.registration_mode == "TEAM":
-                errors.append(
-                    ProposalValidationErrorItem(
-                        action_index=idx,
-                        field="activity_id",
-                        code="team_mode_unsupported",
-                        message="Team registration activities are not supported in V2.",
-                    )
-                )
-                continue
             if v_act.status != ActivityStatus.DRAFT:
                 errors.append(
                     ProposalValidationErrorItem(
@@ -1586,6 +2054,16 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 )
                 continue
             if v_act.parent_activity_id is not None:
+                if action.publish_children:
+                    errors.append(
+                        ProposalValidationErrorItem(
+                            action_index=idx,
+                            field="publish_children",
+                            code="child_cannot_publish_children",
+                            message="Cannot set publish_children=true when publishing a child role activity.",
+                        )
+                    )
+                    continue
                 v_host = virtual_activities.get(v_act.parent_activity_id)
                 if v_host is None:
                     v_host = await session.get(Activity, v_act.parent_activity_id)
@@ -1619,15 +2097,90 @@ async def validate_proposal_phase_a_in_readonly_tx(
                 continue
             earliest = min(s.start_time for s in v_sessions)
             try:
-                ActivityService.validate_v2_activity_invariants(
-                    v_act,  # type: ignore[arg-type]
-                    earliest_session_start=earliest,
-                    validate_questionnaire=False,
-                )
+                if v_act.registration_mode == "TEAM":
+                    ActivityService.validate_walk_in_settings(v_act)  # type: ignore[arg-type]
+                    ActivityService.validate_team_settings(
+                        v_act,
+                        first_session_start=earliest,
+                        publishing=True,
+                        enabling=True,
+                    )
+                    ActivityService.validate_priority_settings(v_act, earliest)  # type: ignore[arg-type]
+                else:
+                    ActivityService.validate_v2_activity_invariants(
+                        v_act,  # type: ignore[arg-type]
+                        earliest_session_start=earliest,
+                        validate_questionnaire=False,
+                    )
             except ValidationError as exc:
                 _add_val_err(idx, exc)
                 continue
             v_act.status = ActivityStatus.PUBLISHED
+
+            if action.publish_children and v_act.parent_activity_id is None:
+                draft_children = list(
+                    (
+                        await session.exec(
+                            select(Activity)
+                            .where(
+                                Activity.parent_activity_id == action.activity_id,
+                                Activity.status == ActivityStatus.DRAFT,
+                            )
+                            .order_by(Activity.id.asc())
+                        )
+                    ).all()
+                )
+                for ch in draft_children:
+                    assert ch.id is not None
+                    v_child = await _load_activity_state(
+                        ch.id, track_expected_version=False
+                    )
+                    if v_child is None or v_child.status != ActivityStatus.DRAFT:
+                        continue
+                    ch_sessions = [
+                        s
+                        for s in virtual_sessions_by_act[ch.id]
+                        if s.status != SessionStatus.CANCELLED
+                    ]
+                    if not ch_sessions:
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="publish_children",
+                                code="no_sessions",
+                                message=f"Cannot publish child role '{v_child.role_label}' without any eligible sessions.",
+                            )
+                        )
+                        continue
+                    ch_earliest = min(s.start_time for s in ch_sessions)
+                    try:
+                        if v_child.registration_mode == "TEAM":
+                            ActivityService.validate_walk_in_settings(v_child)  # type: ignore[arg-type]
+                            ActivityService.validate_team_settings(
+                                v_child,
+                                first_session_start=ch_earliest,
+                                publishing=True,
+                                enabling=True,
+                            )
+                            ActivityService.validate_priority_settings(v_child, ch_earliest)  # type: ignore[arg-type]
+                        else:
+                            ActivityService.validate_v2_activity_invariants(
+                                v_child,  # type: ignore[arg-type]
+                                earliest_session_start=ch_earliest,
+                                validate_questionnaire=False,
+                            )
+                    except ValidationError as exc:
+                        code = str((exc.details or {}).get("code") or "validation_failed")
+                        errors.append(
+                            ProposalValidationErrorItem(
+                                action_index=idx,
+                                field="publish_children",
+                                code=code,
+                                message=f"Role '{v_child.role_label}': {exc.message}",
+                            )
+                        )
+                        continue
+                    v_child.status = ActivityStatus.PUBLISHED
 
         elif isinstance(action, AddSessionAction):
             v_act = await _load_activity_state(action.activity_id, track_expected_version=True)
@@ -4648,6 +5201,8 @@ async def execute_single_core_db_action_in_tx(
     locked_activities: Mapping[int, Activity],
     db_now: datetime,
     exclude_schedule_id: Optional[uuid.UUID] = None,
+    create_group_override: Optional[bool] = None,
+    publish_children_override: Optional[bool] = None,
 ) -> tuple[ProposalExecutionResultOut, list[PostCommitActivityEffect]]:
     """Execute ONE flush-only Core-DB action inside an already-locked TX (ZERO commits/HTTP).
 
@@ -4655,6 +5210,7 @@ async def execute_single_core_db_action_in_tx(
     `sweep_due_scheduled_actions` TX 2 execution to guarantee 100% parity.
     """
     from app.services.scheduled_action_service import (
+        reconcile_scheduled_actions_for_activities_tx,
         reconcile_scheduled_actions_for_activity_tx,
     )
 
@@ -4723,13 +5279,6 @@ async def execute_single_core_db_action_in_tx(
 
     elif isinstance(action, PublishActivityAction):
         act = locked_activities[action.activity_id]
-        if act.registration_mode == "TEAM":
-            raise ProposalExecutionError(
-                status_code=422,
-                code="validation_failed",
-                message="Team registration activities are not supported in V2.",
-                record_failed_receipt=True,
-            )
         if act.status != ActivityStatus.DRAFT:
             raise ProposalExecutionError(
                 status_code=422,
@@ -4738,7 +5287,24 @@ async def execute_single_core_db_action_in_tx(
                 record_failed_receipt=True,
             )
         assert act.id is not None
+        effective_publish_children = (
+            action.publish_children
+            if publish_children_override is None
+            else publish_children_override
+        )
+        effective_create_group = (
+            action.create_group
+            if create_group_override is None
+            else create_group_override
+        )
         if act.parent_activity_id is not None:
+            if effective_publish_children:
+                raise ProposalExecutionError(
+                    status_code=422,
+                    code="invalid_override" if publish_children_override else "validation_failed",
+                    message="Cannot set publish_children=true when publishing a child role activity.",
+                    record_failed_receipt=(publish_children_override is None),
+                )
             host_act = locked_activities.get(act.parent_activity_id) or await session.get(
                 Activity, act.parent_activity_id
             )
@@ -4766,11 +5332,21 @@ async def execute_single_core_db_action_in_tx(
         act.start_date = earliest
         act.end_date = max(ensure_timezone_aware(s.end_time) for s in sess_rows)
         try:
-            ActivityService.validate_v2_activity_invariants(
-                act,
-                earliest_session_start=earliest,
-                validate_questionnaire=False,
-            )
+            if act.registration_mode == "TEAM":
+                ActivityService.validate_walk_in_settings(act)
+                ActivityService.validate_team_settings(
+                    act,
+                    first_session_start=earliest,
+                    publishing=True,
+                    enabling=True,
+                )
+                ActivityService.validate_priority_settings(act, earliest)
+            else:
+                ActivityService.validate_v2_activity_invariants(
+                    act,
+                    earliest_session_start=earliest,
+                    validate_questionnaire=False,
+                )
         except ValidationError as exc:
             raise ProposalExecutionError(
                 status_code=422,
@@ -4782,37 +5358,108 @@ async def execute_single_core_db_action_in_tx(
         act.published_at = db_now
         act.updated_at = db_now
         session.add(act)
+
+        published_acts: list[Activity] = [act]
+        published_child_count = 0
+        if effective_publish_children and act.parent_activity_id is None:
+            # Host `act` is already locked FOR UPDATE root-first; lock children ascending.
+            draft_children = list(
+                (
+                    await session.exec(
+                        select(Activity)
+                        .where(
+                            Activity.parent_activity_id == act.id,
+                            Activity.status == ActivityStatus.DRAFT,
+                        )
+                        .order_by(Activity.id.asc())
+                        .with_for_update()
+                    )
+                ).all()
+            )
+            for child in draft_children:
+                assert child.id is not None
+                ch_sessions = await get_eligible_sessions(
+                    session, child.id, include_cancelled=False
+                )
+                if not ch_sessions:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="validation_failed",
+                        message=f"Cannot publish child role '{child.role_label}' without any eligible sessions.",
+                        record_failed_receipt=True,
+                    )
+                ch_earliest = min(ensure_timezone_aware(s.start_time) for s in ch_sessions)
+                child.start_date = ch_earliest
+                child.end_date = max(ensure_timezone_aware(s.end_time) for s in ch_sessions)
+                try:
+                    if child.registration_mode == "TEAM":
+                        ActivityService.validate_walk_in_settings(child)
+                        ActivityService.validate_team_settings(
+                            child,
+                            first_session_start=ch_earliest,
+                            publishing=True,
+                            enabling=True,
+                        )
+                        ActivityService.validate_priority_settings(child, ch_earliest)
+                    else:
+                        ActivityService.validate_v2_activity_invariants(
+                            child,
+                            earliest_session_start=ch_earliest,
+                            validate_questionnaire=False,
+                        )
+                except ValidationError as exc:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="validation_failed",
+                        message=f"Role '{child.role_label}': {exc.message}",
+                        record_failed_receipt=True,
+                    ) from None
+                child.status = ActivityStatus.PUBLISHED
+                child.published_at = db_now
+                child.updated_at = db_now
+                session.add(child)
+                published_acts.append(child)
+                published_child_count += 1
+
         await session.flush()
-        assert act.id is not None
-        await reconcile_scheduled_actions_for_activity_tx(
+        await reconcile_scheduled_actions_for_activities_tx(
             session,
-            act.id,
+            [p.id for p in published_acts if p.id is not None],
             event_kind="activity_published",
             exclude_schedule_id=exclude_schedule_id,
             now_utc=db_now,
         )
         primary_activity_id = act.id
         primary_activity_status = act.status.value
-        post_commit_effects.append(
-            PostCommitActivityEffect(
-                activity_id=act.id,
-                kind="published",
-                reason="activity_published",
-                create_group=action.create_group,
-                title=act.title,
-                description=act.description,
-                org_id=act.org_id,
-                entry_mode=(
-                    act.entry_mode.value
-                    if hasattr(act.entry_mode, "value")
-                    else str(act.entry_mode)
-                ),
-                start_date=act.start_date,
-                registration_close=act.registration_close,
-                is_priority_activity=act.is_priority_activity,
+        for pub_idx, pub_act in enumerate(published_acts):
+            assert pub_act.id is not None
+            is_primary = pub_idx == 0
+            post_commit_effects.append(
+                PostCommitActivityEffect(
+                    activity_id=pub_act.id,
+                    kind="published",
+                    reason="activity_published",
+                    create_group=(effective_create_group if is_primary else False),
+                    title=pub_act.title,
+                    description=pub_act.description,
+                    org_id=pub_act.org_id,
+                    entry_mode=(
+                        pub_act.entry_mode.value
+                        if hasattr(pub_act.entry_mode, "value")
+                        else str(pub_act.entry_mode)
+                    ),
+                    registration_mode=pub_act.registration_mode,
+                    notify_students=(pub_act.parent_activity_id is None),
+                    start_date=pub_act.start_date,
+                    registration_close=pub_act.registration_close,
+                    is_priority_activity=pub_act.is_priority_activity,
+                )
             )
-        )
-        summary = f"Published {act.title}."
+        if published_child_count > 0:
+            role_word = "role" if published_child_count == 1 else "roles"
+            summary = f"Published {act.title} (+ {published_child_count} linked {role_word})."
+        else:
+            summary = f"Published {act.title}."
 
     elif isinstance(action, AddSessionAction):
         act = locked_activities[action.activity_id]
@@ -5796,6 +6443,7 @@ async def execute_approved_proposal(
     requested_by_user_id: Optional[str] = None,
     engine_client: Optional[MessagingEngineClient] = None,
     ai_client: Optional[AIEngineClient] = None,
+    overrides: Optional[ProposalDecisionOverrides] = None,
 ) -> ProposalExecutionOutcome:
     """Verify C7 hash & C6 permissions, and atomically execute 1..10 actions with C10 receipt.
 
@@ -5927,6 +6575,45 @@ async def execute_approved_proposal(
             record_failed_receipt=False,
         )
 
+    resolved_ov = _resolve_and_validate_decision_overrides(
+        actions=actions,
+        variant=variant,
+        overrides=overrides,
+    )
+
+    launch_notice_action: Optional[CreateActivityBundleAction | PublishActivityAction] = None
+    for act_cand in actions:
+        if (
+            isinstance(act_cand, (CreateActivityBundleAction, PublishActivityAction))
+            and act_cand.post_publish_notice is not None
+        ):
+            launch_notice_action = act_cand
+            break
+
+    will_run_launch_notice = False
+    effective_launch_notice_cids: list[str] = []
+    effective_launch_notice_save_kb = False
+    if launch_notice_action is not None and (
+        (isinstance(launch_notice_action, CreateActivityBundleAction) and variant == "publish")
+        or isinstance(launch_notice_action, PublishActivityAction)
+    ):
+        assert launch_notice_action.post_publish_notice is not None
+        notice_spec = launch_notice_action.post_publish_notice
+        will_run_launch_notice = (
+            True if resolved_ov.send_notice is None else resolved_ov.send_notice
+        )
+        if will_run_launch_notice:
+            effective_launch_notice_cids = (
+                list(resolved_ov.selected_notice_cids)
+                if resolved_ov.selected_notice_cids is not None
+                else list(notice_spec.conversation_ids)
+            )
+            effective_launch_notice_save_kb = (
+                notice_spec.save_as_knowledge
+                if resolved_ov.save_as_knowledge is None
+                else resolved_ov.save_as_knowledge
+            )
+
     # Step 1.5 (Schedule Creation Bundle): live Messaging/AI pre-flight OUTSIDE any DB TX!
     if is_schedule_creation_bundle:
         sched_items_pre = [a for a in actions if isinstance(a, ScheduleActionAction)]
@@ -5990,6 +6677,16 @@ async def execute_approved_proposal(
                         message=f"Missing required organizer permission: {POWER_ACTIVITY_PUBLISH}.",
                         record_failed_receipt=False,
                     )
+            if will_run_launch_notice:
+                if not await PermissionService.can(
+                    session, caller, POWER_GROUP_NOTICE_SEND, org_id=org_id
+                ):
+                    raise ProposalExecutionError(
+                        status_code=403,
+                        code="permission_denied",
+                        message=f"Missing required organizer permission: {POWER_GROUP_NOTICE_SEND}.",
+                        record_failed_receipt=False,
+                    )
 
             # Verify org exists & is active (also satisfies FK cleanly).
             org = await session.get(Organization, org_id)
@@ -6000,6 +6697,53 @@ async def execute_approved_proposal(
                     message="Organization is not active.",
                     record_failed_receipt=False,
                 )
+
+            # Pre-validate & snapshot active same-org target groups for Phase 2 launch notice
+            # BEFORE claiming receipt or mutating business tables.
+            launch_notice_group_snaps: list[PostCommitNoticeGroupSnap] = []
+            if will_run_launch_notice and effective_launch_notice_cids:
+                cid_uuids = [uuid.UUID(c) for c in effective_launch_notice_cids]
+                g_rows = list(
+                    (
+                        await session.exec(
+                            select(MessagingGroup).where(
+                                MessagingGroup.conversation_id.in_(cid_uuids),
+                                MessagingGroup.status == "active",
+                            )
+                        )
+                    ).all()
+                )
+                g_by_cid: dict[str, MessagingGroup] = {}
+                for g_row in g_rows:
+                    if g_row.org_id != org_id:
+                        raise ProposalExecutionError(
+                            status_code=403,
+                            code="permission_denied",
+                            message="Referenced notice group does not belong to this organization.",
+                            record_failed_receipt=False,
+                        )
+                    assert g_row.conversation_id is not None
+                    g_by_cid[str(g_row.conversation_id)] = g_row
+                missing_cids = [
+                    c for c in effective_launch_notice_cids if c not in g_by_cid
+                ]
+                if missing_cids:
+                    raise ProposalExecutionError(
+                        status_code=422,
+                        code="group_not_found",
+                        message=f"Active organization group(s) not found: {', '.join(missing_cids)}.",
+                        record_failed_receipt=True,
+                    )
+                for cid in effective_launch_notice_cids:
+                    g_row = g_by_cid[cid]
+                    launch_notice_group_snaps.append(
+                        PostCommitNoticeGroupSnap(
+                            group_id=str(g_row.id),
+                            conversation_id=cid,
+                            name=g_row.name,
+                            assistant_enabled=bool(g_row.assistant_enabled),
+                        )
+                    )
 
             # 2. C10 concurrency serialization point: claim unique receipt slot atomically.
             #    Concurrent callers block on the unique index until winner commits or rolls back.
@@ -6051,6 +6795,16 @@ async def execute_approved_proposal(
                     )
                 if existing.decision == "approve" and existing.variant == variant:
                     if existing.execution_status == "succeeded" and existing.execution_result:
+                        if not decision_overrides_match(
+                            existing.execution_result, resolved_ov.applied_overrides
+                        ):
+                            raise ProposalExecutionError(
+                                status_code=409,
+                                code="proposal_already_decided",
+                                message="Proposal revision was already decided with different overrides.",
+                                record_failed_receipt=False,
+                                receipt=existing,
+                            )
                         res_out = ProposalExecutionResultOut.model_validate(existing.execution_result)
                         return ProposalExecutionOutcome(
                             receipt=existing,
@@ -6631,12 +7385,14 @@ async def execute_approved_proposal(
             primary_activity_status: Optional[str] = None
             primary_activity_title: Optional[str] = None
             notice_follow_up_kind: Optional[str] = None
+            created_role_activity_ids: list[CreatedRoleActivityOut] = []
             created_session_ids: list[int] = []
             created_window_ids: list[int] = []
             assigned_volunteer_student_ids: list[int] = []
             affected_student_ids: list[int] = []
             summary_parts: list[str] = []
             post_commit_effects: list[PostCommitActivityEffect] = []
+            post_commit_notice: Optional[PostCommitNoticeEffect] = None
 
             def _track_affected_student(sid: int) -> None:
                 if sid not in affected_student_ids:
@@ -6667,6 +7423,19 @@ async def execute_approved_proposal(
 
                     earliest_start = min((s.start_time for s in action.sessions), default=None)
                     latest_end = max((s.end_time for s in action.sessions), default=None)
+                    host_grace = _resolve_team_grace_seconds(
+                        action.registration_mode, action.team_grace_seconds
+                    )
+                    effective_create_group = (
+                        action.create_group
+                        if resolved_ov.create_group is None
+                        else resolved_ov.create_group
+                    )
+                    effective_publish_children = (
+                        action.publish_children
+                        if resolved_ov.publish_children is None
+                        else resolved_ov.publish_children
+                    )
 
                     new_act = Activity(
                         org_id=org_id,
@@ -6676,7 +7445,13 @@ async def execute_approved_proposal(
                         category=action.category,
                         type=action.activity_type,
                         entry_mode=action.entry_mode,
-                        registration_mode="INDIVIDUAL",
+                        registration_mode=action.registration_mode,
+                        role_label=action.role_label,
+                        team_size_min=action.team_size_min,
+                        team_size_max=action.team_size_max,
+                        max_teams=action.max_teams,
+                        max_waitlisted_teams=action.max_waitlisted_teams,
+                        team_grace_seconds=host_grace,
                         max_participants=action.max_participants,
                         has_waitlist=action.has_waitlist,
                         waitlist_max=action.waitlist_max,
@@ -6697,14 +7472,23 @@ async def execute_approved_proposal(
                         updated_at=db_now,
                     )
                     try:
-                        ActivityService.validate_v2_activity_invariants(
-                            new_act,
-                            earliest_session_start=earliest_start,
-                        )
+                        if action.registration_mode == "TEAM":
+                            ActivityService.validate_walk_in_settings(new_act)
+                            ActivityService.validate_team_settings(
+                                new_act,
+                                first_session_start=earliest_start,
+                                publishing=False,
+                                enabling=True,
+                            )
+                        else:
+                            ActivityService.validate_v2_activity_invariants(
+                                new_act,
+                                earliest_session_start=earliest_start,
+                            )
                     except ValidationError as exc:
                         raise ProposalExecutionError(
                             status_code=422,
-                            code="validation_failed",
+                            code=str((exc.details or {}).get("code") or "validation_failed"),
                             message=exc.message,
                             record_failed_receipt=True,
                         ) from None
@@ -6713,6 +7497,7 @@ async def execute_approved_proposal(
                     await session.flush()
                     assert new_act.id is not None
 
+                    session_id_by_number: dict[int, int] = {}
                     for idx_sess, sess_spec in enumerate(action.sessions, start=1):
                         act_sess = ActivitySession(
                             activity_id=new_act.id,
@@ -6728,6 +7513,7 @@ async def execute_approved_proposal(
                         await session.flush()
                         assert act_sess.id is not None
                         created_session_ids.append(act_sess.id)
+                        session_id_by_number[idx_sess] = act_sess.id
                         await ActivityService._assign_creator_as_volunteer(
                             session=session,
                             activity=new_act,
@@ -6737,6 +7523,58 @@ async def execute_approved_proposal(
                     await ActivityService._sync_activity_dates(session, new_act.id)
                     await session.flush()
 
+                    # Atomically create linked child role activities in DRAFT inside the same TX
+                    created_children: list[Activity] = []
+                    for role_spec in action.related_roles:
+                        elig_sids: Optional[list[int]] = None
+                        if role_spec.eligible_session_numbers is not None:
+                            elig_sids = [
+                                session_id_by_number[n]
+                                for n in role_spec.eligible_session_numbers
+                            ]
+                        try:
+                            child_act = await create_role_in_tx(
+                                session,
+                                host=new_act,
+                                existing_children=created_children,
+                                created_by_user_id=caller.id,
+                                role_label=role_spec.role_label,
+                                title=role_spec.title,
+                                description=role_spec.description,
+                                entry_mode=role_spec.entry_mode,
+                                registration_mode=role_spec.registration_mode,
+                                team_size_min=role_spec.team_size_min,
+                                team_size_max=role_spec.team_size_max,
+                                max_teams=role_spec.max_teams,
+                                max_waitlisted_teams=role_spec.max_waitlisted_teams,
+                                team_grace_seconds=role_spec.team_grace_seconds,
+                                max_participants=role_spec.max_participants,
+                                has_waitlist=role_spec.has_waitlist,
+                                waitlist_max=role_spec.waitlist_max,
+                                requires_approval=role_spec.requires_approval,
+                                questionnaire_schema=role_spec.questionnaire_schema,
+                                reviewer_emails=role_spec.reviewer_emails,
+                                registration_open=role_spec.registration_open,
+                                registration_close=role_spec.registration_close,
+                                priority_departments=role_spec.priority_departments,
+                                priority_academic_levels=role_spec.priority_academic_levels,
+                                required_platform_for_competition=role_spec.required_platform_for_competition,
+                                eligible_session_ids=elig_sids,
+                                host_role_label=action.role_label,
+                                now_utc=db_now,
+                            )
+                        except (ValidationError, ConflictError) as exc:
+                            err_code = str(
+                                (exc.details or {}).get("code") or "validation_failed"
+                            )
+                            raise ProposalExecutionError(
+                                status_code=409 if isinstance(exc, ConflictError) else 422,
+                                code=err_code,
+                                message=f"Role '{role_spec.role_label}': {exc.message}",
+                                record_failed_receipt=True,
+                            ) from None
+                        created_children.append(child_act)
+
                     if variant == "publish":
                         if not action.sessions:
                             raise ProposalExecutionError(
@@ -6745,6 +7583,32 @@ async def execute_approved_proposal(
                                 message="Cannot publish activity without at least one session.",
                                 record_failed_receipt=True,
                             )
+                        try:
+                            if new_act.registration_mode == "TEAM":
+                                ActivityService.validate_walk_in_settings(new_act)
+                                ActivityService.validate_team_settings(
+                                    new_act,
+                                    first_session_start=new_act.start_date,
+                                    publishing=True,
+                                    enabling=True,
+                                )
+                                ActivityService.validate_priority_settings(
+                                    new_act, new_act.start_date
+                                )
+                            else:
+                                ActivityService.validate_v2_activity_invariants(
+                                    new_act,
+                                    earliest_session_start=new_act.start_date,
+                                    validate_questionnaire=False,
+                                )
+                        except ValidationError as exc:
+                            raise ProposalExecutionError(
+                                status_code=422,
+                                code=str((exc.details or {}).get("code") or "validation_failed"),
+                                message=exc.message,
+                                record_failed_receipt=True,
+                            ) from None
+
                         new_act.status = ActivityStatus.PUBLISHED
                         new_act.published_at = db_now
                         new_act.updated_at = db_now
@@ -6755,7 +7619,7 @@ async def execute_approved_proposal(
                                 activity_id=new_act.id,
                                 kind="published",
                                 reason="activity_published",
-                                create_group=action.create_group,
+                                create_group=effective_create_group,
                                 title=new_act.title,
                                 description=new_act.description,
                                 org_id=new_act.org_id,
@@ -6764,23 +7628,137 @@ async def execute_approved_proposal(
                                     if hasattr(new_act.entry_mode, "value")
                                     else str(new_act.entry_mode)
                                 ),
+                                registration_mode=new_act.registration_mode,
+                                notify_students=True,
                                 start_date=new_act.start_date,
                                 registration_close=new_act.registration_close,
                                 is_priority_activity=new_act.is_priority_activity,
                             )
                         )
+
+                        if effective_publish_children:
+                            for child_act in created_children:
+                                assert child_act.id is not None
+                                ch_sess = await get_eligible_sessions(
+                                    session, child_act.id, include_cancelled=False
+                                )
+                                if not ch_sess:
+                                    raise ProposalExecutionError(
+                                        status_code=422,
+                                        code="validation_failed",
+                                        message=f"Cannot publish child role '{child_act.role_label}' without any eligible sessions.",
+                                        record_failed_receipt=True,
+                                    )
+                                ch_earliest = min(
+                                    ensure_timezone_aware(s.start_time) for s in ch_sess
+                                )
+                                child_act.start_date = ch_earliest
+                                child_act.end_date = max(
+                                    ensure_timezone_aware(s.end_time) for s in ch_sess
+                                )
+                                try:
+                                    if child_act.registration_mode == "TEAM":
+                                        ActivityService.validate_walk_in_settings(child_act)
+                                        ActivityService.validate_team_settings(
+                                            child_act,
+                                            first_session_start=ch_earliest,
+                                            publishing=True,
+                                            enabling=True,
+                                        )
+                                        ActivityService.validate_priority_settings(
+                                            child_act, ch_earliest
+                                        )
+                                    else:
+                                        ActivityService.validate_v2_activity_invariants(
+                                            child_act,
+                                            earliest_session_start=ch_earliest,
+                                            validate_questionnaire=False,
+                                        )
+                                except ValidationError as exc:
+                                    raise ProposalExecutionError(
+                                        status_code=422,
+                                        code=str(
+                                            (exc.details or {}).get("code")
+                                            or "validation_failed"
+                                        ),
+                                        message=f"Role '{child_act.role_label}': {exc.message}",
+                                        record_failed_receipt=True,
+                                    ) from None
+                                child_act.status = ActivityStatus.PUBLISHED
+                                child_act.published_at = db_now
+                                child_act.updated_at = db_now
+                                session.add(child_act)
+                                post_commit_effects.append(
+                                    PostCommitActivityEffect(
+                                        activity_id=child_act.id,
+                                        kind="published",
+                                        reason="activity_published",
+                                        create_group=False,
+                                        title=child_act.title,
+                                        description=child_act.description,
+                                        org_id=child_act.org_id,
+                                        entry_mode=(
+                                            child_act.entry_mode.value
+                                            if hasattr(child_act.entry_mode, "value")
+                                            else str(child_act.entry_mode)
+                                        ),
+                                        registration_mode=child_act.registration_mode,
+                                        notify_students=False,
+                                        start_date=child_act.start_date,
+                                        registration_close=child_act.registration_close,
+                                        is_priority_activity=child_act.is_priority_activity,
+                                    )
+                                )
+                            await session.flush()
+
+                        if will_run_launch_notice and action.post_publish_notice is not None:
+                            post_commit_notice = PostCommitNoticeEffect(
+                                proposal_id=proposal_id,
+                                revision=revision,
+                                org_id=org_id,
+                                org_name=org.name,
+                                activity_id=new_act.id,
+                                activity_title=new_act.title,
+                                title=action.post_publish_notice.title,
+                                text=action.post_publish_notice.text,
+                                save_as_knowledge=effective_launch_notice_save_kb,
+                                knowledge_topic=action.post_publish_notice.knowledge_topic,
+                                knowledge_statement=action.post_publish_notice.knowledge_statement,
+                                include_created_group=(
+                                    action.post_publish_notice.include_created_group
+                                    and effective_create_group
+                                ),
+                                target_groups=tuple(launch_notice_group_snaps),
+                            )
                         verb = "Created and published"
                     else:
                         verb = "Saved draft"
 
+                    for child_act in created_children:
+                        assert child_act.id is not None
+                        created_role_activity_ids.append(
+                            CreatedRoleActivityOut(
+                                activity_id=child_act.id,
+                                role_label=child_act.role_label or "Participant",
+                                status=child_act.status.value,
+                            )
+                        )
+
                     primary_activity_id = new_act.id
                     primary_activity_status = new_act.status.value
+                    primary_activity_title = new_act.title
                     sess_label = (
                         f"{len(created_session_ids)} session"
                         if len(created_session_ids) == 1
                         else f"{len(created_session_ids)} sessions"
                     )
-                    summary_parts.append(f"{verb} {new_act.title} ({sess_label}).")
+                    if created_children:
+                        role_word = "role" if len(created_children) == 1 else "roles"
+                        summary_parts.append(
+                            f"{verb} {new_act.title} ({sess_label}, +{len(created_children)} {role_word})."
+                        )
+                    else:
+                        summary_parts.append(f"{verb} {new_act.title} ({sess_label}).")
 
                 elif isinstance(
                     action,
@@ -6805,6 +7783,16 @@ async def execute_approved_proposal(
                         action=action,
                         locked_activities=locked_activities,
                         db_now=db_now,
+                        create_group_override=(
+                            resolved_ov.create_group
+                            if isinstance(action, PublishActivityAction)
+                            else None
+                        ),
+                        publish_children_override=(
+                            resolved_ov.publish_children
+                            if isinstance(action, PublishActivityAction)
+                            else None
+                        ),
                     )
                     if primary_activity_id is None:
                         primary_activity_id = step_res.activity_id
@@ -6817,6 +7805,35 @@ async def execute_approved_proposal(
                             assigned_volunteer_student_ids.append(vsid)
                     post_commit_effects.extend(step_effects)
                     summary_parts.append(step_res.summary)
+                    if (
+                        isinstance(action, PublishActivityAction)
+                        and will_run_launch_notice
+                        and action.post_publish_notice is not None
+                    ):
+                        pub_act_obj = locked_activities[action.activity_id]
+                        eff_cg = (
+                            action.create_group
+                            if resolved_ov.create_group is None
+                            else resolved_ov.create_group
+                        )
+                        post_commit_notice = PostCommitNoticeEffect(
+                            proposal_id=proposal_id,
+                            revision=revision,
+                            org_id=org_id,
+                            org_name=org.name,
+                            activity_id=pub_act_obj.id,
+                            activity_title=pub_act_obj.title,
+                            title=action.post_publish_notice.title,
+                            text=action.post_publish_notice.text,
+                            save_as_knowledge=effective_launch_notice_save_kb,
+                            knowledge_topic=action.post_publish_notice.knowledge_topic,
+                            knowledge_statement=action.post_publish_notice.knowledge_statement,
+                            include_created_group=(
+                                action.post_publish_notice.include_created_group
+                                and eff_cg
+                            ),
+                            target_groups=tuple(launch_notice_group_snaps),
+                        )
 
                 # ----------------------------------------------------------
                 # V3-M2 Pillar 3: Atomic Core-DB Org Delegation Actions
@@ -7033,15 +8050,27 @@ async def execute_approved_proposal(
                             .limit(1)
                         )
                     ).first() is not None
-                    if has_active_group:
+                    will_create_group = settings.MESSAGING_ENABLED and any(
+                        eff.kind == "published" and eff.create_group
+                        for eff in post_commit_effects
+                    )
+                    if has_active_group or will_create_group:
                         title_label = (primary_activity_title or "this activity").strip()
-                        if notice_follow_up_kind == "attendance":
-                            raw_sug = f"Notify org groups that attendance is open for {title_label}"
-                        elif notice_follow_up_kind == "updated":
-                            raw_sug = f"Notify org groups about updates to {title_label}"
-                        else:
-                            raw_sug = f"Notify org groups about {title_label}"
-                        follow_up_suggestions.append(raw_sug[:80])
+                        if post_commit_notice is None:
+                            if notice_follow_up_kind == "attendance":
+                                raw_sug = f"Notify org groups that attendance is open for {title_label}"
+                            elif notice_follow_up_kind == "updated":
+                                raw_sug = f"Notify org groups about updates to {title_label}"
+                            else:
+                                raw_sug = f"Notify org groups about {title_label}"
+                            follow_up_suggestions.append(raw_sug[:80])
+                        if (
+                            settings.AI_SCHEDULER_SLICE1_ENABLED
+                            and notice_follow_up_kind == "published"
+                            and len(follow_up_suggestions) < 3
+                        ):
+                            rem_sug = f"Schedule a 24h reminder for {title_label}"
+                            follow_up_suggestions.append(rem_sug[:80])
 
             # Refresh post-commit effect snapshots from final committed-to-be activity state
             # so bundles like `[publish_activity, update_activity]` never use stale metadata.
@@ -7060,6 +8089,7 @@ async def execute_approved_proposal(
                                 if hasattr(final_act.entry_mode, "value")
                                 else str(final_act.entry_mode)
                             ),
+                            registration_mode=final_act.registration_mode,
                             start_date=final_act.start_date,
                             registration_close=final_act.registration_close,
                             is_priority_activity=final_act.is_priority_activity,
@@ -7073,12 +8103,14 @@ async def execute_approved_proposal(
                 summary=" ".join(summary_parts) or "Changes applied.",
                 activity_id=primary_activity_id,
                 activity_status=primary_activity_status,
+                created_role_activity_ids=created_role_activity_ids,
                 created_session_ids=created_session_ids,
                 created_window_ids=created_window_ids,
                 assigned_volunteer_student_ids=assigned_volunteer_student_ids,
                 group_conversation_id=None,
                 affected_student_ids=affected_student_ids,
                 follow_up_suggestions=follow_up_suggestions,
+                applied_overrides=resolved_ov.applied_overrides,
             )
             receipt_row = await session.get(AIApprovalReceipt, claimed_id)
             assert receipt_row is not None
@@ -7092,6 +8124,7 @@ async def execute_approved_proposal(
                 execution_result=result_out,
                 idempotent_replay=False,
                 post_commit_effects=final_effects,
+                post_commit_notice=post_commit_notice,
             )
 
     exec_error: Optional[ProposalExecutionError] = None
@@ -7184,9 +8217,18 @@ def _replay_existing_receipt_or_raise(
     *,
     existing: AIApprovalReceipt,
     variant: ProposalVariant,
+    overrides: Optional[ProposalDecisionOverrides] = None,
 ) -> ProposalExecutionOutcome:
     if existing.decision == "approve" and existing.variant == variant:
         if existing.execution_status == "succeeded" and existing.execution_result:
+            if not decision_overrides_match(existing.execution_result, overrides):
+                raise ProposalExecutionError(
+                    status_code=409,
+                    code="proposal_already_decided",
+                    message="Proposal revision was already decided with different overrides.",
+                    record_failed_receipt=False,
+                    receipt=existing,
+                )
             res_out = ProposalExecutionResultOut.model_validate(existing.execution_result)
             return ProposalExecutionOutcome(
                 receipt=existing,
@@ -7213,6 +8255,308 @@ def _replay_existing_receipt_or_raise(
     )
 
 
+async def deliver_post_publish_notice_outside_tx(
+    *,
+    caller: User,
+    notice: PostCommitNoticeEffect,
+    created_group: Optional[Any],
+    engine_client: Optional[MessagingEngineClient],
+    ai_client: Optional[AIEngineClient],
+) -> tuple[list[GroupDeliveryItemOut], list[GroupDeliveryErrorOut], list[int], str]:
+    """Phase 2 post-commit Official Notice delivery (ZERO DB TX held open).
+
+    Enforces live Messaging `manager` eligibility on every pre-existing group (never bypassing
+    Messaging auth), optionally includes the newly created activity group, uses deterministic
+    `client_key=launch-notice-{proposal_id}-r{revision}-{cid}` for retry safety, and returns
+    honest `(delivered_groups, failed_groups, knowledge_item_ids, summary_suffix)`.
+    """
+    existing_snaps = list(notice.target_groups)
+    delivered: list[GroupDeliveryItemOut] = []
+    failed: list[GroupDeliveryErrorOut] = []
+    knowledge_ids: list[int] = []
+
+    if not settings.MESSAGING_ENABLED or engine_client is None:
+        for grp in existing_snaps:
+            failed.append(
+                GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code="messaging_unavailable",
+                    error=f"Messaging is disabled or unavailable for {grp.name}.",
+                )
+            )
+        if notice.include_created_group:
+            failed.append(
+                GroupDeliveryErrorOut(
+                    group_id="",
+                    conversation_id="",
+                    name=f"{notice.activity_title} (activity group)",
+                    error_code="created_group_unavailable",
+                    error="Messaging is disabled or unavailable; activity group was not created for announcement.",
+                )
+            )
+        total = len(failed)
+        suffix = (
+            f"Launch notice failed for all {total} group(s) (messaging unavailable)."
+            if total > 0
+            else "Launch notice could not be delivered (messaging unavailable)."
+        )
+        return delivered, failed, knowledge_ids, suffix
+
+    # Step A: Live Messaging manager check for all pre-existing target groups (NEVER bypass!)
+    eligible_targets: list[PostCommitNoticeGroupSnap] = []
+    preflight_errors: dict[str, GroupDeliveryErrorOut] = {}
+    if existing_snaps:
+        member_map = await _fetch_conversation_members_bounded(
+            engine_client,
+            [g.conversation_id for g in existing_snaps],
+        )
+        for grp in existing_snaps:
+            members, err_kind = member_map.get(grp.conversation_id, (None, "unavailable"))
+            if err_kind == "not_found":
+                preflight_errors[grp.conversation_id] = GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code="group_not_found",
+                    error=f"Group '{grp.name}' was not found in Messaging.",
+                )
+                continue
+            if err_kind is not None or members is None:
+                preflight_errors[grp.conversation_id] = GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code="messaging_unavailable",
+                    error=f"Messaging unavailable while verifying access to {grp.name}.",
+                )
+                continue
+            caller_m = next(
+                (m for m in members if m.kind == "human" and m.sub == caller.id),
+                None,
+            )
+            if caller_m is None or caller_m.role != "manager":
+                preflight_errors[grp.conversation_id] = GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code="not_group_leader",
+                    error=f"You are not a Messaging group leader (manager) of {grp.name}.",
+                )
+                continue
+            eligible_targets.append(grp)
+
+    # Step B: Optionally append newly created activity group (caller is guaranteed manager)
+    seen_cids = {g.conversation_id for g in existing_snaps}
+    all_ordered_snaps = list(existing_snaps)
+    created_group_error: Optional[GroupDeliveryErrorOut] = None
+    if notice.include_created_group:
+        if (
+            created_group is not None
+            and getattr(created_group, "status", None) == "created"
+            and getattr(created_group, "conversation_id", None) is not None
+        ):
+            created_cid = str(created_group.conversation_id)
+            if created_cid not in seen_cids:
+                created_snap = PostCommitNoticeGroupSnap(
+                    group_id=str(getattr(created_group, "group_id", None) or created_cid),
+                    conversation_id=created_cid,
+                    name=str(getattr(created_group, "group_name", None) or notice.activity_title),
+                    assistant_enabled=bool(getattr(created_group, "assistant_enabled", False)),
+                )
+                all_ordered_snaps.append(created_snap)
+                eligible_targets.append(created_snap)
+        else:
+            reason = (
+                getattr(created_group, "error", None)
+                or getattr(created_group, "status", None)
+                or "unavailable"
+            )
+            created_group_error = GroupDeliveryErrorOut(
+                group_id="",
+                conversation_id="",
+                name=f"{notice.activity_title} (activity group)",
+                error_code="created_group_unavailable",
+                error=f"Activity group could not be created ({reason}); launch notice was not posted there.",
+            )
+
+    if not all_ordered_snaps:
+        if created_group_error is not None:
+            failed.append(created_group_error)
+            return delivered, failed, knowledge_ids, "Announcement failed for all 1 group(s)."
+        return delivered, failed, knowledge_ids, "Announcement had no eligible target groups."
+
+    wire_text = format_notice_wire_text(notice.title, notice.text)
+    notice_meta = _build_org_notice_metadata(
+        org_id=notice.org_id,
+        org_name=notice.org_name,
+        title=notice.title,
+        proposal_id=notice.proposal_id,
+    )
+    kb_topic = (
+        notice.knowledge_topic
+        or notice.title
+        or notice.activity_title
+        or "Announcement"
+    ).strip()[:120]
+    raw_kb_stmt = (
+        notice.knowledge_statement.strip()
+        if notice.knowledge_statement is not None
+        else notice.text.strip()
+    )
+    kb_statement = (
+        raw_kb_stmt if len(raw_kb_stmt) <= 1000 else raw_kb_stmt[:999] + "…"
+    )
+
+    sem = asyncio.Semaphore(_MESSAGING_CONCURRENCY)
+    delivered_by_cid: dict[str, GroupDeliveryItemOut] = {}
+    failed_by_cid: dict[str, GroupDeliveryErrorOut] = dict(preflight_errors)
+    kb_fail_count = 0
+
+    async def _send_one(grp: PostCommitNoticeGroupSnap) -> None:
+        nonlocal kb_fail_count
+        async with sem:
+            send_ck = f"launch-notice-{notice.proposal_id}-r{notice.revision}-{grp.conversation_id}"
+            try:
+                msg = await engine_client.send_message_as_human(
+                    grp.conversation_id,
+                    caller.id,
+                    client_key=send_ck,
+                    text=wire_text,
+                    metadata=notice_meta,
+                )
+            except EngineHTTPStatusError as exc:
+                is_trans = exc.status_code >= 500
+                err_code = (
+                    "not_group_member"
+                    if exc.status_code == 404
+                    else "client_key_conflict"
+                    if exc.status_code == 409
+                    else "messaging_unavailable"
+                    if is_trans
+                    else "messaging_rejected"
+                )
+                failed_by_cid[grp.conversation_id] = GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code=err_code,
+                    error=f"Failed to post notice in {grp.name}: {exc.error_code or exc.status_code}.",
+                )
+                return
+            except EngineError as exc:
+                failed_by_cid[grp.conversation_id] = GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code="messaging_unavailable",
+                    error=f"Messaging unavailable while posting to {grp.name}: {exc}",
+                )
+                return
+            except Exception as exc:
+                failed_by_cid[grp.conversation_id] = GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code="messaging_error",
+                    error=f"Unexpected error posting notice to {grp.name}: {type(exc).__name__}.",
+                )
+                return
+
+            try:
+                msg_id = str(msg["id"])
+                msg_seq = int(msg["seq"])
+            except (KeyError, TypeError, ValueError) as exc:
+                failed_by_cid[grp.conversation_id] = GroupDeliveryErrorOut(
+                    group_id=grp.group_id,
+                    conversation_id=grp.conversation_id,
+                    name=grp.name,
+                    error_code="invalid_messaging_response",
+                    error=f"Malformed Messaging response for {grp.name}: {type(exc).__name__}.",
+                )
+                return
+            kb_saved: Optional[bool] = None
+            kb_item_id: Optional[int] = None
+            kb_error: Optional[str] = None
+            if notice.save_as_knowledge and grp.assistant_enabled and ai_client is not None:
+                kb_body: dict[str, Any] = {
+                    "topic": kb_topic,
+                    "statement": kb_statement,
+                    "status": "answer",
+                    "author_sub": f"human:{caller.id}",
+                    "client_key": f"launch-notice-kb-{notice.proposal_id}-r{notice.revision}-{grp.group_id}",
+                }
+                if notice.activity_id is not None:
+                    kb_body["activity_id"] = notice.activity_id
+                try:
+                    kb_res = await ai_client.create_group_knowledge(
+                        group_id=grp.group_id,
+                        actor_id=caller.id,
+                        payload=kb_body,
+                    )
+                    if kb_res.status_code in (200, 201):
+                        kb_data = json.loads(kb_res.body.decode("utf-8"))
+                        kb_saved = True
+                        kb_item_id = int(kb_data["id"])
+                    else:
+                        kb_saved = False
+                        kb_fail_count += 1
+                        e_c, e_m = _parse_json_error(kb_res.body, "knowledge_sync_failed")
+                        kb_error = f"{e_c}: {e_m}"
+                except AIEngineUnavailableError:
+                    kb_saved = False
+                    kb_fail_count += 1
+                    kb_error = "assistant_unavailable"
+                except Exception as exc:
+                    kb_saved = False
+                    kb_fail_count += 1
+                    kb_error = f"knowledge_sync_error: {type(exc).__name__}"
+
+            delivered_by_cid[grp.conversation_id] = GroupDeliveryItemOut(
+                group_id=grp.group_id,
+                conversation_id=grp.conversation_id,
+                name=grp.name,
+                message_id=msg_id,
+                seq=msg_seq,
+                knowledge_saved=kb_saved,
+                knowledge_item_id=kb_item_id,
+                knowledge_error=kb_error,
+            )
+
+    await asyncio.gather(*(_send_one(g) for g in eligible_targets))
+
+    # Preserve deterministic proposal order across outputs
+    for grp in all_ordered_snaps:
+        item = delivered_by_cid.get(grp.conversation_id)
+        if item is not None:
+            delivered.append(item)
+            if item.knowledge_item_id is not None and item.knowledge_item_id not in knowledge_ids:
+                knowledge_ids.append(item.knowledge_item_id)
+        err_item = failed_by_cid.get(grp.conversation_id)
+        if err_item is not None:
+            failed.append(err_item)
+    if created_group_error is not None:
+        failed.append(created_group_error)
+
+    total_g = len(all_ordered_snaps) + (1 if created_group_error is not None else 0)
+    ok_count = len(delivered)
+    fail_count = len(failed)
+    if ok_count == total_g:
+        suffix = (
+            f"Announced to {ok_count} group."
+            if ok_count == 1
+            else f"Announced to {ok_count} groups."
+        )
+    elif ok_count > 0:
+        suffix = f"Announced to {ok_count} of {total_g} groups ({fail_count} failed)."
+    else:
+        suffix = f"Announcement failed for all {total_g} group(s)."
+    if kb_fail_count > 0:
+        suffix += f" Knowledge sync failed for {kb_fail_count} group(s)."
+    return delivered, failed, knowledge_ids, suffix
+
+
 async def execute_external_proposal(
     *,
     session_maker: Callable[[], AsyncSession],
@@ -7226,6 +8570,7 @@ async def execute_external_proposal(
     variant: ProposalVariant,
     expected_content_hash: str,
     raw_actions: list[dict[str, Any]],
+    overrides: Optional[ProposalDecisionOverrides] = None,
 ) -> ProposalExecutionOutcome:
     """Two-phase external executor (Step 2a read TX -> 2b live TOCTOU -> 2c writes -> 2d receipt TX).
 
@@ -7296,7 +8641,11 @@ async def execute_external_proposal(
         ).first()
         if existing is not None:
             session.expunge(existing)
-            return _replay_existing_receipt_or_raise(existing=existing, variant=variant)
+            return _replay_existing_receipt_or_raise(
+                existing=existing,
+                variant=variant,
+                overrides=normalize_decision_overrides(overrides),
+            )
 
     # Verify C7 content hash before parsing/executing
     if not hmac.compare_digest(recomputed_hash, expected_content_hash.lower()):
@@ -7355,6 +8704,22 @@ async def execute_external_proposal(
             record_failed_receipt=False,
         )
 
+    resolved_ov = _resolve_and_validate_decision_overrides(
+        actions=actions,
+        variant=variant,
+        overrides=overrides,
+    )
+
+    def _effective_notice_cids(notice_act: PostGroupNoticeAction) -> list[str]:
+        if resolved_ov.selected_notice_cids is not None:
+            return list(resolved_ov.selected_notice_cids)
+        return list(notice_act.conversation_ids)
+
+    def _effective_notice_save_kb(notice_act: PostGroupNoticeAction) -> bool:
+        if resolved_ov.save_as_knowledge is not None:
+            return resolved_ov.save_as_knowledge
+        return notice_act.save_as_knowledge
+
     # Short DB read TX for C6 auth, active groups, activity link validation, and handoff prep.
     step2a_err: Optional[ProposalExecutionError] = None
     try:
@@ -7382,8 +8747,8 @@ async def execute_external_proposal(
             need_student_ids: set[int] = set()
             for act_item in actions:
                 if isinstance(act_item, PostGroupNoticeAction):
-                    need_cids.update(act_item.conversation_ids)
-                    if act_item.save_as_knowledge and act_item.knowledge_activity_id is not None:
+                    need_cids.update(_effective_notice_cids(act_item))
+                    if _effective_notice_save_kb(act_item) and act_item.knowledge_activity_id is not None:
                         need_activity_ids.add(act_item.knowledge_activity_id)
                 elif isinstance(
                     act_item,
@@ -7618,7 +8983,7 @@ async def execute_external_proposal(
     preflight_member_gids: list[str] = []
     for act_item in actions:
         if isinstance(act_item, PostGroupNoticeAction):
-            preflight_notice_cids.extend(act_item.conversation_ids)
+            preflight_notice_cids.extend(_effective_notice_cids(act_item))
         elif isinstance(
             act_item,
             (
@@ -7794,6 +9159,8 @@ async def execute_external_proposal(
 
     for action_index, action in enumerate(actions):
         if isinstance(action, PostGroupNoticeAction):
+            target_cids = _effective_notice_cids(action)
+            save_kb_flag = _effective_notice_save_kb(action)
             wire_text = format_notice_wire_text(action.title, action.text)
             notice_meta = _build_org_notice_metadata(
                 org_id=org_id,
@@ -7803,13 +9170,13 @@ async def execute_external_proposal(
             )
             kb_topic, kb_statement, _ = (
                 _derive_notice_knowledge(action)
-                if action.save_as_knowledge
+                if save_kb_flag
                 else ("", "", False)
             )
             ok_count = 0
             fail_count = 0
             kb_fail_count = 0
-            for cid in action.conversation_ids:
+            for cid in target_cids:
                 grp = groups_by_cid[cid]
                 send_ck = f"notice-{proposal_id}-r{revision}-{cid}"
                 try:
@@ -7878,7 +9245,7 @@ async def execute_external_proposal(
                 kb_saved: Optional[bool] = None
                 kb_item_id: Optional[int] = None
                 kb_error: Optional[str] = None
-                if action.save_as_knowledge and grp.assistant_enabled:
+                if save_kb_flag and grp.assistant_enabled:
                     kb_body: dict[str, Any] = {
                         "topic": kb_topic,
                         "statement": kb_statement,
@@ -7922,7 +9289,7 @@ async def execute_external_proposal(
                     )
                 )
 
-            total_g = len(action.conversation_ids)
+            total_g = len(target_cids)
             if ok_count == total_g:
                 base_sum = (
                     f"Posted notice to {ok_count} group."
@@ -8623,6 +9990,7 @@ async def execute_external_proposal(
         closed_conflict_ids=closed_conflict_ids,
         knowledge_item_ids=knowledge_item_ids,
         handed_off_proposal_id=handed_off_proposal_id,
+        applied_overrides=resolved_ov.applied_overrides,
     )
     async with session_maker() as session:
         db_now = (
@@ -8667,7 +10035,11 @@ async def execute_external_proposal(
             ).first()
             assert existing is not None
             session.expunge(existing)
-            return _replay_existing_receipt_or_raise(existing=existing, variant=variant)
+            return _replay_existing_receipt_or_raise(
+                existing=existing,
+                variant=variant,
+                overrides=resolved_ov.applied_overrides,
+            )
 
         receipt_row = await session.get(AIApprovalReceipt, claimed_id)
         assert receipt_row is not None

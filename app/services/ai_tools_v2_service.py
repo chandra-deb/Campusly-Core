@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 import uuid
 
 import sqlalchemy as sa
@@ -62,6 +62,7 @@ from app.schemas.ai_tools_v2 import (
     OrganizerActivityDetailOut,
     OrganizerContextOut,
     OrganizerOrgContextOut,
+    OrganizerRelatedRoleOut,
     OrganizerSessionOut,
     ScheduledActionDetailOut,
     ScheduledActionsListOut,
@@ -72,6 +73,7 @@ from app.schemas.ai_tools_v2 import (
     ValidateProposalOut,
     compute_activity_facts_version,
     compute_activity_version,
+    is_activity_recent_for_group,
 )
 from app.schemas.organization import (
     OrgMemberListResponse,
@@ -80,8 +82,10 @@ from app.schemas.organization import (
 )
 from app.services import org_member_service
 from app.services.activity_cluster_service import (
+    get_cluster_members,
     get_eligible_sessions,
     get_eligible_sessions_batch,
+    resolve_host_id,
 )
 from app.services.permission_service import (
     POWER_ACTIVITY_READ_INTERNAL,
@@ -336,6 +340,24 @@ class AIToolsV2Service:
                 session, act_ids, include_cancelled=False
             )
 
+            child_counts_by_host: dict[int, int] = {}
+            host_ids_in_page = [
+                int(a.id)
+                for a in activities
+                if a.id is not None and a.parent_activity_id is None
+            ]
+            if host_ids_in_page:
+                cc_rows = (
+                    await session.exec(
+                        select(Activity.parent_activity_id, func.count(Activity.id))
+                        .where(Activity.parent_activity_id.in_(host_ids_in_page))
+                        .group_by(Activity.parent_activity_id)
+                    )
+                ).all()
+                child_counts_by_host = {
+                    int(pid): int(cnt) for pid, cnt in cc_rows if pid is not None
+                }
+
             items: list[OrgActivityListItemOut] = []
             for act in activities:
                 assert act.id is not None
@@ -364,6 +386,16 @@ class AIToolsV2Service:
                         session_count=len(active_sessions),
                         next_session_at=next_sess_at,
                         updated_at=act.updated_at,
+                        parent_activity_id=act.parent_activity_id,
+                        role_label=act.role_label,
+                        related_role_count=(
+                            child_counts_by_host.get(act.id, 0)
+                            if act.parent_activity_id is None
+                            else 0
+                        ),
+                        team_size_min=act.team_size_min,
+                        team_size_max=act.team_size_max,
+                        max_teams=act.max_teams,
                     )
                 )
 
@@ -482,6 +514,71 @@ class AIToolsV2Service:
                 else None
             )
 
+            # Build related_roles[] for multi-role clusters (other cluster members)
+            host_id = resolve_host_id(act)
+            _, cluster_members = await get_cluster_members(session, host_id)
+            peer_members = [m for m in cluster_members if m.id is not None and m.id != act.id]
+            related_roles_out: list[OrganizerRelatedRoleOut] = []
+            if peer_members:
+                peer_ids = [int(m.id) for m in peer_members if m.id is not None]
+                peer_reg_rows = (
+                    await session.exec(
+                        select(
+                            ActivityRegistration.activity_id,
+                            func.count(ActivityRegistration.id),
+                        )
+                        .where(
+                            ActivityRegistration.activity_id.in_(peer_ids),
+                            ActivityRegistration.status == RegistrationStatus.REGISTERED,
+                        )
+                        .group_by(ActivityRegistration.activity_id)
+                    )
+                ).all()
+                peer_reg_map = {int(aid): int(cnt) for aid, cnt in peer_reg_rows}
+                peer_wl_rows = (
+                    await session.exec(
+                        select(
+                            RegistrationWaitlist.activity_id,
+                            func.count(RegistrationWaitlist.id),
+                        )
+                        .where(
+                            RegistrationWaitlist.activity_id.in_(peer_ids),
+                            RegistrationWaitlist.status == WaitlistStatus.WAITING,
+                        )
+                        .group_by(RegistrationWaitlist.activity_id)
+                    )
+                ).all()
+                peer_wl_map = {int(aid): int(cnt) for aid, cnt in peer_wl_rows}
+                peer_sessions_map = await get_eligible_sessions_batch(
+                    session, peer_ids, include_cancelled=False
+                )
+                for pm in peer_members:
+                    assert pm.id is not None
+                    pm_sess = peer_sessions_map.get(pm.id, [])
+                    related_roles_out.append(
+                        OrganizerRelatedRoleOut(
+                            activity_id=pm.id,
+                            role_label=pm.role_label or "Participant",
+                            title=pm.title,
+                            status=_enum_str(pm.status),
+                            entry_mode=_enum_str(pm.entry_mode),
+                            registration_mode=pm.registration_mode,
+                            max_participants=pm.max_participants,
+                            has_waitlist=pm.has_waitlist,
+                            waitlist_max=pm.waitlist_max,
+                            team_size_min=pm.team_size_min,
+                            team_size_max=pm.team_size_max,
+                            max_teams=pm.max_teams,
+                            max_waitlisted_teams=pm.max_waitlisted_teams,
+                            team_grace_seconds=pm.team_grace_seconds,
+                            registered_count=peer_reg_map.get(pm.id, 0),
+                            waitlist_count=peer_wl_map.get(pm.id, 0),
+                            eligible_session_numbers=[
+                                int(s.session_number) for s in pm_sess
+                            ],
+                        )
+                    )
+
             return OrganizerActivityDetailOut(
                 id=act.id,
                 org_id=act.org_id,
@@ -493,6 +590,14 @@ class AIToolsV2Service:
                 status=_enum_str(act.status),
                 entry_mode=_enum_str(act.entry_mode),
                 registration_mode=act.registration_mode,
+                parent_activity_id=act.parent_activity_id,
+                role_label=act.role_label,
+                related_roles=related_roles_out,
+                team_size_min=act.team_size_min,
+                team_size_max=act.team_size_max,
+                max_teams=act.max_teams,
+                max_waitlisted_teams=act.max_waitlisted_teams,
+                team_grace_seconds=act.team_grace_seconds,
                 max_participants=act.max_participants,
                 has_waitlist=act.has_waitlist,
                 waitlist_max=act.waitlist_max,
@@ -1057,20 +1162,69 @@ class AIToolsV2Service:
                 )
             ).all()
             linked_map: dict[uuid.UUID, list[int]] = defaultdict(list)
+            all_linked_aids: set[int] = set()
             for gid, aid in link_rows:
-                linked_map[gid].append(int(aid))
+                aid_int = int(aid)
+                linked_map[gid].append(aid_int)
+                all_linked_aids.add(aid_int)
 
-            group_snaps = [
-                SimpleNamespace(
-                    group_id=str(g.id),
-                    conversation_id=str(g.conversation_id),
-                    name=g.name,
-                    assistant_enabled=bool(g.assistant_enabled),
-                    linked_activity_ids=list(linked_map.get(g.id, [])),
+            now_utc = datetime.now(timezone.utc)
+            activities_by_id: dict[int, tuple[str, Any, Optional[datetime], Optional[datetime]]] = {}
+            if all_linked_aids:
+                act_meta_rows = (
+                    await session.exec(
+                        select(
+                            Activity.id,
+                            Activity.title,
+                            Activity.status,
+                            Activity.end_date,
+                            Activity.updated_at,
+                        ).where(Activity.id.in_(list(all_linked_aids)))
+                    )
+                ).all()
+                for a_id, a_title, a_status, a_end, a_upd in act_meta_rows:
+                    if a_id is not None:
+                        activities_by_id[int(a_id)] = (a_title, a_status, a_end, a_upd)
+
+            group_snaps = []
+            for g in group_rows:
+                if g.conversation_id is None:
+                    continue
+                l_ids = list(linked_map.get(g.id, []))
+                primary_aid = l_ids[0] if l_ids else None
+                group_kind: Literal["org", "activity"] = (
+                    "activity" if primary_aid is not None else "org"
                 )
-                for g in group_rows
-                if g.conversation_id is not None
-            ]
+                act_title = (
+                    activities_by_id[primary_aid][0]
+                    if primary_aid is not None and primary_aid in activities_by_id
+                    else None
+                )
+                is_recent = False
+                if group_kind == "activity":
+                    for aid_item in l_ids:
+                        meta = activities_by_id.get(aid_item)
+                        if meta is not None and is_activity_recent_for_group(
+                            status=meta[1],
+                            end_date=meta[2],
+                            updated_at=meta[3],
+                            now_utc=now_utc,
+                        ):
+                            is_recent = True
+                            break
+                group_snaps.append(
+                    SimpleNamespace(
+                        group_id=str(g.id),
+                        conversation_id=str(g.conversation_id),
+                        name=g.name,
+                        assistant_enabled=bool(g.assistant_enabled),
+                        linked_activity_ids=l_ids,
+                        group_kind=group_kind,
+                        activity_title=act_title,
+                        is_recent_activity_group=is_recent,
+                        created_at=ensure_timezone_aware(g.created_at),
+                    )
+                )
 
         if self._engine is None:
             raise ServiceUnavailableError("Messaging service temporarily unavailable")
@@ -1105,6 +1259,10 @@ class AIToolsV2Service:
                         can_post_notice=False,
                         can_manage_assistant=False,
                         membership_lookup_failed=True,
+                        group_kind=g.group_kind,
+                        activity_title=g.activity_title,
+                        is_recent_activity_group=g.is_recent_activity_group,
+                        created_at=g.created_at,
                     )
                 )
                 continue
@@ -1142,6 +1300,10 @@ class AIToolsV2Service:
                     can_post_notice=can_post_notice,
                     can_manage_assistant=can_manage_assistant,
                     membership_lookup_failed=False,
+                    group_kind=g.group_kind,
+                    activity_title=g.activity_title,
+                    is_recent_activity_group=g.is_recent_activity_group,
+                    created_at=g.created_at,
                 )
             )
 
