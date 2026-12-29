@@ -50,6 +50,7 @@ from app.schemas.ai_tools_v2 import (
     AIBeginDecisionOut,
     CreateActivityBundleAction,
     GrantPowerRequestPayload,
+    GroupDeliveryErrorOut,
     PersonalDmOrgOut,
     PersonalDmOut,
     ProposalDecisionRequest,
@@ -58,6 +59,7 @@ from app.schemas.ai_tools_v2 import (
     ProposalErrorOut,
     ProposalExecutionResultOut,
     ProposalStatus,
+    PublishActivityAction,
     ScheduleActionRequestPayload,
     SubmitPresidentRequestAction,
     V2Action,
@@ -74,6 +76,7 @@ from app.services.notification_service import notify_activity_published_backgrou
 from app.services.permission_service import (
     POWER_ACTIVITY_CREATE,
     POWER_ACTIVITY_PUBLISH,
+    POWER_GROUP_NOTICE_SEND,
     POWER_PERSONAL_ASSISTANT_USE,
     PermissionService,
 )
@@ -82,6 +85,8 @@ from app.services.personal_assistant_executor import (
     ProposalExecutionError,
     ProposalExecutionOutcome,
     check_action_authorization,
+    decision_overrides_match,
+    deliver_post_publish_notice_outside_tx,
     execute_approved_proposal,
     execute_external_proposal,
     proposal_error_status_code,
@@ -337,7 +342,11 @@ class PersonalAssistantService:
             return proposal
 
         async with self._open_session() as session:
-            if any(isinstance(a, CreateActivityBundleAction) for a in parsed_actions):
+            create_bundle_act = next(
+                (a for a in parsed_actions if isinstance(a, CreateActivityBundleAction)),
+                None,
+            )
+            if create_bundle_act is not None:
                 can_create = await PermissionService.can(
                     session,
                     caller,
@@ -370,6 +379,17 @@ class PersonalAssistantService:
                                 "missing_powers": [],
                             }
                         )
+                    if create_bundle_act.post_publish_notice is not None:
+                        can_notice = await PermissionService.can(
+                            session,
+                            caller,
+                            POWER_GROUP_NOTICE_SEND,
+                            org_id=proposal.org_id,
+                        )
+                        if not can_notice:
+                            return proposal.model_copy(
+                                update={"missing_powers": [POWER_GROUP_NOTICE_SEND]}
+                            )
                 return proposal.model_copy(update={"missing_powers": []})
 
             missing_set: set[str] = set()
@@ -379,6 +399,14 @@ class PersonalAssistantService:
                 )
                 if missing_auth is not None:
                     missing_set.add(missing_auth)
+                if (
+                    isinstance(act_item, PublishActivityAction)
+                    and act_item.post_publish_notice is not None
+                ):
+                    if not await PermissionService.can(
+                        session, caller, POWER_GROUP_NOTICE_SEND, org_id=proposal.org_id
+                    ):
+                        missing_set.add(POWER_GROUP_NOTICE_SEND)
                 if isinstance(act_item, SubmitPresidentRequestAction):
                     inner_req = act_item.requested_action
                     if await PermissionService.is_real_president(
@@ -751,7 +779,9 @@ class PersonalAssistantService:
         caller: User,
         outcome: ProposalExecutionOutcome,
     ) -> None:
-        if outcome.idempotent_replay or not outcome.post_commit_effects:
+        if outcome.idempotent_replay or (
+            not outcome.post_commit_effects and outcome.post_commit_notice is None
+        ):
             return
 
         from app.services.scheduled_action_service import (
@@ -761,6 +791,7 @@ class PersonalAssistantService:
         )
 
         group_conversation_id: Optional[str] = None
+        created_groups_by_activity_id: dict[int, Any] = {}
 
         for effect in outcome.post_commit_effects:
             if effect.kind == "published":
@@ -779,6 +810,7 @@ class PersonalAssistantService:
                         session_maker=self._session_maker(),
                         ai_client=self._ai,
                     )
+                    created_groups_by_activity_id[effect.activity_id] = grp_outcome
                     if grp_outcome.status == "created" and grp_outcome.conversation_id is not None:
                         if (
                             group_conversation_id is None
@@ -794,10 +826,71 @@ class PersonalAssistantService:
                     ai_client=self._ai,
                 )
 
+        updates: dict[str, Any] = {}
         if group_conversation_id is not None:
-            outcome.execution_result = outcome.execution_result.model_copy(
-                update={"group_conversation_id": group_conversation_id}
+            updates["group_conversation_id"] = group_conversation_id
+
+        if outcome.post_commit_notice is not None:
+            notice_act_id = outcome.post_commit_notice.activity_id
+            notice_created_group = (
+                created_groups_by_activity_id.get(notice_act_id)
+                if notice_act_id is not None
+                else None
             )
+            try:
+                (
+                    delivered_groups,
+                    failed_groups,
+                    notice_kb_ids,
+                    notice_summary,
+                ) = await deliver_post_publish_notice_outside_tx(
+                    caller=caller,
+                    notice=outcome.post_commit_notice,
+                    created_group=notice_created_group,
+                    engine_client=self._engine,
+                    ai_client=self._ai,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Unexpected post-commit launch notice failure: proposal_id=%s",
+                    str(outcome.post_commit_notice.proposal_id),
+                )
+                delivered_groups = []
+                failed_groups = [
+                    GroupDeliveryErrorOut(
+                        group_id=grp.group_id,
+                        conversation_id=grp.conversation_id,
+                        name=grp.name,
+                        error_code="notice_delivery_error",
+                        error=f"Unexpected launch notice error ({type(exc).__name__}).",
+                    )
+                    for grp in outcome.post_commit_notice.target_groups
+                ]
+                if not failed_groups:
+                    failed_groups.append(
+                        GroupDeliveryErrorOut(
+                            group_id="",
+                            conversation_id="",
+                            name=outcome.post_commit_notice.activity_title,
+                            error_code="notice_delivery_error",
+                            error=f"Unexpected launch notice error ({type(exc).__name__}).",
+                        )
+                    )
+                notice_kb_ids = []
+                notice_summary = "Launch notice delivery failed due to an unexpected error."
+            updates["delivered_groups"] = delivered_groups
+            updates["failed_groups"] = failed_groups
+            if notice_kb_ids:
+                merged_kb = list(outcome.execution_result.knowledge_item_ids)
+                for kid in notice_kb_ids:
+                    if kid not in merged_kb:
+                        merged_kb.append(kid)
+                updates["knowledge_item_ids"] = merged_kb
+            if notice_summary:
+                updates["summary"] = f"{outcome.execution_result.summary} {notice_summary}".strip()
+
+        if updates:
+            outcome.execution_result = outcome.execution_result.model_copy(update=updates)
             async with self._open_session() as session:
                 row = (
                     await session.exec(
@@ -1061,6 +1154,7 @@ class PersonalAssistantService:
                     variant=request.variant,
                     expected_content_hash=begin_data.content_hash,
                     raw_actions=begin_data.actions,
+                    overrides=request.overrides,
                 )
             else:
                 outcome = await execute_approved_proposal(
@@ -1076,6 +1170,7 @@ class PersonalAssistantService:
                     requested_by_user_id=begin_data.requested_by_user_id,
                     engine_client=self._engine,
                     ai_client=self._ai,
+                    overrides=request.overrides,
                 )
         except ProposalExecutionError as exc:
             # Step 3 (failure): notify AI Engine (ZERO DB tx open!)
@@ -1088,6 +1183,7 @@ class PersonalAssistantService:
                     "not_group_leader",
                     "not_group_member",
                     "transient_upstream_unavailable",
+                    "invalid_override",
                 )
                 finalize_payload = {
                     "revision": request.revision,
@@ -1221,6 +1317,23 @@ class PersonalAssistantService:
             and existing_receipt.variant == request.variant
         ):
             if existing_receipt.execution_status in ("succeeded", "cancelled"):
+                if existing_receipt.decision == "approve" and not decision_overrides_match(
+                    existing_receipt.execution_result, request.overrides
+                ):
+                    current_prop = await self._best_effort_get_proposal_dict(
+                        caller=caller, proposal_id=str(proposal_uuid)
+                    )
+                    extra = (
+                        {"current_proposal": current_prop}
+                        if current_prop is not None
+                        else None
+                    )
+                    raise AssistantProxyHTTPError(
+                        409,
+                        "proposal_already_decided",
+                        "This proposal revision was already decided with different overrides",
+                        extra=extra,
+                    )
                 # Opportunistically reconcile unsynced receipt if AI Engine missed finalize earlier.
                 if existing_receipt.ai_synced_at is None and self._ai is not None:
                     try:
