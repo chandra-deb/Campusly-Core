@@ -1756,21 +1756,41 @@ async def _apply_eligible_session_ids(
     await session.flush()
 
 
-async def create_role(
+async def create_role_in_tx(
     session: AsyncSession,
-    redis_client: Optional[redis.Redis],
     *,
-    host_id: int,
-    request: ActivityRoleCreateRequest,
+    host: Activity,
+    existing_children: Sequence[Activity],
     created_by_user_id: str,
-) -> ActivityDetailResponse:
-    """Path A: Create a new linked child role activity in DRAFT under `host_id`."""
+    role_label: str,
+    title: Optional[str] = None,
+    description: Optional[str] = None,
+    entry_mode: ActivityEntryMode = ActivityEntryMode.REGISTERED,
+    registration_mode: RegistrationMode | str = RegistrationMode.INDIVIDUAL,
+    team_size_min: Optional[int] = None,
+    team_size_max: Optional[int] = None,
+    max_teams: Optional[int] = None,
+    max_waitlisted_teams: Optional[int] = None,
+    team_grace_seconds: Optional[int] = None,
+    max_participants: Optional[int] = None,
+    has_waitlist: bool = False,
+    waitlist_max: Optional[int] = None,
+    requires_approval: bool = False,
+    questionnaire_schema: Optional[dict[str, Any]] = None,
+    reviewer_emails: Optional[Sequence[str]] = None,
+    registration_open: Optional[datetime] = None,
+    registration_close: Optional[datetime] = None,
+    priority_departments: Optional[Sequence[str]] = None,
+    priority_academic_levels: Optional[Sequence[Any]] = None,
+    required_platform_for_competition: Optional[Any] = None,
+    eligible_session_ids: Optional[Sequence[int]] = None,
+    host_role_label: Optional[str] = None,
+    now_utc: Optional[datetime] = None,
+) -> Activity:
+    """Flush-only helper creating a DRAFT linked child role under `host` inside caller's TX."""
     from app.services.activity_service import ActivityService
 
-    host, target, existing_children = await lock_cluster_activity(
-        session, host_id, lock_all_children=True
-    )
-    if target.parent_activity_id is not None or target.id != host.id:
+    if host.parent_activity_id is not None or host.id is None:
         raise ValidationError(
             "Cannot create a role under a child activity. Create roles under the Host activity.",
             details={
@@ -1787,8 +1807,8 @@ async def create_role(
             f"Cannot add roles to an activity with status '{host.status.value}'."
         )
 
-    effective_host_label = (host.role_label or request.host_role_label or "Participant").strip()
-    new_label = request.role_label.strip()
+    effective_host_label = (host.role_label or host_role_label or "Participant").strip()
+    new_label = role_label.strip()
     if not new_label or len(new_label) > 60:
         raise ValidationError("role_label must be between 1 and 60 characters.")
     if not effective_host_label or len(effective_host_label) > 60:
@@ -1805,7 +1825,7 @@ async def create_role(
             },
         )
 
-    if request.entry_mode == ActivityEntryMode.WALK_IN:
+    if entry_mode == ActivityEntryMode.WALK_IN:
         if any(
             m.entry_mode == ActivityEntryMode.WALK_IN for m in (host, *existing_children)
         ):
@@ -1817,50 +1837,64 @@ async def create_role(
                 },
             )
 
-    now_utc = datetime.now(timezone.utc)
+    reg_mode = (
+        registration_mode
+        if isinstance(registration_mode, RegistrationMode)
+        else RegistrationMode(registration_mode)
+    )
+    ts_now = now_utc or datetime.now(timezone.utc)
     if host.role_label is None:
         host.role_label = effective_host_label
-        host.updated_at = now_utc
+        host.updated_at = ts_now
         session.add(host)
+
+    effective_grace: Optional[int]
+    if reg_mode == RegistrationMode.TEAM:
+        effective_grace = (
+            team_grace_seconds
+            if team_grace_seconds is not None
+            else (
+                settings.TEAM_MEMBERSHIP_GRACE_MINUTES * 60
+                if settings.TEAM_MEMBERSHIP_GRACE_MINUTES
+                else None
+            )
+        )
+    else:
+        effective_grace = team_grace_seconds
 
     child = Activity(
         org_id=host.org_id,
         created_by=created_by_user_id,
         parent_activity_id=host.id,
         role_label=new_label,
-        title=(request.title.strip() if request.title else host.title),
-        description=request.description,
+        title=(title.strip() if title else host.title),
+        description=description,
         category=host.category,
         type=host.type,
-        entry_mode=request.entry_mode,
-        registration_mode=request.registration_mode,
-        team_size_min=request.team_size_min,
-        team_size_max=request.team_size_max,
-        max_teams=request.max_teams,
-        max_waitlisted_teams=request.max_waitlisted_teams,
-        team_grace_seconds=(
-            settings.TEAM_MEMBERSHIP_GRACE_MINUTES * 60
-            if request.registration_mode == RegistrationMode.TEAM
-            and settings.TEAM_MEMBERSHIP_GRACE_MINUTES
-            else None
-        ),
-        max_participants=request.max_participants,
-        has_waitlist=request.has_waitlist,
-        waitlist_max=request.waitlist_max,
-        requires_approval=request.requires_approval,
-        questionnaire_schema=dict(request.questionnaire_schema or {}),
-        reviewer_emails=list(request.reviewer_emails or []),
-        registration_open=request.registration_open,
-        registration_close=request.registration_close,
-        priority_departments=list(request.priority_departments or []),
+        entry_mode=entry_mode,
+        registration_mode=reg_mode,
+        team_size_min=team_size_min,
+        team_size_max=team_size_max,
+        max_teams=max_teams,
+        max_waitlisted_teams=max_waitlisted_teams,
+        team_grace_seconds=effective_grace,
+        max_participants=max_participants,
+        has_waitlist=has_waitlist,
+        waitlist_max=waitlist_max,
+        requires_approval=requires_approval,
+        questionnaire_schema=dict(questionnaire_schema or {}),
+        reviewer_emails=list(reviewer_emails or []),
+        registration_open=registration_open,
+        registration_close=registration_close,
+        priority_departments=list(priority_departments or []),
         priority_academic_levels=[
             lv.value if hasattr(lv, "value") else lv
-            for lv in (request.priority_academic_levels or [])
+            for lv in (priority_academic_levels or [])
         ],
-        required_platform_for_competition=request.required_platform_for_competition,
+        required_platform_for_competition=required_platform_for_competition,
         status=ActivityStatus.DRAFT,
-        created_at=now_utc,
-        updated_at=now_utc,
+        created_at=ts_now,
+        updated_at=ts_now,
     )
 
     if child.registration_mode == RegistrationMode.TEAM:
@@ -1879,7 +1913,7 @@ async def create_role(
         host_id=host.id,
         child_id=child.id,
         prior_member_ids=prior_member_ids,
-        eligible_session_ids=request.eligible_session_ids,
+        eligible_session_ids=eligible_session_ids,
     )
 
     await sync_activity_dates_from_eligible_sessions(session, child)
@@ -1890,6 +1924,61 @@ async def create_role(
             validate_questionnaire=False,
         )
 
+    await session.flush()
+    return child
+
+
+async def create_role(
+    session: AsyncSession,
+    redis_client: Optional[redis.Redis],
+    *,
+    host_id: int,
+    request: ActivityRoleCreateRequest,
+    created_by_user_id: str,
+) -> ActivityDetailResponse:
+    """Path A: Create a new linked child role activity in DRAFT under `host_id`."""
+    host, target, existing_children = await lock_cluster_activity(
+        session, host_id, lock_all_children=True
+    )
+    if target.parent_activity_id is not None or target.id != host.id:
+        raise ValidationError(
+            "Cannot create a role under a child activity. Create roles under the Host activity.",
+            details={
+                "error_code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+                "code": "CHILD_SESSIONS_MANAGED_ON_HOST",
+            },
+        )
+
+    child = await create_role_in_tx(
+        session,
+        host=host,
+        existing_children=existing_children,
+        created_by_user_id=created_by_user_id,
+        role_label=request.role_label,
+        title=request.title,
+        description=request.description,
+        entry_mode=request.entry_mode,
+        registration_mode=request.registration_mode,
+        team_size_min=request.team_size_min,
+        team_size_max=request.team_size_max,
+        max_teams=request.max_teams,
+        max_waitlisted_teams=request.max_waitlisted_teams,
+        max_participants=request.max_participants,
+        has_waitlist=request.has_waitlist,
+        waitlist_max=request.waitlist_max,
+        requires_approval=request.requires_approval,
+        questionnaire_schema=request.questionnaire_schema,
+        reviewer_emails=request.reviewer_emails,
+        registration_open=request.registration_open,
+        registration_close=request.registration_close,
+        priority_departments=request.priority_departments,
+        priority_academic_levels=request.priority_academic_levels,
+        required_platform_for_competition=request.required_platform_for_competition,
+        eligible_session_ids=request.eligible_session_ids,
+        host_role_label=request.host_role_label,
+    )
+
+    assert host.id is not None and child.id is not None
     await session.commit()
     await sync_cluster_redis_caches(session, redis_client, host.id)
 
