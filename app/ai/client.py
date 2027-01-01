@@ -432,6 +432,74 @@ class AIEngineClient:
         )
         raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
 
+    async def patch_proposal_draft(
+        self,
+        *,
+        proposal_id: str,
+        actor_id: str,
+        expected_revision: int,
+        actions: list[dict[str, Any]],
+        allowed_variants: list[str],
+        preferred_variant: str,
+        publish_blockers: list[str],
+        warnings: list[str],
+        expected_versions: dict[str, str],
+        hydrated_entities: dict[str, Any],
+        reset_to_ai_baseline: bool = False,
+    ) -> AIEngineProxyResult:
+        """PATCH /v1/proposals/{proposal_id}/draft with scope `proposals:write` and actor_id."""
+        resp = await self._request(
+            "PATCH",
+            f"/v1/proposals/{proposal_id}/draft",
+            scope="proposals:write",
+            actor_id=actor_id,
+            json_body={
+                "expected_revision": expected_revision,
+                "actions": actions,
+                "allowed_variants": allowed_variants,
+                "preferred_variant": preferred_variant,
+                "publish_blockers": publish_blockers,
+                "warnings": warnings,
+                "expected_versions": expected_versions,
+                "hydrated_entities": hydrated_entities,
+                "reset_to_ai_baseline": reset_to_ai_baseline,
+            },
+        )
+        if resp.status_code == 403:
+            try:
+                err_data = resp.json()
+            except ValueError:
+                err_data = {}
+            if isinstance(err_data, dict) and err_data.get("error") == "member_request_read_only":
+                return AIEngineProxyResult(
+                    status_code=403,
+                    body=bytes(resp.content),
+                    content_type=resp.headers.get("content-type", "application/json"),
+                )
+            logger.error(
+                "AI Engine rejected Core service token on patch_proposal_draft: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code == 401:
+            logger.error(
+                "AI Engine rejected Core service token on patch_proposal_draft: status=%s",
+                resp.status_code,
+            )
+            raise AIEngineUnavailableError("AI Engine service authentication failed")
+        if resp.status_code in (200, 404, 409, 422):
+            return AIEngineProxyResult(
+                status_code=resp.status_code,
+                body=bytes(resp.content),
+                content_type=resp.headers.get("content-type", "application/json"),
+            )
+        logger.warning(
+            "AI Engine patch_proposal_draft unavailable: proposal_id=%s status=%s",
+            proposal_id,
+            resp.status_code,
+        )
+        raise AIEngineUnavailableError(f"AI Engine returned HTTP {resp.status_code}")
+
     async def begin_proposal_decision(
         self,
         *,
