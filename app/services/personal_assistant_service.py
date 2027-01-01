@@ -12,7 +12,9 @@ Invariants:
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from collections import Counter
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
@@ -37,8 +39,10 @@ from app.ai.runtime import get_optional_ai_client
 from app.ai.tokens import format_personal_agent_sub
 from app.core import database as core_database
 from app.core.config import settings
+from app.exceptions import AuthorizationError, ServiceUnavailableError
 from app.messaging.engine_client import EngineError, MessagingEngineClient
 from app.models.activity import Activity
+from app.models.activity_session import ActivitySession
 from app.models.enums import OrgRole
 from app.models.messaging import AIApprovalReceipt, AIPersonalDm
 from app.models.organization import Organization
@@ -56,15 +60,20 @@ from app.schemas.ai_tools_v2 import (
     ProposalDecisionRequest,
     ProposalDecisionSummaryOut,
     ProposalDetailOut,
+    ProposalDraftPatchRequest,
     ProposalErrorOut,
     ProposalExecutionResultOut,
     ProposalStatus,
+    ProposalVariant,
     PublishActivityAction,
+    ScheduleActionAction,
     ScheduleActionRequestPayload,
     SubmitPresidentRequestAction,
     V2Action,
+    ValidateProposalInput,
     build_receipt_idempotency_key,
     compute_proposal_content_hash,
+    serialize_v2_action,
 )
 from app.services.activity_service import ActivityService
 from app.services.ai_assistant_service import (
@@ -90,7 +99,10 @@ from app.services.personal_assistant_executor import (
     execute_approved_proposal,
     execute_external_proposal,
     proposal_error_status_code,
+    run_validate_proposal_phase_b,
+    validate_proposal_phase_a_in_readonly_tx,
 )
+from app.services.scheduled_action_service import resolve_relative_anchor_timestamp
 from app.services.scheduler_service import (
     cancel_priority_finalization,
     schedule_attendance_reminder,
@@ -286,6 +298,397 @@ def _decode_ai_proposal(result: AIEngineProxyResult) -> ProposalDetailOut:
         ) from None
 
 
+_PYDANTIC_UNION_TAG_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "at_time",
+        "relative_to_event",
+        "after_schedule",
+        "create_activity_bundle",
+        "update_activity",
+        "publish_activity",
+        "add_session",
+        "update_session",
+        "delete_session",
+        "create_attendance_window",
+        "extend_attendance_window",
+        "activate_attendance_window",
+        "deactivate_attendance_window",
+        "assign_session_volunteers",
+        "remove_session_volunteer",
+        "post_group_notice",
+        "answer_group_escalation",
+        "resolve_group_conflict",
+        "dismiss_group_escalation",
+        "add_group_knowledge",
+        "update_group_knowledge",
+        "remove_group_knowledge",
+        "add_org_member",
+        "update_org_member_powers",
+        "update_org_member_title",
+        "remove_org_member",
+        "assign_acting_president",
+        "revoke_acting_president",
+        "add_org_group_leader",
+        "submit_president_request",
+        "schedule_action",
+        "reschedule_scheduled_action",
+        "cancel_scheduled_action",
+        "resume_scheduled_action",
+        "grant_org_member_powers",
+    }
+)
+
+
+def _format_pydantic_validation_errors(
+    exc: PydanticValidationError,
+) -> list[dict[str, Any]]:
+    """Convert Pydantic ValidationError into structured draft-patch `errors[]` items."""
+    items: list[dict[str, Any]] = []
+    for err in exc.errors():
+        loc = list(err.get("loc") or ())
+        action_index = 0
+        idx = 0
+        if idx < len(loc) and loc[idx] == "actions":
+            idx += 1
+            if idx < len(loc) and isinstance(loc[idx], int):
+                action_index = loc[idx]
+                idx += 1
+                if idx < len(loc) and isinstance(loc[idx], str):
+                    seg = loc[idx]
+                    if seg in _PYDANTIC_UNION_TAG_SEGMENTS or (
+                        seg[:1].isupper() and "[" not in seg
+                    ):
+                        idx += 1
+
+        field_parts: list[str] = []
+        prev_was_union_container = False
+        for seg in loc[idx:]:
+            if isinstance(seg, int):
+                if field_parts:
+                    field_parts[-1] = f"{field_parts[-1]}[{seg}]"
+                else:
+                    field_parts.append(f"[{seg}]")
+                prev_was_union_container = False
+                continue
+            seg_str = str(seg)
+            if "[" in seg_str or seg_str.startswith("function-"):
+                continue
+            if prev_was_union_container and (
+                seg_str in _PYDANTIC_UNION_TAG_SEGMENTS or seg_str[:1].isupper()
+            ):
+                prev_was_union_container = False
+                continue
+            field_parts.append(seg_str)
+            prev_was_union_container = seg_str in ("trigger", "action", "requested_action")
+
+        field = ".".join(field_parts) if field_parts else None
+        field_path = (
+            f"actions[{action_index}].{field}" if field else f"actions[{action_index}]"
+        )
+        msg = str(err.get("msg") or "Invalid value")
+        if msg.startswith("Value error, "):
+            msg = msg[len("Value error, "):]
+        items.append(
+            {
+                "action_index": action_index,
+                "field": field,
+                "field_path": field_path,
+                "code": str(err.get("type") or "validation_error"),
+                "message": msg,
+            }
+        )
+    return items
+
+
+def _check_action_type_lock(
+    current_actions: list[dict[str, Any]],
+    candidate_actions: list[dict[str, Any]],
+) -> None:
+    """Enforce §2.1 top-level action-type lock on direct draft PATCH."""
+    current_types = [
+        a.get("type") for a in current_actions if isinstance(a, dict)
+    ]
+    new_types = [
+        a.get("type") if isinstance(a, dict) else None for a in candidate_actions
+    ]
+    if not current_types:
+        return
+
+    if all(t == "schedule_action" for t in current_types):
+        if not candidate_actions or not all(t == "schedule_action" for t in new_types):
+            raise AssistantProxyHTTPError(
+                422,
+                "action_type_change_unsupported",
+                "Direct edits cannot switch top-level action types; ask the assistant in chat to change the proposal type.",
+                extra={
+                    "errors": [
+                        {
+                            "action_index": 0,
+                            "field": "type",
+                            "field_path": "actions[0].type",
+                            "code": "action_type_change_unsupported",
+                            "message": "Direct edits can add, remove, or edit schedule steps but cannot switch action types.",
+                        }
+                    ]
+                },
+            )
+        return
+
+    if new_types != current_types:
+        raise AssistantProxyHTTPError(
+            422,
+            "action_type_change_unsupported",
+            "Direct edits cannot switch top-level action types; ask the assistant in chat to change the proposal type.",
+            extra={
+                "errors": [
+                    {
+                        "action_index": 0,
+                        "field": "type",
+                        "field_path": "actions[0].type",
+                        "code": "action_type_change_unsupported",
+                        "message": "Direct edits cannot switch top-level action types.",
+                    }
+                ]
+            },
+        )
+
+
+def parse_draft_patch_request(raw_body: Any) -> ProposalDraftPatchRequest:
+    """Validate draft PATCH envelope into `ProposalDraftPatchRequest`, mapping errors to standard 422 JSON."""
+    if not isinstance(raw_body, dict):
+        raise AssistantProxyHTTPError(
+            422,
+            "validation_failed",
+            "Request body must be a JSON object",
+            extra={
+                "errors": [
+                    {
+                        "action_index": 0,
+                        "field": None,
+                        "field_path": "body",
+                        "code": "dict_type",
+                        "message": "Request body must be a JSON object",
+                    }
+                ]
+            },
+        )
+    try:
+        return ProposalDraftPatchRequest.model_validate(raw_body)
+    except PydanticValidationError as exc:
+        items: list[dict[str, Any]] = []
+        is_invalid_variant = False
+        for err in exc.errors():
+            loc = list(err.get("loc") or ())
+            field_parts = [str(seg) for seg in loc if not isinstance(seg, int)]
+            field = ".".join(field_parts) if field_parts else None
+            field_path = field or "body"
+            code = str(err.get("type") or "validation_error")
+            msg = str(err.get("msg") or "Invalid request")
+            if msg.startswith("Value error, "):
+                msg = msg[len("Value error, "):]
+            if field == "preferred_variant" and code == "literal_error":
+                is_invalid_variant = True
+                code = "invalid_variant"
+            items.append(
+                {
+                    "action_index": 0,
+                    "field": field,
+                    "field_path": field_path,
+                    "code": code,
+                    "message": msg,
+                }
+            )
+        err_code = "invalid_variant" if is_invalid_variant and len(items) == 1 else "validation_failed"
+        first_msg = items[0]["message"] if items else "Invalid draft patch request"
+        raise AssistantProxyHTTPError(
+            422,
+            err_code,
+            first_msg,
+            extra={"errors": items},
+        ) from None
+
+
+def _extract_relative_trigger_entries(
+    actions: list[dict[str, Any]],
+) -> list[tuple[Optional[str], str, dict[str, Any]]]:
+    """Return `(stable_key, inner_type, trigger_dict)` for all `relative_to_event` triggers."""
+    found: list[tuple[Optional[str], str, dict[str, Any]]] = []
+    for idx, act in enumerate(actions):
+        if not isinstance(act, dict):
+            continue
+        act_type = act.get("type")
+        if act_type == "schedule_action":
+            trig = act.get("trigger")
+            if isinstance(trig, dict) and trig.get("type") == "relative_to_event":
+                step_ref = act.get("step_ref")
+                stable_key = (
+                    f"ref:{step_ref.strip()}"
+                    if isinstance(step_ref, str) and step_ref.strip()
+                    else None
+                )
+                inner_act = act.get("action")
+                inner_type = (
+                    str(inner_act.get("type"))
+                    if isinstance(inner_act, dict) and isinstance(inner_act.get("type"), str)
+                    else ""
+                )
+                found.append((stable_key, f"schedule_action:{inner_type}", trig))
+        elif act_type in ("reschedule_scheduled_action", "resume_scheduled_action"):
+            trig = act.get("trigger")
+            if isinstance(trig, dict) and trig.get("type") == "relative_to_event":
+                sa_id = act.get("scheduled_action_id")
+                stable_key = (
+                    f"sa:{sa_id.strip()}"
+                    if isinstance(sa_id, str) and sa_id.strip()
+                    else f"idx:{idx}"
+                )
+                found.append((stable_key, str(act_type), trig))
+        elif act_type == "submit_president_request":
+            req_act = act.get("requested_action")
+            if isinstance(req_act, dict) and req_act.get("type") == "schedule_action":
+                trig = req_act.get("trigger")
+                if isinstance(trig, dict) and trig.get("type") == "relative_to_event":
+                    found.append((f"req:{idx}", "submit_president_request:schedule_action", trig))
+    return found
+
+
+def _relative_trigger_signature(trig: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+    return (
+        trig.get("activity_id"),
+        trig.get("session_id"),
+        trig.get("anchor"),
+        trig.get("offset_minutes"),
+    )
+
+
+async def _refresh_relative_triggers_in_readonly_tx(
+    session: AsyncSession,
+    *,
+    org_id: int,
+    current_actions: list[dict[str, Any]],
+    candidate_actions: list[dict[str, Any]],
+    is_reset: bool,
+) -> None:
+    """Re-derive `expected_resolved_run_at` when user PATCH edits relative trigger offset/anchor."""
+    current_entries = _extract_relative_trigger_entries(current_actions)
+    current_by_key: dict[str, tuple[Any, Any, Any, Any]] = {}
+    unkeyed_counter: Counter[tuple[str, Any, Any, Any, Any, Any]] = Counter()
+    for stable_key, inner_type, trig in current_entries:
+        sig = _relative_trigger_signature(trig)
+        if stable_key is not None:
+            current_by_key[stable_key] = sig
+        else:
+            unkeyed_counter[(inner_type, *sig, trig.get("expected_resolved_run_at"))] += 1
+
+    candidate_entries = _extract_relative_trigger_entries(candidate_actions)
+    if not candidate_entries:
+        return
+
+    act_cache: dict[int, tuple[Optional[Activity], dict[int, ActivitySession]]] = {}
+
+    for stable_key, inner_type, trig in candidate_entries:
+        sig = _relative_trigger_signature(trig)
+        if not is_reset and trig.get("expected_resolved_run_at") is not None:
+            if stable_key is not None:
+                if current_by_key.get(stable_key) == sig:
+                    continue
+            else:
+                unkeyed_key = (inner_type, *sig, trig.get("expected_resolved_run_at"))
+                if unkeyed_counter[unkeyed_key] > 0:
+                    unkeyed_counter[unkeyed_key] -= 1
+                    continue
+
+        raw_act_id = trig.get("activity_id")
+        raw_anchor = trig.get("anchor")
+        raw_offset = trig.get("offset_minutes")
+        raw_sess_id = trig.get("session_id")
+        if (
+            not isinstance(raw_act_id, int)
+            or isinstance(raw_act_id, bool)
+            or not isinstance(raw_anchor, str)
+            or not isinstance(raw_offset, int)
+            or isinstance(raw_offset, bool)
+        ):
+            continue
+        if raw_sess_id is not None and (
+            not isinstance(raw_sess_id, int) or isinstance(raw_sess_id, bool)
+        ):
+            continue
+
+        if raw_act_id not in act_cache:
+            act_row = (
+                await session.exec(
+                    select(Activity).where(
+                        Activity.id == raw_act_id,
+                        Activity.org_id == org_id,
+                    )
+                )
+            ).first()
+            sess_map: dict[int, ActivitySession] = {}
+            if act_row is not None:
+                sess_rows = list(
+                    (
+                        await session.exec(
+                            select(ActivitySession).where(
+                                ActivitySession.activity_id == raw_act_id
+                            )
+                        )
+                    ).all()
+                )
+                sess_map = {
+                    int(s.id): s for s in sess_rows if s.id is not None
+                }
+            act_cache[raw_act_id] = (act_row, sess_map)
+
+        act_row, sess_map = act_cache[raw_act_id]
+        if act_row is None:
+            continue
+        anchor_ts = resolve_relative_anchor_timestamp(
+            act_row,
+            sess_map,
+            anchor=raw_anchor,
+            session_id=raw_sess_id,
+        )
+        if anchor_ts is None:
+            continue
+        resolved_run = (anchor_ts + timedelta(minutes=raw_offset)).astimezone(timezone.utc)
+        trig["expected_resolved_run_at"] = resolved_run.isoformat().replace("+00:00", "Z")
+
+
+def _extract_activity_id_for_action(action: V2Action) -> Optional[int]:
+    """Return the primary target `activity_id` for optimistic-version recovery metadata."""
+    direct = getattr(action, "activity_id", None)
+    if isinstance(direct, int):
+        return direct
+    if isinstance(action, ScheduleActionAction):
+        inner = action.action
+        inner_linked = getattr(inner, "linked_activity_id", None)
+        if isinstance(inner_linked, int):
+            return inner_linked
+        inner_act = getattr(inner, "activity_id", None)
+        if isinstance(inner_act, int):
+            return inner_act
+        trig_act = getattr(action.trigger, "activity_id", None)
+        if isinstance(trig_act, int):
+            return trig_act
+    if isinstance(action, SubmitPresidentRequestAction):
+        req_inner = action.requested_action
+        req_act = getattr(req_inner, "activity_id", None)
+        if isinstance(req_act, int):
+            return req_act
+        if isinstance(req_inner, ScheduleActionRequestPayload):
+            nested_linked = getattr(req_inner.action, "linked_activity_id", None)
+            if isinstance(nested_linked, int):
+                return nested_linked
+            nested_act = getattr(req_inner.action, "activity_id", None)
+            if isinstance(nested_act, int):
+                return nested_act
+            trig_act = getattr(req_inner.trigger, "activity_id", None)
+            if isinstance(trig_act, int):
+                return trig_act
+    return None
+
+
 class PersonalAssistantService:
     """Orchestrates V2 Personal DM provisioning, live proposal hydration, and 3-step decisions."""
 
@@ -353,43 +756,66 @@ class PersonalAssistantService:
                     POWER_ACTIVITY_CREATE,
                     org_id=proposal.org_id,
                 )
+                can_publish = await PermissionService.can(
+                    session,
+                    caller,
+                    POWER_ACTIVITY_PUBLISH,
+                    org_id=proposal.org_id,
+                )
                 if not can_create:
-                    return proposal.model_copy(
-                        update={"missing_powers": [POWER_ACTIVITY_CREATE]}
+                    new_allowed = [
+                        v for v in proposal.allowed_variants if v != "publish"
+                    ]
+                    new_preferred: ProposalVariant = (
+                        proposal.preferred_variant
+                        if proposal.preferred_variant != "publish"
+                        else (new_allowed[0] if new_allowed else "draft")
                     )
-                if "publish" in proposal.allowed_variants:
-                    can_publish = await PermissionService.can(
+                    new_blockers = list(proposal.publish_blockers)
+                    if not can_publish and _MISSING_PUBLISH_BLOCKER not in new_blockers:
+                        new_blockers.append(_MISSING_PUBLISH_BLOCKER)
+                    return proposal.model_copy(
+                        update={
+                            "allowed_variants": new_allowed,
+                            "preferred_variant": new_preferred,
+                            "publish_blockers": new_blockers,
+                            "missing_powers": [POWER_ACTIVITY_CREATE],
+                        }
+                    )
+                if not can_publish:
+                    new_allowed = [
+                        v for v in proposal.allowed_variants if v != "publish"
+                    ] or ["draft"]
+                    new_preferred = (
+                        proposal.preferred_variant
+                        if proposal.preferred_variant in new_allowed
+                        else new_allowed[0]
+                    )
+                    new_blockers = list(proposal.publish_blockers)
+                    if _MISSING_PUBLISH_BLOCKER not in new_blockers:
+                        new_blockers.append(_MISSING_PUBLISH_BLOCKER)
+                    return proposal.model_copy(
+                        update={
+                            "allowed_variants": new_allowed,
+                            "preferred_variant": new_preferred,
+                            "publish_blockers": new_blockers,
+                            "missing_powers": [],
+                        }
+                    )
+                if (
+                    "publish" in proposal.allowed_variants
+                    and create_bundle_act.post_publish_notice is not None
+                ):
+                    can_notice = await PermissionService.can(
                         session,
                         caller,
-                        POWER_ACTIVITY_PUBLISH,
+                        POWER_GROUP_NOTICE_SEND,
                         org_id=proposal.org_id,
                     )
-                    if not can_publish:
-                        new_allowed = [
-                            v for v in proposal.allowed_variants if v != "publish"
-                        ] or ["draft"]
-                        new_blockers = list(proposal.publish_blockers)
-                        if _MISSING_PUBLISH_BLOCKER not in new_blockers:
-                            new_blockers.append(_MISSING_PUBLISH_BLOCKER)
+                    if not can_notice:
                         return proposal.model_copy(
-                            update={
-                                "allowed_variants": new_allowed,
-                                "preferred_variant": "draft",
-                                "publish_blockers": new_blockers,
-                                "missing_powers": [],
-                            }
+                            update={"missing_powers": [POWER_GROUP_NOTICE_SEND]}
                         )
-                    if create_bundle_act.post_publish_notice is not None:
-                        can_notice = await PermissionService.can(
-                            session,
-                            caller,
-                            POWER_GROUP_NOTICE_SEND,
-                            org_id=proposal.org_id,
-                        )
-                        if not can_notice:
-                            return proposal.model_copy(
-                                update={"missing_powers": [POWER_GROUP_NOTICE_SEND]}
-                            )
                 return proposal.model_copy(update={"missing_powers": []})
 
             missing_set: set[str] = set()
@@ -465,7 +891,19 @@ class PersonalAssistantService:
                                         break
                                 if already_has_all:
                                     missing_set.add("already_authorized")
-            return proposal.model_copy(update={"missing_powers": sorted(missing_set)})
+            update_fields: dict[str, Any] = {"missing_powers": sorted(missing_set)}
+            if (
+                POWER_ACTIVITY_PUBLISH in missing_set
+                or POWER_ACTIVITY_CREATE in missing_set
+            ) and (
+                "publish" in proposal.allowed_variants
+                or proposal.preferred_variant == "publish"
+            ):
+                stripped = [v for v in proposal.allowed_variants if v != "publish"]
+                update_fields["allowed_variants"] = stripped
+                if proposal.preferred_variant == "publish":
+                    update_fields["preferred_variant"] = stripped[0] if stripped else "draft"
+            return proposal.model_copy(update=update_fields)
 
     async def _parse_ai_proposal(
         self,
@@ -768,6 +1206,364 @@ class PersonalAssistantService:
             return detail.model_dump(mode="json")
         except Exception:
             return None
+
+    async def ensure_assistant_access(self, *, caller: User) -> None:
+        """Verify caller holds global `personal_assistant.use` in one short DB session."""
+        async with self._open_session() as session:
+            if not await PermissionService.can(
+                session, caller, POWER_PERSONAL_ASSISTANT_USE
+            ):
+                raise AssistantProxyHTTPError(
+                    403, "permission_denied", "Organizer access is no longer active"
+                )
+
+    # ------------------------------------------------------------------
+    # 6.2b PATCH /api/messaging/assistant/proposals/{proposal_id}/draft
+    # ------------------------------------------------------------------
+
+    async def patch_proposal_draft(
+        self,
+        *,
+        caller: User,
+        proposal_id: str,
+        request: ProposalDraftPatchRequest,
+    ) -> ProposalDetailOut:
+        """Validate a direct user draft edit (or baseline reset) and append `rN+1` in AI Engine.
+
+        Maintains zero DB transactions open across any AI Engine or Messaging Engine HTTP call.
+        """
+        if self._ai is None:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Personal Assistant is disabled"
+            )
+        try:
+            proposal_uuid = uuid.UUID(proposal_id)
+        except (ValueError, TypeError):
+            raise AssistantProxyHTTPError(
+                404, "proposal_not_found", "Proposal not found"
+            ) from None
+
+        await self.ensure_assistant_access(caller=caller)
+
+        # Step 1: Load live current proposal from AI Engine (ZERO DB TX open)
+        try:
+            curr_res = await self._ai.get_proposal(
+                proposal_id=str(proposal_uuid),
+                actor_id=caller.id,
+            )
+        except AIEngineUnavailableError:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Assistant is temporarily unavailable"
+            ) from None
+
+        if curr_res.status_code == 404:
+            raise AssistantProxyHTTPError(
+                404, "proposal_not_found", "Proposal not found"
+            )
+        if curr_res.status_code != 200:
+            code, msg = _parse_ai_error(curr_res, "assistant_unavailable")
+            raise AssistantProxyHTTPError(503, code, msg)
+
+        current = _decode_ai_proposal(curr_res)
+        now_utc = datetime.now(timezone.utc)
+
+        if current.origin == "member_request":
+            raise AssistantProxyHTTPError(
+                403,
+                "member_request_read_only",
+                "Member approval requests are read-only and cannot be edited directly",
+            )
+        if current.status == "executing":
+            raise AssistantProxyHTTPError(
+                409,
+                "proposal_executing",
+                "This proposal is currently being applied",
+            )
+        if current.status == "expired":
+            raise AssistantProxyHTTPError(
+                409,
+                "proposal_expired",
+                "This proposal has expired",
+            )
+        if current.status != "pending_approval":
+            raise AssistantProxyHTTPError(
+                409,
+                "proposal_already_decided",
+                "This proposal can no longer be edited",
+            )
+        expires_utc = (
+            current.expires_at
+            if current.expires_at.tzinfo is not None
+            else current.expires_at.replace(tzinfo=timezone.utc)
+        )
+        if expires_utc <= now_utc:
+            raise AssistantProxyHTTPError(
+                409,
+                "proposal_expired",
+                "This proposal has expired",
+            )
+        if current.revision != request.expected_revision:
+            raise AssistantProxyHTTPError(
+                409,
+                "proposal_stale_revision",
+                "Proposal has been updated; refresh and try again",
+            )
+
+        async def _return_overlaid_current() -> ProposalDetailOut:
+            org_name = current.org_name or await self._get_org_name(current.org_id)
+            base = current if current.org_name == org_name else current.model_copy(
+                update={"org_name": org_name}
+            )
+            return await self._overlay_revocation_on_proposal(
+                caller=caller, proposal=base
+            )
+
+        # Step 2: Resolve candidate actions & preferred_variant hint (Reset vs Edit)
+        candidate_raw_actions: list[dict[str, Any]]
+        candidate_preferred_hint: ProposalVariant
+        explicit_preferred: Optional[ProposalVariant]
+
+        if request.reset_to_ai_baseline:
+            baseline_rev = (
+                current.edit_meta.ai_baseline_revision
+                if current.edit_meta is not None
+                else current.revision
+            )
+            if baseline_rev == current.revision:
+                return await _return_overlaid_current()
+
+            try:
+                base_res = await self._ai.get_proposal(
+                    proposal_id=str(proposal_uuid),
+                    actor_id=caller.id,
+                    revision=baseline_rev,
+                )
+            except AIEngineUnavailableError:
+                raise AssistantProxyHTTPError(
+                    503, "assistant_unavailable", "Assistant is temporarily unavailable"
+                ) from None
+            if base_res.status_code != 200:
+                code, msg = _parse_ai_error(base_res, "assistant_unavailable")
+                raise AssistantProxyHTTPError(503, code, msg)
+            baseline = _decode_ai_proposal(base_res)
+            candidate_raw_actions = deepcopy(baseline.actions)
+            candidate_preferred_hint = baseline.preferred_variant
+            explicit_preferred = None
+        else:
+            assert request.actions is not None
+            _check_action_type_lock(current.actions, request.actions)
+            candidate_raw_actions = deepcopy(request.actions)
+            candidate_preferred_hint = current.preferred_variant
+            explicit_preferred = request.preferred_variant
+
+        # Step 3a: Readonly DB TX for anchor refresh, schema validation, and Phase A validation
+        async with self._open_session() as session:
+            await session.exec(sa.text("SET TRANSACTION READ ONLY"))
+            try:
+                actor_row = await session.get(User, caller.id)
+                if actor_row is None or not actor_row.is_active:
+                    raise AssistantProxyHTTPError(
+                        403, "permission_denied", "Organizer access is no longer active"
+                    )
+
+                await _refresh_relative_triggers_in_readonly_tx(
+                    session,
+                    org_id=current.org_id,
+                    current_actions=current.actions,
+                    candidate_actions=candidate_raw_actions,
+                    is_reset=request.reset_to_ai_baseline,
+                )
+
+                try:
+                    validate_req = ValidateProposalInput(
+                        org_id=current.org_id,
+                        actions=candidate_raw_actions,  # type: ignore[arg-type]
+                    )
+                except PydanticValidationError as exc:
+                    err_items = _format_pydantic_validation_errors(exc)
+                    first_msg = (
+                        err_items[0]["message"]
+                        if err_items
+                        else "Invalid draft actions"
+                    )
+                    raise AssistantProxyHTTPError(
+                        422,
+                        "validation_failed",
+                        first_msg,
+                        extra={"errors": err_items},
+                    ) from None
+
+                try:
+                    phase_a = await validate_proposal_phase_a_in_readonly_tx(
+                        session,
+                        actor=actor_row,
+                        request=validate_req,
+                        now_utc=now_utc,
+                    )
+                except AuthorizationError as exc:
+                    raise AssistantProxyHTTPError(
+                        403, "permission_denied", str(exc)
+                    ) from None
+
+                if session.new or session.dirty or session.deleted:
+                    raise RuntimeError(
+                        "validate_proposal_phase_a_in_readonly_tx mutated session state"
+                    )
+            finally:
+                await session.rollback()
+
+        # Step 3b: Phase B external checks outside any DB TX
+        try:
+            validation = await run_validate_proposal_phase_b(
+                phase_a=phase_a,
+                engine_client=self._engine,
+                ai_client=self._ai,
+                viewer_user_id=caller.id,
+            )
+        except ServiceUnavailableError as exc:
+            code = (exc.details or {}).get("code", "assistant_unavailable")
+            raise AssistantProxyHTTPError(503, str(code), str(exc)) from None
+
+        if not validation.valid or validation.errors:
+            errors_payload: list[dict[str, Any]] = []
+            extra_payload: dict[str, Any] = {}
+            for item in validation.errors:
+                field_path = (
+                    f"actions[{item.action_index}].{item.field}"
+                    if item.field
+                    else f"actions[{item.action_index}]"
+                )
+                entry: dict[str, Any] = {
+                    "action_index": item.action_index,
+                    "field": item.field,
+                    "field_path": field_path,
+                    "code": item.code,
+                    "message": item.message,
+                }
+                if item.code in ("stale_activity", "stale_facts") and (
+                    0 <= item.action_index < len(validate_req.actions)
+                ):
+                    act_id = _extract_activity_id_for_action(
+                        validate_req.actions[item.action_index]
+                    )
+                    if act_id is not None:
+                        entry["activity_id"] = act_id
+                        fresh_ver = validation.expected_versions.get(str(act_id))
+                        fresh_facts = validation.expected_facts_versions.get(str(act_id))
+                        if fresh_ver is not None:
+                            entry["current_version"] = fresh_ver
+                            extra_payload.setdefault("current_version", fresh_ver)
+                        if fresh_facts is not None:
+                            entry["current_facts_version"] = fresh_facts
+                            extra_payload.setdefault("current_facts_version", fresh_facts)
+                errors_payload.append(entry)
+
+            extra_payload["errors"] = errors_payload
+            first_msg = (
+                validation.errors[0].message
+                if validation.errors
+                else "Draft validation failed"
+            )
+            raise AssistantProxyHTTPError(
+                422,
+                "validation_failed",
+                first_msg,
+                extra=extra_payload,
+            )
+
+        canonical_actions = [serialize_v2_action(a) for a in validate_req.actions]
+        allowed_variants = list(validation.allowed_variants)
+        if not allowed_variants:
+            raise AssistantProxyHTTPError(
+                422,
+                "validation_failed",
+                "No allowed variants for this draft",
+                extra={"errors": []},
+            )
+
+        if explicit_preferred is not None:
+            if explicit_preferred not in allowed_variants:
+                raise AssistantProxyHTTPError(
+                    422,
+                    "invalid_variant",
+                    f"Variant '{explicit_preferred}' is not allowed for this proposal",
+                    extra={
+                        "allowed_variants": allowed_variants,
+                        "errors": [
+                            {
+                                "action_index": 0,
+                                "field": "preferred_variant",
+                                "field_path": "preferred_variant",
+                                "code": "invalid_variant",
+                                "message": f"Variant '{explicit_preferred}' is not allowed for this proposal",
+                            }
+                        ],
+                    },
+                )
+            resolved_preferred: ProposalVariant = explicit_preferred
+        else:
+            resolved_preferred = (
+                candidate_preferred_hint
+                if candidate_preferred_hint in allowed_variants
+                else allowed_variants[0]
+            )
+
+        # No-op idempotency short-circuit
+        try:
+            current_canonical = [
+                serialize_v2_action(a)
+                for a in _V2_ACTIONS_ADAPTER.validate_python(current.actions)
+            ]
+        except PydanticValidationError:
+            current_canonical = current.actions
+
+        if (
+            canonical_actions == current_canonical
+            and resolved_preferred == current.preferred_variant
+        ):
+            return await _return_overlaid_current()
+
+        # Step 4: Append pointerless rN+1 in AI Engine (ZERO DB TX open)
+        try:
+            patch_res = await self._ai.patch_proposal_draft(
+                proposal_id=str(proposal_uuid),
+                actor_id=caller.id,
+                expected_revision=request.expected_revision,
+                actions=canonical_actions,
+                allowed_variants=list(allowed_variants),
+                preferred_variant=resolved_preferred,
+                publish_blockers=list(validation.publish_blockers),
+                warnings=list(validation.warnings),
+                expected_versions=dict(validation.expected_versions),
+                hydrated_entities=validation.hydrated_entities.model_dump(mode="json"),
+                reset_to_ai_baseline=request.reset_to_ai_baseline,
+            )
+        except AIEngineUnavailableError:
+            raise AssistantProxyHTTPError(
+                503, "assistant_unavailable", "Assistant is temporarily unavailable"
+            ) from None
+
+        if patch_res.status_code == 404:
+            raise AssistantProxyHTTPError(
+                404, "proposal_not_found", "Proposal not found"
+            )
+        if patch_res.status_code == 403:
+            code, msg = _parse_ai_error(patch_res, "member_request_read_only")
+            raise AssistantProxyHTTPError(403, code, msg)
+        if patch_res.status_code == 409:
+            code, msg = _parse_ai_error(patch_res, "proposal_stale_revision")
+            if code == "proposal_superseded":
+                code = "proposal_stale_revision"
+            raise AssistantProxyHTTPError(409, code, msg)
+        if patch_res.status_code == 422:
+            code, msg = _parse_ai_error(patch_res, "validation_failed")
+            raise AssistantProxyHTTPError(422, code, msg)
+        if patch_res.status_code != 200:
+            code, msg = _parse_ai_error(patch_res, "assistant_unavailable")
+            raise AssistantProxyHTTPError(503, code, msg)
+
+        # Step 5: Overlay live auth & org metadata
+        return await self._parse_ai_proposal(patch_res, caller=caller)
 
     # ------------------------------------------------------------------
     # Post-Commit Side Effects (ZERO DB tx open across Redis / Messaging / AI)

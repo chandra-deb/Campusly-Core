@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Annotated, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 import redis.asyncio as redis
 
@@ -74,9 +74,17 @@ from app.schemas.ai_tools_v2 import (
     ScheduledActionDetailOut,
     ScheduledActionsListOut,
 )
+from app.services.action_schema_catalog import (
+    etag_matches_if_none_match,
+    get_action_schema_bytes_and_etag,
+)
 from app.services.ai_assistant_service import AIAssistantService
 from app.services.messaging_service import MessagingService
-from app.services.personal_assistant_service import PersonalAssistantService
+from app.services.ai_assistant_service import AssistantProxyHTTPError
+from app.services.personal_assistant_service import (
+    PersonalAssistantService,
+    parse_draft_patch_request,
+)
 from app.services.scheduled_action_service import ScheduledActionService
 
 router = APIRouter(
@@ -388,6 +396,24 @@ async def open_personal_assistant_dm(
     return await service.open_personal_dm(caller=current_user)
 
 
+@router.get("/assistant/action-schema")
+async def get_personal_assistant_action_schema(
+    request: Request,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[PersonalAssistantService, Depends(get_personal_assistant_service)],
+) -> Response:
+    """Return versioned canonical `V2Action` JSON schemas + `ui_hints` with ETag caching."""
+    await service.ensure_assistant_access(caller=current_user)
+    raw_bytes, etag = get_action_schema_bytes_and_etag()
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, max-age=3600",
+    }
+    if etag_matches_if_none_match(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=raw_bytes, media_type="application/json", headers=headers)
+
+
 @router.get("/assistant/proposals/{proposal_id}", response_model=ProposalDetailOut)
 async def get_personal_assistant_proposal(
     proposal_id: str,
@@ -402,6 +428,43 @@ async def get_personal_assistant_proposal(
         caller=current_user,
         proposal_id=proposal_id,
         revision=revision,
+    )
+
+
+@router.patch("/assistant/proposals/{proposal_id}/draft", response_model=ProposalDetailOut)
+async def patch_personal_assistant_proposal_draft(
+    proposal_id: str,
+    request: Request,
+    response: Response,
+    current_user: Annotated[User, Depends(get_messaging_current_user)],
+    service: Annotated[PersonalAssistantService, Depends(get_personal_assistant_service)],
+) -> ProposalDetailOut:
+    """Persist direct organizer edits (or baseline reset) as an append-only pointerless revision."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        raw_body = await request.json()
+    except Exception:
+        raise AssistantProxyHTTPError(
+            422,
+            "validation_failed",
+            "Request body must be valid JSON",
+            extra={
+                "errors": [
+                    {
+                        "action_index": 0,
+                        "field": None,
+                        "field_path": "body",
+                        "code": "json_invalid",
+                        "message": "Request body must be valid JSON",
+                    }
+                ]
+            },
+        ) from None
+    parsed = parse_draft_patch_request(raw_body)
+    return await service.patch_proposal_draft(
+        caller=current_user,
+        proposal_id=proposal_id,
+        request=parsed,
     )
 
 

@@ -52,6 +52,7 @@ _LOCAL_MONTHS = (
 
 ProposalVariant = Literal["publish", "draft", "execute"]
 ProposalOrigin = Literal["self", "member_request"]
+ProposalEditSource = Literal["ai", "user_patch"]
 ProposalStatus = Literal[
     "pending_approval",
     "superseded",
@@ -3379,6 +3380,14 @@ class ProposalErrorOut(BaseModel):
     message: str
 
 
+class ProposalEditMetaOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    edit_source: ProposalEditSource = "ai"
+    ai_baseline_revision: int = Field(..., ge=1)
+    user_edited_paths: list[str] = Field(default_factory=list)
+
+
 class ProposalDetailOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -3410,6 +3419,38 @@ class ProposalDetailOut(BaseModel):
     decision: Optional[ProposalDecisionSummaryOut] = None
     execution_result: Optional[ProposalExecutionResultOut] = None
     error: Optional[ProposalErrorOut] = None
+    edit_meta: Optional[ProposalEditMetaOut] = None
+
+
+class ProposalDraftPatchRequest(BaseModel):
+    """Strict request body for PATCH /api/messaging/assistant/proposals/{proposal_id}/draft."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(..., ge=1)
+    actions: Optional[list[dict[str, Any]]] = None
+    preferred_variant: Optional[ProposalVariant] = None
+    reset_to_ai_baseline: bool = False
+
+    @model_validator(mode="after")
+    def _validate_patch_mode(self) -> "ProposalDraftPatchRequest":
+        if self.reset_to_ai_baseline:
+            if self.actions is not None:
+                raise ValueError(
+                    "'actions' must be omitted when 'reset_to_ai_baseline' is true"
+                )
+            if self.preferred_variant is not None:
+                raise ValueError(
+                    "'preferred_variant' must be omitted when 'reset_to_ai_baseline' is true"
+                )
+        else:
+            if self.actions is None:
+                raise ValueError(
+                    "Either 'actions' or 'reset_to_ai_baseline: true' must be supplied"
+                )
+            if not (1 <= len(self.actions) <= 10):
+                raise ValueError("'actions' must contain between 1 and 10 items")
+        return self
 
 
 class ProposalDecisionRequest(BaseModel):

@@ -262,19 +262,26 @@ class _NoStoreMessagingHeadersMiddleware:
         self.app = app_asgi
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http" or not _is_no_store_messaging_path(scope.get("path", "")):
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if scope["type"] != "http" or not _is_no_store_messaging_path(path):
             await self.app(scope, receive, send)
             return
 
+        is_cacheable_schema_route = (
+            path.rstrip("/") == "/api/messaging/assistant/action-schema"
+        )
+
         async def send_with_no_store(message) -> None:
             if message["type"] == "http.response.start":
-                headers = [
-                    (k, v)
-                    for k, v in message.get("headers", [])
-                    if k.lower() != b"cache-control"
-                ]
-                headers.append((b"cache-control", b"no-store"))
-                message = {**message, "headers": headers}
+                status_code = int(message.get("status", 200))
+                if not (is_cacheable_schema_route and status_code in (200, 304)):
+                    headers = [
+                        (k, v)
+                        for k, v in message.get("headers", [])
+                        if k.lower() != b"cache-control"
+                    ]
+                    headers.append((b"cache-control", b"no-store"))
+                    message = {**message, "headers": headers}
             await send(message)
 
         await self.app(scope, receive, send_with_no_store)
